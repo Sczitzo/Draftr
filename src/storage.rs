@@ -182,6 +182,7 @@ pub struct Settings {
     pub engine_local_model: String,
     pub judge_local_model: String,
     pub prompt_target: PromptTarget,
+    pub auto_check_updates: bool,
     pub learn: bool,
 
     pub theme: ThemeId,
@@ -301,6 +302,7 @@ impl Default for Settings {
             engine_local_model: String::new(),
             judge_local_model: String::new(),
             prompt_target: PromptTarget::Auto,
+            auto_check_updates: true,
             learn: true,
             theme: ThemeId::WarmCharcoal,
             layout: LayoutId::Desk,

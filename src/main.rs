@@ -26,6 +26,7 @@ mod storage;
 mod theme;
 mod tray;
 mod ui;
+mod updater;
 mod winput;
 mod workspace;
 
@@ -40,9 +41,13 @@ fn icon(size: u32) -> egui::IconData {
 
 fn main() -> eframe::Result<()> {
     let mut opts = LaunchOptions::default();
+    let mut after_update_pid: Option<u32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--after-update" => {
+                after_update_pid = args.next().and_then(|v| v.parse::<u32>().ok());
+            }
             "--measure-mechanics" => {
                 let result = args.next().ok_or_else(|| "--measure-mechanics needs a new output path".to_owned())
                     .and_then(|path| mechanics::write(std::path::Path::new(&path)));
@@ -99,8 +104,26 @@ fn main() -> eframe::Result<()> {
         }
     }
     let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
-    if !preview && !winput::single_instance() {
-        return Ok(());
+    if !preview {
+        updater::wait_for_previous_instance(after_update_pid);
+        let acquired = if after_update_pid.is_some() {
+            let mut ok = false;
+            for _ in 0..50 {
+                if winput::single_instance() {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            ok
+        } else {
+            winput::single_instance()
+        };
+        if !acquired {
+            return Ok(());
+        }
+        // Only remove leftover .old / stale .new files AFTER confirming sole instance ownership.
+        updater::cleanup_update_files();
     }
     let report_profile = opts.ui_check.clone()
         .or_else(|| opts.screenshot.as_ref().map(|file| file.with_extension("profile")))

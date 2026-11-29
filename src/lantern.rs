@@ -1,8 +1,9 @@
 //! Compact recording card shared by the floating window and its sample capture.
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Rect, Stroke, StrokeKind,
+    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
+use std::time::Duration;
 
 pub const WIDTH: f32 = 380.0;
 pub const SAMPLE_TEXT: &str = "A short synthetic thought. Synthetic thought 0: keep every earlier word.\nSynthetic thought 1: keep every earlier word.\nSynthetic thought 2: keep every earlier word.";
@@ -26,10 +27,12 @@ pub struct Card<'a> {
 #[derive(Default)]
 pub struct State {
     generation: Option<u64>,
+    window_seq: u64,
     levels: [f32; 5],
     energy: f32,
     last_frame: Option<f64>,
     height: f32,
+    avoid: Avoidance,
     #[cfg(windows)]
     shadow: native_shadow::Shadow,
 }
@@ -40,14 +43,37 @@ impl State {
         self.shadow.visible_and_inactive()
     }
 
+    pub fn window_title(&self) -> String {
+        format!("Listen - Lantern ({}-{})", std::process::id(), self.window_seq)
+    }
+
+    pub fn repaint_delay(&self, recording: bool) -> Duration {
+        if self.avoid.needs_fast_frame() {
+            Duration::from_millis(16)
+        } else if recording {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(50)
+        }
+    }
+
     pub fn clear(&mut self) {
-        *self = Self::default();
+        let window_seq = if self.generation.is_some() {
+            self.window_seq.wrapping_add(1)
+        } else {
+            self.window_seq
+        };
+        *self = Self {
+            window_seq,
+            ..Self::default()
+        };
     }
 
     pub fn update(&mut self, card: &Card<'_>, t: f64, level: f32, animated: bool) {
         if self.generation != Some(card.generation) {
             *self = Self {
                 generation: Some(card.generation),
+                window_seq: self.window_seq,
                 ..Self::default()
             };
         }
@@ -100,8 +126,8 @@ impl State {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let rect = ui.max_rect().shrink(1.0);
             let painter = ui.painter().clone();
-            painter.rect_filled(rect, 24.0, BG);
-            painter.rect_stroke(rect, 24.0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+            let dent = if demo { None } else { self.avoid.active_dent(rect) };
+            let contour = draw_card_surface(&painter, rect, dent);
 
             let header = if card.recording { HEADER } else { 0.0 };
             let footer_top = rect.bottom() - FOOTER;
@@ -113,7 +139,11 @@ impl State {
                 painter.text(pos2(x, center.y - 2.0), Align2::LEFT_TOP, card.caption, FontId::proportional(13.0), MUTED);
             }
             if !card.text.is_empty() && footer_top > rect.top() + header + 10.0 {
-                painter.hline(rect.x_range(), footer_top, Stroke::new(1.0_f32, BORDER));
+                let x_range = contour
+                    .as_deref()
+                    .and_then(|pts| horizontal_span_at_y(pts, footer_top))
+                    .unwrap_or_else(|| rect.x_range());
+                painter.hline(x_range, footer_top, Stroke::new(1.0_f32, BORDER));
                 let body = Rect::from_min_max(rect.left_top() + vec2(16.0, header + 6.0), pos2(rect.right() - 16.0, footer_top - 8.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                     ui.set_clip_rect(body);
@@ -134,7 +164,7 @@ impl State {
             let footer_y = rect.bottom() - 24.0;
             painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Listen", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
             if card.recording {
-                let button_rect = Rect::from_min_size(pos2(rect.right() - 80.0, footer_y - 14.0), vec2(66.0, 28.0));
+                let button_rect = cancel_button_rect(rect);
                 let button = ui.put(button_rect, egui::Button::new(egui::RichText::new("Cancel").size(13.0).color(TEXT)).frame(false));
                 if !demo {
                     let (pressed_here, released) = ui.input(|i| {
@@ -159,10 +189,28 @@ impl State {
         cancel
     }
 
-    pub fn show_without_focus(&mut self, _title: &str, _anchor: isize, _scale: f32) -> bool {
+    pub fn show_without_focus(
+        &mut self,
+        _title: &str,
+        _anchor: isize,
+        _scale: f32,
+        _recording: bool,
+        _t: f64,
+        _animated: bool,
+        _pointer_down: bool,
+    ) -> bool {
         #[cfg(windows)]
         {
-            if let Some(hwnd) = protected_window(_title, _anchor, _scale) {
+            if let Some(hwnd) = protected_window_with_avoidance(
+                _title,
+                _anchor,
+                _scale,
+                &mut self.avoid,
+                _recording,
+                _t,
+                _animated,
+                _pointer_down,
+            ) {
                 self.shadow.update(hwnd);
                 return true;
             }
@@ -170,6 +218,689 @@ impl State {
         }
         false
     }
+}
+
+const AVOID_HALO: f32 = 44.0;
+const AVOID_PUSH_DIST: f32 = 10.0;
+const AVOID_MAX_DENT: f32 = 12.0;
+const AVOID_DENT_SIGMA: f32 = 54.0;
+const AVOID_RETURN_DELAY: f32 = 0.65;
+const AVOID_RETURN_MARGIN: f32 = 48.0;
+const AVOID_COOLDOWN: f32 = 0.35;
+const AVOID_CALM_SPEED: f32 = 650.0;
+const CARD_RADIUS: f32 = 24.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum DockSlot {
+    #[default]
+    Home,
+    Left,
+    Right,
+    TopCenter,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EdgeDent {
+    center: Pos2,
+    normal: Vec2,
+    depth: f32,
+}
+
+#[derive(Default)]
+struct Avoidance {
+    slot: DockSlot,
+    pos: Option<Pos2>,
+    vel: Vec2,
+    dent_depth: f32,
+    dent_vel: f32,
+    dent_point: Option<Pos2>,
+    dent_normal: Vec2,
+    pressure: f32,
+    cooldown: f32,
+    returning_home: bool,
+    return_timer: f32,
+    last_t: Option<f64>,
+    last_cursor: Option<Pos2>,
+    last_scale: Option<f32>,
+    last_card_size: Option<Vec2>,
+    cursor_near: bool,
+}
+
+impl Avoidance {
+    fn needs_fast_frame(&self) -> bool {
+        self.cursor_near
+            || self.dent_depth > 0.1
+            || self.dent_vel.abs() > 0.5
+            || self.vel.length_sq() > 1.0
+            || self.pressure > 0.01
+            || self.cooldown > 0.0
+            || self.returning_home
+    }
+
+    fn active_dent(&self, rect: Rect) -> Option<EdgeDent> {
+        let center = self.dent_point?;
+        let max_depth = max_dent_for_rect(rect);
+        let depth = self.dent_depth.min(max_depth);
+        (depth >= 0.15 && self.dent_normal.length_sq() > 0.5).then_some(EdgeDent {
+            center,
+            normal: self.dent_normal,
+            depth,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        work: Rect,
+        card_size: Vec2,
+        scale: f32,
+        cursor: Option<Pos2>,
+        recording: bool,
+        t: f64,
+        animated: bool,
+        pointer_down: bool,
+    ) -> Pos2 {
+        let scale = scale.max(0.5);
+        // Re-anchor cleanly and rescale cursor history if monitor DPI or UI zoom changes mid-session.
+        if let Some(prev_scale) = self.last_scale {
+            if (scale - prev_scale).abs() > 1e-3 {
+                let ratio = prev_scale / scale;
+                self.pos = Some(dock_origin(self.slot, work, card_size));
+                if let Some(c) = &mut self.last_cursor {
+                    *c = pos2(c.x * ratio, c.y * ratio);
+                }
+                self.vel = Vec2::ZERO;
+            }
+        }
+        self.last_scale = Some(scale);
+
+        // Keep the card pinned to its dock anchor when height/width changes (e.g. live
+        // transcript growth or shrinking from a tall card to the 48px Working pill).
+        if let Some(prev_size) = self.last_card_size {
+            if (prev_size - card_size).length_sq() > 0.25 {
+                if let Some(p) = &mut self.pos {
+                    let dx = match self.slot {
+                        DockSlot::Home | DockSlot::TopCenter => (prev_size.x - card_size.x) * 0.5,
+                        DockSlot::Right => prev_size.x - card_size.x,
+                        DockSlot::Left => 0.0,
+                    };
+                    let dy = match self.slot {
+                        DockSlot::Home | DockSlot::Left | DockSlot::Right => prev_size.y - card_size.y,
+                        DockSlot::TopCenter => 0.0,
+                    };
+                    p.x += dx;
+                    p.y += dy;
+                    p.x = p.x.clamp(work.left(), (work.right() - card_size.x).max(work.left()));
+                    p.y = p.y.clamp(work.top(), (work.bottom() - card_size.y).max(work.top()));
+                }
+            }
+        }
+        self.last_card_size = Some(card_size);
+
+        let home_pos = dock_origin(DockSlot::Home, work, card_size);
+        let current_pos = *self.pos.get_or_insert(home_pos);
+
+        // Separate true frame delta (for cursor velocity) from clamped spring delta,
+        // and skip duplicate same-timestamp multi-pass frames cleanly.
+        let raw_dt = match self.last_t {
+            Some(prev) => (t - prev).max(0.0) as f32,
+            None => 1.0 / 60.0,
+        };
+        if self.last_t.is_some() && raw_dt < 1e-4 {
+            return current_pos;
+        }
+        self.last_t = Some(t);
+        let dt = raw_dt.clamp(0.001, 0.05);
+        self.cooldown = (self.cooldown - dt).max(0.0);
+
+        let cursor_vel = match (cursor, self.last_cursor) {
+            (Some(cur), Some(prev)) if raw_dt >= 1e-4 => (cur - prev) / raw_dt,
+            _ => Vec2::ZERO,
+        };
+        self.last_cursor = cursor;
+
+        let card_rect_screen = Rect::from_min_size(current_pos, card_size);
+        let home_zone = Rect::from_min_size(home_pos, card_size).expand(AVOID_RETURN_MARGIN);
+        let local_bounds = Rect::from_min_size(Pos2::ZERO, card_size).shrink(1.0);
+        let max_dent = max_dent_for_rect(local_bounds);
+
+        if self.returning_home
+            && self.slot == DockSlot::Home
+            && current_pos.distance(home_pos) < 2.0
+            && self.vel.length() < 5.0
+        {
+            self.returning_home = false;
+        }
+
+        let mut target_dent = 0.0_f32;
+        self.cursor_near = false;
+
+        if let Some(cur) = cursor {
+            let local_cur = pos2(cur.x - current_pos.x, cur.y - current_pos.y);
+            let (sd, closest, outward) = rounded_rect_sdf(local_bounds, CARD_RADIUS, local_cur);
+            self.cursor_near = sd < AVOID_HALO + 28.0;
+
+            let speed = cursor_vel.length();
+            let in_cancel_calm = recording
+                && is_cancel_calm_approach(local_bounds, local_cur, cursor_vel, speed, pointer_down);
+
+            // While returning Home, ignore a stationary bystander cursor outside home_zone
+            // along the glide corridor so the card cannot ping-pong endlessly.
+            let passive_bystander = self.returning_home
+                && self.slot == DockSlot::Home
+                && !home_zone.contains(cur)
+                && speed < 40.0;
+
+            if in_cancel_calm || passive_bystander {
+                self.pressure = (self.pressure - dt * 8.0).max(0.0);
+                target_dent = 0.0;
+            } else if sd < AVOID_HALO && self.cooldown <= 0.0 {
+                let prox = ((AVOID_HALO - sd) / (AVOID_HALO + 24.0)).clamp(0.0, 1.0);
+                let smooth = prox * prox * (3.0 - 2.0 * prox);
+                if animated {
+                    target_dent = max_dent * smooth;
+                    let (next_pt, next_n) = match self.dent_point {
+                        Some(prev)
+                            if self.dent_depth > 0.2
+                                && self.dent_normal.dot(outward) >= 0.2
+                                && prev.distance(closest) <= 80.0 =>
+                        {
+                            let blend = 1.0 - (-dt * 18.0).exp();
+                            let mixed = pos2(
+                                prev.x + (closest.x - prev.x) * blend,
+                                prev.y + (closest.y - prev.y) * blend,
+                            );
+                            let (_, projected, proj_n) =
+                                rounded_rect_sdf(local_bounds, CARD_RADIUS, mixed);
+                            (projected, proj_n)
+                        }
+                        _ => (closest, outward),
+                    };
+                    self.dent_point = Some(next_pt);
+                    self.dent_normal = next_n;
+                }
+
+                if sd <= AVOID_PUSH_DIST {
+                    let pen = (AVOID_PUSH_DIST - sd).max(0.0);
+                    let inward_speed = cursor_vel.dot(-outward).max(0.0);
+                    let rate = (pen / 22.0).clamp(0.15, 2.6) * 4.2 + (inward_speed / 280.0).min(4.5);
+                    self.pressure = (self.pressure + rate * dt).min(1.5);
+                } else {
+                    self.pressure = (self.pressure - dt * 5.0).max(0.0);
+                }
+
+                if self.pressure >= 1.0 {
+                    let mut push_dir = -outward;
+                    if speed > 60.0 {
+                        push_dir += cursor_vel / speed;
+                    }
+                    if push_dir.length_sq() < 1e-4 {
+                        push_dir = vec2(0.0, -1.0);
+                    } else {
+                        push_dir = push_dir.normalized();
+                    }
+                    let next_slot = pick_escape_slot(self.slot, work, card_size, cur, push_dir);
+                    if next_slot != self.slot {
+                        let next_origin = dock_origin(next_slot, work, card_size);
+                        self.slot = next_slot;
+                        self.returning_home = false;
+                        self.pressure = 0.0;
+                        self.cooldown = AVOID_COOLDOWN;
+                        self.return_timer = 0.0;
+                        target_dent = 0.0;
+                        if animated {
+                            let travel = next_origin - current_pos;
+                            if travel.length_sq() > 1.0 {
+                                self.vel += travel.normalized() * 240.0;
+                            }
+                        } else {
+                            self.pos = Some(next_origin);
+                            self.vel = Vec2::ZERO;
+                            self.dent_depth = 0.0;
+                            self.dent_vel = 0.0;
+                            self.dent_point = None;
+                            self.dent_normal = Vec2::ZERO;
+                            return next_origin;
+                        }
+                    }
+                }
+            } else {
+                self.pressure = (self.pressure - dt * 5.0).max(0.0);
+            }
+
+            // Return home once the cursor leaves the home zone for AVOID_RETURN_DELAY.
+            if self.slot != DockSlot::Home {
+                if home_zone.contains(cur) || card_rect_screen.expand(16.0).contains(cur) {
+                    self.return_timer = 0.0;
+                } else {
+                    self.return_timer += dt;
+                    if self.return_timer >= AVOID_RETURN_DELAY {
+                        self.slot = DockSlot::Home;
+                        self.returning_home = true;
+                        self.cooldown = AVOID_COOLDOWN;
+                        self.return_timer = 0.0;
+                        self.pressure = 0.0;
+                    }
+                }
+            } else {
+                self.return_timer = 0.0;
+            }
+        } else {
+            self.pressure = (self.pressure - dt * 5.0).max(0.0);
+            // If cursor position is unavailable (e.g. UAC desktop), still return home cleanly.
+            if self.slot != DockSlot::Home {
+                self.return_timer += dt;
+                if self.return_timer >= AVOID_RETURN_DELAY {
+                    self.slot = DockSlot::Home;
+                    self.returning_home = true;
+                    self.cooldown = AVOID_COOLDOWN;
+                    self.return_timer = 0.0;
+                }
+            }
+        }
+
+        let target_pos = dock_origin(self.slot, work, card_size);
+        let mut pos = self.pos.unwrap_or(target_pos);
+        if animated {
+            step_spring(&mut pos.x, &mut self.vel.x, target_pos.x, 16.0, 0.88, dt);
+            step_spring(&mut pos.y, &mut self.vel.y, target_pos.y, 16.0, 0.88, dt);
+            step_spring(&mut self.dent_depth, &mut self.dent_vel, target_dent, 24.0, 0.80, dt);
+            self.dent_depth = self.dent_depth.clamp(0.0, max_dent);
+            if self.dent_depth < 0.05 && target_dent <= 0.0 {
+                self.dent_depth = 0.0;
+                self.dent_vel = 0.0;
+                self.dent_point = None;
+                self.dent_normal = Vec2::ZERO;
+            }
+        } else {
+            pos = target_pos;
+            self.vel = Vec2::ZERO;
+            self.dent_depth = 0.0;
+            self.dent_vel = 0.0;
+            self.dent_point = None;
+            self.dent_normal = Vec2::ZERO;
+            self.returning_home = false;
+        }
+        // Keep the window strictly within the work area and zero velocity against bounds.
+        let min_x = work.left();
+        let max_x = (work.right() - card_size.x).max(min_x);
+        let min_y = work.top();
+        let max_y = (work.bottom() - card_size.y).max(min_y);
+        let clamped_x = pos.x.clamp(min_x, max_x);
+        let clamped_y = pos.y.clamp(min_y, max_y);
+        if (clamped_x - pos.x).abs() > 1e-4 {
+            self.vel.x = 0.0;
+        }
+        if (clamped_y - pos.y).abs() > 1e-4 {
+            self.vel.y = 0.0;
+        }
+        pos = pos2(clamped_x, clamped_y);
+        self.pos = Some(pos);
+        pos
+    }
+}
+
+fn is_cancel_calm_approach(
+    local_bounds: Rect,
+    local_cur: Pos2,
+    cursor_vel: Vec2,
+    speed: f32,
+    pointer_down: bool,
+) -> bool {
+    let cancel_rect = cancel_button_rect(local_bounds);
+    if cancel_rect.expand(12.0).contains(local_cur) {
+        return true;
+    }
+    if speed >= AVOID_CALM_SPEED && !pointer_down {
+        return false;
+    }
+    // Calm entry from the right or bottom past AVOID_HALO into Cancel.
+    if local_cur.x >= cancel_rect.left() - 18.0
+        && local_cur.x <= local_bounds.right() + AVOID_HALO + 4.0
+        && local_cur.y >= cancel_rect.top() - 18.0
+        && local_cur.y <= local_bounds.bottom() + AVOID_HALO + 4.0
+    {
+        return true;
+    }
+    // Calm vertical/diagonal approach from above down the Cancel column.
+    let in_top_corridor = local_cur.x >= cancel_rect.left() - 22.0
+        && local_cur.x <= local_bounds.right() + AVOID_HALO + 4.0
+        && local_cur.y >= local_bounds.top() - AVOID_HALO - 4.0
+        && local_cur.y <= cancel_rect.bottom() + 18.0;
+    if in_top_corridor {
+        let to_cancel = cancel_rect.center() - local_cur;
+        let moving_toward_cancel = speed > 15.0 && cursor_vel.dot(to_cancel) > 0.0;
+        if moving_toward_cancel || pointer_down {
+            return true;
+        }
+    }
+    false
+}
+
+fn cancel_button_rect(rect: Rect) -> Rect {
+    let footer_y = rect.bottom() - 24.0;
+    Rect::from_min_size(pos2(rect.right() - 80.0, footer_y - 14.0), vec2(66.0, 28.0))
+}
+
+fn max_dent_for_rect(rect: Rect) -> f32 {
+    AVOID_MAX_DENT
+        .min((rect.height() * 0.22).max(0.0))
+        .min((rect.width() * 0.14).max(0.0))
+}
+
+fn dock_origin(slot: DockSlot, work: Rect, card_size: Vec2) -> Pos2 {
+    let home_x = (work.left() + (work.width() - card_size.x) * 0.5).max(work.left());
+    let home_y = (work.bottom() - MARGIN - card_size.y).max(work.top());
+    match slot {
+        DockSlot::Home => pos2(home_x, home_y),
+        DockSlot::Left => pos2(work.left() + MARGIN, home_y),
+        DockSlot::Right => pos2((work.right() - MARGIN - card_size.x).max(work.left()), home_y),
+        DockSlot::TopCenter => pos2(home_x, (work.top() + MARGIN).min(home_y)),
+    }
+}
+
+fn pick_escape_slot(
+    current: DockSlot,
+    work: Rect,
+    card_size: Vec2,
+    cursor: Pos2,
+    push_dir: Vec2,
+) -> DockSlot {
+    let home_rect = Rect::from_min_size(dock_origin(DockSlot::Home, work, card_size), card_size);
+    let current_rect = Rect::from_min_size(dock_origin(current, work, card_size), card_size);
+
+    let is_clear = |slot: DockSlot| -> bool {
+        if slot == current {
+            return false;
+        }
+        let origin = dock_origin(slot, work, card_size);
+        let r = Rect::from_min_size(origin, card_size);
+        if r.expand(36.0).contains(cursor) {
+            return false;
+        }
+        // Require real separation from the current slot so narrow monitors don't stall in place.
+        !r.intersects(current_rect.shrink(24.0))
+    };
+
+    if current == DockSlot::Home {
+        let horiz_push = push_dir.x.abs() > push_dir.y.abs() * 1.15;
+        if horiz_push {
+            let preferred = if push_dir.x >= 0.0 { DockSlot::Right } else { DockSlot::Left };
+            let r = Rect::from_min_size(dock_origin(preferred, work, card_size), card_size);
+            if is_clear(preferred) && !r.intersects(home_rect.expand(24.0)) {
+                return preferred;
+            }
+        }
+        if is_clear(DockSlot::TopCenter) {
+            return DockSlot::TopCenter;
+        }
+    }
+
+    // Fallback: pick whichever clear dock slot is farthest from the cursor.
+    [DockSlot::TopCenter, DockSlot::Left, DockSlot::Right, DockSlot::Home]
+        .into_iter()
+        .filter(|&slot| is_clear(slot))
+        .max_by(|&a, &b| {
+            let da = Rect::from_min_size(dock_origin(a, work, card_size), card_size)
+                .center()
+                .distance_sq(cursor);
+            let db = Rect::from_min_size(dock_origin(b, work, card_size), card_size)
+                .center()
+                .distance_sq(cursor);
+            da.total_cmp(&db)
+        })
+        .unwrap_or(current)
+}
+
+/// Analytical damped harmonic oscillator (Ryan Juckett's formulation).
+/// Unconditionally stable for any frame delta.
+fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, omega: f32, zeta: f32, dt: f32) {
+    let dt = dt.clamp(0.0, 0.05);
+    if dt <= 0.0 {
+        return;
+    }
+    let zeta = zeta.clamp(0.2, 1.0);
+    let x0 = *pos - target;
+    let v0 = *vel;
+    let decay = (-zeta * omega * dt).exp();
+    if zeta < 1.0 {
+        let wd = omega * (1.0 - zeta * zeta).sqrt();
+        let sin = (wd * dt).sin();
+        let cos = (wd * dt).cos();
+        let c2 = (v0 + zeta * omega * x0) / wd;
+        let x = decay * (x0 * cos + c2 * sin);
+        let v = decay * ((c2 * wd - zeta * omega * x0) * cos - (x0 * wd + zeta * omega * c2) * sin);
+        *pos = target + x;
+        *vel = v;
+    } else {
+        let c2 = v0 + omega * x0;
+        let x = decay * (x0 + c2 * dt);
+        let v = decay * (v0 - omega * c2 * dt);
+        *pos = target + x;
+        *vel = v;
+    }
+    if (*pos - target).abs() < 0.05 && vel.abs() < 0.5 {
+        *pos = target;
+        *vel = 0.0;
+    }
+}
+
+/// Signed distance, closest boundary point, and outward unit normal for a rounded rectangle.
+fn rounded_rect_sdf(rect: Rect, radius: f32, p: Pos2) -> (f32, Pos2, Vec2) {
+    let center = rect.center();
+    let half = rect.size() * 0.5;
+    let r = radius.min(half.x).min(half.y).max(0.0);
+    let inner = vec2((half.x - r).max(0.0), (half.y - r).max(0.0));
+    let rel = p - center;
+    let q = vec2(rel.x.abs() - inner.x, rel.y.abs() - inner.y);
+
+    let sx = if rel.x < 0.0 { -1.0 } else { 1.0 };
+    let sy = if rel.y < 0.0 { -1.0 } else { 1.0 };
+
+    if q.x > 0.0 && q.y > 0.0 {
+        let len = q.length();
+        let sd = len - r;
+        let n = vec2(sx * q.x / len, sy * q.y / len);
+        let corner = center + vec2(sx * inner.x, sy * inner.y);
+        (sd, corner + n * r, n)
+    } else if q.x > q.y {
+        let sd = q.x - r;
+        let n = vec2(sx, 0.0);
+        let clamped_y = rel.y.clamp(-inner.y, inner.y);
+        (sd, center + vec2(sx * half.x, clamped_y), n)
+    } else {
+        let sd = q.y - r;
+        let n = vec2(0.0, sy);
+        let clamped_x = rel.x.clamp(-inner.x, inner.x);
+        (sd, center + vec2(clamped_x, sy * half.y), n)
+    }
+}
+
+fn draw_card_surface(painter: &egui::Painter, rect: Rect, dent: Option<EdgeDent>) -> Option<Vec<Pos2>> {
+    let Some(dent) = dent else {
+        painter.rect_filled(rect, CARD_RADIUS, BG);
+        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        return None;
+    };
+    let points = deformed_rounded_rect_points(rect, CARD_RADIUS, dent);
+    let triangles = triangulate_simple_polygon(&points);
+    if points.len() < 3 || triangles.is_empty() {
+        painter.rect_filled(rect, CARD_RADIUS, BG);
+        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        return None;
+    }
+    let mut mesh = egui::Mesh::default();
+    for &pt in &points {
+        mesh.colored_vertex(pt, BG);
+    }
+    for [a, b, c] in triangles {
+        mesh.add_triangle(a, b, c);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::closed_line(points.clone(), Stroke::new(1.0_f32, BORDER)));
+    Some(points)
+}
+
+/// Ear-clipping triangulation for a clockwise (screen-space Y-down) simple polygon.
+/// Guarantees exact fill without folded triangles even for concave dents on high-aspect pills.
+fn triangulate_simple_polygon(points: &[Pos2]) -> Vec<[u32; 3]> {
+    fn cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+
+    fn point_in_triangle(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
+        let c1 = cross(a, b, p);
+        let c2 = cross(b, c, p);
+        let c3 = cross(c, a, p);
+        c1 >= -1e-4 && c2 >= -1e-4 && c3 >= -1e-4
+    }
+
+    let n = points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut indices: Vec<u32> = (0..n as u32).collect();
+    // Ensure positive signed area (clockwise in screen-space Y-down).
+    let area2: f32 = (0..n)
+        .map(|i| {
+            let a = points[i];
+            let b = points[(i + 1) % n];
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    if area2 < 0.0 {
+        indices.reverse();
+    }
+
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = n * n;
+    while indices.len() > 3 && guard > 0 {
+        guard -= 1;
+        let len = indices.len();
+        let mut clipped = false;
+        for i in 0..len {
+            let prev = indices[(i + len - 1) % len];
+            let curr = indices[i];
+            let next = indices[(i + 1) % len];
+            let (a, b, c) = (points[prev as usize], points[curr as usize], points[next as usize]);
+            if cross(a, b, c) <= 1e-4 {
+                continue;
+            }
+            let contains_other = indices.iter().copied().any(|idx| {
+                idx != prev && idx != curr && idx != next && point_in_triangle(points[idx as usize], a, b, c)
+            });
+            if !contains_other {
+                tris.push([prev, curr, next]);
+                indices.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if indices.len() == 3 {
+        let (a, b, c) = (points[indices[0] as usize], points[indices[1] as usize], points[indices[2] as usize]);
+        if cross(a, b, c) > 1e-4 {
+            tris.push([indices[0], indices[1], indices[2]]);
+        }
+    }
+    tris
+}
+
+fn deformed_rounded_rect_points(rect: Rect, radius: f32, dent: EdgeDent) -> Vec<Pos2> {
+    let half = rect.size() * 0.5;
+    let r = radius.min(half.x).min(half.y).max(0.0);
+    let max_depth = max_dent_for_rect(rect);
+    let depth = dent.depth.clamp(0.0, max_depth);
+    let mut raw: Vec<(Pos2, Vec2)> = Vec::with_capacity(96);
+
+    let push_arc = |raw: &mut Vec<(Pos2, Vec2)>, corner: Pos2, start: f32, end: f32| {
+        const STEPS: usize = 10;
+        for step in 0..=STEPS {
+            let a = start + (end - start) * (step as f32 / STEPS as f32);
+            let n = vec2(a.cos(), a.sin());
+            raw.push((corner + n * r, n));
+        }
+    };
+    let push_edge = |raw: &mut Vec<(Pos2, Vec2)>, from: Pos2, to: Pos2, n: Vec2| {
+        let len = from.distance(to);
+        if len < 2.0 {
+            return;
+        }
+        let segs = (len / 12.0).ceil().max(1.0) as usize;
+        for step in 1..segs {
+            let frac = step as f32 / segs as f32;
+            raw.push((pos2(from.x + (to.x - from.x) * frac, from.y + (to.y - from.y) * frac), n));
+        }
+    };
+
+    let frac_pi_2 = std::f32::consts::FRAC_PI_2;
+    let pi = std::f32::consts::PI;
+    let tl = pos2(rect.left() + r, rect.top() + r);
+    let tr = pos2(rect.right() - r, rect.top() + r);
+    let br = pos2(rect.right() - r, rect.bottom() - r);
+    let bl = pos2(rect.left() + r, rect.bottom() - r);
+
+    // Clockwise perimeter: top-left arc -> top edge -> top-right arc -> right edge -> ...
+    push_arc(&mut raw, tl, pi, 1.5 * pi);
+    push_edge(&mut raw, pos2(tl.x, rect.top()), pos2(tr.x, rect.top()), vec2(0.0, -1.0));
+    push_arc(&mut raw, tr, 1.5 * pi, 2.0 * pi);
+    push_edge(&mut raw, pos2(rect.right(), tr.y), pos2(rect.right(), br.y), vec2(1.0, 0.0));
+    push_arc(&mut raw, br, 0.0, frac_pi_2);
+    push_edge(&mut raw, pos2(br.x, rect.bottom()), pos2(bl.x, rect.bottom()), vec2(0.0, 1.0));
+    push_arc(&mut raw, bl, frac_pi_2, pi);
+    push_edge(&mut raw, pos2(rect.left(), bl.y), pos2(rect.left(), tl.y), vec2(-1.0, 0.0));
+
+    let inv_sigma = 1.0 / AVOID_DENT_SIGMA;
+    let dent_n = if dent.normal.length_sq() > 1e-4 {
+        dent.normal.normalized()
+    } else {
+        Vec2::ZERO
+    };
+    let mut out: Vec<Pos2> = Vec::with_capacity(raw.len());
+    for (pt, normal) in raw {
+        // Alignment gate prevents denting the opposite edge on thin 48px pills.
+        let align = normal.dot(dent_n).max(0.0);
+        let d = pt.distance(dent.center) * inv_sigma;
+        let weight = (-d * d).exp() * align;
+        // Inset by 0.5px so the 1.0px `closed_line` matches `StrokeKind::Inside`
+        // with zero 0.5px outward border pop when denting begins.
+        let offset = 0.5 + (depth * weight).min(max_depth);
+        let shifted = pt - normal * offset;
+        let clamped = pos2(
+            shifted.x.clamp(rect.left(), rect.right()),
+            shifted.y.clamp(rect.top(), rect.bottom()),
+        );
+        if out.last().map_or(true, |prev| prev.distance_sq(clamped) > 1e-3) {
+            out.push(clamped);
+        }
+    }
+    if out.len() > 2 && out.first().unwrap().distance_sq(*out.last().unwrap()) <= 1e-3 {
+        out.pop();
+    }
+    out
+}
+
+fn horizontal_span_at_y(points: &[Pos2], y: f32) -> Option<egui::Rangef> {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        if (a.y <= y && b.y >= y) || (b.y <= y && a.y >= y) {
+            let dy = b.y - a.y;
+            let x = if dy.abs() < 1e-4 {
+                a.x
+            } else {
+                a.x + (b.x - a.x) * ((y - a.y) / dy)
+            };
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+        }
+    }
+    (min_x.is_finite() && max_x.is_finite() && max_x > min_x).then_some(egui::Rangef::new(min_x, max_x))
 }
 
 fn fitted_height(text: f32, available: f32, previous: f32, header: f32) -> f32 {
@@ -279,9 +1010,76 @@ pub fn animations_enabled() -> bool {
 }
 
 #[cfg(windows)]
-fn protected_window(title: &str, anchor: isize, scale: f32) -> Option<windows_sys::Win32::Foundation::HWND> {
+fn enable_transparent_compositing(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Graphics::{
+        Dwm::{
+            DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMWCP_DONOTROUND,
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+        },
+        Gdi::{CreateRectRgn, DeleteObject},
+    };
+    unsafe {
+        // (0, 0, -1, -1) normalizes in GDI to a non-empty 1x1 off-client region
+        // (-1, -1, 0, 0), mirroring winit's transparent-window setup so DWM composites
+        // the WGL swapchain's 8-bit alpha channel without blur. Do not change this to
+        // (0, 0, 0, 0): a NULLREGION breaks DWM per-pixel alpha compositing.
+        let region = CreateRectRgn(0, 0, -1, -1);
+        if region.is_null() {
+            return false;
+        }
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: 1,
+            hRgnBlur: region,
+            fTransitionOnMaximized: 0,
+        };
+        let hr = DwmEnableBlurBehindWindow(hwnd, &bb);
+        DeleteObject(region);
+        // Suppress Windows 11's automatic 8px corner clip and 1px border on winit's
+        // WS_CAPTION window so only the card's 24px rounded shape and shadow show.
+        // Unsupported attributes on Windows 10 return an error HRESULT and are ignored.
+        let corner_pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&corner_pref).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let border_color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            std::ptr::from_ref(&border_color).cast(),
+            std::mem::size_of_val(&border_color) as u32,
+        );
+        hr >= 0
+    }
+}
+
+#[cfg(all(windows, test))]
+fn protected_window(
+    title: &str,
+    anchor: isize,
+    scale: f32,
+) -> Option<windows_sys::Win32::Foundation::HWND> {
+    let mut avoid = Avoidance::default();
+    protected_window_with_avoidance(title, anchor, scale, &mut avoid, false, 0.0, false, false)
+}
+
+#[cfg(windows)]
+fn protected_window_with_avoidance(
+    title: &str,
+    anchor: isize,
+    scale: f32,
+    avoid: &mut Avoidance,
+    recording: bool,
+    t: f64,
+    animated: bool,
+    pointer_down: bool,
+) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::WindowsAndMessaging::*,
     };
@@ -293,6 +1091,9 @@ fn protected_window(title: &str, anchor: isize, scale: f32) -> Option<windows_sy
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if msg == WM_MOUSEACTIVATE {
             return MA_NOACTIVATE as LRESULT;
+        }
+        if msg == WM_DWMCOMPOSITIONCHANGED {
+            let _ = enable_transparent_compositing(hwnd);
         }
         let previous = GetPropW(hwnd, property());
         if previous.is_null() {
@@ -316,7 +1117,8 @@ fn protected_window(title: &str, anchor: isize, scale: f32) -> Option<windows_sy
         {
             return None;
         }
-        if GetPropW(hwnd, property()).is_null() {
+        let initialized = GetPropW(hwnd, property()).is_null();
+        if initialized {
             let old_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let style = (old_style | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize)
                 & !(WS_EX_APPWINDOW as isize);
@@ -332,6 +1134,7 @@ fn protected_window(title: &str, anchor: isize, scale: f32) -> Option<windows_sy
                 RemovePropW(hwnd, property());
                 return None;
             }
+            let _ = enable_transparent_compositing(hwnd);
         }
         let work = native_work_area(anchor)?;
         let mut card: RECT = std::mem::zeroed();
@@ -341,11 +1144,37 @@ fn protected_window(title: &str, anchor: isize, scale: f32) -> Option<windows_sy
         // Position in desktop pixels after Windows has sized the card for its display.
         let width = card.right - card.left;
         let height = card.bottom - card.top;
-        let margin = (MARGIN * scale).round() as i32;
-        let x = (work.left + (work.right - work.left - width) / 2).max(work.left);
-        let y = (work.bottom - margin - height).max(work.top);
-        if IsWindowVisible(hwnd) == 0 || (card.left, card.top) != (x, y) {
-            let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let scale = scale.max(0.5);
+        let work_logical = Rect::from_min_max(
+            pos2(work.left as f32 / scale, work.top as f32 / scale),
+            pos2(work.right as f32 / scale, work.bottom as f32 / scale),
+        );
+        let card_logical = vec2(width as f32 / scale, height as f32 / scale);
+        let cursor_logical = if t > 0.0 {
+            let mut pt = POINT { x: 0, y: 0 };
+            (GetCursorPos(&mut pt) != 0).then(|| pos2(pt.x as f32 / scale, pt.y as f32 / scale))
+        } else {
+            None
+        };
+        let target_logical = avoid.step(
+            work_logical,
+            card_logical,
+            scale,
+            cursor_logical,
+            recording,
+            t,
+            animated,
+            pointer_down,
+        );
+        let max_x = (work.right - width).max(work.left);
+        let max_y = (work.bottom - height).max(work.top);
+        let x = (target_logical.x * scale).round().clamp(work.left as f32, max_x as f32) as i32;
+        let y = (target_logical.y * scale).round().clamp(work.top as f32, max_y as f32) as i32;
+        if initialized || IsWindowVisible(hwnd) == 0 || (card.left, card.top) != (x, y) {
+            let mut flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            if initialized {
+                flags |= SWP_FRAMECHANGED;
+            }
             if SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, flags) == 0 {
                 return None;
             }
@@ -365,7 +1194,7 @@ mod native_shadow {
 
     #[derive(Default)]
     pub(super) struct Shadow {
-        hwnd: HWND,
+        pub(super) hwnd: HWND,
         layout: Option<(HWND, i32, i32, i32, i32)>,
     }
 
@@ -394,6 +1223,32 @@ mod native_shadow {
             if self.layout == Some(layout) {
                 return;
             }
+            let scale = (width as f32 / super::WIDTH).clamp(0.75, 3.0);
+            let padding = (24.0 * scale).ceil() as i32;
+
+            // Fast path: when only position changed (e.g., cursor-avoidance glide), move
+            // the existing layered shadow window in O(1) without rebuilding its bitmap.
+            if let Some((prev_card, _, _, prev_w, prev_h)) = self.layout {
+                if !self.hwnd.is_null() && (prev_card, prev_w, prev_h) == (card, width, height) {
+                    let moved = unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            card,
+                            rect.left - padding,
+                            rect.top - padding,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        ) != 0
+                    };
+                    if moved {
+                        self.layout = Some(layout);
+                        return;
+                    }
+                    *self = Self::default();
+                }
+            }
+
             if self.hwnd.is_null() {
                 // A layered transparent sibling cannot consume pointer input from the desktop.
                 let style = WS_EX_LAYERED
@@ -422,9 +1277,11 @@ mod native_shadow {
                 }
             }
 
-            let scale = (width as f32 / super::WIDTH).clamp(0.75, 3.0);
-            let padding = (24.0 * scale).ceil() as i32;
-            let radius = (24.0 * scale).min(width.min(height) as f32 / 2.0);
+            // Match `State::draw`'s 1 logical px inset so the shadow meets the card border
+            // cleanly with no transparent seam on light desktops.
+            let card_w = (width as f32 - 2.0 * scale).max(1.0);
+            let card_h = (height as f32 - 2.0 * scale).max(1.0);
+            let radius = (24.0 * scale).min(card_w.min(card_h) / 2.0);
             let origin = POINT {
                 x: rect.left - padding,
                 y: rect.top - padding,
@@ -442,8 +1299,8 @@ mod native_shadow {
                         u32::from(shadow_alpha(
                             x,
                             y,
-                            width as f32,
-                            height as f32,
+                            card_w,
+                            card_h,
                             radius,
                             scale,
                         )) << 24,
@@ -637,6 +1494,456 @@ mod tests {
             assert_ne!(IsWindowVisible(card.0), 0);
             assert_ne!(GetForegroundWindow(), card.0);
             assert_eq!(SendMessageW(card.0, WM_MOUSEACTIVATE, 0, 0), MA_NOACTIVATE as isize);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_card_enables_dwm_transparency_and_disables_system_frame_rounding() {
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{
+                DwmGetWindowAttribute, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+                DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWA_WINDOW_CORNER_PREFERENCE,
+            },
+            UI::WindowsAndMessaging::*,
+        };
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        assert!(!enable_transparent_compositing(std::ptr::null_mut()));
+
+        let title = format!("Listen Lantern DWM transparency test ({})", std::process::id());
+        let wide_title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+        let none = std::ptr::null_mut();
+        unsafe {
+            let anchor = GetDesktopWindow() as isize;
+            // Mirror winit's undecorated top-level style (WS_CAPTION | WS_BORDER | WS_SYSMENU).
+            let card = TestWindow(CreateWindowExW(
+                WS_EX_WINDOWEDGE,
+                windows_sys::w!("STATIC"),
+                wide_title.as_ptr(),
+                WS_CAPTION | WS_BORDER | WS_CLIPSIBLINGS | WS_SYSMENU,
+                0,
+                0,
+                200,
+                100,
+                none,
+                none,
+                none,
+                std::ptr::null(),
+            ));
+            assert!(!card.0.is_null());
+
+            let mut before_pref = -1_i32;
+            let before_hr = DwmGetWindowAttribute(
+                card.0,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_mut(&mut before_pref).cast(),
+                std::mem::size_of_val(&before_pref) as u32,
+            );
+            if before_hr >= 0 {
+                assert_eq!(before_pref, DWMWCP_DEFAULT);
+            }
+
+            assert_eq!(protected_window(&title, anchor, 1.0), Some(card.0));
+
+            if before_hr >= 0 {
+                let mut after_pref = -1_i32;
+                let after_hr = DwmGetWindowAttribute(
+                    card.0,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    std::ptr::from_mut(&mut after_pref).cast(),
+                    std::mem::size_of_val(&after_pref) as u32,
+                );
+                assert!(after_hr >= 0);
+                assert_eq!(after_pref, DWMWCP_DONOTROUND);
+
+                // Verify WM_DWMCOMPOSITIONCHANGED in our subclass re-applies DWM attributes.
+                let reset_pref = DWMWCP_DEFAULT;
+                assert!(
+                    DwmSetWindowAttribute(
+                        card.0,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                        std::ptr::from_ref(&reset_pref).cast(),
+                        std::mem::size_of_val(&reset_pref) as u32,
+                    ) >= 0
+                );
+                SendMessageW(card.0, WM_DWMCOMPOSITIONCHANGED, 0, 0);
+                let mut restored_pref = -1_i32;
+                assert!(
+                    DwmGetWindowAttribute(
+                        card.0,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                        std::ptr::from_mut(&mut restored_pref).cast(),
+                        std::mem::size_of_val(&restored_pref) as u32,
+                    ) >= 0
+                );
+                assert_eq!(restored_pref, DWMWCP_DONOTROUND);
+            }
+
+            let mut dwm_enabled = 0_i32;
+            if DwmIsCompositionEnabled(&mut dwm_enabled) >= 0 && dwm_enabled != 0 {
+                assert!(enable_transparent_compositing(card.0));
+            }
+        }
+    }
+
+    #[test]
+    fn window_title_bumps_only_when_clearing_an_active_card() {
+        let mut state = State::default();
+        let first = state.window_title();
+        state.clear();
+        assert_eq!(state.window_title(), first);
+
+        let card1 = Card { generation: 1, recording: true, caption: "", text: "", status: "" };
+        state.update(&card1, 0.0, 0.0, false);
+        assert_eq!(state.window_title(), first);
+
+        let card2 = Card { generation: 2, recording: true, caption: "", text: "", status: "" };
+        state.update(&card2, 0.0, 0.0, false);
+        assert_eq!(state.window_title(), first);
+
+        state.clear();
+        let second = state.window_title();
+        assert_ne!(second, first);
+        state.clear();
+        assert_eq!(state.window_title(), second);
+    }
+
+    #[test]
+    fn cursor_in_outer_halo_dents_edge_without_moving_window_and_recovers() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+        let card = vec2(WIDTH, 144.0);
+        let home = dock_origin(DockSlot::Home, work, card);
+        let mut avoid = Avoidance::default();
+
+        // Approach to 24 px above the top edge (inside HALO=44, outside PUSH_DIST=10).
+        let halo_cursor = pos2(home.x + card.x * 0.5, home.y - 24.0);
+        for step in 0..20 {
+            let t = 1.0 + step as f64 * (1.0 / 60.0);
+            let pos = avoid.step(work, card, 1.0, Some(halo_cursor), true, t, true, false);
+            assert_eq!(avoid.slot, DockSlot::Home);
+            assert!((pos.x - home.x).abs() < 0.5 && (pos.y - home.y).abs() < 0.5);
+        }
+        assert!(avoid.dent_depth > 1.0, "expected visible soft dent, got {}", avoid.dent_depth);
+        assert_eq!(avoid.pressure, 0.0);
+
+        // Same-timestamp egui multi-pass call must not spike velocity or break away.
+        avoid.step(work, card, 1.0, Some(halo_cursor + vec2(2.0, 0.0)), true, 1.0 + 19.0 / 60.0, true, false);
+        assert_eq!(avoid.slot, DockSlot::Home);
+
+        // Pull cursor far away -> dent smoothly relaxes back to 0.
+        let far_cursor = pos2(100.0, 100.0);
+        for step in 0..40 {
+            let t = 2.0 + step as f64 * (1.0 / 60.0);
+            avoid.step(work, card, 1.0, Some(far_cursor), true, t, true, false);
+        }
+        assert_eq!(avoid.dent_depth, 0.0);
+        assert!(avoid.active_dent(Rect::from_min_size(Pos2::ZERO, card).shrink(1.0)).is_none());
+    }
+
+    #[test]
+    fn firm_push_breaks_away_to_clear_dock_and_returns_when_cursor_leaves() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+        let card = vec2(WIDTH, 144.0);
+        let home = dock_origin(DockSlot::Home, work, card);
+        let right = dock_origin(DockSlot::Right, work, card);
+        let mut avoid = Avoidance::default();
+
+        // Establish baseline at home, then push firmly from the left edge toward the right.
+        avoid.step(work, card, 1.0, Some(pos2(home.x - 60.0, home.y + 72.0)), true, 1.0, true, false);
+        let mut t = 1.0;
+        let mut broke_away_at = None;
+        for step in 1..=25 {
+            t += 1.0 / 60.0;
+            let cursor = pos2(home.x - 10.0 + step as f32 * 3.0, home.y + 72.0);
+            let pos = avoid.step(work, card, 1.0, Some(cursor), true, t, true, false);
+            if avoid.slot != DockSlot::Home && broke_away_at.is_none() {
+                broke_away_at = Some((step, pos));
+                // Smooth glide: does not teleport all the way in a single frame.
+                assert!((pos.x - right.x).abs() > 50.0);
+                break;
+            }
+        }
+        assert!(broke_away_at.is_some(), "expected horizontal push to trigger breakaway");
+        assert_eq!(avoid.slot, DockSlot::Right);
+
+        // While cursor remains in the home zone, Lantern glides to Right and stays there.
+        let cursor_in_home = pos2(home.x + 80.0, home.y + 72.0);
+        let mut settled = Pos2::ZERO;
+        for _ in 0..60 {
+            t += 1.0 / 60.0;
+            settled = avoid.step(work, card, 1.0, Some(cursor_in_home), true, t, true, false);
+        }
+        assert_eq!(avoid.slot, DockSlot::Right);
+        assert!((settled.x - right.x).abs() < 1.0 && (settled.y - right.y).abs() < 1.0);
+
+        // Move cursor well away from home -> after AVOID_RETURN_DELAY, Lantern glides back home.
+        let far = pos2(200.0, 200.0);
+        for _ in 0..90 {
+            t += 1.0 / 60.0;
+            settled = avoid.step(work, card, 1.0, Some(far), true, t, true, false);
+        }
+        assert_eq!(avoid.slot, DockSlot::Home);
+        assert!((settled.x - home.x).abs() < 1.0 && (settled.y - home.y).abs() < 1.0);
+    }
+
+    #[test]
+    fn top_push_escapes_to_top_center_and_cancel_reachable_from_outside_above_and_right() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+
+        // 1. Calm 300 px/s approach to Cancel from OUTSIDE AVOID_HALO above (both 144px and 260px cards).
+        for height in [144.0_f32, 260.0] {
+            let card = vec2(WIDTH, height);
+            let home = dock_origin(DockSlot::Home, work, card);
+            let local_bounds = Rect::from_min_size(Pos2::ZERO, card).shrink(1.0);
+            let cancel_center = cancel_button_rect(local_bounds).center();
+
+            let mut calm_top = Avoidance::default();
+            let mut t = 1.0;
+            let start_y = home.y - AVOID_HALO - 30.0;
+            let end_y = home.y + cancel_center.y;
+            let steps = ((end_y - start_y) / 5.0).ceil() as usize; // 5 px/frame = 300 px/s at 60fps
+            for step in 0..=steps {
+                t += 1.0 / 60.0;
+                let y = (start_y + step as f32 * 5.0).min(end_y);
+                calm_top.step(work, card, 1.0, Some(pos2(home.x + cancel_center.x, y)), true, t, true, false);
+                assert_eq!(calm_top.slot, DockSlot::Home, "dodged while approaching Cancel from above (h={height})");
+                assert_eq!(calm_top.dent_depth, 0.0, "dented while approaching Cancel from above (h={height})");
+            }
+
+            // 2. Calm 300 px/s approach to Cancel from OUTSIDE AVOID_HALO on the right.
+            let mut calm_right = Avoidance::default();
+            let mut t = 1.0;
+            let start_x = home.x + card.x + AVOID_HALO + 30.0;
+            let end_x = home.x + cancel_center.x;
+            let steps = ((start_x - end_x) / 5.0).ceil() as usize;
+            for step in 0..=steps {
+                t += 1.0 / 60.0;
+                let x = (start_x - step as f32 * 5.0).max(end_x);
+                calm_right.step(work, card, 1.0, Some(pos2(x, home.y + cancel_center.y)), true, t, true, false);
+                assert_eq!(calm_right.slot, DockSlot::Home, "dodged while approaching Cancel from right (h={height})");
+                assert_eq!(calm_right.dent_depth, 0.0, "dented while approaching Cancel from right (h={height})");
+            }
+        }
+
+        // 3. Pushing into the top-center edge (away from Cancel) escapes vertically to TopCenter.
+        let card = vec2(WIDTH, 144.0);
+        let home = dock_origin(DockSlot::Home, work, card);
+        let mut top_push = Avoidance::default();
+        let mut t = 1.0;
+        top_push.step(work, card, 1.0, Some(pos2(home.x + 160.0, home.y - 30.0)), true, t, true, false);
+        for step in 1..=25 {
+            t += 1.0 / 60.0;
+            let cursor = pos2(home.x + 160.0, home.y - 6.0 + step as f32 * 2.5);
+            top_push.step(work, card, 1.0, Some(cursor), true, t, true, false);
+            if top_push.slot != DockSlot::Home {
+                break;
+            }
+        }
+        assert_eq!(top_push.slot, DockSlot::TopCenter);
+    }
+
+    #[test]
+    fn returning_home_past_stationary_bystander_never_ping_pongs() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+        let card = vec2(WIDTH, 300.0);
+        let home = dock_origin(DockSlot::Home, work, card);
+        let mut avoid = Avoidance::default();
+        avoid.slot = DockSlot::TopCenter;
+        avoid.pos = Some(dock_origin(DockSlot::TopCenter, work, card));
+
+        // Stationary cursor resting just above home_zone along the vertical return path.
+        let bystander = pos2(home.x + card.x * 0.5, home.y - AVOID_RETURN_MARGIN - 12.0);
+        let mut t = 1.0;
+        let mut settled = Pos2::ZERO;
+        for _ in 0..180 {
+            t += 1.0 / 60.0;
+            settled = avoid.step(work, card, 1.0, Some(bystander), true, t, true, false);
+        }
+        assert_eq!(avoid.slot, DockSlot::Home, "card ping-ponged off stationary bystander");
+        assert!((settled.y - home.y).abs() < 1.0);
+
+        // Also verify cursor == None while off-Home still returns Home cleanly.
+        avoid.slot = DockSlot::Right;
+        avoid.pos = Some(dock_origin(DockSlot::Right, work, card));
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            avoid.step(work, card, 1.0, None, true, t, true, false);
+        }
+        assert_eq!(avoid.slot, DockSlot::Home);
+    }
+
+    #[test]
+    fn scale_change_and_card_resize_keep_card_anchored_without_jumps() {
+        let work_1x = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+        let card_tall = vec2(WIDTH, 300.0);
+        let card_pill = vec2(WIDTH, 48.0);
+        let mut avoid = Avoidance::default();
+
+        // Start settled at Home on a 300px tall live-transcript card.
+        let pos0 = avoid.step(work_1x, card_tall, 1.0, Some(pos2(100.0, 100.0)), true, 1.0, true, false);
+        assert_eq!(pos0, dock_origin(DockSlot::Home, work_1x, card_tall));
+
+        // Recording stops -> shrinks to 48px Working pill: stays bottom-anchored, no 252px air drop.
+        let pos_pill = avoid.step(work_1x, card_pill, 1.0, Some(pos2(100.0, 100.0)), false, 1.016, true, false);
+        let expected_pill = dock_origin(DockSlot::Home, work_1x, card_pill);
+        assert!((pos_pill.y - expected_pill.y).abs() < 1.0, "pill dropped from mid-air: got {}, expected {}", pos_pill.y, expected_pill.y);
+
+        // Mid-session DPI/zoom change (1.0 -> 2.0): work & cursor rescale, no velocity spike or dodge.
+        let work_2x = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 520.0));
+        let pos_2x = avoid.step(work_2x, card_pill, 2.0, Some(pos2(50.0, 50.0)), false, 1.032, true, false);
+        assert_eq!(avoid.slot, DockSlot::Home);
+        assert_eq!(avoid.vel, Vec2::ZERO);
+        assert!(pos_2x.x >= work_2x.left() && pos_2x.x <= work_2x.right() - card_pill.x);
+    }
+
+    #[test]
+    fn reduced_motion_skips_dent_and_snaps_cleanly() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+        let card = vec2(WIDTH, 144.0);
+        let home = dock_origin(DockSlot::Home, work, card);
+        let top = dock_origin(DockSlot::TopCenter, work, card);
+        let mut avoid = Avoidance::default();
+
+        let mut t = 1.0;
+        avoid.step(work, card, 1.0, Some(pos2(home.x + 190.0, home.y - 30.0)), false, t, false, false);
+        let mut final_pos = home;
+        for step in 1..=30 {
+            t += 1.0 / 60.0;
+            let cursor = pos2(home.x + 190.0, home.y - 4.0 + step as f32 * 2.5);
+            final_pos = avoid.step(work, card, 1.0, Some(cursor), false, t, false, false);
+            assert_eq!(avoid.dent_depth, 0.0);
+            if avoid.slot != DockSlot::Home {
+                break;
+            }
+        }
+        assert_eq!(avoid.slot, DockSlot::TopCenter);
+        assert_eq!(final_pos, top);
+    }
+
+    #[test]
+    fn deformed_contour_has_no_opposite_bleed_or_folded_triangles() {
+        fn tri_cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        }
+
+        for height in [48.0_f32, 90.0, 144.0, 520.0] {
+            let rect = Rect::from_min_size(pos2(1.0, 1.0), vec2(WIDTH - 2.0, height - 2.0));
+            let cases = [
+                ("left", pos2(rect.left(), rect.center().y), vec2(-1.0, 0.0)),
+                ("top_center", pos2(rect.center().x, rect.top()), vec2(0.0, -1.0)),
+                ("top_offcenter", pos2(rect.left() + 60.0, rect.top()), vec2(0.0, -1.0)),
+                ("bottom_offcenter", pos2(rect.right() - 60.0, rect.bottom()), vec2(0.0, 1.0)),
+                ("corner", pos2(rect.left() + 6.0, rect.top() + 6.0), vec2(-0.707, -0.707)),
+            ];
+            for (name, center, normal) in cases {
+                let dent = EdgeDent { center, normal, depth: AVOID_MAX_DENT };
+                let pts = deformed_rounded_rect_points(rect, CARD_RADIUS, dent);
+                assert!(pts.len() >= 48);
+                // No duplicate consecutive vertices.
+                for i in 0..pts.len() {
+                    let next = pts[(i + 1) % pts.len()];
+                    assert!(
+                        pts[i].distance_sq(next) > 1e-3,
+                        "duplicate vertex on h={height} case={name}"
+                    );
+                }
+                // All points stay inside rect; top dent must not bleed onto bottom edge.
+                for &p in &pts {
+                    assert!(p.x >= rect.left() - 1e-3 && p.x <= rect.right() + 1e-3);
+                    assert!(p.y >= rect.top() - 1e-3 && p.y <= rect.bottom() + 1e-3);
+                }
+                if name == "top_center" || name == "top_offcenter" {
+                    let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                    // Bottom edge sits at rect.bottom() - 0.5 (the 0.5px Inside stroke inset),
+                    // with zero inward dent bleed from the top edge.
+                    assert!(
+                        (max_y - (rect.bottom() - 0.5)).abs() < 0.05,
+                        "top dent bled onto bottom edge on h={height} ({name}): max_y={max_y}, expected {}",
+                        rect.bottom() - 0.5
+                    );
+                }
+                // Ear-clipped triangles must all have strictly positive signed area (zero folds).
+                let tris = triangulate_simple_polygon(&pts);
+                assert_eq!(tris.len(), pts.len() - 2, "incomplete triangulation on h={height} ({name})");
+                for [a, b, c] in tris {
+                    let area2 = tri_cross(pts[a as usize], pts[b as usize], pts[c as usize]);
+                    assert!(area2 > 0.0, "folded triangle ({area2}) on h={height} ({name})");
+                }
+            }
+
+            // Left-edge dent clips the horizontal divider span cleanly.
+            let left_dent = EdgeDent {
+                center: pos2(rect.left(), rect.center().y),
+                normal: vec2(-1.0, 0.0),
+                depth: AVOID_MAX_DENT,
+            };
+            let pts = deformed_rounded_rect_points(rect, CARD_RADIUS, left_dent);
+            let span = horizontal_span_at_y(&pts, rect.center().y).expect("horizontal span");
+            assert!(span.min > rect.left() + 8.0);
+            assert!((span.max - (rect.right() - 0.5)).abs() < 1.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shadow_fast_path_moves_without_recreating_hwnd_and_tracks_card() {
+        use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let none = std::ptr::null_mut();
+        unsafe {
+            let card = TestWindow(CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Listen Lantern Shadow Move Test"),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                100,
+                380,
+                144,
+                none,
+                none,
+                none,
+                std::ptr::null(),
+            ));
+            assert!(!card.0.is_null());
+
+            let mut shadow = native_shadow::Shadow::default();
+            shadow.update(card.0);
+            let first_hwnd = shadow.hwnd;
+            assert!(!first_hwnd.is_null());
+
+            // Move card without resizing -> O(1) SetWindowPos fast path reuses shadow HWND.
+            assert_ne!(
+                SetWindowPos(card.0, HWND_TOPMOST, 220, 180, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE),
+                0
+            );
+            shadow.update(card.0);
+            assert_eq!(shadow.hwnd, first_hwnd);
+
+            let mut card_rect: RECT = std::mem::zeroed();
+            let mut shadow_rect: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(card.0, &mut card_rect), 0);
+            assert_ne!(GetWindowRect(shadow.hwnd, &mut shadow_rect), 0);
+            // Shadow is padded symmetrically by 24px around the 380x144 card at 1x scale.
+            assert_eq!(shadow_rect.left, card_rect.left - 24);
+            assert_eq!(shadow_rect.top, card_rect.top - 24);
+            assert_eq!(shadow_rect.right - shadow_rect.left, 380 + 48);
+            assert_eq!(shadow_rect.bottom - shadow_rect.top, 144 + 48);
         }
     }
 

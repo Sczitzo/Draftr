@@ -41,8 +41,30 @@ copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
 copy /y NOTICE.md "%STAGE%\" >nul
 copy /y LICENSE "%STAGE%\" >nul || exit /b 1
 
-if exist "%OUT%" rmdir /s /q "%OUT%"
+set "OLD_OUT=dist\_old_Listen"
+if exist "%OLD_OUT%" rmdir /s /q "%OLD_OUT%" >nul 2>nul
+if exist "%OUT%" (
+  move /y "%OUT%" "%OLD_OUT%" >nul 2>nul || (
+    echo ERROR: "%OUT%" is currently in use ^(close Listen.exe first^). Left "%OUT%" untouched.
+    rmdir /s /q "%STAGE%" >nul 2>nul
+    exit /b 1
+  )
+)
 move /y "%STAGE%" "%OUT%" >nul || exit /b 1
+if exist "%OLD_OUT%" rmdir /s /q "%OLD_OUT%" >nul 2>nul
+
+rem Also copy standalone Listen.exe and sign update-manifest.json for GitHub Releases
+rem when a release signing key is available (LISTEN_UPDATE_SIGNING_KEY env var or
+rem %USERPROFILE%\.listen-release-key.b64). listen-sign defaults --version to Cargo.toml's package version.
+copy /y "%OUT%\Listen.exe" "dist\Listen.exe" >nul || exit /b 1
+set "KEY_FILE=%USERPROFILE%\.listen-release-key.b64"
+if defined LISTEN_UPDATE_SIGNING_KEY (
+  "target\release\listen-sign.exe" sign --exe "dist\Listen.exe" --out "dist\update-manifest.json" || exit /b 1
+) else if exist "%KEY_FILE%" (
+  "target\release\listen-sign.exe" sign --key "%KEY_FILE%" --exe "dist\Listen.exe" --out "dist\update-manifest.json" || exit /b 1
+) else (
+  echo Note: no release signing key found; skipped dist\update-manifest.json.
+)
 
 echo Packaged into %CD%\%OUT%
 dir /s "%OUT%" | findstr /r /c:"File(s)"

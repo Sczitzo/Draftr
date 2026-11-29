@@ -1577,6 +1577,153 @@ fn render_system(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    // Card 0: App updates
+    widgets::card_frame(p).show(ui, |ui| {
+        use crate::updater::{UpdatePhase, CURRENT_VERSION};
+
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("App updates").size(15.0).strong().color(p.fg));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::badge(ui, p, &format!("v{CURRENT_VERSION}"), Some(p.muted));
+            });
+        });
+        ui.add_space(8.0);
+
+        let (status_title, status_sub, is_err) = match &view.update_status.phase {
+            UpdatePhase::Idle => (
+                "Signed updates via GitHub Releases".to_owned(),
+                "Checks verify an Ed25519 signature and SHA-256 hash before replacing Listen.exe."
+                    .to_owned(),
+                false,
+            ),
+            UpdatePhase::Checking => (
+                "Checking for updates…".to_owned(),
+                "Contacting GitHub Releases for Sczitzo/listen-rs.".to_owned(),
+                false,
+            ),
+            UpdatePhase::UpToDate => (
+                "You're up to date".to_owned(),
+                format!("Listen v{CURRENT_VERSION} is the latest verified release."),
+                false,
+            ),
+            UpdatePhase::Available(u) => {
+                let mb = u.size as f64 / (1024.0 * 1024.0);
+                let sub = if u.notes.is_empty() {
+                    format!("Signed Listen.exe ({mb:.1} MB) ready to download and install.")
+                } else {
+                    format!("{mb:.1} MB — {}", u.notes)
+                };
+                (format!("Listen v{} is available", u.version), sub, false)
+            }
+            UpdatePhase::Downloading {
+                update,
+                downloaded,
+                total,
+            } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                (
+                    format!("Downloading Listen v{}… ({pct:.0}%)", update.version),
+                    "Verifying signature and SHA-256 before restarting.".to_owned(),
+                    false,
+                )
+            }
+            UpdatePhase::ReadyToApply { update, .. } => (
+                format!("Ready to install Listen v{}", update.version),
+                "Verified and staged. Waiting for active work to finish before restarting.".to_owned(),
+                false,
+            ),
+            UpdatePhase::Error(err) => ("Update failed".to_owned(), err.clone(), true),
+        };
+
+        ui.label(RichText::new(&status_title).size(13.5).strong().color(p.fg));
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&status_sub)
+                    .size(12.0)
+                    .color(if is_err { p.rec } else { p.muted }),
+            )
+            .wrap(),
+        );
+        if is_err {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Your current Listen.exe was not modified.")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+        }
+        if let UpdatePhase::Downloading { downloaded, total, .. } = &view.update_status.phase {
+            let frac = if *total > 0 {
+                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add_space(6.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(6.0)
+                    .fill(p.accent),
+            );
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            match &view.update_status.phase {
+                UpdatePhase::Checking => {
+                    widgets::secondary_btn(ui, p, "Checking…", false);
+                }
+                UpdatePhase::Available(_) => {
+                    if widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
+                        actions.push(UiAction::InstallAppUpdate);
+                    }
+                    if widgets::ghost_btn(ui, p, "Recheck", true).clicked() {
+                        actions.push(UiAction::CheckAppUpdates);
+                    }
+                }
+                UpdatePhase::Downloading { .. } => {
+                    if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                        actions.push(UiAction::CancelAppUpdate);
+                    }
+                }
+                UpdatePhase::ReadyToApply { .. } => {
+                    widgets::primary_btn(ui, p, "Restarting…", false);
+                    if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                        actions.push(UiAction::CancelAppUpdate);
+                    }
+                }
+                UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error(_) => {
+                    if widgets::secondary_btn(ui, p, "Check for updates", true).clicked() {
+                        actions.push(UiAction::CheckAppUpdates);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        widgets::hline(ui, p);
+        ui.add_space(8.0);
+
+        let mut auto_check = view.settings.auto_check_updates;
+        setting_row(
+            ui,
+            p,
+            "Check for updates on launch",
+            Some("Quietly checks GitHub Releases on startup and shows a banner when a signed update is ready."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut auto_check).changed() {
+                    actions.push(UiAction::SetAutoCheckUpdates(auto_check));
+                }
+            },
+        );
+    });
+
+    ui.add_space(12.0);
+
     // Card 1: Keyboard shortcuts
     widgets::card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());

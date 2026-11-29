@@ -16,7 +16,7 @@ use crate::ui::{
     LabAssessmentView, LabCandidateView, LabUiState, MeetingUiState, ModelStatusSnapshot,
     SettingsSection, SettingsUiState, UiAction, UiView,
 };
-use crate::{audio, lantern, models, winput};
+use crate::{audio, lantern, models, updater, winput};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Stroke, Ui, ViewportCommand,
@@ -112,6 +112,7 @@ enum PCmd {
     Cancel,
     PasteDraft,
     ReloadEngine,
+    CheckUpdates,
 }
 
 pub struct ListenApp {
@@ -120,6 +121,7 @@ pub struct ListenApp {
     workspace: crate::workspace::Workspace,
     installer: Arc<models::InstallManager>,
     benchmarker: Arc<models::BenchmarkManager>,
+    updater: Arc<updater::UpdateManager>,
 
     settings: Settings,
     saved: Settings,
@@ -320,12 +322,19 @@ impl ListenApp {
         let vocab_buf = settings.vocab.clone();
         let layout = settings.layout;
 
+        let updater = Arc::new(updater::UpdateManager::new());
+        updater.set_ctx(cc.egui_ctx.clone());
+        if !preview && settings.auto_check_updates {
+            updater.check_async(Duration::from_secs(3), true);
+        }
+
         let mut app = ListenApp {
             core,
             rx,
             workspace,
             installer: Arc::new(models::InstallManager::new()),
             benchmarker: Arc::new(models::BenchmarkManager::new()),
+            updater,
             saved: settings.clone(),
             applied: Some((settings.theme, settings.zoom.to_bits())),
             last_layout: layout,
@@ -1279,6 +1288,32 @@ impl ListenApp {
                     self.settings_ui.confirm_clear_logs = false;
                     self.toast("App logs cleared");
                 }
+                UiAction::CheckAppUpdates => {
+                    if self.preview() {
+                        self.toast("Sample mode skips online update checks.");
+                    } else {
+                        self.updater.check_async(Duration::ZERO, false);
+                    }
+                }
+                UiAction::InstallAppUpdate => {
+                    if self.preview() {
+                        self.toast("Sample mode cannot install updates.");
+                    } else if let Err(msg) = self.can_safely_restart() {
+                        self.toast(msg);
+                    } else if let Err(err) = self.updater.start_download() {
+                        self.toast(err);
+                    }
+                }
+                UiAction::CancelAppUpdate => {
+                    self.updater.cancel_or_postpone();
+                    self.toast("Update canceled");
+                }
+                UiAction::DismissAppUpdate(ver) => {
+                    self.updater.dismiss_banner(&ver);
+                }
+                UiAction::SetAutoCheckUpdates(v) => {
+                    self.settings.auto_check_updates = v;
+                }
 
                 // Hotkey modal
                 UiAction::HotkeyModalCaptureKey(val) => {
@@ -1646,6 +1681,93 @@ impl ListenApp {
         }
     }
 
+    fn can_safely_restart(&mut self) -> Result<(), &'static str> {
+        let (phase, lab_busy) = {
+            let live = self.core.shared.lock().unwrap();
+            (live.phase, live.lab_busy)
+        };
+        if phase == Phase::Recording {
+            return Err("Finish or cancel the recording first.");
+        }
+        if self.core.meeting_active() {
+            return Err("Stop or cancel the active meeting recording first.");
+        }
+        if self.core.engine_loading() {
+            return Err("Wait for the speech engine to finish loading first.");
+        }
+        if self.installer.is_active() || self.benchmarker.is_active() {
+            return Err("Wait for the active model install or benchmark to finish first.");
+        }
+        if phase == Phase::Working
+            || lab_busy
+            || self.workspace.busy()
+            || self.core.draft_delivery_pending.load(Ordering::Acquire)
+        {
+            return Err("Listen is still working. Wait for it to finish first.");
+        }
+        self.drain_events();
+        if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
+            return Err("Copy or save your recovered text first.");
+        }
+        if !self.preview() && winput::clipboard_recovery_pending() {
+            return Err("Clipboard recovery is pending. Resolve it first.");
+        }
+        Ok(())
+    }
+
+    fn apply_ready_update_step(&mut self, ctx: &egui::Context) {
+        if self.quitting || self.preview() {
+            return;
+        }
+        let Some((update, staged_path)) = self.updater.take_ready_update() else {
+            return;
+        };
+        // Check readiness BEFORE touching capture_paused so an active recording's
+        // hotkey thread is never disturbed while waiting to restart.
+        if self.can_safely_restart().is_err() {
+            return;
+        }
+        let was_paused = self.core.capture_paused.swap(true, Ordering::AcqRel);
+        if self.can_safely_restart().is_err() {
+            self.core.capture_paused.store(was_paused, Ordering::Release);
+            return;
+        }
+        self.persist();
+        storage::flush_history_updates();
+        let current_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.core.capture_paused.store(was_paused, Ordering::Release);
+                self.updater.set_error(format!("Could not locate Listen.exe: {e}"));
+                return;
+            }
+        };
+        match updater::swap_and_relaunch(
+            &current_exe,
+            &staged_path,
+            &update,
+            updater::CURRENT_VERSION,
+            updater::UPDATE_PUBLIC_KEY_B64,
+            true,
+        ) {
+            Ok(()) => {
+                self.quitting = true;
+                self.benchmarker.cancel();
+                self.core
+                    .benchmark_active
+                    .store(self.benchmarker.is_active(), Ordering::Relaxed);
+                self.installer.cancel();
+                self.tray = None;
+                winput::shutdown_clipboard();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.core.capture_paused.store(was_paused, Ordering::Release);
+                self.updater.set_error(err);
+            }
+        }
+    }
+
     fn quit_app(&mut self, ctx: &egui::Context) -> Result<(), &'static str> {
         let was_paused = self.core.capture_paused.swap(true, Ordering::AcqRel);
         let reject = |core: &Core, message: &'static str| -> Result<(), &'static str> {
@@ -1682,6 +1804,7 @@ impl ListenApp {
             .benchmark_active
             .store(self.benchmarker.is_active(), Ordering::Relaxed);
         self.installer.cancel();
+        self.updater.cancel_or_postpone();
         storage::flush_history_updates();
         winput::shutdown_clipboard();
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1867,6 +1990,7 @@ impl ListenApp {
         let vocab_suggestions = storage::suggest_vocab(&self.history, &self.settings.vocab, &self.settings.vocab_dismissed, 8);
         let history_stats = self.build_history_stats();
         let model_status = self.build_model_status();
+        let update_status = self.updater.snapshot();
         let api_keys_present = (
             !self.preview() && cleanup::provider_key(PromptProvider::Anthropic).is_some(),
             !self.preview() && cleanup::provider_key(PromptProvider::OpenAi).is_some(),
@@ -1879,6 +2003,7 @@ impl ListenApp {
             if self.preview() { "Preview profile".into() } else { storage::data_dir().display().to_string() },
         );
 
+        let show_update_banner = !self.preview() && self.snap.phase != Phase::Recording;
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
         let time_secs = ctx.input(|i| i.time);
         let mut combined_retained: Vec<(String, String)> = self.retained.clone();
@@ -1899,6 +2024,7 @@ impl ListenApp {
             ollama_available: self.ollama_available,
             mics: &self.mics,
             model_status: &model_status,
+            update_status: &update_status,
             api_keys_present,
             hotkey_display: &hotkey_display,
             hotkey_parts: &hotkey_parts,
@@ -1924,6 +2050,9 @@ impl ListenApp {
                         ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(w);
                             ui.set_max_width(w);
+                            if show_update_banner {
+                                render_update_banner(ui, p, &update_status, actions);
+                            }
                             match self.page {
                                 Page::Dictate => ui::dictate_lab::render_dictate(
                                     ui, p, &view, &mut self.vocab_buf, &mut self.show_how, &mut self.recent_open, actions,
@@ -1998,6 +2127,7 @@ impl ListenApp {
             ("Action", "Toggle Quiet / whisper mode".into(), PCmd::ToggleQuietMode),
             ("Action", "Switch dictation destination".into(), PCmd::ToggleDestination),
             ("Action", "Reload speech engine".into(), PCmd::ReloadEngine),
+            ("Action", "Check for updates".into(), PCmd::CheckUpdates),
         ];
         for t in ThemeId::ALL {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
@@ -2088,6 +2218,15 @@ impl ListenApp {
                         self.core.send(Cmd::ReloadEngine);
                     }
                 }
+                PCmd::CheckUpdates => {
+                    if self.preview() {
+                        self.toast("Sample mode skips online update checks.");
+                    } else {
+                        self.page = Page::Settings;
+                        self.settings_ui.section = SettingsSection::System;
+                        self.updater.check_async(Duration::ZERO, false);
+                    }
+                }
             }
         }
     }
@@ -2126,7 +2265,7 @@ impl ListenApp {
         let t = ctx.input(|i| i.time);
         self.lantern.update(&card, t, self.core.level(), self.lantern_animation);
         let size = self.lantern.size(ctx, lantern::work_area_size(ctx, snap.anchor), &card);
-        let title = format!("Listen - Lantern ({})", std::process::id());
+        let title = self.lantern.window_title();
         let cancel = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("listen-lantern"),
             egui::ViewportBuilder::default()
@@ -2140,17 +2279,26 @@ impl ListenApp {
                 .with_active(false)
                 .with_visible(false),
             |ctx, class| {
+                let pointer_down = ctx.input(|i| i.pointer.primary_down());
                 if class == egui::ViewportClass::Embedded
-                    || !self.lantern.show_without_focus(&title, snap.anchor, ctx.pixels_per_point())
+                    || !self.lantern.show_without_focus(
+                        &title,
+                        snap.anchor,
+                        ctx.pixels_per_point(),
+                        recording,
+                        t,
+                        self.lantern_animation,
+                        pointer_down,
+                    )
                 {
                     return false;
                 }
-                if recording {
-                    ctx.request_repaint_after(Duration::from_millis(40));
-                }
+                let delay = self.lantern.repaint_delay(recording);
+                ctx.request_repaint_after(delay);
                 self.lantern.draw(ctx, &card, t, false)
             },
         );
+        ctx.request_repaint_after(self.lantern.repaint_delay(recording));
         if cancel {
             self.core.send(Cmd::CancelLantern { generation: card.generation });
         }
@@ -2269,6 +2417,7 @@ impl eframe::App for ListenApp {
             self.command_palette(ctx, &p);
         }
         self.floating_card(ctx);
+        self.apply_ready_update_step(ctx);
         self.persist();
 
         let busy = self.snap.phase != Phase::Idle
@@ -2277,6 +2426,7 @@ impl eframe::App for ListenApp {
             || self.meeting_ui.summarizing
             || self.installer.is_active()
             || self.benchmarker.is_active()
+            || self.updater.is_busy()
             || matches!(self.snap.engine, EngineState::Loading);
         if busy {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -2347,6 +2497,160 @@ fn desk_nav_metrics(win_w: f32) -> DeskNavMetrics {
             font_size: 12.5,
             btn_pad_x: 6.0,
         }
+    }
+}
+
+fn render_update_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    status: &updater::UpdateSnapshot,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::updater::UpdatePhase;
+    let narrow = ui.available_width() < 460.0;
+    match &status.phase {
+        UpdatePhase::Available(u) => {
+            if status.dismissed_version.as_deref() == Some(u.version.as_str()) {
+                return;
+            }
+            Frame::default()
+                .fill(blend(p.surface, p.accent, 0.10))
+                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let summary = if u.notes.is_empty() {
+                        format!("Listen v{} is available.", u.version)
+                    } else {
+                        format!("Listen v{} is available — {}", u.version, u.notes)
+                    };
+                    if narrow {
+                        ui.add(egui::Label::new(RichText::new(summary).size(12.5).strong().color(p.fg)).wrap());
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui::widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
+                                actions.push(UiAction::InstallAppUpdate);
+                            }
+                            if ui::widgets::ghost_btn(ui, p, "Later", true).clicked() {
+                                actions.push(UiAction::DismissAppUpdate(u.version.clone()));
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::widgets::ghost_btn(ui, p, "Later", true).clicked() {
+                                    actions.push(UiAction::DismissAppUpdate(u.version.clone()));
+                                }
+                                if ui::widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
+                                    actions.push(UiAction::InstallAppUpdate);
+                                }
+                                let text_w = (ui.available_width() - 8.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(text_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(summary).size(12.5).strong().color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        UpdatePhase::Downloading {
+            update,
+            downloaded,
+            total,
+        } => {
+            let frac = if *total > 0 {
+                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let title = format!("Downloading Listen v{}… ({:.0}%)", update.version, frac * 100.0);
+            Frame::default()
+                .fill(blend(p.surface, p.accent, 0.08))
+                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if narrow {
+                        ui.add(egui::Label::new(RichText::new(title).size(12.5).strong().color(p.fg)).wrap());
+                        ui.add_space(4.0);
+                        ui.add(egui::ProgressBar::new(frac).desired_height(5.0).fill(p.accent));
+                        ui.add_space(6.0);
+                        if ui::widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            actions.push(UiAction::CancelAppUpdate);
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).size(12.5).strong().color(p.fg));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                                    actions.push(UiAction::CancelAppUpdate);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(egui::ProgressBar::new(frac).desired_height(5.0).fill(p.accent));
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        UpdatePhase::ReadyToApply { update, .. } => {
+            let msg = format!(
+                "Listen v{} is verified and ready — waiting for current work to finish before restarting.",
+                update.version
+            );
+            Frame::default()
+                .fill(blend(p.surface, p.accent, 0.10))
+                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if narrow {
+                        ui.add(egui::Label::new(RichText::new(msg).size(12.5).strong().color(p.fg)).wrap());
+                        ui.add_space(6.0);
+                        if ui::widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            actions.push(UiAction::CancelAppUpdate);
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                                    actions.push(UiAction::CancelAppUpdate);
+                                }
+                                let text_w = (ui.available_width() - 8.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(text_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(12.5).strong().color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        _ => {}
     }
 }
 

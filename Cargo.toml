@@ -1,6 +1,6 @@
 [package]
 name = "listen-rs"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 authors = ["Sczitzo"]
 description = "Fast, private, 100% pure-Rust local push-to-talk voice dictation, command mode, and meeting notetaker for Windows."
@@ -15,6 +15,10 @@ categories = ["multimedia::audio", "accessibility", "text-processing"]
 name = "listen-rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "listen-sign"
+path = "src/bin/listen_sign.rs"
+
 [dependencies]
 eframe = "0.31"
 cpal = "0.15"
@@ -28,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
 tray-icon = "0.19"
 raw-window-handle = "0.6"
+ring = "0.17"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

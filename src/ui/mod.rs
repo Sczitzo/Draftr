@@ -61,7 +61,7 @@ impl SettingsSection {
             Self::Snippets => "snippets voice triggers expansion templates email signature",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
-            Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version",
+            Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto",
         }
     }
 }
@@ -223,6 +223,7 @@ pub struct UiView<'a> {
     pub ollama_available: bool,
     pub mics: &'a [String],
     pub model_status: &'a ModelStatusSnapshot,
+    pub update_status: &'a crate::updater::UpdateSnapshot,
     pub api_keys_present: (bool, bool, bool), // (anthropic, openai, gemini)
     pub hotkey_display: &'a str,
     pub hotkey_parts: &'a [String],
@@ -320,6 +321,11 @@ pub enum UiAction {
     SetClaudeModel(String),
     ClearDrafts,
     ClearLogs,
+    CheckAppUpdates,
+    InstallAppUpdate,
+    CancelAppUpdate,
+    DismissAppUpdate(String),
+    SetAutoCheckUpdates(bool),
 
     // Hotkey modal
     HotkeyModalCaptureKey(String),
