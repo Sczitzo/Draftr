@@ -28,26 +28,60 @@ pub fn render_meetings(
         ui.ctx().request_repaint_after(Duration::from_millis(80));
     }
 
-    // Top hero card
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+    // Top hero card with border-inline title + live status dot
+    let dot_color = if state.active {
+        p.rec
+    } else if state.summarizing {
+        p.amber
+    } else {
+        p.green
+    };
+    let dot_pulse = if state.active || state.summarizing {
+        Some(((view.time_secs * 3.6).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let hero_cfg = widgets::TitledFrame {
+        title: "Meeting notes",
+        lead: widgets::LegendLead::StatusDot {
+            color: dot_color,
+            pulse: dot_pulse,
+        },
+        badges: &[],
+        focused: state.active,
+        compact: false,
+        width: None,
+        margin: None,
+    };
+    widgets::frame_titled_ext(ui, p, &hero_cfg, |ui| {
+        let timer_text = format_timer(state.elapsed_secs);
+        let timer_fill = if state.active {
+            blend(p.surface, p.rec, 0.16)
+        } else {
+            p.surface2
+        };
+        let timer_stroke = if state.active {
+            p.rec.gamma_multiply(0.55)
+        } else {
+            p.line
+        };
+        let timer_fg = if state.active { p.rec } else { p.fg };
+        let can_toggle = !state.active && !state.summarizing;
+        let source_label = if state.include_system_audio {
+            "Mic + System audio"
+        } else {
+            "Mic only"
+        };
+        let desc = "Capture your mic and system audio locally, then generate a summary and action items.";
 
-        // Header row: status dot + heading on left; audio source pill + timer badge on right
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Furthest right: crisp monospace MM:SS timer badge
-                let timer_text = format_timer(state.elapsed_secs);
-                let timer_fill = if state.active {
-                    blend(p.surface, p.rec, 0.16)
-                } else {
-                    p.surface2
-                };
-                let timer_stroke = if state.active {
-                    p.rec.gamma_multiply(0.55)
-                } else {
-                    p.line
-                };
-                let timer_fg = if state.active { p.rec } else { p.fg };
+        if ui.available_width() < 520.0 {
+            ui.horizontal_wrapped(|ui| {
+                let pill_resp = audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
+                if pill_resp.clicked() && can_toggle {
+                    let next = !state.include_system_audio;
+                    state.include_system_audio = next;
+                    actions.push(UiAction::MeetingToggleSystemAudio(next));
+                }
                 Frame::default()
                     .fill(timer_fill)
                     .stroke(Stroke::new(1.0_f32, timer_stroke))
@@ -55,51 +89,46 @@ pub fn render_meetings(
                     .inner_margin(Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(timer_text)
+                            RichText::new(&timer_text)
                                 .font(FontId::monospace(13.5))
                                 .strong()
                                 .color(timer_fg),
                         );
                     });
+            });
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new(desc).size(13.5).color(p.muted)).wrap());
+        } else {
+            // Description + right-aligned audio source pill & monospace MM:SS timer badge
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    Frame::default()
+                        .fill(timer_fill)
+                        .stroke(Stroke::new(1.0_f32, timer_stroke))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&timer_text)
+                                    .font(FontId::monospace(13.5))
+                                    .strong()
+                                    .color(timer_fg),
+                            );
+                        });
 
-                // Interactive audio source pill
-                let can_toggle = !state.active && !state.summarizing;
-                let source_label = if state.include_system_audio {
-                    "Mic + System audio"
-                } else {
-                    "Mic only"
-                };
-                let pill_resp = audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
-                if pill_resp.clicked() && can_toggle {
-                    let next = !state.include_system_audio;
-                    state.include_system_audio = next;
-                    actions.push(UiAction::MeetingToggleSystemAudio(next));
-                }
+                    let pill_resp = audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
+                    if pill_resp.clicked() && can_toggle {
+                        let next = !state.include_system_audio;
+                        state.include_system_audio = next;
+                        actions.push(UiAction::MeetingToggleSystemAudio(next));
+                    }
 
-                // Remaining left width: live status dot + bold heading
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    status_dot(ui, p, state.active, state.summarizing, view.time_secs);
-                    ui.label(
-                        RichText::new("Meeting notes")
-                            .font(FontId::new(19.0, FontFamily::Name("humanist".into())))
-                            .strong()
-                            .color(p.fg),
-                    );
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(RichText::new(desc).size(13.5).color(p.muted)).wrap());
+                    });
                 });
             });
-        });
-
-        ui.add_space(6.0);
-        ui.add(
-            Label::new(
-                RichText::new(
-                    "Capture your mic and system audio locally, then generate a summary and action items.",
-                )
-                .size(13.5)
-                .color(p.muted),
-            )
-            .wrap(),
-        );
+        }
 
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
@@ -128,26 +157,17 @@ pub fn render_meetings(
         });
     });
 
-    // Section header row
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("SAVED NOTES").size(11.5).strong().color(p.muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let count = state.notes.len();
-            let count_lbl = if count == 1 {
-                "1 note".to_owned()
-            } else {
-                format!("{count} notes")
-            };
-            ui.label(RichText::new(count_lbl).size(12.0).color(p.faint));
-        });
-    });
-    ui.add_space(8.0);
+    ui.add_space(12.0);
+    let count = state.notes.len();
+    let count_lbl = if count == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{count} notes")
+    };
 
     // Empty state or saved notes cards
     if state.notes.is_empty() {
-        widgets::card_frame(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+        widgets::frame_titled(ui, p, "Saved notes", Some(&count_lbl), false, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
@@ -170,6 +190,14 @@ pub fn render_meetings(
         });
         return;
     }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("SAVED NOTES").size(11.5).strong().color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(&count_lbl).size(12.0).color(p.faint));
+        });
+    });
+    ui.add_space(6.0);
 
     let can_resummarize = !state.active && !state.summarizing;
     for note in &state.notes {
@@ -195,40 +223,42 @@ fn render_meeting_note_card(
     expanded_transcripts: &mut std::collections::HashSet<String>,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-
-        // Top row: title on left; date, duration badge, and audio source badge on right
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (src_lbl, src_tint) = if note.loopback_used {
-                    ("Mic + System", Some(p.accent))
-                } else {
-                    ("Mic only", None)
-                };
-                widgets::badge(ui, p, src_lbl, src_tint);
-                widgets::badge(ui, p, &format_duration_secs(note.duration_secs), None);
-                let formatted_ts = format_meeting_ts(&note.ts);
-                if !formatted_ts.is_empty() {
+    let title = if note.title.trim().is_empty() {
+        "Untitled meeting"
+    } else {
+        note.title.trim()
+    };
+    let dur_lbl = format_duration_secs(note.duration_secs);
+    let (src_lbl, src_tint) = if note.loopback_used {
+        ("Mic + System", Some(p.accent))
+    } else {
+        ("Mic only", None)
+    };
+    let badges = [
+        widgets::LegendBadge { text: &dur_lbl, tint: None },
+        widgets::LegendBadge { text: src_lbl, tint: src_tint },
+    ];
+    let cfg = widgets::TitledFrame {
+        title,
+        lead: widgets::LegendLead::None,
+        badges: &badges,
+        focused: false,
+        compact: false,
+        width: None,
+        margin: None,
+    };
+    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
+        let formatted_ts = format_meeting_ts(&note.ts);
+        if !formatted_ts.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SUMMARY").size(10.5).strong().color(p.faint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(formatted_ts).size(12.0).color(p.muted));
-                }
-
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let title = if note.title.trim().is_empty() {
-                        "Untitled meeting"
-                    } else {
-                        note.title.trim()
-                    };
-                    ui.add(
-                        Label::new(RichText::new(title).size(15.5).strong().color(p.fg)).wrap(),
-                    );
                 });
             });
-        });
-
-        // Summary section
-        ui.add_space(10.0);
-        ui.label(RichText::new("SUMMARY").size(10.5).strong().color(p.faint));
+        } else {
+            ui.label(RichText::new("SUMMARY").size(10.5).strong().color(p.faint));
+        }
         ui.add_space(3.0);
         if note.summary.trim().is_empty() {
             ui.label(RichText::new("No summary generated.").size(13.5).italics().color(p.muted));
@@ -386,8 +416,7 @@ pub fn render_history(
 
     // Empty states
     if view.history.is_empty() {
-        widgets::card_frame(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+        widgets::frame_titled(ui, p, "History", Some("0 entries"), false, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
@@ -409,8 +438,7 @@ pub fn render_history(
             });
         });
     } else if matched.is_empty() {
-        widgets::card_frame(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+        widgets::frame_titled(ui, p, "Search results", Some("0 matches"), false, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
                 ui.label(
@@ -545,22 +573,20 @@ fn render_jump_rail(
 ) {
     let content_h = (groups.len() as f32) * JUMP_RAIL_ROW_STEP + 4.0;
     let scrollable = content_h > scroll_h + 1.0;
-    Frame::default()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 10))
-        .show(ui, |ui| {
-            let inner_w = (rail_w - 20.0).max(90.0);
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            let title = match state.grouping {
-                HistoryGrouping::Day => format!("JUMP TO DATE · {}", groups.len()),
-                HistoryGrouping::App => format!("JUMP TO APP · {}", groups.len()),
-            };
-            ui.label(RichText::new(title).size(10.5).strong().color(p.faint));
-            ui.add_space(6.0);
-
+    let title = match state.grouping {
+        HistoryGrouping::Day => format!("JUMP TO DATE · {}", groups.len()),
+        HistoryGrouping::App => format!("JUMP TO APP · {}", groups.len()),
+    };
+    let cfg = widgets::TitledFrame {
+        title: &title,
+        lead: widgets::LegendLead::None,
+        badges: &[],
+        focused: false,
+        compact: true,
+        width: Some(rail_w),
+        margin: Some(Margin { left: 10, right: 10, top: 14, bottom: 10 }),
+    };
+    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
             ScrollArea::vertical()
                 .id_salt("history_jump_rail_scroll")
                 .min_scrolled_height(scroll_h)
@@ -948,23 +974,25 @@ fn render_kpi_card(
     trend: &[Option<f64>],
 ) {
     let inner_w = (width - 28.0).max(80.0);
-    Frame::default()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(vec2(inner_w, 92.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(inner_w);
-                ui.label(RichText::new(label).size(10.5).strong().color(p.faint));
-                ui.add_space(4.0);
-                ui.label(RichText::new(value).size(19.0).strong().color(p.fg));
-                ui.add_space(2.0);
-                ui.label(RichText::new(subtitle).size(11.5).color(p.muted));
-                ui.add_space(6.0);
-                widgets::sparkline(ui, p, trend, vec2(inner_w, 20.0));
-            });
+    let cfg = widgets::TitledFrame {
+        title: label,
+        lead: widgets::LegendLead::None,
+        badges: &[],
+        focused: false,
+        compact: true,
+        width: Some(width),
+        margin: Some(Margin { left: 14, right: 14, top: 14, bottom: 12 }),
+    };
+    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
+        ui.allocate_ui_with_layout(vec2(inner_w, 76.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(inner_w);
+            ui.label(RichText::new(value).size(19.0).strong().color(p.fg));
+            ui.add_space(2.0);
+            ui.label(RichText::new(subtitle).size(11.5).color(p.muted));
+            ui.add_space(6.0);
+            widgets::sparkline(ui, p, trend, vec2(inner_w, 20.0));
         });
+    });
 }
 
 fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState) {
@@ -1053,66 +1081,62 @@ fn render_history_entry_card(
     open_ids: &mut std::collections::HashSet<u64>,
     actions: &mut Vec<UiAction>,
 ) {
-    Frame::default()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+    let app = entry.app_name.trim();
+    let time_str = if show_short_date {
+        let day = entry.when.get(..10).map(format_day_short).unwrap_or_default();
+        let hhmm = extract_time_hhmm(&entry.when);
+        if day.is_empty() {
+            hhmm.to_owned()
+        } else {
+            format!("{day} {hhmm}")
+        }
+    } else {
+        extract_time_hhmm(&entry.when).to_owned()
+    };
+    let dur_str = if entry.seconds > 0.0 {
+        format!("{:.1}s", entry.seconds)
+    } else {
+        String::new()
+    };
+    let outcome = entry.outcome.trim();
 
-            // Top metadata line: real Windows app logo + clean inline name (no chip), time, duration, outcome
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let app = entry.app_name.trim();
-                if show_app && !app.is_empty() {
-                    let app_icon = entry.app_icon.as_deref().or_else(|| {
-                        let k = app.to_ascii_lowercase();
-                        icon_map.get(&k).copied()
-                    });
-                    widgets::app_icon(ui, p, app, app_icon, 22.0);
-                    ui.label(
-                        RichText::new(app)
-                            .font(FontId::new(13.0, FontFamily::Name("semibold".into())))
-                            .color(p.fg),
-                    );
-                }
-
-                let time_str = if show_short_date {
-                    let day = entry.when.get(..10).map(format_day_short).unwrap_or_default();
-                    let hhmm = extract_time_hhmm(&entry.when);
-                    if day.is_empty() {
-                        hhmm.to_owned()
-                    } else {
-                        format!("{day} {hhmm}")
-                    }
-                } else {
-                    extract_time_hhmm(&entry.when).to_owned()
-                };
-                if !time_str.is_empty() {
-                    ui.label(
-                        RichText::new(time_str)
-                            .font(FontId::monospace(12.0))
-                            .color(p.faint),
-                    );
-                }
-
-                if entry.seconds > 0.0 {
-                    ui.label(
-                        RichText::new(format!("{:.1}s", entry.seconds))
-                            .size(11.5)
-                            .color(p.muted),
-                    );
-                }
-
-                let outcome = entry.outcome.trim();
-                if !outcome.is_empty() {
-                    widgets::badge(ui, p, outcome, outcome_tint(p, outcome));
-                }
+    let (title_text, lead, meta_badge): (&str, widgets::LegendLead<'_>, String) =
+        if show_app && !app.is_empty() {
+            let app_icon = entry.app_icon.as_deref().or_else(|| {
+                let k = app.to_ascii_lowercase();
+                icon_map.get(&k).copied()
             });
+            let meta = match (time_str.is_empty(), dur_str.is_empty()) {
+                (false, false) => format!("{time_str} · {dur_str}"),
+                (false, true) => time_str.clone(),
+                (true, false) => dur_str.clone(),
+                (true, true) => String::new(),
+            };
+            (app, widgets::LegendLead::AppIcon { app_name: app, icon_b64: app_icon }, meta)
+        } else {
+            let fallback_title = if time_str.is_empty() { "Dictation" } else { time_str.as_str() };
+            (fallback_title, widgets::LegendLead::None, dur_str.clone())
+        };
 
+    let mut badges: Vec<widgets::LegendBadge<'_>> = Vec::with_capacity(2);
+    if !meta_badge.is_empty() {
+        badges.push(widgets::LegendBadge { text: &meta_badge, tint: None });
+    }
+    if !outcome.is_empty() {
+        badges.push(widgets::LegendBadge { text: outcome, tint: outcome_tint(p, outcome) });
+    }
+
+    let cfg = widgets::TitledFrame {
+        title: title_text,
+        lead,
+        badges: &badges,
+        focused: false,
+        compact: false,
+        width: None,
+        margin: Some(Margin { left: 14, right: 14, top: 16, bottom: 12 }),
+    };
+    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
             // Main cleaned text (readable wrapped Label, expandable when long)
-            ui.add_space(6.0);
             let main_text = entry.text();
             let expand_id = ui.make_persistent_id(Id::new("hist_expand_text"));
             let char_count = main_text.chars().count();
@@ -1200,24 +1224,6 @@ fn render_history_entry_card(
 // ---------------------------------------------------------------------------
 // Local micro-widgets
 // ---------------------------------------------------------------------------
-
-fn status_dot(ui: &mut Ui, p: &Palette, active: bool, summarizing: bool, time_secs: f64) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-    let center = rect.center();
-    let painter = ui.painter();
-    let base_color = if active {
-        p.rec
-    } else if summarizing {
-        p.amber
-    } else {
-        p.green
-    };
-    if active || summarizing {
-        let pulse = ((time_secs * 3.6).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
-        painter.circle_filled(center, 4.5 + pulse * 2.5, base_color.gamma_multiply(0.28));
-    }
-    painter.circle_filled(center, 4.2, base_color);
-}
 
 fn audio_source_pill(
     ui: &mut Ui,

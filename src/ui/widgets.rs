@@ -132,14 +132,6 @@ pub fn brand_mark(ui: &mut Ui, p: &Palette, size: f32) {
     bar(36.0, 45.0, 17.5, 4.0, 1.0);
 }
 
-pub fn card_frame(p: &Palette) -> Frame {
-    Frame::default()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(16, 14))
-}
-
 pub fn hline(ui: &mut Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, p.line));
@@ -190,7 +182,8 @@ pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respon
 
 pub fn badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) {
     let fg = tint.unwrap_or(p.muted);
-    let fill = tint.map_or(p.surface2, |c| blend(p.surface, c, 0.16));
+    let fill_alpha = if p.dark { 0.16 } else { 0.08 };
+    let fill = tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
     let stroke = tint.map_or(p.line, |c| blend(p.line, c, 0.45));
     let font = FontId::new(11.5, FontFamily::Name("semibold".into()));
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, fg));
@@ -244,6 +237,232 @@ pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Leading visual ornament rendered inline with a top-border legend title.
+#[derive(Clone, Copy)]
+pub enum LegendLead<'a> {
+    None,
+    /// Steady or pulsing status dot (e.g. Meeting notes live state).
+    StatusDot { color: Color32, pulse: Option<f32> },
+    /// Real Windows app logo (or monogram fallback) inline on the top border.
+    AppIcon { app_name: &'a str, icon_b64: Option<&'a str> },
+    /// Interactive disclosure triangle for collapsible titled cards.
+    Disclosure { open: bool, hovered: bool },
+}
+
+/// Optional pill badge rendered inline on the top border next to the legend title.
+#[derive(Clone, Copy)]
+pub struct LegendBadge<'a> {
+    pub text: &'a str,
+    pub tint: Option<Color32>,
+}
+
+/// Configuration for `frame_titled_ext` — single source of truth for Listen's
+/// `<fieldset><legend>` border-inline card grammar across every page.
+pub struct TitledFrame<'a> {
+    pub title: &'a str,
+    pub lead: LegendLead<'a>,
+    pub badges: &'a [LegendBadge<'a>],
+    pub focused: bool,
+    /// Compact uppercase eyebrow style (e.g. History KPI stat cards: TODAY, THIS WEEK).
+    pub compact: bool,
+    /// Optional fixed outer width (e.g. multi-column KPI grid). Defaults to `ui.available_width()`.
+    pub width: Option<f32>,
+    /// Optional custom inner margins.
+    pub margin: Option<Margin>,
+}
+
+fn layout_clipped_legend(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_w || text.chars().count() <= 2 {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().collect::<String>() + "…";
+        if painter.layout_no_wrap(cand, font.clone(), color).size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let clipped: String = chars[..lo].iter().collect::<String>() + "…";
+    painter.layout_no_wrap(clipped, font, color)
+}
+
+/// Core border-inline titled card renderer.
+/// Seamlessly masks the straight top border (strictly past the `12 px` rounded corners)
+/// with `p.bg` above and `p.surface` below. Returns the card `Rect` and legend hit `Rect`.
+pub fn frame_titled_ext(
+    ui: &mut Ui,
+    p: &Palette,
+    cfg: &TitledFrame<'_>,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, Rect) {
+    let border = if cfg.focused { p.accent } else { p.line };
+    let margin = cfg.margin.unwrap_or_else(|| {
+        if cfg.compact {
+            Margin { left: 14, right: 14, top: 14, bottom: 12 }
+        } else {
+            Margin { left: 16, right: 16, top: 18, bottom: 14 }
+        }
+    });
+    let top_outer: i8 = if cfg.compact { 8 } else { 12 };
+
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let outer_w = cfg.width.unwrap_or_else(|| ui.available_width());
+    let content_w = (outer_w - (margin.left + margin.right) as f32).max(80.0);
+    let inner = Frame::default()
+        .outer_margin(Margin { top: top_outer, left: 0, right: 0, bottom: 0 })
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+            add(ui);
+        });
+    // `Frame::show(...).response.rect` includes `outer_margin`; shift `min.y` down by
+    // `top_outer` so the border-inline legend sits cleanly inside reserved headroom.
+    let mut rect = inner.response.rect;
+    rect.min.y += top_outer as f32;
+    let painter = ui.painter();
+    painter.set(
+        bg_idx,
+        Shape::Vec(vec![
+            Shape::rect_filled(rect, CornerRadius::same(12), p.surface),
+            Shape::rect_stroke(
+                rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            ),
+        ]),
+    );
+
+    // Keep the seam mask strictly past the 12 px rounded top corners so it never clips the arc.
+    let mask_left = rect.left() + 13.0;
+    let right_limit = rect.right() - 13.0;
+    let pad_x = if cfg.compact { 5.0 } else { 6.0 };
+    let mut cursor_x = mask_left + pad_x;
+
+    let (lead_w, min_half_h) = match cfg.lead {
+        LegendLead::None => (0.0_f32, 0.0_f32),
+        LegendLead::StatusDot { .. } => (16.0_f32, 8.0_f32),
+        LegendLead::AppIcon { .. } => (24.0_f32, 10.0_f32),
+        LegendLead::Disclosure { .. } => (15.0_f32, 8.0_f32),
+    };
+
+    // Pre-lay out top-border badges so long titles reserve room for metadata badges
+    // instead of silently dropping duration/source/timestamp pills on narrow widths.
+    let fill_alpha = if p.dark { 0.16 } else { 0.08 };
+    let badge_font = FontId::new(11.5, FontFamily::Name("semibold".into()));
+    let laid_out_badges: Vec<(std::sync::Arc<egui::Galley>, Color32, Color32, Color32, f32, f32)> =
+        cfg.badges
+            .iter()
+            .filter(|b| !b.text.is_empty())
+            .map(|b| {
+                let fg = b.tint.unwrap_or(p.muted);
+                let fill = b.tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
+                let stroke = b.tint.map_or(p.line, |c| blend(p.line, c, 0.45));
+                let bgal = painter.layout_no_wrap(b.text.to_owned(), badge_font.clone(), fg);
+                let bw = bgal.size().x + 14.0;
+                let bh = (bgal.size().y + 6.0).max(20.0);
+                (bgal, fg, fill, stroke, bw, bh)
+            })
+            .collect();
+    let total_badges_w: f32 = if laid_out_badges.is_empty() {
+        0.0
+    } else {
+        4.0 + laid_out_badges.iter().map(|(_, _, _, _, bw, _)| *bw).sum::<f32>()
+            + 6.0 * laid_out_badges.len().saturating_sub(1) as f32
+    };
+
+    let (title_font, title_col) = if cfg.compact {
+        (FontId::new(11.0, FontFamily::Name("semibold".into())), p.muted)
+    } else {
+        (FontId::new(15.5, FontFamily::Name("humanist".into())), p.fg)
+    };
+    let full_title_budget = (right_limit - pad_x - (cursor_x + lead_w)).max(24.0);
+    let badge_reserve = total_badges_w.min((full_title_budget - 72.0).max(0.0));
+    let max_title_w = (full_title_budget - badge_reserve).max(24.0);
+    let galley = layout_clipped_legend(painter, cfg.title, title_font, title_col, max_title_w);
+    let title_w = galley.size().x;
+    let title_h = galley.size().y;
+
+    let mask_right = (cursor_x + lead_w + title_w + pad_x).min(right_limit);
+    let mask_w = (mask_right - mask_left).max(0.0);
+    let half_h = (title_h * 0.56).max(min_half_h).max(7.0);
+
+    // Two-tone mask: top half matches page bg, bottom half matches card surface.
+    let top_mask = Rect::from_min_size(pos2(mask_left, rect.top() - half_h), vec2(mask_w, half_h));
+    let bot_mask = Rect::from_min_size(pos2(mask_left, rect.top()), vec2(mask_w, half_h));
+    painter.rect_filled(top_mask, CornerRadius::ZERO, p.bg);
+    painter.rect_filled(bot_mask, CornerRadius::ZERO, p.surface);
+
+    // Paint leading ornament on the border line
+    match cfg.lead {
+        LegendLead::None => {}
+        LegendLead::StatusDot { color, pulse } => {
+            let center = pos2(cursor_x + 5.0, rect.top());
+            if let Some(p_val) = pulse {
+                painter.circle_filled(center, 4.5 + p_val * 2.2, color.gamma_multiply(0.28));
+            }
+            painter.circle_filled(center, 4.0, color);
+            cursor_x += lead_w;
+        }
+        LegendLead::AppIcon { app_name, icon_b64 } => {
+            let icon_rect = Rect::from_min_size(pos2(cursor_x, rect.top() - 9.0), vec2(18.0, 18.0));
+            paint_app_icon_at(ui, icon_rect, p, app_name, icon_b64);
+            cursor_x += lead_w;
+        }
+        LegendLead::Disclosure { open, hovered } => {
+            let cx = cursor_x + 4.5;
+            let cy = rect.top();
+            let tri_col = if hovered { p.accent } else { p.muted };
+            let pts = if open {
+                vec![pos2(cx - 4.0, cy - 2.0), pos2(cx + 4.0, cy - 2.0), pos2(cx, cy + 3.0)]
+            } else {
+                vec![pos2(cx - 2.5, cy - 4.0), pos2(cx + 3.0, cy), pos2(cx - 2.5, cy + 4.0)]
+            };
+            painter.add(Shape::convex_polygon(pts, tri_col, Stroke::NONE));
+            cursor_x += lead_w;
+        }
+    }
+
+    let tl = pos2(cursor_x, rect.top() - title_h * 0.5);
+    painter.galley(tl, galley, title_col);
+
+    // Paint pre-laid-out inline pill badges on the top border
+    let mut bx = mask_right + 4.0;
+    for (bgal, fg, fill, stroke, bw, bh) in laid_out_badges {
+        if bx + bw > right_limit {
+            continue;
+        }
+        let b_rect = Rect::from_min_size(pos2(bx, rect.top() - bh * 0.5), vec2(bw, bh));
+        painter.rect_filled(b_rect, CornerRadius::same(99), fill);
+        painter.rect_stroke(b_rect, CornerRadius::same(99), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+        painter.galley(
+            pos2(b_rect.left() + 7.0, b_rect.center().y - bgal.size().y * 0.5),
+            bgal,
+            fg,
+        );
+        bx += bw + 6.0;
+    }
+
+    let legend_rect = Rect::from_min_max(
+        pos2(mask_left, rect.top() - half_h),
+        pos2(mask_right, rect.top() + half_h),
+    );
+    (rect, legend_rect)
+}
+
 /// Bordered card whose title cuts cleanly through the top border like `<fieldset><legend>`.
 /// Seamlessly masks the border with `p.bg` above and `p.surface` below.
 pub fn frame_titled(
@@ -254,50 +473,87 @@ pub fn frame_titled(
     focused: bool,
     add: impl FnOnce(&mut Ui),
 ) {
-    ui.add_space(6.0);
-    let border = if focused { p.accent } else { p.line };
-    let bg_idx = ui.painter().add(Shape::Noop);
-    let avail = ui.available_width();
-    let inner = Frame::default()
-        .inner_margin(Margin { left: 16, right: 16, top: 18, bottom: 14 })
-        .show(ui, |ui| {
-            let content_w = (avail - 32.0).max(120.0);
-            ui.set_width(content_w);
-            ui.set_max_width(content_w);
-            add(ui);
-        });
-    let rect = inner.response.rect;
-    let painter = ui.painter();
-    painter.set(
-        bg_idx,
-        Shape::Vec(vec![
-            Shape::rect_filled(rect, CornerRadius::same(12), p.surface),
-            Shape::rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, border), StrokeKind::Inside),
-        ]),
-    );
-    let font = FontId::new(15.5, FontFamily::Name("humanist".into()));
-    let galley = painter.layout_no_wrap(title.to_owned(), font, p.fg);
-    let tl = pos2(rect.left() + 14.0, rect.top() - galley.size().y * 0.5);
-    let mask_w = galley.size().x + 12.0;
-    // Two-tone mask so top half matches page bg and bottom half matches card surface
-    let top_mask = Rect::from_min_size(pos2(tl.x - 6.0, rect.top() - galley.size().y * 0.55), vec2(mask_w, galley.size().y * 0.55));
-    let bot_mask = Rect::from_min_size(pos2(tl.x - 6.0, rect.top()), vec2(mask_w, galley.size().y * 0.55));
-    painter.rect_filled(top_mask, CornerRadius::ZERO, p.bg);
-    painter.rect_filled(bot_mask, CornerRadius::ZERO, p.surface);
-    painter.galley(tl, galley, p.fg);
+    let badge_arr = badge_text.map(|text| [LegendBadge { text, tint: None }]);
+    let cfg = TitledFrame {
+        title,
+        lead: LegendLead::None,
+        badges: badge_arr.as_ref().map_or(&[], |a| a.as_slice()),
+        focused,
+        compact: false,
+        width: None,
+        margin: None,
+    };
+    frame_titled_ext(ui, p, &cfg, add);
+}
 
-    if let Some(b) = badge_text {
-        let bf = FontId::proportional(11.5);
-        let bgal = painter.layout_no_wrap(b.to_owned(), bf, p.muted);
-        let bx = tl.x + mask_w + 2.0;
-        let b_rect = Rect::from_min_size(
-            pos2(bx, rect.top() - (bgal.size().y + 6.0) * 0.5),
-            vec2(bgal.size().x + 14.0, bgal.size().y + 6.0),
-        );
-        painter.rect_filled(b_rect, CornerRadius::same(99), p.surface2);
-        painter.rect_stroke(b_rect, CornerRadius::same(99), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-        painter.galley(pos2(b_rect.left() + 7.0, b_rect.top() + 3.0), bgal, p.muted);
+/// Bordered card with an optional tinted badge inline on the top border.
+pub fn frame_titled_badge(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    badge_text: &str,
+    badge_tint: Option<Color32>,
+    focused: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let badges = [LegendBadge { text: badge_text, tint: badge_tint }];
+    let cfg = TitledFrame {
+        title,
+        lead: LegendLead::None,
+        badges: &badges,
+        focused,
+        compact: false,
+        width: None,
+        margin: None,
+    };
+    frame_titled_ext(ui, p, &cfg, add);
+}
+
+/// Collapsible border-inline titled card whose top-border legend toggles open/closed.
+/// Returns `true` when the top-border legend itself was clicked.
+pub fn frame_titled_disclosure(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    title: &str,
+    badge_text: Option<&str>,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui, bool),
+) -> bool {
+    let toggle_id = ui.make_persistent_id(("frame_disclosure", id_salt));
+    let prev_hovered = ui.ctx().data(|d| d.get_temp::<bool>(toggle_id).unwrap_or(false));
+    let badge_arr = badge_text.map(|text| [LegendBadge { text, tint: None }]);
+    let is_open = *open;
+    let margin = if is_open {
+        Margin { left: 16, right: 16, top: 18, bottom: 14 }
+    } else {
+        Margin { left: 16, right: 16, top: 16, bottom: 11 }
+    };
+    let cfg = TitledFrame {
+        title,
+        lead: LegendLead::Disclosure { open: is_open, hovered: prev_hovered },
+        badges: badge_arr.as_ref().map_or(&[], |a| a.as_slice()),
+        focused: false,
+        compact: false,
+        width: None,
+        margin: Some(margin),
+    };
+    let (_card_rect, legend_rect) = frame_titled_ext(ui, p, &cfg, |ui| add(ui, is_open));
+    let hit = legend_rect.expand2(vec2(4.0, 2.0));
+    let resp = ui
+        .interact(hit, toggle_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if is_open { "Collapse section" } else { "Expand section" });
+    let hovered = resp.hovered();
+    if hovered != prev_hovered {
+        ui.ctx().request_repaint();
     }
+    ui.ctx().data_mut(|d| d.insert_temp(toggle_id, hovered));
+    if resp.clicked() {
+        *open = !*open;
+        return true;
+    }
+    false
 }
 
 /// Interactive Dictation Hotkey card with **"Hotkey" centered inline with the top border**
@@ -645,31 +901,24 @@ fn decode_app_icon_texture(ctx: &egui::Context, icon_b64: &str) -> Option<Textur
     decoded
 }
 
-/// Render a real Windows app logo PNG (cached on GPU) or a crisp rounded monogram fallback.
-/// Never renders a bordered text chip/pill — matching Listen's `.history-app` logo style.
-pub fn app_icon(
-    ui: &mut Ui,
+/// Paint a real Windows app logo PNG (cached on GPU) or rounded monogram fallback at `rect`.
+pub fn paint_app_icon_at(
+    ui: &Ui,
+    rect: Rect,
     p: &Palette,
     app_name: &str,
     icon_b64: Option<&str>,
-    size: f32,
-) -> Response {
-    let tip = if app_name.trim().is_empty() {
-        "App not recorded"
-    } else {
-        app_name.trim()
-    };
+) {
+    let size = rect.width().min(rect.height());
+    let rad = (size * 0.22).round() as u8;
     if let Some(tex) = icon_b64.and_then(|b64| decode_app_icon_texture(ui.ctx(), b64)) {
-        let img = egui::Image::from_texture((tex.id(), vec2(size, size)))
-            .fit_to_exact_size(vec2(size, size))
-            .corner_radius(CornerRadius::same((size * 0.22).round() as u8));
-        return ui.add(img).on_hover_text(tip);
+        egui::Image::from_texture((tex.id(), rect.size()))
+            .corner_radius(CornerRadius::same(rad))
+            .paint_at(ui, rect);
+        return;
     }
 
-    // Crisp rounded monogram tile fallback when an older entry has no captured PNG icon
-    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
-    let rad = (size * 0.22).round() as u8;
     painter.rect_filled(rect, CornerRadius::same(rad), p.surface2);
     painter.rect_stroke(
         rect,
@@ -690,6 +939,24 @@ pub fn app_icon(
         FontId::new((size * 0.52).max(10.0), FontFamily::Name("semibold".into())),
         p.accent,
     );
+}
+
+/// Render a real Windows app logo PNG (cached on GPU) or a crisp rounded monogram fallback.
+/// Never renders a bordered text chip/pill — matching Listen's `.history-app` logo style.
+pub fn app_icon(
+    ui: &mut Ui,
+    p: &Palette,
+    app_name: &str,
+    icon_b64: Option<&str>,
+    size: f32,
+) -> Response {
+    let tip = if app_name.trim().is_empty() {
+        "App not recorded"
+    } else {
+        app_name.trim()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    paint_app_icon_at(ui, rect, p, app_name, icon_b64);
     resp.on_hover_text(tip)
 }
 

@@ -262,12 +262,9 @@ fn render_section_content(
     actions: &mut Vec<UiAction>,
 ) {
     if !query.is_empty() && matching.is_empty() {
-        widgets::card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        widgets::frame_titled(ui, p, "No matching settings", None, false, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new("No matching settings").size(15.0).strong().color(p.fg));
-                ui.add_space(4.0);
+                ui.add_space(12.0);
                 ui.label(
                     RichText::new("Try a different search term or clear the filter.")
                         .size(13.0)
@@ -342,9 +339,7 @@ fn render_general(
     view: &UiView<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-
+    widgets::frame_titled(ui, p, "Dictation", None, false, |ui| {
         // Dictation hotkey
         setting_row(
             ui,
@@ -486,12 +481,8 @@ fn render_general(
         );
     });
 
-    ui.add_space(14.0);
-    section_overline(ui, p, "BEHAVIOR");
-    ui.add_space(6.0);
-
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    ui.add_space(12.0);
+    widgets::frame_titled(ui, p, "Behavior", None, false, |ui| {
         let two_col = ui.available_width() >= 440.0;
 
         let mut live_preview = view.settings.live_preview;
@@ -501,18 +492,19 @@ fn render_general(
         let mut quiet_mode = view.settings.quiet_mode;
 
         if two_col {
-            let col_w = ((ui.available_width() - 20.0) * 0.5).max(160.0);
+            let gap = 20.0;
+            let col_w = ((ui.available_width() - gap) * 0.5).max(160.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 render_toggle_cell(ui, p, col_w, "Live preview", &mut live_preview);
-                ui.add_space(20.0);
                 render_toggle_cell(ui, p, col_w, "Floating card", &mut floating_card);
             });
             ui.add_space(8.0);
             widgets::hline(ui, p);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 render_toggle_cell(ui, p, col_w, "Sound cues", &mut sounds);
-                ui.add_space(20.0);
                 render_toggle_cell(ui, p, col_w, "Restore clipboard", &mut restore_clipboard);
             });
         } else {
@@ -585,11 +577,7 @@ fn render_voice_ai(
     actions: &mut Vec<UiAction>,
 ) {
     // Card 1: Speech recognition + Speech Models catalog
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Speech recognition").size(15.0).strong().color(p.fg));
-        ui.add_space(8.0);
-
+    widgets::frame_titled(ui, p, "Speech recognition", None, false, |ui| {
         setting_row(
             ui,
             p,
@@ -721,20 +709,12 @@ fn render_voice_ai(
     ui.add_space(12.0);
 
     // Card 2: AI formatting & Model Benchmarker
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("AI formatting").size(15.0).strong().color(p.fg));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if view.ollama_available {
-                    widgets::badge(ui, p, "Ollama ready", Some(p.green));
-                } else {
-                    widgets::badge(ui, p, "Ollama offline", Some(p.amber));
-                }
-            });
-        });
-        ui.add_space(8.0);
-
+    let (ollama_lbl, ollama_tint) = if view.ollama_available {
+        ("Ollama ready", Some(p.green))
+    } else {
+        ("Ollama offline", Some(p.amber))
+    };
+    widgets::frame_titled_badge(ui, p, "AI formatting", ollama_lbl, ollama_tint, false, |ui| {
         let mut cleanup = view.settings.cleanup;
         setting_row(
             ui,
@@ -925,16 +905,7 @@ fn render_voice_ai(
     ui.add_space(12.0);
 
     // Card 3: App-Aware Tone & Style
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("App-Aware Tone & Style")
-                .size(15.0)
-                .strong()
-                .color(p.fg),
-        );
-        ui.add_space(6.0);
-
+    widgets::frame_titled(ui, p, "App-Aware Tone & Style", None, false, |ui| {
         let mut auto_tone = view.settings.auto_app_tone;
         setting_row(
             ui,
@@ -1055,11 +1026,7 @@ fn render_snippets(
     ui.add_space(12.0);
 
     // Add snippet card
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Add voice snippet").size(15.0).strong().color(p.fg));
-        ui.add_space(8.0);
-
+    widgets::frame_titled(ui, p, "Add voice snippet", None, false, |ui| {
         ui.label(RichText::new("Spoken trigger").size(12.5).color(p.muted));
         ui.add_space(3.0);
         ui.add(
@@ -1094,20 +1061,13 @@ fn render_snippets(
         });
     });
 
-    ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        section_overline(ui, p, "SAVED SNIPPETS");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let n = view.settings.snippets.len();
-            let suffix = if n == 1 { "snippet" } else { "snippets" };
-            ui.label(RichText::new(format!("{n} {suffix}")).size(12.0).color(p.muted));
-        });
-    });
-    ui.add_space(6.0);
+    ui.add_space(12.0);
+    let n = view.settings.snippets.len();
+    let suffix = if n == 1 { "snippet" } else { "snippets" };
+    let count_badge = format!("{n} {suffix}");
 
     if view.settings.snippets.is_empty() {
-        widgets::card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        widgets::frame_titled(ui, p, "Saved snippets", Some(&count_badge), false, |ui| {
             ui.label(
                 RichText::new(
                     "No snippets saved yet. Add a trigger phrase above for email addresses, links, or standard sign-offs.",
@@ -1117,8 +1077,7 @@ fn render_snippets(
             );
         });
     } else {
-        widgets::card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        widgets::frame_titled(ui, p, "Saved snippets", Some(&count_badge), false, |ui| {
             for (idx, snippet) in view.settings.snippets.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(6.0);
@@ -1178,18 +1137,16 @@ fn render_appearance(
     actions: &mut Vec<UiAction>,
 ) {
     // Color scheme card
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let themes = ThemeId::ALL;
-        let total = themes.len();
-        let cur_idx = themes
-            .iter()
-            .position(|&t| t == view.settings.theme)
-            .unwrap_or(0);
-
-        // Header row with arrow cycler
+    let themes = ThemeId::ALL;
+    let total = themes.len();
+    let cur_idx = themes
+        .iter()
+        .position(|&t| t == view.settings.theme)
+        .unwrap_or(0);
+    let theme_badge = format!("{} · {}/{}", view.settings.theme.label(), cur_idx + 1, total);
+    widgets::frame_titled(ui, p, "Color scheme", Some(&theme_badge), false, |ui| {
+        // Right-aligned quick prev/next cycler first so description wraps safely on narrow widths
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Color scheme").size(15.0).strong().color(p.fg));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let next_btn = egui::Button::new(RichText::new("›").size(15.0).color(p.fg))
                     .fill(p.surface2)
@@ -1205,17 +1162,6 @@ fn render_appearance(
                     actions.push(UiAction::SetTheme(themes[(cur_idx + 1) % total]));
                 }
 
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {}/{}",
-                        view.settings.theme.label(),
-                        cur_idx + 1,
-                        total
-                    ))
-                    .size(12.5)
-                    .color(p.muted),
-                );
-
                 let prev_btn = egui::Button::new(RichText::new("‹").size(15.0).color(p.fg))
                     .fill(p.surface2)
                     .stroke(Stroke::new(1.0_f32, p.line))
@@ -1229,6 +1175,17 @@ fn render_appearance(
                 {
                     actions.push(UiAction::SetTheme(themes[(cur_idx + total - 1) % total]));
                 }
+
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Pick any WCAG AA palette — previews instantly across Listen.")
+                                .size(12.5)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         });
 
@@ -1259,19 +1216,19 @@ fn render_appearance(
     ui.add_space(12.0);
 
     // Layout card
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Layout").size(15.0).strong().color(p.fg));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(view.settings.layout.blurb())
-                        .size(12.5)
-                        .color(p.muted),
-                );
-            });
-        });
-        ui.add_space(10.0);
+    widgets::frame_titled(
+        ui,
+        p,
+        "Layout",
+        Some(view.settings.layout.label()),
+        false,
+        |ui| {
+            ui.label(
+                RichText::new(view.settings.layout.blurb())
+                    .size(12.5)
+                    .color(p.muted),
+            );
+            ui.add_space(10.0);
 
         let avail = ui.available_width();
         if avail >= 480.0 {
@@ -1300,8 +1257,7 @@ fn render_appearance(
     ui.add_space(12.0);
 
     // Text size / Zoom compact row
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    widgets::frame_titled(ui, p, "Display", None, false, |ui| {
         setting_row(
             ui,
             p,
@@ -1336,16 +1292,7 @@ fn render_prompt_lab(
     actions: &mut Vec<UiAction>,
 ) {
     // Card 1: Target & Providers
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Target & AI providers")
-                .size(15.0)
-                .strong()
-                .color(p.fg),
-        );
-        ui.add_space(8.0);
-
+    widgets::frame_titled(ui, p, "Target & AI providers", None, false, |ui| {
         setting_row(
             ui,
             p,
@@ -1459,11 +1406,7 @@ fn render_prompt_lab(
     ui.add_space(12.0);
 
     // Card 2: Paid cloud APIs
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Paid cloud APIs").size(15.0).strong().color(p.fg));
-        ui.add_space(8.0);
-
+    widgets::frame_titled(ui, p, "Paid cloud APIs", None, false, |ui| {
         let mut cloud = view.settings.cloud_enabled;
         setting_row(
             ui,
@@ -1578,17 +1521,9 @@ fn render_system(
     actions: &mut Vec<UiAction>,
 ) {
     // Card 0: App updates
-    widgets::card_frame(p).show(ui, |ui| {
+    let ver_badge = format!("v{}", crate::updater::CURRENT_VERSION);
+    widgets::frame_titled(ui, p, "App updates", Some(&ver_badge), false, |ui| {
         use crate::updater::{UpdatePhase, CURRENT_VERSION};
-
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("App updates").size(15.0).strong().color(p.fg));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::badge(ui, p, &format!("v{CURRENT_VERSION}"), Some(p.muted));
-            });
-        });
-        ui.add_space(8.0);
 
         let (status_title, status_sub, is_err) = match &view.update_status.phase {
             UpdatePhase::Idle => (
@@ -1725,11 +1660,7 @@ fn render_system(
     ui.add_space(12.0);
 
     // Card 1: Keyboard shortcuts
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Keyboard shortcuts").size(15.0).strong().color(p.fg));
-        ui.add_space(8.0);
-
+    widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
         let dictation_key = if view.hotkey_display.is_empty() {
             "Right Ctrl"
         } else {
@@ -1780,16 +1711,7 @@ fn render_system(
     ui.add_space(12.0);
 
     // Card 2: Saved files & maintenance
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Saved files & maintenance")
-                .size(15.0)
-                .strong()
-                .color(p.fg),
-        );
-        ui.add_space(8.0);
-
+    widgets::frame_titled(ui, p, "Saved files & maintenance", None, false, |ui| {
         // Clear drafts & recovery (2-step confirm)
         setting_row(
             ui,
@@ -1840,10 +1762,13 @@ fn render_system(
     ui.add_space(12.0);
 
     // Card 3: Diagnostics
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    widgets::frame_titled(ui, p, "Diagnostics", None, false, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Diagnostics").size(15.0).strong().color(p.fg));
+            ui.label(
+                RichText::new("Runtime summary for troubleshooting.")
+                    .size(12.5)
+                    .color(p.muted),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let has_diag = !state.diagnostics_summary.trim().is_empty();
                 if widgets::ghost_btn(ui, p, "Copy", has_diag).clicked() {

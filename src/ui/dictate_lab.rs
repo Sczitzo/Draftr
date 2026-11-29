@@ -538,51 +538,69 @@ fn render_recent_card(
     recent_open: &mut bool,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            if widgets::disclosure_btn(ui, p, "Recent", *recent_open, 15.0, true, p.fg).clicked() {
-                *recent_open = !*recent_open;
-            }
-            if !view.history.is_empty() {
-                ui.label(
-                    RichText::new(format!("({})", view.history.len().min(6)))
-                        .size(12.0)
-                        .color(p.faint),
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let all_resp = ui
-                    .add(
-                        egui::Label::new(RichText::new("All history").size(13.0).color(p.accent))
-                            .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if all_resp.clicked() {
-                    actions.push(UiAction::GoPage(Page::History));
-                }
+    let count_badge = if view.history.is_empty() {
+        None
+    } else {
+        Some(format!("{} shown", view.history.len().min(6)))
+    };
+    let mut body_toggled = false;
+    let legend_toggled = widgets::frame_titled_disclosure(
+        ui,
+        p,
+        "dictate_recent",
+        "Recent",
+        count_badge.as_deref(),
+        recent_open,
+        |ui, open| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let all_resp = ui
+                        .add(
+                            egui::Label::new(RichText::new("All history").size(13.0).color(p.accent))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if all_resp.clicked() {
+                        actions.push(UiAction::GoPage(Page::History));
+                    }
+
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let summary = if view.history.is_empty() {
+                            format!("Nothing yet. Press {} and say something.", view.hotkey_display)
+                        } else if open {
+                            "Latest dictations".to_owned()
+                        } else {
+                            "Click to show recent dictations".to_owned()
+                        };
+                        if !open && !view.history.is_empty() {
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new(summary).size(12.5).color(p.muted))
+                                        .wrap()
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                body_toggled = true;
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new(RichText::new(summary).size(12.5).color(p.muted))
+                                    .wrap(),
+                            );
+                        }
+                    });
+                });
             });
-        });
 
-        if !*recent_open {
-            return;
-        }
+            if !open || view.history.is_empty() {
+                return;
+            }
 
-        ui.add_space(8.0);
-        widgets::hline(ui, p);
-        ui.add_space(6.0);
-
-        if view.history.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "Nothing yet. Press {} and say something.",
-                    view.hotkey_display
-                ))
-                .size(13.0)
-                .color(p.muted),
-            );
-            return;
-        }
+            ui.add_space(8.0);
+            widgets::hline(ui, p);
+            ui.add_space(6.0);
 
         let icon_map = widgets::build_app_icon_map(view.history);
         let wide_rows = ui.available_width() >= 540.0;
@@ -643,6 +661,9 @@ fn render_recent_card(
             }
         }
     });
+    if body_toggled && !legend_toggled {
+        *recent_open = !*recent_open;
+    }
 }
 
 /// Render the Prompt Lab screen matching `main`'s clean single-button Engineer -> Copy + Refine workflow.
@@ -813,8 +834,7 @@ fn render_models_popover(
         judge_local,
         &view.settings.claude_model,
     );
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    widgets::frame_titled(ui, p, "Active models", None, false, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             widgets::badge(ui, p, view.settings.prompt_target.label(), Some(p.accent));
@@ -1050,15 +1070,7 @@ fn render_save_favorite_prompt(
     has_draft: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Save draft to Library")
-                .size(13.5)
-                .strong()
-                .color(p.fg),
-        );
-        ui.add_space(6.0);
+    widgets::frame_titled(ui, p, "Save draft to Library", None, true, |ui| {
         ui.horizontal(|ui| {
             let input_w = (ui.available_width() - 165.0).max(140.0);
             let resp = ui.add(
@@ -1161,21 +1173,35 @@ fn render_earlier_tools(
     busy: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if widgets::disclosure_btn(ui, p, "Earlier draft tools", state.show_more_tools, 14.5, true, p.fg).clicked() {
-            state.show_more_tools = !state.show_more_tools;
-        }
+    let mut show_more = state.show_more_tools;
+    let mut body_toggled = false;
+    let legend_toggled = widgets::frame_titled_disclosure(
+        ui,
+        p,
+        "lab_earlier_tools",
+        "Earlier draft tools",
+        None,
+        &mut show_more,
+        |ui, open| {
+            if !open {
+                if ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("Targeted edit instructions and archived drafts.")
+                                .size(12.5)
+                                .color(p.muted),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    body_toggled = true;
+                }
+                return;
+            }
 
-        if !state.show_more_tools {
-            return;
-        }
-
-        ui.add_space(10.0);
-        widgets::hline(ui, p);
-        ui.add_space(10.0);
-
-        ui.label(RichText::new("Instruction").size(13.0).strong().color(p.fg));
+            ui.label(RichText::new("Instruction").size(13.0).strong().color(p.fg));
         ui.add_space(4.0);
         ui.add(
             TextEdit::multiline(&mut state.instruction)
@@ -1252,6 +1278,10 @@ fn render_earlier_tools(
             });
         }
     });
+    if body_toggled && !legend_toggled {
+        show_more = !show_more;
+    }
+    state.show_more_tools = show_more;
 }
 
 fn render_compare_modal(
