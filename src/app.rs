@@ -78,6 +78,7 @@ pub struct LaunchOptions {
     pub settings_section: Option<String>,
     pub demo_recording: bool,
     pub demo_lantern: bool,
+    pub demo_score_tooltip: bool,
     pub launch_target: Option<winput::Target>,
 }
 
@@ -166,6 +167,7 @@ pub struct ListenApp {
     snap: Snap,
     demo_recording: bool,
     demo_lantern: bool,
+    demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
     hwnd: isize,
@@ -339,7 +341,11 @@ impl ListenApp {
             applied: Some((settings.theme, settings.zoom.to_bits())),
             last_layout: layout,
             settings,
-            page: opts.page.unwrap_or(Page::Dictate),
+            page: if preview && opts.demo_score_tooltip {
+                opts.page.unwrap_or(Page::Lab)
+            } else {
+                opts.page.unwrap_or(Page::Dictate)
+            },
             history,
             favorites,
             retained: Vec::new(),
@@ -385,6 +391,7 @@ impl ListenApp {
             },
             demo_recording: preview && opts.demo_recording,
             demo_lantern: preview && opts.demo_lantern,
+            demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern::State::default(),
             lantern_animation: lantern::animations_enabled(),
             hwnd,
@@ -393,7 +400,38 @@ impl ListenApp {
             hide_test: None,
         };
         app.sync_lab_ui();
+        if app.demo_score_tooltip {
+            app.seed_demo_score_tooltip();
+        }
         app
+    }
+
+    fn seed_demo_score_tooltip(&mut self) {
+        if !self.demo_score_tooltip {
+            return;
+        }
+        self.lab_ui.draft = "Update the Draft card in src/ui/dictate_lab.rs so hovering the Score 8/10 pill explains how the score was calculated from the 6 criteria. Match theme colors and keep the tooltip compact using native egui 0.31 primitives.".into();
+        self.lab_ui.saved_note = "✓ Saved locally".into();
+        self.lab_ui.version_label = "v2 of 2".into();
+        self.lab_ui.assessment_stale = false;
+        self.lab_ui.assessment = Some(LabAssessmentView {
+            score: Some(8),
+            prev_score: Some(6),
+            by: "Claude (Sonnet)".into(),
+            summary: "Clear, actionable prompt with scoped file boundaries; add an explicit verification check.".into(),
+            criteria: vec![
+                ("clarity".into(), 4),
+                ("constraints".into(), 4),
+                ("context".into(), 4),
+                ("format".into(), 4),
+                ("success criteria".into(), 3),
+                ("task".into(), 5),
+            ],
+            gaps: vec![
+                "Define a verifiable success check (e.g., exact test command or expected output)".into(),
+                "Specify whether existing files outside src/ui/ may be modified".into(),
+            ],
+        });
     }
 
     fn preview(&self) -> bool {
@@ -456,6 +494,9 @@ impl ListenApp {
     }
 
     fn sync_lab_ui(&mut self) {
+        if self.demo_score_tooltip {
+            return;
+        }
         let Some(snap) = self.workspace.call("get_lab", &[]) else { return };
         if let Some(eid) = snap.get("edit_id").and_then(Value::as_i64) {
             self.lab_edit_id = eid;
@@ -2029,6 +2070,7 @@ impl ListenApp {
             hotkey_display: &hotkey_display,
             hotkey_parts: &hotkey_parts,
             demo_recording: self.demo_recording,
+            demo_score_tooltip: self.demo_score_tooltip,
             retained: &combined_retained,
             clipboard_recovery: !self.preview() && winput::clipboard_recovery_pending(),
             toast: toast_str,

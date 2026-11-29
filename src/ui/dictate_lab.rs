@@ -7,8 +7,9 @@ use crate::storage::PromptProvider;
 use crate::theme::{blend, Palette};
 use crate::ui::{widgets, LabAssessmentView, LabUiState, UiAction, UiView};
 use eframe::egui::{
-    self, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Key,
-    Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame,
+    Key, Layout, Margin, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, Ui, Vec2,
 };
 
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
@@ -697,7 +698,7 @@ pub fn render_lab(
 
     // Clean full-height Draft card (score badge on border, saved note + revisions dropdown, uncluttered editor)
     ui.add_space(10.0);
-    render_draft_card(ui, p, state, actions);
+    render_draft_card(ui, p, state, view.demo_score_tooltip, actions);
 
     // Primary action row matching main:
     // - Before scoring: [ Engineer ]  ...  [ ··· ]
@@ -975,6 +976,7 @@ fn render_draft_card(
     ui: &mut Ui,
     p: &Palette,
     state: &mut LabUiState,
+    force_tooltip_open: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let score_badge = if state.assessment_stale {
@@ -988,7 +990,15 @@ fn render_draft_card(
     let draft_id = egui::Id::new("lab_draft_editor");
     let focused = ui.ctx().memory(|m| m.has_focus(draft_id));
 
-    widgets::frame_titled(ui, p, "Draft", Some(&score_badge), focused, |ui| {
+    let score_resp = widgets::frame_titled_interactive_badge(
+        ui,
+        p,
+        "lab_draft_score",
+        "Draft",
+        &score_badge,
+        None,
+        focused,
+        |ui| {
         ui.horizontal(|ui| {
             let saved_text = if state.saved_note.trim().is_empty() {
                 "✓ Saved locally"
@@ -1061,6 +1071,9 @@ fn render_draft_card(
             actions.push(UiAction::LabDraftChanged(state.draft.clone()));
         }
     });
+    let assess_ref = state.assessment.as_ref();
+    let stale = state.assessment_stale;
+    show_instant_score_tooltip(ui, &score_resp, p, assess_ref, stale, force_tooltip_open);
 }
 
 fn render_save_favorite_prompt(
@@ -1399,8 +1412,21 @@ fn render_compare_modal(
                 if !cand.model.trim().is_empty() {
                     widgets::badge(ui, p, &cand.model, None);
                 }
-                if let Some(score) = cand.assessment.as_ref().and_then(|a| a.score) {
-                    widgets::badge(ui, p, &format!("Score {score}/10"), Some(p.green));
+                if let Some(cand_assess) = cand.assessment.as_ref() {
+                    if let Some(score) = cand_assess.score {
+                        let tint = Some(score_tier_color(p, score));
+                        if cand_assess.criteria.is_empty() {
+                            widgets::badge(ui, p, &format!("Score {score}/10"), tint);
+                        } else {
+                            let resp = widgets::hoverable_badge(
+                                ui,
+                                p,
+                                &format!("Score {score}/10"),
+                                tint,
+                            );
+                            show_instant_score_tooltip(ui, &resp, p, Some(cand_assess), false, false);
+                        }
+                    }
                 }
                 if !cand.note.trim().is_empty() {
                     ui.label(RichText::new(&cand.note).size(12.5).color(p.muted));
@@ -1565,6 +1591,704 @@ fn render_readonly_pane(
         });
 }
 
+fn score_tier_color(p: &Palette, score: u32) -> Color32 {
+    if score >= 8 {
+        p.green
+    } else if score >= 6 {
+        p.amber
+    } else {
+        p.rec
+    }
+}
+
+fn criterion_tier_color(p: &Palette, value: u32) -> Color32 {
+    if value >= 4 {
+        p.green
+    } else if value >= 3 {
+        p.amber
+    } else {
+        p.rec
+    }
+}
+
+fn score_delta_display(p: &Palette, score: u32, prev: u32, compact: bool) -> (String, Color32) {
+    let delta = score as i64 - prev as i64;
+    let noun = if compact { "prev" } else { "previous" };
+    if delta > 0 {
+        (format!("+{delta} vs {noun} ({prev}/10)"), p.green)
+    } else if delta < 0 {
+        (format!("{delta} vs {noun} ({prev}/10)"), p.rec)
+    } else {
+        (format!("unchanged ({prev}/10)"), p.muted)
+    }
+}
+
+const DEFAULT_CRITERIA_LABELS: [&str; 6] = [
+    "Clarity",
+    "Constraints",
+    "Context",
+    "Format",
+    "Success criteria",
+    "Task",
+];
+
+fn criterion_display_label(raw: &str) -> String {
+    let normalized = raw.trim().replace('_', " ");
+    let mut chars = normalized.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(normalized.len());
+            out.extend(first.to_uppercase());
+            for ch in chars {
+                out.extend(ch.to_lowercase());
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn tooltip_border(p: &Palette) -> Color32 {
+    blend(p.surface2, p.line, if p.dark { 0.38 } else { 0.55 })
+}
+
+fn tooltip_border_outer(p: &Palette) -> Color32 {
+    blend(p.surface2, p.line, if p.dark { 0.85 } else { 0.90 })
+}
+
+fn compute_tooltip_pos(anchor: Rect, est_size: Vec2, bounds: Rect) -> Pos2 {
+    let mut pos = pos2(anchor.left(), anchor.bottom() + 6.0);
+    if pos.x + est_size.x > bounds.right() {
+        pos.x = (bounds.right() - est_size.x).max(bounds.left());
+    }
+    if pos.x < bounds.left() {
+        pos.x = bounds.left();
+    }
+    if pos.y + est_size.y > bounds.bottom() {
+        let above_y = anchor.top() - 6.0 - est_size.y;
+        if above_y >= bounds.top() {
+            pos.y = above_y;
+        } else {
+            pos.y = (bounds.bottom() - est_size.y).max(bounds.top());
+        }
+    }
+    if pos.y < bounds.top() {
+        pos.y = bounds.top();
+    }
+    pos
+}
+
+fn show_instant_score_tooltip(
+    ui: &Ui,
+    resp: &Response,
+    p: &Palette,
+    assess: Option<&LabAssessmentView>,
+    stale: bool,
+    force_open: bool,
+) {
+    if !(resp.hovered() || force_open) || resp.rect.width() <= 0.0 || resp.rect.height() <= 0.0 {
+        return;
+    }
+    let ctx = ui.ctx();
+    let area_id = resp.id.with("score_tooltip_area");
+    let size_id = area_id.with("last_size");
+    let screen = ctx.screen_rect();
+    let bounds = screen.shrink(12.0);
+    let max_tooltip_w = 344.0_f32.min((screen.width() - 32.0).max(240.0));
+    let est_size = ctx
+        .data(|d| d.get_temp::<Vec2>(size_id))
+        .unwrap_or_else(|| vec2(max_tooltip_w + 26.0, 260.0));
+    let pos = compute_tooltip_pos(resp.rect, est_size, bounds);
+
+    let area_resp = egui::Area::new(area_id)
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos)
+        .constrain_to(bounds)
+        .show(ctx, |ui| {
+            Frame::default()
+                .fill(p.surface2)
+                .stroke(Stroke::new(1.0_f32, tooltip_border_outer(p)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if p.dark { 145 } else { 48 }),
+                })
+                .show(ui, |ui| {
+                    render_score_breakdown_tooltip(ui, p, assess, stale);
+                });
+        });
+
+    let actual_size = area_resp.response.rect.size();
+    if actual_size.x > 0.0 && actual_size.y > 0.0 {
+        let prev = ctx.data(|d| d.get_temp::<Vec2>(size_id));
+        if prev.is_none_or(|p_sz| (p_sz - actual_size).length_sq() > 1.0) {
+            ctx.data_mut(|d| d.insert_temp(size_id, actual_size));
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn render_tooltip_divider(ui: &mut Ui, p: &Palette, width: f32) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    ui.painter()
+        .line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, tooltip_border(p)));
+    r
+}
+
+fn render_tooltip_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    outer_w: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) -> Rect {
+    // egui Frame layout width = inner_w + margin (20px) + stroke (2px for 1px stroke).
+    let inner_w = (outer_w - 22.0).max(160.0);
+    let row_h = 20.0_f32;
+    Frame::default()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, tooltip_border(p)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_height(row_h);
+                    ui.set_max_height(row_h);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    add_contents(ui);
+                },
+            );
+        })
+        .response
+        .rect
+}
+
+struct PipTileGeometry {
+    tile_rect: Rect,
+    label_rect: Rect,
+    name_rect: Rect,
+    val_rect: Rect,
+    pip_rect: Rect,
+}
+
+fn render_pip_tile(
+    ui: &mut Ui,
+    p: &Palette,
+    outer_w: f32,
+    name: &str,
+    value: Option<u32>,
+    highlight_weak: bool,
+) -> PipTileGeometry {
+    let (val_text, val_color, tier_opt, is_weak) = match value {
+        Some(v) => {
+            let clamped = v.min(5);
+            let tier = criterion_tier_color(p, clamped);
+            (
+                format!("{clamped}/5"),
+                tier,
+                Some(tier),
+                highlight_weak && clamped < 4,
+            )
+        }
+        None => ("--/5".to_owned(), p.muted, None, false),
+    };
+    let base_border = tooltip_border(p);
+    let fill = match (is_weak, tier_opt) {
+        (true, Some(tier)) => blend(p.surface, tier, if p.dark { 0.14 } else { 0.09 }),
+        _ => p.surface,
+    };
+    let stroke_col = match (is_weak, tier_opt) {
+        (true, Some(tier)) => blend(base_border, tier, if p.dark { 0.55 } else { 0.65 }),
+        _ => base_border,
+    };
+    let empty_pip_stroke = blend(p.surface2, p.line, if p.dark { 0.30 } else { 0.45 });
+    // egui Frame layout width = inner_w + margin (16px) + stroke (2px for 1px stroke).
+    let inner_w = (outer_w - 18.0).max(80.0);
+    let display_name = criterion_display_label(name);
+
+    let frame_resp = Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke_col))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 7))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                let label_font = FontId::proportional(11.5);
+                let val_font = FontId::monospace(11.5);
+                let label_col = if value.is_some() { p.fg } else { p.muted };
+
+                let val_galley =
+                    ui.painter()
+                        .layout_no_wrap(val_text.clone(), val_font.clone(), val_color);
+                let label_h = ui.fonts(|f| f.row_height(&label_font));
+                let row_h = label_h.max(val_galley.size().y).max(16.0);
+                let (header_rect, _) =
+                    ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+
+                let name_max_w = (inner_w - val_galley.size().x - 6.0).max(24.0);
+                let name_galley = widgets::layout_clipped_legend(
+                    ui.painter(),
+                    &display_name,
+                    label_font,
+                    label_col,
+                    name_max_w,
+                );
+                let name_pos = pos2(
+                    header_rect.left(),
+                    header_rect.center().y - name_galley.size().y * 0.5,
+                );
+                let val_pos = pos2(
+                    header_rect.right() - val_galley.size().x,
+                    header_rect.center().y - val_galley.size().y * 0.5,
+                );
+                let name_rect = Rect::from_min_size(name_pos, name_galley.size());
+                let val_rect = Rect::from_min_size(val_pos, val_galley.size());
+
+                let painter = ui.painter();
+                painter.galley(name_pos, name_galley, label_col);
+                painter.galley(val_pos, val_galley, val_color);
+
+                ui.add_space(5.0);
+                let pip_area_w = inner_w;
+                let pip_h = 6.0_f32;
+                let (pips_rect, _) =
+                    ui.allocate_exact_size(vec2(pip_area_w, pip_h), Sense::hover());
+                let painter = ui.painter();
+                let pip_gap = 3.5_f32;
+                let pip_w = ((pip_area_w - pip_gap * 4.0) / 5.0).max(4.0);
+                let filled_count = value.map_or(0, |v| v.min(5));
+                for i in 0..5u32 {
+                    let r = Rect::from_min_size(
+                        pos2(
+                            pips_rect.left() + i as f32 * (pip_w + pip_gap),
+                            pips_rect.top(),
+                        ),
+                        vec2(pip_w, pip_h),
+                    );
+                    if i < filled_count {
+                        painter.rect_filled(r, CornerRadius::same(2), val_color);
+                    } else {
+                        painter.rect_filled(r, CornerRadius::same(2), p.surface2);
+                        painter.rect_stroke(
+                            r,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0_f32, empty_pip_stroke),
+                            StrokeKind::Inside,
+                        );
+                    }
+                }
+                (header_rect, name_rect, val_rect, pips_rect)
+            })
+            .inner
+        });
+    let (label_rect, name_rect, val_rect, pip_rect) = frame_resp.inner;
+    PipTileGeometry {
+        tile_rect: frame_resp.response.rect,
+        label_rect,
+        name_rect,
+        val_rect,
+        pip_rect,
+    }
+}
+
+fn render_tooltip_callout(
+    ui: &mut Ui,
+    p: &Palette,
+    outer_w: f32,
+    prefix: Option<&str>,
+    text: &str,
+    glyph: &str,
+) -> Rect {
+    // egui Frame layout width = inner_w + margin (16px) + stroke (2px for 1px stroke).
+    let inner_w = (outer_w - 18.0).max(120.0);
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, tooltip_border(p)))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 7))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal_top(|ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(glyph).size(12.0).strong().color(p.accent));
+                    let body_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(body_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(body_w);
+                            let mut job = egui::text::LayoutJob::default();
+                            if let Some(lbl) = prefix {
+                                job.append(
+                                    lbl,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::new(11.5, FontFamily::Name("semibold".into())),
+                                        color: p.muted,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            job.append(
+                                text,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: FontId::proportional(11.5),
+                                    color: p.fg,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(egui::Label::new(job).wrap());
+                        },
+                    );
+                });
+            });
+        })
+        .response
+        .rect
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+struct TooltipGeometry {
+    equation_rect: Rect,
+    tile_rects: Vec<Rect>,
+    label_rects: Vec<Rect>,
+    name_rects: Vec<Rect>,
+    val_rects: Vec<Rect>,
+    pip_rects: Vec<Rect>,
+    callout_rect: Option<Rect>,
+    divider_rect: Rect,
+    footer_rect: Rect,
+}
+
+/// Concept 01 hover breakdown: Equation banner (`avg X.X/5 × 2 = Y/10`) + 2×3 discrete
+/// pip matrix + top gap + check footer, with clean stale / unscored fallbacks.
+fn render_score_breakdown_tooltip(
+    ui: &mut Ui,
+    p: &Palette,
+    assess: Option<&LabAssessmentView>,
+    stale: bool,
+) {
+    let _ = render_score_breakdown_tooltip_inner(ui, p, assess, stale);
+}
+
+fn render_score_breakdown_tooltip_inner(
+    ui: &mut Ui,
+    p: &Palette,
+    assess: Option<&LabAssessmentView>,
+    stale: bool,
+) -> TooltipGeometry {
+    let max_tooltip_w = 344.0_f32.min((ui.ctx().screen_rect().width() - 32.0).max(240.0));
+    let cols = if max_tooltip_w >= 290.0 { 2 } else { 1 };
+    let gap_x = 6.0_f32;
+    let tile_w = ((max_tooltip_w - gap_x * (cols - 1) as f32) / cols as f32).floor();
+    let tooltip_w = tile_w * cols as f32 + gap_x * (cols - 1) as f32;
+
+    ui.set_min_width(tooltip_w);
+    ui.set_max_width(tooltip_w);
+    ui.spacing_mut().item_spacing.y = 7.0;
+    ui.spacing_mut().interact_size.y = 0.0;
+
+    let mut tile_rects = Vec::new();
+    let mut label_rects = Vec::new();
+    let mut name_rects = Vec::new();
+    let mut val_rects = Vec::new();
+    let mut pip_rects = Vec::new();
+
+    let scored_with_criteria = if !stale {
+        assess.and_then(|a| a.score.filter(|_| !a.criteria.is_empty()).map(|s| (a, s)))
+    } else {
+        None
+    };
+
+    if let Some((a, score)) = scored_with_criteria {
+        let sum: u32 = a.criteria.iter().map(|(_, v)| (*v).min(5)).sum();
+        let avg = sum as f32 / a.criteria.len() as f32;
+        let op = if (avg * 2.0 - score as f32).abs() <= 0.15 {
+            "="
+        } else {
+            "≈"
+        };
+        let score_col = score_tier_color(p, score);
+
+        let equation_rect = render_tooltip_banner(ui, p, tooltip_w, |ui| {
+            ui.label(
+                RichText::new(format!("avg {avg:.1}/5"))
+                    .font(FontId::monospace(11.5))
+                    .strong()
+                    .color(p.fg),
+            );
+            ui.label(
+                RichText::new(format!("× 2 {op}"))
+                    .font(FontId::monospace(11.5))
+                    .color(p.faint),
+            );
+            widgets::badge(ui, p, &format!("{score}/10"), Some(score_col));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.set_min_height(20.0);
+                if let Some(prev) = a.prev_score {
+                    let (delta_str, delta_col) = score_delta_display(p, score, prev, true);
+                    ui.label(RichText::new(delta_str).size(11.0).strong().color(delta_col));
+                } else {
+                    ui.label(
+                        RichText::new(format!("{} criteria · 1–5", a.criteria.len()))
+                            .size(11.0)
+                            .color(p.faint),
+                    );
+                }
+            });
+        });
+
+        let min_val = a
+            .criteria
+            .iter()
+            .map(|(_, v)| (*v).min(5))
+            .min()
+            .unwrap_or(5);
+        for chunk in a.criteria.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.set_min_width(tooltip_w);
+                ui.set_max_width(tooltip_w);
+                ui.spacing_mut().item_spacing.x = gap_x;
+                for (name, val) in chunk {
+                    let clamped = (*val).min(5);
+                    let geom = render_pip_tile(ui, p, tile_w, name, Some(clamped), clamped == min_val);
+                    tile_rects.push(geom.tile_rect);
+                    label_rects.push(geom.label_rect);
+                    name_rects.push(geom.name_rect);
+                    val_rects.push(geom.val_rect);
+                    pip_rects.push(geom.pip_rect);
+                }
+            });
+        }
+
+        let callout_rect = a
+            .gaps
+            .first()
+            .map(|first_gap| render_tooltip_callout(ui, p, tooltip_w, Some("Top gap: "), first_gap, "•"));
+
+        let divider_rect = render_tooltip_divider(ui, p, tooltip_w);
+        let footer_rect = ui
+            .horizontal(|ui| {
+                ui.set_min_width(tooltip_w);
+                ui.set_max_width(tooltip_w);
+                let left = if !a.by.trim().is_empty() {
+                    format!("Checked by {}", a.by.trim())
+                } else {
+                    format!("{} criteria (1–5) × 2", a.criteria.len())
+                };
+                ui.label(RichText::new(left).size(11.0).color(p.faint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (right, right_col) = match a.gaps.len() {
+                        0 => ("No gaps flagged".to_owned(), p.green),
+                        1 => ("1 gap".to_owned(), p.faint),
+                        n => (format!("{n} gaps total"), p.faint),
+                    };
+                    ui.label(RichText::new(right).size(11.0).color(right_col));
+                });
+            })
+            .response
+            .rect;
+
+        return TooltipGeometry {
+            equation_rect,
+            tile_rects,
+            label_rects,
+            name_rects,
+            val_rects,
+            pip_rects,
+            callout_rect,
+            divider_rect,
+            footer_rect,
+        };
+    }
+
+    // Scored without per-criterion breakdown (legacy/partial assessment)
+    if !stale {
+        if let Some(a) = assess {
+            if let Some(score) = a.score {
+                let score_col = score_tier_color(p, score);
+                let equation_rect = render_tooltip_banner(ui, p, tooltip_w, |ui| {
+                    widgets::badge(ui, p, &format!("Score {score}/10"), Some(score_col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_min_height(20.0);
+                        if let Some(prev) = a.prev_score {
+                            let (delta_str, delta_col) =
+                                score_delta_display(p, score, prev, true);
+                            ui.label(
+                                RichText::new(delta_str)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(delta_col),
+                            );
+                        } else {
+                            ui.label(RichText::new("Overall · 1–10").size(11.0).color(p.faint));
+                        }
+                    });
+                });
+                let callout_rect = Some(render_tooltip_callout(
+                    ui,
+                    p,
+                    tooltip_w,
+                    None,
+                    a.gaps
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("6-criteria breakdown unavailable for this check."),
+                    "•",
+                ));
+                let divider_rect = render_tooltip_divider(ui, p, tooltip_w);
+                let footer_rect = ui
+                    .horizontal(|ui| {
+                        ui.set_min_width(tooltip_w);
+                        ui.set_max_width(tooltip_w);
+                        let left = if !a.by.trim().is_empty() {
+                            format!("Checked by {}", a.by.trim())
+                        } else {
+                            "6 criteria (1–5) × 2".to_owned()
+                        };
+                        ui.label(RichText::new(left).size(11.0).color(p.faint));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new("Summary check").size(11.0).color(p.faint));
+                        });
+                    })
+                    .response
+                    .rect;
+                return TooltipGeometry {
+                    equation_rect,
+                    tile_rects,
+                    label_rects,
+                    name_rects,
+                    val_rects,
+                    pip_rects,
+                    callout_rect,
+                    divider_rect,
+                    footer_rect,
+                };
+            }
+        }
+    }
+
+    // Stale or Not scored yet
+    let prior_score = assess.and_then(|a| a.score).or_else(|| assess.and_then(|a| a.prev_score));
+    let equation_rect = render_tooltip_banner(ui, p, tooltip_w, |ui| {
+        ui.label(
+            RichText::new("avg --/5")
+                .font(FontId::monospace(11.5))
+                .strong()
+                .color(p.muted),
+        );
+        ui.label(
+            RichText::new("× 2 =")
+                .font(FontId::monospace(11.5))
+                .color(p.faint),
+        );
+        widgets::badge(ui, p, "Not scored", None);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_height(20.0);
+            if stale {
+                let stale_text = match prior_score {
+                    Some(prev) => format!("Stale (was {prev}/10)"),
+                    None => "Stale".to_owned(),
+                };
+                ui.label(
+                    RichText::new(stale_text)
+                        .size(11.0)
+                        .strong()
+                        .color(p.amber),
+                );
+            } else {
+                ui.label(RichText::new("6 criteria · 1–5").size(11.0).color(p.faint));
+            }
+        });
+    });
+
+    let labels: Vec<&str> = match assess {
+        Some(a) if !a.criteria.is_empty() => a.criteria.iter().map(|(n, _)| n.as_str()).collect(),
+        _ => DEFAULT_CRITERIA_LABELS.to_vec(),
+    };
+    for chunk in labels.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.set_min_width(tooltip_w);
+            ui.set_max_width(tooltip_w);
+            ui.spacing_mut().item_spacing.x = gap_x;
+            for name in chunk {
+                let geom = render_pip_tile(ui, p, tile_w, name, None, false);
+                tile_rects.push(geom.tile_rect);
+                label_rects.push(geom.label_rect);
+                name_rects.push(geom.name_rect);
+                val_rects.push(geom.val_rect);
+                pip_rects.push(geom.pip_rect);
+            }
+        });
+    }
+
+    let callout_msg = if stale {
+        "Edit made after last score — run Check to refresh"
+    } else {
+        "Run Check to score this draft across 6 criteria"
+    };
+    let callout_rect = Some(render_tooltip_callout(
+        ui,
+        p,
+        tooltip_w,
+        None,
+        callout_msg,
+        if stale { "↻" } else { "•" },
+    ));
+
+    let divider_rect = render_tooltip_divider(ui, p, tooltip_w);
+    let footer_rect = ui
+        .horizontal(|ui| {
+            ui.set_min_width(tooltip_w);
+            ui.set_max_width(tooltip_w);
+            let left = match assess.map(|a| a.by.trim()).filter(|s| !s.is_empty()) {
+                Some(by) if stale => format!("Last checked by {by}"),
+                _ => "6 criteria (1–5) × 2".to_owned(),
+            };
+            let right = if stale {
+                "Run Check to refresh"
+            } else {
+                "Not checked yet"
+            };
+            ui.label(RichText::new(left).size(11.0).color(p.faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(right).size(11.0).color(p.faint));
+            });
+        })
+        .response
+        .rect;
+
+    TooltipGeometry {
+        equation_rect,
+        tile_rects,
+        label_rects,
+        name_rects,
+        val_rects,
+        pip_rects,
+        callout_rect,
+        divider_rect,
+        footer_rect,
+    }
+}
+
 fn render_assessment_summary(
     ui: &mut Ui,
     p: &Palette,
@@ -1574,23 +2298,11 @@ fn render_assessment_summary(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         if let Some(score) = assess.score {
-            let tint = if score >= 8 {
-                Some(p.green)
-            } else if score >= 6 {
-                Some(p.amber)
-            } else {
-                Some(p.rec)
-            };
-            widgets::badge(ui, p, &format!("Score {score}/10"), tint);
+            let tint = Some(score_tier_color(p, score));
+            let resp = widgets::hoverable_badge(ui, p, &format!("Score {score}/10"), tint);
+            show_instant_score_tooltip(ui, &resp, p, Some(assess), false, false);
             if let Some(prev) = assess.prev_score {
-                let delta = score as i64 - prev as i64;
-                let (delta_str, delta_col) = if delta > 0 {
-                    (format!("+{delta} vs previous ({prev}/10)"), p.green)
-                } else if delta < 0 {
-                    (format!("{delta} vs previous ({prev}/10)"), p.rec)
-                } else {
-                    (format!("unchanged ({prev}/10)"), p.muted)
-                };
+                let (delta_str, delta_col) = score_delta_display(p, score, prev, false);
                 ui.label(RichText::new(delta_str).size(12.0).color(delta_col));
             }
         }
@@ -1707,13 +2419,7 @@ fn render_criterion_bar(ui: &mut Ui, p: &Palette, name: &str, value: u32) {
     );
     let frac = (clamped as f32 / 5.0).clamp(0.0, 1.0);
     if frac > 0.0 {
-        let fill_col = if clamped >= 4 {
-            p.green
-        } else if clamped >= 3 {
-            p.amber
-        } else {
-            p.rec
-        };
+        let fill_col = criterion_tier_color(p, clamped);
         let fill_rect = Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(6.0), rect.height()));
         painter.rect_filled(fill_rect, CornerRadius::same(4), fill_col);
     }
@@ -1770,4 +2476,286 @@ fn clip_text(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{self, ThemeId};
+
+    fn test_egui_ctx(theme: ThemeId) -> (egui::Context, Palette) {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts.families.insert(FontFamily::Name("semibold".into()), prop.clone());
+        fonts.families.insert(FontFamily::Name("humanist".into()), prop);
+        ctx.set_fonts(fonts);
+        let p = theme.palette();
+        theme::apply(&ctx, &p, 1.0);
+        (ctx, p)
+    }
+
+    fn run_tooltip_geometry(
+        theme: ThemeId,
+        assess: Option<&LabAssessmentView>,
+        stale: bool,
+    ) -> TooltipGeometry {
+        let (ctx, p) = test_egui_ctx(theme);
+        let mut out: Option<TooltipGeometry> = None;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::Area::new(egui::Id::new("tooltip_test_area"))
+                .fixed_pos(pos2(40.0, 40.0))
+                .show(ctx, |ui| {
+                    Frame::default()
+                        .fill(p.surface2)
+                        .stroke(Stroke::new(1.0_f32, tooltip_border_outer(&p)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            out = Some(render_score_breakdown_tooltip_inner(ui, &p, assess, stale));
+                        });
+                });
+        });
+        out.expect("tooltip geometry should be captured")
+    }
+
+    fn sample_assessment(prev_score: Option<u32>) -> LabAssessmentView {
+        LabAssessmentView {
+            score: Some(8),
+            prev_score,
+            by: "gemma4:e2b".into(),
+            summary: "Clear prompt with a couple of missing edge-case constraints.".into(),
+            criteria: vec![
+                ("clarity".into(), 5),
+                ("constraints".into(), 3),
+                ("context".into(), 4),
+                ("format".into(), 4),
+                ("success criteria".into(), 4),
+                ("task".into(), 5),
+            ],
+            gaps: vec![
+                "Add explicit max length or target audience constraints.".into(),
+                "Specify fallback behavior when no files match.".into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn criterion_display_label_formats_sentence_case() {
+        assert_eq!(criterion_display_label("clarity"), "Clarity");
+        assert_eq!(criterion_display_label("success criteria"), "Success criteria");
+        assert_eq!(criterion_display_label("success_criteria"), "Success criteria");
+        assert_eq!(criterion_display_label("TASK"), "Task");
+    }
+
+    #[test]
+    fn tooltip_layout_geometry_aligns_columns_and_pip_strips() {
+        for (theme, prev_score, stale) in [
+            (ThemeId::Obsidian, None, false),
+            (ThemeId::Obsidian, Some(6), false),
+            (ThemeId::WarmCharcoal, None, false),
+            (ThemeId::Paper, None, false),
+            (ThemeId::Obsidian, Some(8), true),
+        ] {
+            let assess = sample_assessment(prev_score);
+            let geom = run_tooltip_geometry(theme, Some(&assess), stale);
+            let eq_w = geom.equation_rect.width();
+
+            assert!(
+                (eq_w - 344.0).abs() <= 0.5,
+                "{theme:?} prev={prev_score:?} stale={stale}: equation width {eq_w} != 344.0"
+            );
+            assert_eq!(geom.tile_rects.len(), 6);
+            assert_eq!(geom.label_rects.len(), 6);
+            assert_eq!(geom.name_rects.len(), 6);
+            assert_eq!(geom.val_rects.len(), 6);
+            assert_eq!(geom.pip_rects.len(), 6);
+
+            let eq_left = geom.equation_rect.left();
+            let eq_right = geom.equation_rect.right();
+
+            // Each 2-column row matches equation banner left/right/width and has equal row heights
+            // (specifically catching "Success criteria" vs "Task" on row 2).
+            for row in 0..3 {
+                let left = geom.tile_rects[row * 2];
+                let right = geom.tile_rects[row * 2 + 1];
+                let grid_row_w = right.right() - left.left();
+                assert!(
+                    (left.left() - eq_left).abs() <= 0.5
+                        && (right.right() - eq_right).abs() <= 0.5,
+                    "{theme:?} row {row}: edges ({}..{}) != eq ({eq_left}..{eq_right})",
+                    left.left(),
+                    right.right()
+                );
+                assert!(
+                    (grid_row_w - 344.0).abs() <= 0.5,
+                    "{theme:?} row {row}: grid_row_w {grid_row_w} != 344.0"
+                );
+                assert!(
+                    (left.height() - right.height()).abs() <= 0.5,
+                    "{theme:?} row {row}: mismatched heights {} vs {}",
+                    left.height(),
+                    right.height()
+                );
+                assert!(
+                    left.height() < 55.0,
+                    "{theme:?} row {row}: tile height {} inflated by interact_size.y",
+                    left.height()
+                );
+            }
+
+            // Callout, divider, and footer align flush (344.0px) with the equation banner and grid.
+            let callout = geom.callout_rect.expect("callout should render");
+            assert!(
+                (callout.width() - 344.0).abs() <= 0.5
+                    && (callout.left() - eq_left).abs() <= 0.5
+                    && (callout.right() - eq_right).abs() <= 0.5,
+                "{theme:?}: callout rect {:?} != eq ({eq_left}..{eq_right})",
+                callout
+            );
+            assert!(
+                (geom.divider_rect.width() - 344.0).abs() <= 0.5
+                    && (geom.divider_rect.left() - eq_left).abs() <= 0.5
+                    && (geom.divider_rect.right() - eq_right).abs() <= 0.5,
+                "{theme:?}: divider rect {:?} != eq ({eq_left}..{eq_right})",
+                geom.divider_rect
+            );
+            assert!(
+                (geom.footer_rect.width() - 344.0).abs() <= 0.5
+                    && (geom.footer_rect.left() - eq_left).abs() <= 0.5
+                    && (geom.footer_rect.right() - eq_right).abs() <= 0.5,
+                "{theme:?}: footer rect {:?} != eq ({eq_left}..{eq_right})",
+                geom.footer_rect
+            );
+
+            // Tile header has name flush-left, val flush-right (gap >= 30px on "Clarity"),
+            // and pip strip strictly below spanning full inner width (>= 100px).
+            for idx in 0..6 {
+                let tile = geom.tile_rects[idx];
+                let lbl = geom.label_rects[idx];
+                let name_r = geom.name_rects[idx];
+                let val_r = geom.val_rects[idx];
+                let pip = geom.pip_rects[idx];
+                assert!(
+                    (name_r.left() - lbl.left()).abs() <= 0.5
+                        && (lbl.left() - (tile.left() + 9.0)).abs() <= 0.5,
+                    "{theme:?} tile {idx}: name left {} / lbl left {} != tile inner left {}",
+                    name_r.left(),
+                    lbl.left(),
+                    tile.left() + 9.0
+                );
+                assert!(
+                    (val_r.right() - lbl.right()).abs() <= 0.5
+                        && (lbl.right() - (tile.right() - 9.0)).abs() <= 0.5,
+                    "{theme:?} tile {idx}: val right {} / lbl right {} != tile inner right {}",
+                    val_r.right(),
+                    lbl.right(),
+                    tile.right() - 9.0
+                );
+                assert!(
+                    (name_r.center().y - val_r.center().y).abs() <= 1.0,
+                    "{theme:?} tile {idx}: vertical centers differ ({} vs {})",
+                    name_r.center().y,
+                    val_r.center().y
+                );
+                if idx == 0 {
+                    let gap = val_r.left() - name_r.right();
+                    assert!(
+                        gap >= 30.0,
+                        "{theme:?} Clarity tile gap {gap} < 30.0 (name={:?}, val={:?})",
+                        name_r,
+                        val_r
+                    );
+                }
+                assert!(
+                    lbl.height() < 24.0,
+                    "{theme:?} tile {idx}: label height {} not single-line",
+                    lbl.height()
+                );
+                assert!(
+                    pip.top() > lbl.bottom(),
+                    "{theme:?} tile {idx}: pip top {} is not below label bottom {}",
+                    pip.top(),
+                    lbl.bottom()
+                );
+                assert!(
+                    pip.width() >= 100.0,
+                    "{theme:?} tile {idx}: pip strip collapsed to width {}",
+                    pip.width()
+                );
+            }
+        }
+
+        // Unscored draft & legacy score-without-criteria fallback also align flush to 344.0.
+        let unscored = run_tooltip_geometry(ThemeId::Obsidian, None, false);
+        assert!((unscored.equation_rect.width() - 344.0).abs() <= 0.5);
+        assert_eq!(unscored.tile_rects.len(), 6);
+        assert!((unscored.divider_rect.width() - 344.0).abs() <= 0.5);
+        assert!((unscored.footer_rect.width() - 344.0).abs() <= 0.5);
+
+        let legacy = LabAssessmentView {
+            score: Some(7),
+            prev_score: None,
+            by: "claude".into(),
+            summary: String::new(),
+            criteria: Vec::new(),
+            gaps: Vec::new(),
+        };
+        let legacy_geom = run_tooltip_geometry(ThemeId::Paper, Some(&legacy), false);
+        assert!((legacy_geom.equation_rect.width() - 344.0).abs() <= 0.5);
+        assert!(
+            (legacy_geom.callout_rect.expect("legacy callout").width() - 344.0).abs() <= 0.5
+        );
+        assert!((legacy_geom.divider_rect.width() - 344.0).abs() <= 0.5);
+        assert!((legacy_geom.footer_rect.width() - 344.0).abs() <= 0.5);
+    }
+
+    #[test]
+    fn instant_score_tooltip_anchors_below_and_flips_above_when_near_bottom() {
+        let bounds = Rect::from_min_max(pos2(12.0, 12.0), pos2(908.0, 748.0));
+        let est = vec2(368.0, 240.0);
+
+        // Normal anchor near top-left of Draft card: opens directly below pill.
+        let normal_pill = Rect::from_min_size(pos2(120.0, 120.0), vec2(74.0, 20.0));
+        let p_normal = compute_tooltip_pos(normal_pill, est, bounds);
+        assert_eq!(p_normal, pos2(120.0, 146.0));
+
+        // Near bottom edge: flips cleanly above pill.
+        let bottom_pill = Rect::from_min_size(pos2(120.0, 680.0), vec2(74.0, 20.0));
+        let p_above = compute_tooltip_pos(bottom_pill, est, bounds);
+        assert_eq!(p_above, pos2(120.0, 680.0 - 6.0 - 240.0));
+
+        // Near right edge: clamps inside bounds.right().
+        let right_pill = Rect::from_min_size(pos2(820.0, 120.0), vec2(74.0, 20.0));
+        let p_right = compute_tooltip_pos(right_pill, est, bounds);
+        assert_eq!(p_right, pos2(908.0 - 368.0, 146.0));
+
+        // Frame 0 render with force_open = true opens the tooltip area immediately with 0ms delay.
+        let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let assess = sample_assessment(Some(6));
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+            ..Default::default()
+        };
+        let mut pill_resp_id: Option<egui::Id> = None;
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = widgets::hoverable_badge(ui, &p, "Score 8/10", None);
+                pill_resp_id = Some(resp.id);
+                show_instant_score_tooltip(ui, &resp, &p, Some(&assess), false, true);
+            });
+        });
+        let area_id = pill_resp_id.expect("pill id").with("score_tooltip_area");
+        let last_size = ctx.data(|d| d.get_temp::<Vec2>(area_id.with("last_size")));
+        let sz = last_size.expect("instant tooltip should render on frame 0 with force_open");
+        assert!((sz.x - 370.0).abs() <= 1.0, "outer tooltip width {} != 370.0", sz.x);
+    }
 }

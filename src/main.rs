@@ -100,6 +100,7 @@ fn main() -> eframe::Result<()> {
             "--page" => opts.page = args.next().and_then(|v| Page::from_key(&v)),
             "--settings-section" => opts.settings_section = args.next(),
             "--demo-recording" => opts.demo_recording = true,
+            "--demo-score-tooltip" => opts.demo_score_tooltip = true,
             _ => {}
         }
     }

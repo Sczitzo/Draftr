@@ -180,23 +180,61 @@ pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respon
     ui.add_enabled(enabled, b)
 }
 
-pub fn badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) {
-    let fg = tint.unwrap_or(p.muted);
+fn badge_colors(p: &Palette, tint: Option<Color32>, hovered: bool) -> (Color32, Color32, Stroke) {
+    let base_fg = tint.unwrap_or(p.muted);
     let fill_alpha = if p.dark { 0.16 } else { 0.08 };
-    let fill = tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
-    let stroke = tint.map_or(p.line, |c| blend(p.line, c, 0.45));
+    let base_fill = tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
+    let base_stroke = tint.map_or(p.line, |c| blend(p.line, c, 0.45));
+    if hovered {
+        let fg = if tint.is_none() { p.fg } else { base_fg };
+        let fill = blend(base_fill, p.accent, if p.dark { 0.14 } else { 0.10 });
+        let stroke = blend(base_stroke, p.accent, 0.85);
+        (fg, fill, Stroke::new(1.25_f32, stroke))
+    } else {
+        (base_fg, base_fill, Stroke::new(1.0_f32, base_stroke))
+    }
+}
+
+fn badge_inner(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    tint: Option<Color32>,
+    interactive: bool,
+) -> Response {
     let font = FontId::new(11.5, FontFamily::Name("semibold".into()));
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, fg));
-    let desired = vec2(galley.size().x + 18.0, (galley.size().y + 6.0).max(20.0));
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let probe_galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), p.muted));
+    let desired = vec2(probe_galley.size().x + 18.0, (probe_galley.size().y + 6.0).max(20.0));
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let hovered = interactive && resp.hovered();
+    let (fg, fill, stroke) = badge_colors(p, tint, hovered);
+    let galley = if fg == p.muted {
+        probe_galley
+    } else {
+        ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, fg))
+    };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(99), fill);
-    painter.rect_stroke(rect, CornerRadius::same(99), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(99), stroke, StrokeKind::Inside);
     painter.galley(
         pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
         galley,
         fg,
     );
+    if interactive {
+        resp = resp.on_hover_cursor(egui::CursorIcon::Help);
+    }
+    resp
+}
+
+pub fn badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
+    badge_inner(ui, p, text, tint, false)
+}
+
+/// Pill badge with subtle hover affordance (`CursorIcon::Help` and accent-shifted border)
+/// for attaching `.on_hover_ui(...)` explanations without changing resting badge styling.
+pub fn hoverable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
+    badge_inner(ui, p, text, tint, true)
 }
 
 /// Crisp On/Off pill switch matching Listen's Settings toggle design.
@@ -271,7 +309,7 @@ pub struct TitledFrame<'a> {
     pub margin: Option<Margin>,
 }
 
-fn layout_clipped_legend(
+pub(crate) fn layout_clipped_legend(
     painter: &egui::Painter,
     text: &str,
     font: FontId,
@@ -307,6 +345,17 @@ pub fn frame_titled_ext(
     cfg: &TitledFrame<'_>,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, Rect) {
+    let (rect, legend_rect, _) = frame_titled_ext_with_badges(ui, p, cfg, &[], add);
+    (rect, legend_rect)
+}
+
+fn frame_titled_ext_with_badges(
+    ui: &mut Ui,
+    p: &Palette,
+    cfg: &TitledFrame<'_>,
+    hovered_badges: &[bool],
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, Rect, Vec<Rect>) {
     let border = if cfg.focused { p.accent } else { p.line };
     let margin = cfg.margin.unwrap_or_else(|| {
         if cfg.compact {
@@ -361,16 +410,15 @@ pub fn frame_titled_ext(
 
     // Pre-lay out top-border badges so long titles reserve room for metadata badges
     // instead of silently dropping duration/source/timestamp pills on narrow widths.
-    let fill_alpha = if p.dark { 0.16 } else { 0.08 };
     let badge_font = FontId::new(11.5, FontFamily::Name("semibold".into()));
-    let laid_out_badges: Vec<(std::sync::Arc<egui::Galley>, Color32, Color32, Color32, f32, f32)> =
+    let laid_out_badges: Vec<(std::sync::Arc<egui::Galley>, Color32, Color32, Stroke, f32, f32)> =
         cfg.badges
             .iter()
             .filter(|b| !b.text.is_empty())
-            .map(|b| {
-                let fg = b.tint.unwrap_or(p.muted);
-                let fill = b.tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
-                let stroke = b.tint.map_or(p.line, |c| blend(p.line, c, 0.45));
+            .enumerate()
+            .map(|(idx, b)| {
+                let is_hovered = hovered_badges.get(idx).copied().unwrap_or(false);
+                let (fg, fill, stroke) = badge_colors(p, b.tint, is_hovered);
                 let bgal = painter.layout_no_wrap(b.text.to_owned(), badge_font.clone(), fg);
                 let bw = bgal.size().x + 14.0;
                 let bh = (bgal.size().y + 6.0).max(20.0);
@@ -441,18 +489,20 @@ pub fn frame_titled_ext(
 
     // Paint pre-laid-out inline pill badges on the top border
     let mut bx = mask_right + 4.0;
+    let mut badge_rects = Vec::with_capacity(laid_out_badges.len());
     for (bgal, fg, fill, stroke, bw, bh) in laid_out_badges {
         if bx + bw > right_limit {
             continue;
         }
         let b_rect = Rect::from_min_size(pos2(bx, rect.top() - bh * 0.5), vec2(bw, bh));
         painter.rect_filled(b_rect, CornerRadius::same(99), fill);
-        painter.rect_stroke(b_rect, CornerRadius::same(99), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+        painter.rect_stroke(b_rect, CornerRadius::same(99), stroke, StrokeKind::Inside);
         painter.galley(
             pos2(b_rect.left() + 7.0, b_rect.center().y - bgal.size().y * 0.5),
             bgal,
             fg,
         );
+        badge_rects.push(b_rect);
         bx += bw + 6.0;
     }
 
@@ -460,7 +510,50 @@ pub fn frame_titled_ext(
         pos2(mask_left, rect.top() - half_h),
         pos2(mask_right, rect.top() + half_h),
     );
-    (rect, legend_rect)
+    (rect, legend_rect, badge_rects)
+}
+
+/// Bordered card with an inline top-border pill badge that supports hover tooltips.
+/// Preserves the exact resting badge style while adding subtle hover discoverability
+/// (`CursorIcon::Help` and accent-shifted border stroke) and returning its `Response`.
+pub fn frame_titled_interactive_badge(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    title: &str,
+    badge_text: &str,
+    badge_tint: Option<Color32>,
+    focused: bool,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    let badge_id = ui.make_persistent_id(("frame_badge_hover", id_salt));
+    let prev_hovered = ui.ctx().data(|d| d.get_temp::<bool>(badge_id).unwrap_or(false));
+    let badges = [LegendBadge { text: badge_text, tint: badge_tint }];
+    let cfg = TitledFrame {
+        title,
+        lead: LegendLead::None,
+        badges: &badges,
+        focused,
+        compact: false,
+        width: None,
+        margin: None,
+    };
+    let (card_rect, _legend_rect, badge_rects) =
+        frame_titled_ext_with_badges(ui, p, &cfg, &[prev_hovered], add);
+    if let Some(&hit_rect) = badge_rects.first() {
+        let resp = ui
+            .interact(hit_rect.expand2(vec2(2.0, 2.0)), badge_id, Sense::hover())
+            .on_hover_cursor(egui::CursorIcon::Help);
+        let hovered = resp.hovered();
+        if hovered != prev_hovered {
+            ui.ctx().request_repaint();
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(badge_id, hovered));
+        resp
+    } else {
+        ui.ctx().data_mut(|d| d.insert_temp(badge_id, false));
+        ui.interact(Rect::from_min_size(card_rect.right_top(), Vec2::ZERO), badge_id, Sense::hover())
+    }
 }
 
 /// Bordered card whose title cuts cleanly through the top border like `<fieldset><legend>`.

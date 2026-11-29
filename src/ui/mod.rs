@@ -228,6 +228,7 @@ pub struct UiView<'a> {
     pub hotkey_display: &'a str,
     pub hotkey_parts: &'a [String],
     pub demo_recording: bool,
+    pub demo_score_tooltip: bool,
     pub retained: &'a [(String, String)],
     pub clipboard_recovery: bool,
     pub toast: Option<&'a str>,
