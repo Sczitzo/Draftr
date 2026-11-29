@@ -26,7 +26,11 @@ static SPOKEN_FILLER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Z][\p{L}\p{N}_]*\b").unwrap());
 static NAMED_FILLER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:um+|uh+|erm|hmm)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(?:um+|uh+|erm+|hmm+)$").unwrap());
+static VOCAL_FILLER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:um+|uh+|erm+|hmm+)\b").unwrap());
+static LEADING_CAUSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[^\p{L}\p{N}_])['’]cause($|[^\p{L}\p{N}_'’])").unwrap());
 static PREAMBLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)^(?:sure\b|certainly\b|here(?:'s| is| are)\b|as an ai\b|i (?:can|will|cannot|can't) help\b)"
@@ -124,6 +128,14 @@ fn inline_code_full_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+fn is_standard_dot_abbrev_with_dot(text: &str, end: usize, value: &str) -> bool {
+    text[end..].starts_with('.')
+        && matches!(
+            value.to_ascii_lowercase().as_str(),
+            "a.m" | "p.m" | "e.g" | "i.e" | "u.s" | "u.k" | "m.p.h"
+        )
+}
+
 fn technical_literals_match(raw: &str, formatted: &str) -> bool {
     let raw_lits = technical_literal_matches(raw);
     let fmt_lits = technical_literal_matches(formatted);
@@ -134,8 +146,11 @@ fn technical_literals_match(raw: &str, formatted: &str) -> bool {
         return true;
     }
     let code_ranges = inline_code_ranges(formatted);
-    raw_lits.into_iter().zip(fmt_lits).all(|((_, _, r), (fs, fe, f))| {
+    raw_lits.into_iter().zip(fmt_lits).all(|((_, re, r), (fs, fe, f))| {
         r == f
+            || (is_standard_dot_abbrev_with_dot(raw, re, r)
+                && is_standard_dot_abbrev_with_dot(formatted, fe, f)
+                && r.eq_ignore_ascii_case(f))
             || (r.to_lowercase() == f.to_lowercase()
                 && code_ranges.iter().any(|&(cs, ce)| fs >= cs && fe <= ce))
     })
@@ -148,8 +163,65 @@ fn is_negative_word(word: &str) -> bool {
     ) || word.ends_with("n't")
 }
 
+pub(crate) fn is_vocal_filler_word(word: &str) -> bool {
+    NAMED_FILLER.is_match(word)
+}
+
 fn filler(word: &str) -> bool {
-    matches!(word, "um" | "uh" | "erm" | "hmm")
+    is_vocal_filler_word(word)
+}
+
+fn is_intra_word_english_hyphen(
+    text: &str,
+    start: usize,
+    end: usize,
+    tech_ranges: &[(usize, usize)],
+) -> bool {
+    if &text[start..end] != "-"
+        || tech_ranges.iter().any(|&(ts, te)| start < te && end > ts)
+    {
+        return false;
+    }
+    let left_alpha = text[..start]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphabetic())
+        .count();
+    let right_alpha = text[end..]
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .count();
+    if left_alpha == 0 || right_alpha == 0 || (left_alpha < 2 && right_alpha < 2) {
+        return false;
+    }
+    let left_boundary_ok = text[..start]
+        .chars()
+        .rev()
+        .nth(left_alpha)
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '“' | '\'' | '‘'));
+    let right_boundary_ok = text[end..]
+        .chars()
+        .nth(right_alpha)
+        .is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '”' | '\'' | '’'
+                )
+        });
+    left_boundary_ok && right_boundary_ok
+}
+
+fn filtered_operator_matches(text: &str) -> Vec<(usize, usize, &str)> {
+    let tech_ranges: Vec<(usize, usize)> = technical_literal_matches(text)
+        .into_iter()
+        .map(|(s, e, _)| (s, e))
+        .collect();
+    OPERATOR
+        .find_iter(text)
+        .filter(|m| !is_intra_word_english_hyphen(text, m.start(), m.end(), &tech_ranges))
+        .map(|m| (m.start(), m.end(), m.as_str()))
+        .collect()
 }
 
 fn ordered_words(words: &[String]) -> Vec<&str> {
@@ -230,12 +302,9 @@ fn operator_context(text: &str) -> Vec<(Vec<String>, &str)> {
         words.dedup();
         words
     };
-    for operator in OPERATOR.find_iter(text) {
-        context.push((
-            content(&text[position..operator.start()]),
-            operator.as_str(),
-        ));
-        position = operator.end();
+    for (start, end, op) in filtered_operator_matches(text) {
+        context.push((content(&text[position..start]), op));
+        position = end;
     }
     context.push((content(&text[position..]), ""));
     context
@@ -1186,21 +1255,114 @@ fn expand_contractions(input: &[String]) -> Vec<String> {
             "they'll" => out.extend(["they".into(), "will".into()]),
             "they've" => out.extend(["they".into(), "have".into()]),
             "let's" => out.extend(["let".into(), "us".into()]),
+            "it's" => out.extend(["it".into(), "is".into()]),
+            "that's" => out.extend(["that".into(), "is".into()]),
+            "there's" => out.extend(["there".into(), "is".into()]),
+            "here's" => out.extend(["here".into(), "is".into()]),
+            "what's" => out.extend(["what".into(), "is".into()]),
+            "who's" => out.extend(["who".into(), "is".into()]),
+            "where's" => out.extend(["where".into(), "is".into()]),
+            "how's" => out.extend(["how".into(), "is".into()]),
+            "he's" => out.extend(["he".into(), "is".into()]),
+            "she's" => out.extend(["she".into(), "is".into()]),
+            "it'd" => out.extend(["it".into(), "would".into()]),
+            "it'll" => out.extend(["it".into(), "will".into()]),
+            "that'll" => out.extend(["that".into(), "will".into()]),
+            "he'll" => out.extend(["he".into(), "will".into()]),
+            "she'll" => out.extend(["she".into(), "will".into()]),
+            "gonna" => out.extend(["going".into(), "to".into()]),
+            "wanna" => out.extend(["want".into(), "to".into()]),
+            "gotta" => out.extend(["got".into(), "to".into()]),
+            "kinda" => out.extend(["kind".into(), "of".into()]),
+            "sorta" => out.extend(["sort".into(), "of".into()]),
             _ => out.push(w.clone()),
         }
     }
     out
 }
 
-fn is_ordered_subsequence(needle: &[String], haystack: &[String]) -> bool {
-    let mut hi = 0usize;
-    for w in needle {
-        let Some(rel) = haystack[hi..].iter().position(|h| h == w) else {
-            return false;
-        };
-        hi += rel + 1;
+fn words_for_tighten(text: &str) -> Vec<String> {
+    if !text.contains('\'') && !text.contains('’') {
+        return words(text);
     }
-    true
+    let normalized = LEADING_CAUSE.replace_all(text, "${1}because${2}");
+    words(&normalized)
+}
+
+fn matches_compound_pair(merged: &str, a: &str, b: &str) -> bool {
+    const SAFE_COMPOUNDS: &[(&str, &str)] = &[
+        ("any", "more"),
+        ("any", "one"),
+        ("auto", "update"),
+        ("back", "end"),
+        ("back", "ground"),
+        ("check", "box"),
+        ("clean", "up"),
+        ("code", "base"),
+        ("data", "base"),
+        ("drop", "down"),
+        ("every", "day"),
+        ("every", "one"),
+        ("file", "name"),
+        ("front", "end"),
+        ("hot", "key"),
+        ("in", "line"),
+        ("key", "board"),
+        ("log", "in"),
+        ("off", "line"),
+        ("on", "line"),
+        ("open", "source"),
+        ("pop", "up"),
+        ("pop", "ups"),
+        ("re", "scripted"),
+        ("read", "me"),
+        ("screen", "shot"),
+        ("scroll", "bar"),
+        ("self", "hosted"),
+        ("set", "up"),
+        ("side", "bar"),
+        ("sign", "up"),
+        ("some", "one"),
+        ("sub", "folder"),
+        ("time", "out"),
+        ("tool", "tip"),
+        ("user", "name"),
+        ("voice", "over"),
+        ("web", "site"),
+        ("work", "space"),
+    ];
+    merged.len() == a.len() + b.len()
+        && merged.starts_with(a)
+        && merged.ends_with(b)
+        && SAFE_COMPOUNDS.contains(&(a, b))
+}
+
+fn is_ordered_subsequence(needle: &[String], haystack: &[String]) -> bool {
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < needle.len() && bi < haystack.len() {
+        if needle[ai] == haystack[bi] {
+            ai += 1;
+            bi += 1;
+            continue;
+        }
+        if bi + 1 < haystack.len()
+            && matches_compound_pair(&needle[ai], &haystack[bi], &haystack[bi + 1])
+        {
+            ai += 1;
+            bi += 2;
+            continue;
+        }
+        if ai + 1 < needle.len()
+            && matches_compound_pair(&haystack[bi], &needle[ai], &needle[ai + 1])
+        {
+            ai += 2;
+            bi += 1;
+            continue;
+        }
+        bi += 1;
+    }
+    ai == needle.len()
 }
 
 fn count_contiguous_subseq(haystack: &[String], needle: &[String]) -> usize {
@@ -1239,12 +1401,12 @@ fn preserves_triggers(raw: &str, formatted: &str, preserved_triggers: &[&str]) -
     true
 }
 
-fn is_sentence_exclamation(text: &str, m: regex::Match<'_>) -> bool {
-    if m.as_str() != "!" {
+fn is_sentence_exclamation_at(text: &str, start: usize, end: usize, op: &str) -> bool {
+    if op != "!" {
         return false;
     }
-    let prev = text[..m.start()].chars().next_back();
-    let next = text[m.end()..].chars().next();
+    let prev = text[..start].chars().next_back();
+    let next = text[end..].chars().next();
     let prev_ok = prev.is_some_and(|c| {
         c.is_alphanumeric() || matches!(c, ')' | ']' | '"' | '\'' | '”' | '’')
     });
@@ -1253,27 +1415,27 @@ fn is_sentence_exclamation(text: &str, m: regex::Match<'_>) -> bool {
 }
 
 fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
-    let src_ops: Vec<_> = OPERATOR.find_iter(source).collect();
-    let cnt_ops: Vec<_> = OPERATOR.find_iter(content).collect();
+    let src_ops = filtered_operator_matches(source);
+    let cnt_ops = filtered_operator_matches(content);
     if src_ops.len() != cnt_ops.len()
         || !src_ops
             .iter()
             .zip(cnt_ops.iter())
-            .all(|(a, b)| a.as_str() == b.as_str())
+            .all(|(a, b)| a.2 == b.2)
     {
         return false;
     }
     let seg_words = |seg: &str| -> Vec<String> {
-        let mut w = expand_contractions(&words(seg));
+        let mut w = expand_contractions(&words_for_tighten(seg));
         w.retain(|tok| !filler(tok));
         w
     };
-    let split_segs = |text: &str, ops: &[regex::Match<'_>]| -> Vec<Vec<String>> {
+    let split_segs = |text: &str, ops: &[(usize, usize, &str)]| -> Vec<Vec<String>> {
         let mut out = Vec::with_capacity(ops.len() + 1);
         let mut pos = 0;
-        for op in ops {
-            out.push(seg_words(&text[pos..op.start()]));
-            pos = op.end();
+        for &(start, end, _) in ops {
+            out.push(seg_words(&text[pos..start]));
+            pos = end;
         }
         out.push(seg_words(&text[pos..]));
         out
@@ -1289,17 +1451,25 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
         }
         if i < src_ops.len()
             && !s.is_empty()
-            && !(is_sentence_exclamation(source, src_ops[i])
-                && is_sentence_exclamation(content, cnt_ops[i]))
+            && !(is_sentence_exclamation_at(source, src_ops[i].0, src_ops[i].1, src_ops[i].2)
+                && is_sentence_exclamation_at(content, cnt_ops[i].0, cnt_ops[i].1, cnt_ops[i].2))
         {
             if c.last() != s.last() {
                 return false;
             }
         }
         if i > 0 && !s.is_empty() {
-            if is_sentence_exclamation(source, src_ops[i - 1])
-                && is_sentence_exclamation(content, cnt_ops[i - 1])
-            {
+            if is_sentence_exclamation_at(
+                source,
+                src_ops[i - 1].0,
+                src_ops[i - 1].1,
+                src_ops[i - 1].2,
+            ) && is_sentence_exclamation_at(
+                content,
+                cnt_ops[i - 1].0,
+                cnt_ops[i - 1].1,
+                cnt_ops[i - 1].2,
+            ) {
                 let s_trimmed_empty = s.iter().all(|w| is_tighten_filler(w));
                 if !s_trimmed_empty && c.is_empty() {
                     return false;
@@ -1313,31 +1483,26 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
 }
 
 fn is_tighten_filler(w: &str) -> bool {
-    matches!(
-        w,
-        "um" | "umm"
-            | "uh"
-            | "uhh"
-            | "er"
-            | "erm"
-            | "hmm"
-            | "ah"
-            | "like"
-            | "basically"
-            | "actually"
-            | "literally"
-            | "just"
-            | "so"
-            | "well"
-            | "honestly"
-            | "seriously"
-            | "obviously"
-            | "anyway"
-            | "okay"
-            | "ok"
-            | "really"
-            | "very"
-    )
+    is_vocal_filler_word(w)
+        || matches!(
+            w,
+            "er" | "ah"
+                | "like"
+                | "basically"
+                | "actually"
+                | "literally"
+                | "just"
+                | "so"
+                | "well"
+                | "honestly"
+                | "seriously"
+                | "obviously"
+                | "anyway"
+                | "okay"
+                | "ok"
+                | "really"
+                | "very"
+        )
 }
 
 fn strip_tighten_fillers(input: &[String]) -> Vec<String> {
@@ -1436,10 +1601,12 @@ fn is_safe_tighten(
         .collect::<Vec<_>>()
         .join("\n");
 
-    if !tokens(&OPERATOR, src).eq(tokens(&OPERATOR, &content)) {
+    let src_ops = filtered_operator_matches(src);
+    let cnt_ops = filtered_operator_matches(&content);
+    if !src_ops.iter().map(|op| op.2).eq(cnt_ops.iter().map(|op| op.2)) {
         return false;
     }
-    if OPERATOR.is_match(src) {
+    if !src_ops.is_empty() {
         let clean_src = without_comma_fillers(src);
         if !operator_segments_match_tighten(src, &content)
             && !operator_segments_match_tighten(&clean_src, &content)
@@ -1450,11 +1617,11 @@ fn is_safe_tighten(
     if ARROW.is_match(src) {
         let src_segs: Vec<Vec<String>> = ARROW
             .split(src)
-            .map(|seg| expand_contractions(&words(seg)))
+            .map(|seg| expand_contractions(&words_for_tighten(seg)))
             .collect();
         let cnt_segs: Vec<Vec<String>> = ARROW
             .split(&content)
-            .map(|seg| expand_contractions(&words(seg)))
+            .map(|seg| expand_contractions(&words_for_tighten(seg)))
             .collect();
         if src_segs.len() != cnt_segs.len()
             || !src_segs.iter().zip(cnt_segs.iter()).all(|(s, c)| {
@@ -1476,8 +1643,8 @@ fn is_safe_tighten(
         return false;
     }
 
-    let before = words(src);
-    let after = words(&content);
+    let before = words_for_tighten(src);
+    let after = words_for_tighten(&content);
     if before.is_empty() || after.is_empty() || after.len() > before.len() + 2 {
         return false;
     }
@@ -1507,20 +1674,23 @@ fn is_safe_tighten(
         return false;
     }
 
-    // Preserve proper names (skipping fillers and sentence-initial non-content words) and configured vocab.
+    // Preserve proper names (skipping fillers and non-content words; mid-sentence "Will"/"May" stay protected) and configured vocab.
     let vocab_entries = crate::storage::vocab_words(vocabulary);
     let count = |in_words: &[String], word: &str| in_words.iter().filter(|v| *v == word).count();
     for m in NAME.find_iter(src) {
         let name = m.as_str();
         let lower = name.to_lowercase();
-        if NAMED_FILLER.is_match(name) || is_tighten_filler(&lower) {
+        let has_lowercase = name.chars().skip(1).any(char::is_lowercase);
+        if NAMED_FILLER.is_match(name) || (is_tighten_filler(&lower) && has_lowercase) {
             continue;
         }
         let at_sent_start = m.start() == find_sentence_start(src, m.start())
             || src[find_sentence_start(src, m.start())..m.start()]
                 .trim()
                 .is_empty();
-        if at_sent_start && is_non_content_word(name) {
+        if is_non_content_word(name)
+            && (at_sent_start || (has_lowercase && !matches!(lower.as_str(), "will" | "may")))
+        {
             continue;
         }
         let terms = expand_contractions(&words(name));
@@ -2039,6 +2209,227 @@ impl PreparedDictation {
             .as_deref()
             .or_else(|| self.locally_edited.then_some(self.corrected.as_str()))
     }
+}
+
+fn strip_after_filler_punct(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(',').or_else(|| s.strip_prefix(';')) {
+        rest.trim_start_matches([' ', '\t'])
+    } else if s.starts_with('.') && !s.starts_with("..") {
+        s[1..].trim_start_matches([' ', '\t'])
+    } else {
+        s
+    }
+}
+
+/// Deterministically removes spoken vocal hesitation fillers (`um`, `umm`, `uh`, `uhh`,
+/// `erm`, `hmm`, etc.) outside quotes, backticks, URLs, emails, technical literals, and
+/// configured vocabulary entries, repairing surrounding punctuation, whitespace, and sentence
+/// capitalization. Returns `(text, changed)`.
+pub fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
+    if text.is_empty() || text.len() > 2_000_000 || !VOCAL_FILLER.is_match(text) {
+        return (text.to_owned(), false);
+    }
+
+    let vocab_entries = crate::storage::vocab_words(vocabulary);
+    let overlaps = |ranges: &[(usize, usize)], s: usize, e: usize| {
+        ranges.iter().any(|&(rs, re)| s < re && e > rs)
+    };
+
+    let mut current = text.to_owned();
+    let mut changed = false;
+
+    for _ in 0..1024 {
+        let mut backtick_ranges = inline_code_full_ranges(&current);
+        for m in FENCED_CODE.find_iter(&current) {
+            backtick_ranges.push((m.start(), m.end()));
+        }
+        let url_ranges: Vec<(usize, usize)> = URL_SPAN
+            .find_iter(&current)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        let email_ranges: Vec<(usize, usize)> = EMAIL_SPAN
+            .find_iter(&current)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        let tech_ranges: Vec<(usize, usize)> = technical_literal_matches(&current)
+            .into_iter()
+            .map(|(s, e, _)| (s, e))
+            .collect();
+        let mut vocab_ranges: Vec<(usize, usize)> = Vec::new();
+        for term in &vocab_entries {
+            if term.is_empty() {
+                continue;
+            }
+            let pat = build_exact_vocab_pattern(term);
+            if let Ok(re) = Regex::new(&pat) {
+                for m in re.find_iter(&current) {
+                    if has_whole_word_boundaries(&current, m.start(), m.end()) {
+                        vocab_ranges.push((m.start(), m.end()));
+                    }
+                }
+            }
+        }
+
+        let target = VOCAL_FILLER.find_iter(&current).find_map(|m| {
+            let (s, e) = (m.start(), m.end());
+            let matched = &current[s..e];
+            if matched.chars().all(|c| c.is_ascii_uppercase()) {
+                return None;
+            }
+            if current[..s].ends_with('-')
+                || current[e..].starts_with(['-', '\'', '’'])
+            {
+                return None;
+            }
+            if !has_whole_word_boundaries(&current, s, e)
+                || is_inside_quotes_or_backticks(&current, s, e)
+                || overlaps(&backtick_ranges, s, e)
+                || overlaps(&url_ranges, s, e)
+                || overlaps(&email_ranges, s, e)
+                || overlaps(&tech_ranges, s, e)
+                || overlaps(&vocab_ranges, s, e)
+            {
+                return None;
+            }
+            Some((s, e))
+        });
+
+        let Some((s, e)) = target else {
+            break;
+        };
+
+        let filler_was_upper = current[s..e]
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase);
+        let before = &current[..s];
+        let after = &current[e..];
+        let before_trim = before.trim_end_matches([' ', '\t']);
+        let after_trim = after.trim_start_matches([' ', '\t']);
+
+        let mut next = String::with_capacity(current.len());
+
+        if before_trim.is_empty() || before_trim.ends_with(['\n', '\r']) {
+            next.push_str(before_trim);
+            let rest = strip_after_filler_punct(after_trim);
+            if filler_was_upper {
+                next.push_str(&capitalize_leading_word(rest));
+            } else {
+                next.push_str(rest);
+            }
+        } else if before_trim.ends_with(['.', '!', '?']) {
+            let is_pause_period = before_trim.ends_with('.')
+                && !before_trim.ends_with("..")
+                && !filler_was_upper
+                && {
+                    let period_idx = before_trim.len() - 1;
+                    let in_tech = tech_ranges
+                        .iter()
+                        .any(|&(ts, te)| period_idx >= ts && period_idx <= te);
+                    let word_before_dot: String = before_trim[..period_idx]
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_alphabetic())
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    let is_abbrev = matches!(
+                        word_before_dot.to_ascii_lowercase().as_str(),
+                        "etc" | "vs" | "dr" | "mr" | "mrs" | "ms" | "prof" | "inc"
+                            | "ltd" | "jr" | "sr" | "st" | "approx" | "dept" | "est" | "fig"
+                    );
+                    let rest = strip_after_filler_punct(after_trim);
+                    !in_tech
+                        && !is_abbrev
+                        && word_before_dot.chars().count() >= 2
+                        && rest.chars().next().is_some_and(char::is_lowercase)
+                };
+            if is_pause_period {
+                let without_period = before_trim[..before_trim.len() - 1].trim_end_matches([' ', '\t']);
+                let rest = strip_after_filler_punct(after_trim);
+                next.push_str(without_period);
+                if !rest.is_empty() {
+                    if !rest.starts_with(['\n', '\r', ')', ']', '"', '”']) {
+                        next.push(' ');
+                    }
+                    next.push_str(rest);
+                }
+            } else {
+                let rest = strip_after_filler_punct(after_trim);
+                next.push_str(before_trim);
+                if !rest.is_empty() {
+                    if !rest.starts_with(['\n', '\r', ')', ']', '"', '”']) {
+                        next.push(' ');
+                    }
+                    if filler_was_upper {
+                        next.push_str(&capitalize_leading_word(rest));
+                    } else {
+                        next.push_str(rest);
+                    }
+                }
+            }
+        } else if before_trim.ends_with([',', ';']) {
+            let sep_len = before_trim.chars().next_back().unwrap().len_utf8();
+            let before_no_sep = before_trim[..before_trim.len() - sep_len].trim_end_matches([' ', '\t']);
+            if after_trim.is_empty()
+                || after_trim.starts_with(['.', '!', '?', ';', ':', ')', ']', '”', '\n', '\r'])
+            {
+                next.push_str(before_no_sep);
+                next.push_str(after_trim);
+            } else if let Some(after_comma) = after_trim.strip_prefix(',') {
+                let rest = after_comma.trim_start_matches([' ', '\t']);
+                next.push_str(before_no_sep);
+                if !rest.is_empty() {
+                    if !before_no_sep.is_empty()
+                        && !rest.starts_with(['\n', '\r', '.', '!', '?', ';', ':', ')', ']', '”'])
+                    {
+                        next.push(' ');
+                    }
+                    next.push_str(rest);
+                }
+            } else {
+                next.push_str(before_trim);
+                if !after_trim.starts_with(['\n', '\r']) {
+                    next.push(' ');
+                }
+                next.push_str(after_trim);
+            }
+        } else if before_trim.ends_with(['(', '[', '“']) {
+            let rest = strip_after_filler_punct(after_trim);
+            next.push_str(before_trim);
+            next.push_str(rest);
+        } else if let Some(after_comma) = after_trim.strip_prefix(',') {
+            let rest = after_comma.trim_start_matches([' ', '\t']);
+            next.push_str(before_trim);
+            if !rest.is_empty() {
+                if !rest.starts_with(['.', '!', '?', ';', ':', ')', ']', '”', '\n', '\r']) {
+                    next.push(' ');
+                }
+                next.push_str(rest);
+            }
+        } else if after_trim.is_empty()
+            || after_trim.starts_with(['.', '!', '?', ';', ':', ',', ')', ']', '”', '\n', '\r'])
+        {
+            next.push_str(before_trim);
+            next.push_str(after_trim);
+        } else {
+            next.push_str(before_trim);
+            next.push(' ');
+            next.push_str(after_trim);
+        }
+
+        if next == current {
+            break;
+        }
+        current = next;
+        changed = true;
+    }
+
+    if !changed || !current.chars().any(char::is_alphanumeric) {
+        return (text.to_owned(), false);
+    }
+    (current, true)
 }
 
 /// Runs deterministic spoken self-corrections, spoken commands, vocab post-pass, and explicit spoken-list formatting on `raw`.
@@ -4305,5 +4696,152 @@ mod tests {
             Style::Tighten,
             &[]
         ));
+    }
+
+    #[test]
+    fn strip_vocal_fillers_cleans_hesitations_and_preserves_protected_spans() {
+        for (raw, expected) in [
+            (
+                "I need you to check the back end. uh logic for the cleanup function.",
+                "I need you to check the back end logic for the cleanup function.",
+            ),
+            ("Um, ship it today.", "Ship it today."),
+            ("Um, uh, like, we need to test it.", "Like, we need to test it."),
+            ("It is, uh, really fast.", "It is really fast."),
+            ("It costs, um, $50.", "It costs $50."),
+            ("That worked great. Um, is there a way?", "That worked great. Is there a way?"),
+            ("Check (um, the logs).", "Check (the logs)."),
+            ("I don't know, um.", "I don't know."),
+            ("1. um apples\n2. uh pears", "1. apples\n2. pears"),
+            ("Wait uhhh, let's ermm check hmmm this.", "Wait let's check this."),
+        ] {
+            let (out, changed) = strip_vocal_fillers(raw, "");
+            assert!(changed, "expected filler removal for: {raw}");
+            assert_eq!(out, expected, "raw={raw}");
+        }
+
+        // Protected spans and non-fillers must remain untouched.
+        for untouched in [
+            "Getting rid of my ums and uhs.",
+            "Uh-huh, I agree.",
+            "Use \"um\" as the test string.",
+            "Run `um` locally.",
+            "Visit https://um.example.com for details.",
+            "Check UM campus alerts.",
+            "Um.",
+        ] {
+            let (out, changed) = strip_vocal_fillers(untouched, "");
+            assert!(!changed, "must not modify: {untouched}");
+            assert_eq!(out, untouched);
+        }
+    }
+
+    #[test]
+    fn tighten_accepts_compounds_hyphens_contractions_abbrevs_and_glitched_caps() {
+        // Compound merges/splits and intra-word hyphens pass without weakening operators.
+        assert!(is_safe_for_style(
+            "I need you to check the back end logic for the cleanup function.",
+            "I need you to check the backend logic for the cleanup function.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        assert!(is_safe_for_style(
+            "Help me out with a well formatted layout and self hosted apps.",
+            "Help me out with a well-formatted layout and self-hosted apps.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        // Arithmetic `-` and CLI flags remain strictly guarded.
+        assert!(!is_safe_for_style(
+            "compute x - y",
+            "compute xy",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        assert!(!is_safe_for_style(
+            "run --dry-run",
+            "run --dry_run",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // Standard time/Latin dot abbreviations normalize case safely, while file extensions do not.
+        assert!(is_safe_for_style(
+            "I said 3 p.m. and it asked a.m. or P.M.",
+            "I said 3 p.m. and it asked a.m. or p.m.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        assert!(!is_safe_for_style(
+            "Edit readme.md",
+            "Edit README.md",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // Spoken reductions and contractions normalize cleanly.
+        assert!(is_safe_for_style(
+            "It'd be cool 'Cause I kinda like it.",
+            "It would be cool because I kind of like it.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        assert!(is_safe_for_style(
+            "And That Is fine.",
+            "That is fine.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        // Real mid-sentence proper names (including Will/May) and all-caps acronyms stay protected.
+        for (raw, dropped) in [
+            ("Ask Will about it.", "Ask about it."),
+            ("Ask WHO about it.", "Ask about it."),
+            ("Call IT for help.", "Call for help."),
+            ("Ship to US today.", "Ship to today."),
+            ("Go to ER now.", "Go to now."),
+            ("Fly to OK today.", "Fly to today."),
+        ] {
+            assert!(
+                !is_safe_for_style(raw, dropped, "", Style::Tighten, &[]),
+                "must protect proper name/acronym: {raw} -> {dropped}"
+            );
+        }
+
+        // Polarity-inverting merges/splits, operator-adjacent hyphens, non-dotted files, and quoted 'cause' stay rejected.
+        for (raw, bad) in [
+            ("This is in valid mode.", "This is invalid mode."),
+            ("It is non toxic.", "It is nontoxic."),
+            ("The therapist arrived.", "The the rapist arrived."),
+            ("run foo-v2", "run foo v2"),
+            ("a*foo-bar", "a*foo bar"),
+            ("foo=bar-baz", "foo=bar baz"),
+            ("Edit a.m", "Edit A.M"),
+            ("root 'cause' analysis", "root because analysis"),
+        ] {
+            assert!(
+                !is_safe_for_style(raw, bad, "", Style::Tighten, &[]),
+                "must reject unsafe transform: {raw} -> {bad}"
+            );
+        }
+
+        // Stripper preserves closing-quote spacing, abbreviations, possessive suffixes, and punctuation-only utterances.
+        assert_eq!(
+            strip_vocal_fillers(r#"He said "hello" um world."#, ""),
+            (r#"He said "hello" world."#.into(), true)
+        );
+        assert_eq!(
+            strip_vocal_fillers("apples, etc. uh and pears.", ""),
+            ("apples, etc. and pears.".into(), true)
+        );
+        assert_eq!(strip_vocal_fillers("Um!", ""), ("Um!".into(), false));
+        assert_eq!(strip_vocal_fillers("um's", ""), ("um's".into(), false));
     }
 }

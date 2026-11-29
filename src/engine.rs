@@ -839,7 +839,11 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
                 cleanup::clean_dictation_with_tone(&settings, text, tone)
             }) {
                 TranscriptResult::Discarded => PieceClean::Skipped,
-                TranscriptResult::Deliver { cleaned, note } => PieceClean::Done(cleaned, note),
+                TranscriptResult::Deliver { cleaned, note } if note.is_empty() => {
+                    PieceClean::Done(cleaned, note)
+                }
+                // Let Finish retry with full transcript context if a chunk failed or was rejected.
+                TranscriptResult::Deliver { .. } => PieceClean::Skipped,
             }
         };
         let mut cache = lock.lock().unwrap();
@@ -2720,7 +2724,7 @@ fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
 
     let mut count = 0usize;
     let mut prev_lower = String::new();
-    for raw_tok in text.split_whitespace() {
+    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '—' | '–')) {
         let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-');
         if tok.is_empty() {
             continue;
@@ -2737,20 +2741,22 @@ fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
         if tok_lower == prev_lower {
             return false;
         }
-        if matches!(
-            tok_lower.as_str(),
-            // Spoken fillers
-            "um" | "umm" | "uh" | "uhh" | "uh-huh" | "er" | "erm" | "hmm"
-                | "like" | "basically" | "actually" | "literally"
-                // Spoken edit / formatting / list / table / punctuation triggers
-                | "scratch" | "list" | "bullet" | "bullets" | "bulleted"
-                | "numbered" | "lettered" | "table" | "heading" | "headings"
-                | "section" | "paragraph" | "colon" | "semicolon" | "comma"
-                | "period" | "dash" | "hyphen" | "slash" | "backslash"
-                | "quote" | "quotes" | "first" | "second" | "third" | "fourth"
-                | "fifth" | "one" | "two" | "three" | "step" | "steps"
-                | "item" | "items" | "option" | "options"
-        ) {
+        if crate::formatting::is_vocal_filler_word(&tok_lower)
+            || matches!(
+                tok_lower.as_str(),
+                // Spoken fillers
+                "uh-huh" | "er"
+                    | "like" | "basically" | "actually" | "literally"
+                    // Spoken edit / formatting / list / table / punctuation triggers
+                    | "scratch" | "list" | "bullet" | "bullets" | "bulleted"
+                    | "numbered" | "lettered" | "table" | "heading" | "headings"
+                    | "section" | "paragraph" | "colon" | "semicolon" | "comma"
+                    | "period" | "dash" | "hyphen" | "slash" | "backslash"
+                    | "quote" | "quotes" | "first" | "second" | "third" | "fourth"
+                    | "fifth" | "one" | "two" | "three" | "step" | "steps"
+                    | "item" | "items" | "option" | "options"
+            )
+        {
             return false;
         }
         prev_lower = tok_lower;
@@ -2822,14 +2828,39 @@ fn clean_transcript_outcome(
         Ok(text)
             if prepared.is_safe_output_for_style(&text, settings.style, &preserved_triggers) =>
         {
+            let (stripped, did_strip) =
+                crate::formatting::strip_vocal_fillers(&text, &settings.vocab);
+            let final_text = if did_strip
+                && prepared.is_safe_output_for_style(&stripped, settings.style, &preserved_triggers)
+            {
+                stripped
+            } else {
+                text
+            };
             return TranscriptResult::Deliver {
-                cleaned: text,
+                cleaned: final_text,
                 note: String::new(),
             };
         }
         Ok(_) => " Formatting changed too much, so your exact words were used.".into(),
         Err(error) => format!(" Formatting skipped ({error})."),
     };
+    let fallback_base = prepared
+        .local_fallback()
+        .unwrap_or(&prepared.corrected);
+    let (stripped_fallback, stripped_changed) =
+        crate::formatting::strip_vocal_fillers(fallback_base, &settings.vocab);
+    if stripped_changed {
+        let fallback_note = if prepared.local_list.is_some() {
+            " List formatted on this computer.".into()
+        } else {
+            note
+        };
+        return TranscriptResult::Deliver {
+            cleaned: stripped_fallback,
+            note: fallback_note,
+        };
+    }
     match prepared.local_fallback() {
         Some(text) => {
             let fallback_note = if prepared.local_list.is_some() {
@@ -3044,11 +3075,11 @@ fn assemble_precleaned_with_tone(
         if cleaned.contains('\n') {
             return None;
         }
+        if note.is_empty() && !piece_note.is_empty() {
+            note = piece_note.clone();
+        }
         if cleaned.is_empty() {
             parts.push(piece.raw.clone());
-            if note.is_empty() && !piece_note.is_empty() {
-                note = piece_note.clone();
-            }
         } else {
             parts.push(cleaned.clone());
         }
@@ -3064,10 +3095,10 @@ fn assemble_precleaned_with_tone(
         if tail_cleaned.contains('\n') {
             return None;
         }
+        if note.is_empty() && !tail_note.is_empty() {
+            note = tail_note;
+        }
         if tail_cleaned.is_empty() {
-            if note.is_empty() && !tail_note.is_empty() {
-                note = tail_note;
-            }
             tail_raw.to_owned()
         } else {
             tail_cleaned
@@ -3857,7 +3888,7 @@ mod offline_flow {
         assert_eq!(cleaned, "First sentence. Second sentence.");
         assert!(note.is_empty());
 
-        // Preserves partial skip note when the tail fails cleanup.
+        // Preserves partial skip note and still strips vocal fillers deterministically when the tail fails cleanup.
         let (cleaned, note) = assemble_precleaned(
             &settings,
             "Um first sentence. uh second sentence.",
@@ -3865,7 +3896,7 @@ mod offline_flow {
             "uh second sentence.",
             |_| Err("model busy".into()),
         ).expect("should still reuse chunk 0 and report tail skip note");
-        assert_eq!(cleaned, "First sentence. uh second sentence.");
+        assert_eq!(cleaned, "First sentence. second sentence.");
         assert!(note.contains("model busy"));
 
         // Empty tail (user paused before Finish): zero Ollama calls!
@@ -3961,6 +3992,7 @@ mod offline_flow {
             "First wash hands, second dry hands.",
             "Put this in a table.",
             "Um, run the unit tests now.",
+            "Check um—yes.",
             "It is, like, really fast.",
             "You know this works well.",
             "Run the the unit tests now.",
@@ -4100,6 +4132,59 @@ mod offline_flow {
     }
 
     #[test]
+    fn cleanup_always_strips_vocal_fillers_on_fallback_and_stray_llm_output() {
+        use crate::app_tone::TonePreset;
+
+        let settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Tighten,
+            ..Settings::default()
+        };
+
+        // 1. Even if the LLM returns an output that kept a stray "Uh," or "um", it is stripped.
+        let (stray_cleaned, stray_note) = clean_transcript_with_tone(
+            &settings,
+            "I conducted the test. Uh it said no.",
+            TonePreset::Technical,
+            |_| Ok("I conducted the test. Uh, it said no.".into()),
+        );
+        assert_eq!(stray_cleaned, "I conducted the test. It said no.");
+        assert!(stray_note.is_empty());
+
+        // 2. If the LLM hallucinates/paraphrases and is rejected by is_safe, deterministic
+        //    filler stripping still removes "uh" and fixes the pause-period before pasting.
+        let (rej_cleaned, rej_note) = clean_transcript_with_tone(
+            &settings,
+            "I need you to check the back end. uh logic for the cleanup function.",
+            TonePreset::Technical,
+            |_| Ok("Please inspect the backend code for removing filler artifacts.".into()),
+        );
+        assert_eq!(
+            rej_cleaned,
+            "I need you to check the back end logic for the cleanup function."
+        );
+        assert!(rej_note.contains("changed too much"));
+
+        // 3. If the LLM errors or times out, deterministic filler stripping still cleans "um"/"uh".
+        let (err_cleaned, err_note) = clean_transcript_with_tone(
+            &settings,
+            "Um, check the, uh, logs.",
+            TonePreset::Default,
+            |_| Err("the model took too long".into()),
+        );
+        assert_eq!(err_cleaned, "Check the logs.");
+        assert!(err_note.contains("the model took too long"));
+
+        // 4. Repeated vocal fillers ("uhhh") never fast-skip under Style::Clean.
+        let clean_style = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Clean,
+            ..Settings::default()
+        };
+        assert!(!is_already_clean_short(&clean_style, "Run uhhh the tests."));
+    }
+
+    #[test]
     fn style_tighten_accepts_trigger_preserving_condensation_and_rejects_trigger_drop() {
         use crate::app_tone::TonePreset;
         use crate::snippets::validate_snippet;
@@ -4155,13 +4240,13 @@ mod offline_flow {
         );
 
         // Dropping the raw snippet trigger during Tighten condensation must be rejected so
-        // post-Ollama snippet expansion still sees the trigger in the raw fallback.
+        // post-Ollama snippet expansion still sees the trigger in the filler-stripped fallback.
         let (rejected, rej_note) = clean_transcript(
             &settings,
             "Um so please send it to my email tomorrow",
             |_| Ok("Send it tomorrow.".into()),
         );
-        assert!(rejected.is_empty(), "dropping snippet trigger must fall back to raw");
+        assert_eq!(rejected, "So please send it to my email tomorrow");
         assert!(rej_note.contains("changed too much"), "unexpected note: {rej_note}");
     }
 
