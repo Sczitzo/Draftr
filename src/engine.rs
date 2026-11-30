@@ -6053,6 +6053,7 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
+            media_duck: crate::media_duck::MediaDuck::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
