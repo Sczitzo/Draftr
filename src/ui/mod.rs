@@ -316,6 +316,10 @@ pub enum UiAction {
     MeetingCancel,
     MeetingDelete(String),
     MeetingResummarize(u64),
+    MeetingCycleTurnSpeaker {
+        note_id: u64,
+        seg_indices: Vec<usize>,
+    },
 
     // History
     ClearHistory,

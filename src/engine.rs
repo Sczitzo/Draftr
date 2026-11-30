@@ -913,6 +913,62 @@ impl Core {
         }
     }
 
+    pub fn cycle_meeting_turn_speaker(&self, note_id: u64, seg_indices: &[usize]) -> bool {
+        let preview = self.preview;
+        self.cycle_meeting_turn_speaker_with_saver(note_id, seg_indices, move |notes| {
+            if preview {
+                Ok(())
+            } else {
+                crate::meeting::save_meetings(notes)
+            }
+        })
+    }
+
+    pub(crate) fn cycle_meeting_turn_speaker_with_saver<S>(
+        &self,
+        note_id: u64,
+        seg_indices: &[usize],
+        mut save: S,
+    ) -> bool
+    where
+        S: FnMut(&[crate::meeting::MeetingNote]) -> std::io::Result<()>,
+    {
+        if seg_indices.is_empty() {
+            return false;
+        }
+        let _io = self.meetings_io.lock().unwrap();
+        loop {
+            let (ver, candidate) = {
+                let m = self.meeting.lock().unwrap();
+                let mut cloned = m.notes.clone();
+                let Some(note) = cloned.iter_mut().find(|n| n.id == note_id) else {
+                    return false;
+                };
+                if !crate::meeting::cycle_note_turn_speaker(note, seg_indices) {
+                    return false;
+                }
+                (m.notes_ver, cloned)
+            };
+
+            if let Err(err) = save(&candidate) {
+                let mut m = self.meeting.lock().unwrap();
+                m.status = format!("Couldn't update speaker tag: {err}");
+                drop(m);
+                self.repaint();
+                return false;
+            }
+
+            let mut m = self.meeting.lock().unwrap();
+            if m.notes_ver == ver {
+                m.notes = candidate;
+                m.notes_ver = m.notes_ver.wrapping_add(1);
+                drop(m);
+                self.repaint();
+                return true;
+            }
+        }
+    }
+
     pub fn set_ctx(&self, ctx: egui::Context) {
         *self.ctx.lock().unwrap() = Some(ctx);
     }
@@ -1936,6 +1992,7 @@ where
                 if !trimmed.is_empty() {
                     result.segments.push(crate::meeting::TranscriptSegment {
                         speaker: clip.speaker,
+                        speaker_id: None,
                         start_ms: clip.start_ms(),
                         end_ms: clip.end_ms(),
                         text: trimmed.to_owned(),
@@ -5104,6 +5161,58 @@ mod tests {
     }
 
     #[test]
+    fn cycle_meeting_turn_speaker_updates_segments_and_rolls_back_on_error() {
+        let (core, _) = Core::new(Settings::default(), true);
+        let mut note = sample_note(55, "Zoom Sync");
+        note.segments = vec![
+            crate::meeting::TranscriptSegment {
+                speaker: crate::meeting::Speaker::SystemAudio,
+                speaker_id: None,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "First speaker.".into(),
+            },
+            crate::meeting::TranscriptSegment {
+                speaker: crate::meeting::Speaker::Microphone,
+                speaker_id: None,
+                start_ms: 1_500,
+                end_ms: 2_500,
+                text: "Reply.".into(),
+            },
+        ];
+        note.transcript = crate::meeting::format_segments_transcript(&note.segments);
+        {
+            let mut m = core.meeting.lock().unwrap();
+            m.notes = vec![note];
+            m.notes_ver = 1;
+        }
+
+        let failed = core.cycle_meeting_turn_speaker_with_saver(55, &[0], |candidate| {
+            assert!(core.meeting.try_lock().is_ok());
+            assert_eq!(candidate[0].segments[0].speaker_id, Some(2));
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "disk locked"))
+        });
+        assert!(!failed);
+        {
+            let m = core.meeting.lock().unwrap();
+            assert_eq!(m.notes[0].segments[0].speaker_id, None);
+            assert_eq!(m.notes_ver, 1);
+            assert!(m.status.contains("disk locked"));
+        }
+
+        let ok = core.cycle_meeting_turn_speaker_with_saver(55, &[0], |candidate| {
+            assert!(core.meeting.try_lock().is_ok());
+            assert_eq!(candidate[0].segments[0].speaker_id, Some(2));
+            Ok(())
+        });
+        assert!(ok);
+        let m = core.meeting.lock().unwrap();
+        assert_eq!(m.notes[0].segments[0].speaker_id, Some(2));
+        assert!(m.notes[0].transcript.contains("Speaker 2: First speaker."));
+        assert_eq!(m.notes_ver, 2);
+    }
+
+    #[test]
     fn chunk_transcription_errors_are_surfaced() {
         let loud = vec![0.2f32; speech::SAMPLE_RATE];
         let silent = vec![0.0f32; speech::SAMPLE_RATE];
@@ -6187,12 +6296,14 @@ mod tests {
         let segs = vec![
             crate::meeting::TranscriptSegment {
                 speaker: crate::meeting::Speaker::Microphone,
+                speaker_id: None,
                 start_ms: 0,
                 end_ms: 1_000,
                 text: "Testing draft id.".into(),
             },
             crate::meeting::TranscriptSegment {
                 speaker: crate::meeting::Speaker::SystemAudio,
+                speaker_id: None,
                 start_ms: 1_200,
                 end_ms: 2_500,
                 text: "Confirmed.".into(),

@@ -1912,6 +1912,20 @@ impl ListenApp {
                         }
                     }
                 }
+                UiAction::MeetingCycleTurnSpeaker {
+                    note_id,
+                    seg_indices,
+                } => {
+                    if self.preview() {
+                        if let Some(note) =
+                            self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id)
+                        {
+                            crate::meeting::cycle_note_turn_speaker(note, &seg_indices);
+                        }
+                    } else if self.core.cycle_meeting_turn_speaker(note_id, &seg_indices) {
+                        self.sync_meetings_ui();
+                    }
+                }
 
                 // History
                 UiAction::ClearHistory => {

@@ -418,36 +418,182 @@ fn render_meeting_note_card(
     if is_open {
         ui.add_space(6.0);
         Frame::default()
-            .fill(p.surface)
-            .corner_radius(CornerRadius::same(8))
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_soft()))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let turns = if !note.segments.is_empty() {
-                    crate::meeting::coalesce_segment_turns(&note.segments)
+                    crate::meeting::coalesce_transcript_turns(&note.segments)
                 } else {
                     Vec::new()
                 };
                 if !turns.is_empty() {
-                    for (idx, (speaker, start_ms, text)) in turns.iter().enumerate() {
+                    let avail_w = ui.available_width().max(180.0);
+                    let max_card_w =
+                        (avail_w * if avail_w < 460.0 { 0.90 } else { 0.84 }).max(180.0);
+                    for (idx, turn) in turns.iter().enumerate() {
                         if idx > 0 {
-                            ui.add_space(8.0);
+                            ui.add_space(7.0);
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
-                            speaker_source_tag(ui, p, *speaker);
-                            ui.label(
-                                RichText::new(format_segment_ts(*start_ms))
-                                    .font(FontId::monospace(11.0))
-                                    .color(p.faint),
-                            );
+                        let is_you = turn.speaker == Speaker::Microphone;
+                        let style = p.speaker_thread_colors(is_you, turn.color_slot());
+                        let who_lbl = turn.display_label();
+                        let ts_lbl = format_segment_ts(turn.start_ms);
+
+                        let header_w = ui.fonts(|f| {
+                            let who_w = f
+                                .layout_no_wrap(
+                                    who_lbl.clone(),
+                                    FontId::new(11.5, FontFamily::Name("semibold".into())),
+                                    style.label_fg,
+                                )
+                                .size()
+                                .x;
+                            let ts_w = f
+                                .layout_no_wrap(
+                                    ts_lbl.clone(),
+                                    FontId::monospace(11.0),
+                                    style.ts_fg,
+                                )
+                                .size()
+                                .x;
+                            18.0 + who_w + 6.0 + ts_w
                         });
-                        ui.add_space(2.0);
-                        ui.add(
-                            Label::new(RichText::new(text).size(13.0).color(p.fg))
-                                .wrap()
-                                .selectable(true),
-                        );
+                        let body_unwrapped_w = ui.fonts(|f| {
+                            f.layout_no_wrap(turn.text.clone(), FontId::proportional(13.0), p.fg)
+                                .size()
+                                .x
+                        });
+                        let card_w = (header_w.max(body_unwrapped_w) + 28.0)
+                            .clamp(110.0, max_card_w);
+                        let pad_left = if is_you {
+                            (avail_w - card_w).max(0.0)
+                        } else {
+                            0.0
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if pad_left > 0.5 {
+                                ui.add_space(pad_left);
+                            }
+                            Frame::default()
+                                .fill(style.fill)
+                                .stroke(Stroke::new(1.0_f32, style.stroke))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    let inner_w = (card_w - 22.0).max(88.0);
+                                    ui.set_min_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.scope(|ui| {
+                                            ui.spacing_mut().interact_size.y = 18.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                            if is_you {
+                                                let (dot_r, _) = ui.allocate_exact_size(
+                                                    vec2(8.0, 14.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot_r.center(),
+                                                    3.0,
+                                                    style.dot,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&who_lbl)
+                                                        .font(FontId::new(
+                                                            11.5,
+                                                            FontFamily::Name("semibold".into()),
+                                                        ))
+                                                        .color(style.label_fg),
+                                                );
+                                            } else {
+                                                let who_galley = ui.fonts(|f| {
+                                                    f.layout_no_wrap(
+                                                        who_lbl.clone(),
+                                                        FontId::new(
+                                                            11.5,
+                                                            FontFamily::Name("semibold".into()),
+                                                        ),
+                                                        style.label_fg,
+                                                    )
+                                                });
+                                                let tag_w =
+                                                    10.0 + 4.0 + who_galley.size().x + 4.0;
+                                                let tag_h = who_galley.size().y.max(18.0);
+                                                let (tag_rect, tag_resp) = ui.allocate_exact_size(
+                                                    vec2(tag_w, tag_h),
+                                                    Sense::click(),
+                                                );
+                                                let dot_center = pos2(
+                                                    tag_rect.left() + 5.0,
+                                                    tag_rect.center().y,
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot_center,
+                                                    3.0,
+                                                    style.dot,
+                                                );
+                                                let text_col = if tag_resp.hovered() {
+                                                    p.fg
+                                                } else {
+                                                    style.label_fg
+                                                };
+                                                ui.painter().galley(
+                                                    pos2(
+                                                        tag_rect.left() + 14.0,
+                                                        tag_rect.center().y
+                                                            - who_galley.size().y * 0.5,
+                                                    ),
+                                                    who_galley,
+                                                    text_col,
+                                                );
+                                                if tag_resp.has_focus() {
+                                                    ui.painter().rect_stroke(
+                                                        tag_rect.expand(2.0),
+                                                        CornerRadius::same(4),
+                                                        Stroke::new(1.5_f32, style.label_fg),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                }
+                                                if tag_resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(
+                                                        "Click to color-code remote speakers (System / Speaker 1-4)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::MeetingCycleTurnSpeaker {
+                                                        note_id: note.id,
+                                                        seg_indices: turn.seg_indices.clone(),
+                                                    });
+                                                }
+                                            }
+                                            ui.label(
+                                                RichText::new(&ts_lbl)
+                                                    .font(FontId::monospace(11.0))
+                                                    .color(style.ts_fg),
+                                            );
+                                            });
+                                        });
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&turn.text)
+                                                    .size(13.0)
+                                                    .line_height(Some(19.0))
+                                                    .color(p.fg),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                                });
+                        });
                     }
                 } else if note.transcript.trim().is_empty() {
                     ui.label(
@@ -1382,50 +1528,67 @@ fn render_history_entry_card(
                         .position(|r| crate::app_tone::same_app_rule(&r.app, app));
                     let explicit_tone = rule_idx.map(|i| view.settings.app_tone_rules[i].tone);
                     let current_label = match explicit_tone {
-                        Some(crate::app_tone::TonePreset::Default) => "Tone: Neutral".to_owned(),
-                        Some(t) => format!("Tone: {}", t.label()),
-                        None => "Tone: Auto".to_owned(),
+                        Some(crate::app_tone::TonePreset::Default) => "Neutral",
+                        Some(t) => t.label(),
+                        None => "Auto",
                     };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ComboBox::from_id_salt(("hist_tone", entry.unix, id_key))
-                            .width(128.0)
-                            .selected_text(current_label)
-                            .show_ui(ui, |ui| {
-                                if crate::app_tone::is_browser_app(app) {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().interact_size.y = 18.0;
+                            ui.spacing_mut().button_padding = vec2(5.0, 1.5);
+                            ui.spacing_mut().icon_width = 10.0;
+                            ui.spacing_mut().icon_spacing = 3.0;
+                            ComboBox::from_id_salt(("hist_tone", entry.unix, id_key))
+                                .width(72.0)
+                                .selected_text(
+                                    RichText::new(current_label).size(10.5).color(p.muted),
+                                )
+                                .show_ui(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!("Overrides all sites in {app}"))
-                                            .size(11.5)
-                                            .color(p.amber),
+                                        RichText::new(format!("Future AI tone · {app}"))
+                                            .size(11.0)
+                                            .color(p.faint),
                                     );
+                                    if crate::app_tone::is_browser_app(app) {
+                                        ui.label(
+                                            RichText::new(format!("Overrides all sites in {app}"))
+                                                .size(11.0)
+                                                .color(p.amber),
+                                        );
+                                    }
                                     ui.separator();
-                                }
-                                if ui
-                                    .selectable_label(explicit_tone.is_none(), "Auto (built-in)")
-                                    .clicked()
-                                {
-                                    if let Some(i) = rule_idx {
-                                        actions.push(UiAction::DeleteAppToneRule(i));
+                                    if ui
+                                        .selectable_label(explicit_tone.is_none(), "Auto (built-in)")
+                                        .clicked()
+                                    {
+                                        if let Some(i) = rule_idx {
+                                            actions.push(UiAction::DeleteAppToneRule(i));
+                                        }
                                     }
-                                }
-                                for preset in [
-                                    crate::app_tone::TonePreset::Casual,
-                                    crate::app_tone::TonePreset::Polished,
-                                    crate::app_tone::TonePreset::Technical,
-                                    crate::app_tone::TonePreset::Default,
-                                ] {
-                                    let lbl = match preset {
-                                        crate::app_tone::TonePreset::Default => "Neutral",
-                                        other => other.label(),
-                                    };
-                                    let active = explicit_tone == Some(preset);
-                                    if ui.selectable_label(active, lbl).clicked() && !active {
-                                        actions.push(UiAction::AddAppToneRule {
-                                            app: app.to_owned(),
-                                            tone: preset,
-                                        });
+                                    for preset in [
+                                        crate::app_tone::TonePreset::Casual,
+                                        crate::app_tone::TonePreset::Polished,
+                                        crate::app_tone::TonePreset::Technical,
+                                        crate::app_tone::TonePreset::Default,
+                                    ] {
+                                        let lbl = match preset {
+                                            crate::app_tone::TonePreset::Default => "Neutral",
+                                            other => other.label(),
+                                        };
+                                        let active = explicit_tone == Some(preset);
+                                        if ui.selectable_label(active, lbl).clicked() && !active {
+                                            actions.push(UiAction::AddAppToneRule {
+                                                app: app.to_owned(),
+                                                tone: preset,
+                                            });
+                                        }
                                     }
-                                }
-                            });
+                                })
+                                .response
+                                .on_hover_text(format!(
+                                    "Future AI tone for {app} (applies when AI Cleanup is on)"
+                                ));
+                        });
                     });
                 }
             });
@@ -1435,35 +1598,6 @@ fn render_history_entry_card(
 // ---------------------------------------------------------------------------
 // Local micro-widgets
 // ---------------------------------------------------------------------------
-
-fn speaker_source_tag(ui: &mut Ui, p: &Palette, speaker: Speaker) {
-    let is_sys = speaker == Speaker::SystemAudio;
-    let (fg, fill, stroke) = p.speaker_tag_colors(is_sys);
-    let dot_col = if is_sys { p.accent } else { p.muted };
-    Frame::default()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke))
-        .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
-                let center = dot_rect.center();
-                if is_sys {
-                    ui.painter()
-                        .circle_stroke(center, 3.0, Stroke::new(1.4_f32, dot_col));
-                } else {
-                    ui.painter().circle_filled(center, 3.0, dot_col);
-                }
-                ui.label(
-                    RichText::new(speaker.label())
-                        .font(FontId::new(11.0, FontFamily::Name("semibold".into())))
-                        .color(fg),
-                );
-            });
-        });
-}
 
 fn format_segment_ts(ms: u64) -> String {
     let total_secs = ms / 1000;
@@ -1918,7 +2052,6 @@ mod tests {
     #[test]
     fn meetings_ui_renders_speaker_tags_cleanly_at_compact_and_legacy_notes() {
         use crate::meeting::{Speaker, TranscriptSegment};
-        use crate::theme::{self, ThemeId};
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -1933,8 +2066,8 @@ mod tests {
                 .insert(FontFamily::Name(fam.into()), prop.clone());
         }
         ctx.set_fonts(fonts);
-        let p = ThemeId::WarmCharcoal.palette();
-        theme::apply(&ctx, &p, 1.0);
+        let p = crate::theme::ThemeId::WarmCharcoal.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
 
         let dual_note = MeetingNote {
             id: 101,
@@ -1942,19 +2075,28 @@ mod tests {
             title: "Headset Sync".into(),
             duration_secs: 45,
             loopback_used: true,
-            transcript: "Microphone: Let's ship today.\nSystem audio: Agreed, looks clean.".into(),
+            transcript: "Microphone: Let's ship today.\nSystem audio: Agreed, looks clean.\nSpeaker 2: Let me run tests.".into(),
             segments: vec![
                 TranscriptSegment {
                     speaker: Speaker::Microphone,
+                    speaker_id: None,
                     start_ms: 1_000,
                     end_ms: 3_000,
                     text: "Let's ship today.".into(),
                 },
                 TranscriptSegment {
                     speaker: Speaker::SystemAudio,
+                    speaker_id: None,
                     start_ms: 4_000,
                     end_ms: 6_000,
                     text: "Agreed, looks clean.".into(),
+                },
+                TranscriptSegment {
+                    speaker: Speaker::SystemAudio,
+                    speaker_id: Some(2),
+                    start_ms: 7_000,
+                    end_ms: 9_000,
+                    text: "Let me run tests.".into(),
                 },
             ],
             summary: "Decided to ship today.".into(),
@@ -2024,7 +2166,7 @@ mod tests {
         };
         let mut actions = Vec::new();
         let raw_input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1020.0))),
             ..Default::default()
         };
 
@@ -2037,18 +2179,101 @@ mod tests {
         });
 
         let mut rendered_texts = Vec::new();
-        for clipped in &out.shapes {
-            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
-                rendered_texts.push(ts.galley.text().to_owned());
+        fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    out.push((ts.galley.text().to_owned(), ts.pos));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_shape_texts(s, out);
+                    }
+                }
+                _ => {}
             }
         }
-        assert!(rendered_texts.iter().any(|t| t == "Microphone"));
-        assert!(rendered_texts.iter().any(|t| t == "System audio"));
-        assert!(rendered_texts.iter().any(|t| t.contains("Let's ship today.")));
-        assert!(rendered_texts.iter().any(|t| t.contains("Agreed, looks clean.")));
-        for txt in &rendered_texts {
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut rendered_texts);
+        }
+        let you_pos = rendered_texts
+            .iter()
+            .find(|(t, _)| t == "You")
+            .map(|(_, pos)| *pos)
+            .expect("You label must appear for Microphone turns");
+        let sys_pos = rendered_texts
+            .iter()
+            .find(|(t, _)| t == "System")
+            .map(|(_, pos)| *pos)
+            .expect("System label must appear for default SystemAudio turns");
+        assert!(
+            rendered_texts.iter().any(|(t, _)| t == "Speaker 2"),
+            "Multi-speaker remote turns must show Speaker N labels"
+        );
+        assert!(
+            you_pos.x > sys_pos.x + 80.0,
+            "Option C asymmetric thread must right-align You ({}) further right than System ({})",
+            you_pos.x,
+            sys_pos.x
+        );
+        assert!(
+            rendered_texts.iter().any(|(t, _)| t.contains("Let's ship today.")),
+            "Missing You body text in rendered_texts: {rendered_texts:?}"
+        );
+        assert!(
+            rendered_texts.iter().any(|(t, _)| t.contains("Agreed, looks clean.")),
+            "Missing System body text in rendered_texts: {rendered_texts:?}"
+        );
+        assert!(
+            rendered_texts.iter().any(|(t, _)| t.contains("Let me run tests.")),
+            "Missing Speaker 2 body text in rendered_texts: {rendered_texts:?}"
+        );
+        for (txt, _) in &rendered_texts {
             assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
         }
+
+        // Clicking remote speaker label ("System") emits MeetingCycleTurnSpeaker for note 101.
+        let click_pos = pos2(sys_pos.x + 12.0, sys_pos.y + 6.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let pass_in = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1020.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(pass_in, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_meetings(ui, &p, &view, &mut state, &mut actions);
+                    });
+                });
+            });
+        }
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::MeetingCycleTurnSpeaker { note_id: 101, seg_indices } if seg_indices == &[1]
+            )),
+            "Clicking remote speaker tag must emit MeetingCycleTurnSpeaker, got {actions:?}"
+        );
 
         // Second pass at 480x760 Compact with only the legacy note so it is inside the viewport.
         let mut legacy_state = MeetingUiState {
@@ -2080,5 +2305,135 @@ mod tests {
         for txt in &legacy_texts {
             assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
         }
+    }
+
+    #[test]
+    fn history_tone_dropdown_renders_compactly() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("humanist".into()),
+            fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default(),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Name("semibold".into()),
+            fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default(),
+        );
+        ctx.set_fonts(fonts);
+        let p = crate::theme::ThemeId::WarmCharcoal.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let entry = HistoryEntry {
+            when: "2026-11-30 14:00:00".into(),
+            unix: 1_796_076_000,
+            raw: "test dictation".into(),
+            cleaned: "Test dictation.".into(),
+            seconds: 1.0,
+            processing_secs: 0.2,
+            engine: "Parakeet".into(),
+            outcome: "paste confirmed".into(),
+            app_name: "Discord".into(),
+            app_icon: None,
+            kind: String::new(),
+        };
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let entries = [entry];
+        let view = UiView {
+            page: crate::app::Page::History,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &entries,
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+        };
+        let mut hstate = HistoryUiState::default();
+        let mut actions = Vec::new();
+        let mut combo_rect = Rect::NOTHING;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 640.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    render_history(ui, &p, &view, &mut hstate, &mut actions);
+                });
+                let cid = ui.make_persistent_id(("hist_tone", 1_796_076_000u64, 0usize));
+                if let Some(r) = ctx.read_response(cid).map(|r| r.rect) {
+                    combo_rect = r;
+                }
+            });
+        });
+
+        let mut text_rect = Rect::NOTHING;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 640.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_history(ui, &p, &view, &mut hstate, &mut actions);
+                    });
+                });
+            },
+        );
+        fn find_auto(shape: &egui::epaint::Shape) -> Option<Rect> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Auto" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(find_auto),
+                _ => None,
+            }
+        }
+        if let Some(r) = out.shapes.iter().find_map(|c| find_auto(&c.shape)) {
+            text_rect = r;
+        }
+        assert_ne!(text_rect, Rect::NOTHING, "Compact Tone label 'Auto' must render");
+        if combo_rect != Rect::NOTHING {
+            assert!(
+                combo_rect.width() <= 84.0 && combo_rect.height() <= 24.0,
+                "Expected compact Tone ComboBox <= 84x24, got {:?}",
+                combo_rect
+            );
+        }
+        assert!(text_rect.height() <= 16.0);
     }
 }

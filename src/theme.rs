@@ -372,17 +372,77 @@ impl Palette {
         blend(self.bg, self.line, 0.25)
     }
 
-    /// Subtle `(fg, fill, stroke)` colors for `Microphone` and `System audio` transcript tags,
-    /// meeting WCAG AA contrast (`>= 4.5:1`) across all 12 themes.
-    pub fn speaker_tag_colors(&self, is_system_audio: bool) -> (Color32, Color32, Color32) {
-        if is_system_audio {
-            let fill = blend(self.surface, self.accent, if self.dark { 0.20 } else { 0.12 });
-            let stroke = blend(self.line, self.accent, 0.50);
-            (self.fg, fill, stroke)
+    /// Theme-aware `(label_fg, ts_fg, dot, fill, stroke)` colors for Asymmetric Dialogue Thread
+    /// turns (`You` on Microphone vs up to 4 distinct remote speaker colors), guaranteed `>= 4.5:1`
+    /// WCAG AA contrast across all 12 themes.
+    pub fn speaker_thread_colors(&self, is_you: bool, speaker_slot: u8) -> SpeakerThreadStyle {
+        let base_hue = if is_you {
+            self.accent
         } else {
-            (self.fg, self.surface2, self.line_soft())
+            match speaker_slot % 4 {
+                0 => self.blue,
+                1 => self.green,
+                2 => self.amber,
+                _ => self.rec,
+            }
+        };
+        let fill = blend(self.surface, base_hue, if self.dark { 0.09 } else { 0.07 });
+        let stroke = blend(self.line_soft(), base_hue, if self.dark { 0.45 } else { 0.36 });
+        let label_fg = if contrast_ratio(base_hue, fill) >= 4.5 {
+            base_hue
+        } else {
+            let mut chosen = self.fg;
+            for step in 1..=20 {
+                let candidate = blend(base_hue, self.fg, step as f32 * 0.05);
+                if contrast_ratio(candidate, fill) >= 4.7 {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            chosen
+        };
+        let ts_fg = if contrast_ratio(self.faint, fill) >= 4.5 {
+            self.faint
+        } else {
+            self.muted
+        };
+        SpeakerThreadStyle {
+            label_fg,
+            ts_fg,
+            dot: label_fg,
+            fill,
+            stroke,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpeakerThreadStyle {
+    pub label_fg: Color32,
+    pub ts_fg: Color32,
+    pub dot: Color32,
+    pub fill: Color32,
+    pub stroke: Color32,
+}
+
+fn linearize(channel: u8) -> f64 {
+    let s = f64::from(channel) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(c: Color32) -> f64 {
+    0.2126 * linearize(c.r()) + 0.7152 * linearize(c.g()) + 0.0722 * linearize(c.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 pub fn hex(v: u32) -> Color32 {
@@ -471,26 +531,6 @@ pub fn apply(ctx: &egui::Context, p: &Palette, zoom: f32) {
 mod tests {
     use super::*;
 
-    fn linearize(channel: u8) -> f64 {
-        let s = f64::from(channel) / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    fn relative_luminance(c: Color32) -> f64 {
-        0.2126 * linearize(c.r()) + 0.7152 * linearize(c.g()) + 0.0722 * linearize(c.b())
-    }
-
-    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
-        let l1 = relative_luminance(a);
-        let l2 = relative_luminance(b);
-        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
     #[test]
     fn all_themes_meet_wcag_aa_contrast() {
         assert_eq!(ThemeId::ALL.len(), 12);
@@ -520,10 +560,20 @@ mod tests {
             let accent_pair = contrast_ratio(p.accent_fg, p.accent);
             assert!(accent_pair >= 4.5, "{name}: accent_fg vs accent = {accent_pair:.2} (< 4.5)");
 
-            for (tag_label, is_sys) in [("mic_tag", false), ("system_tag", true)] {
-                let (tag_fg, tag_fill, _) = p.speaker_tag_colors(is_sys);
-                let tag_cr = contrast_ratio(tag_fg, tag_fill);
-                assert!(tag_cr >= 4.5, "{name}: {tag_label} fg vs fill = {tag_cr:.2} (< 4.5)");
+            for (tag_label, is_you, slot) in [
+                ("thread_you", true, 0u8),
+                ("thread_sys_0", false, 0),
+                ("thread_sys_1", false, 1),
+                ("thread_sys_2", false, 2),
+                ("thread_sys_3", false, 3),
+            ] {
+                let st = p.speaker_thread_colors(is_you, slot);
+                let body_cr = contrast_ratio(p.fg, st.fill);
+                let label_cr = contrast_ratio(st.label_fg, st.fill);
+                let ts_cr = contrast_ratio(st.ts_fg, st.fill);
+                assert!(body_cr >= 4.5, "{name}: {tag_label} body fg vs fill = {body_cr:.2} (< 4.5)");
+                assert!(label_cr >= 4.5, "{name}: {tag_label} label_fg vs fill = {label_cr:.2} (< 4.5)");
+                assert!(ts_cr >= 4.5, "{name}: {tag_label} ts_fg vs fill = {ts_cr:.2} (< 4.5)");
             }
 
             let line_bg = contrast_ratio(p.line, p.bg);
