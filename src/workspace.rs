@@ -530,7 +530,6 @@ pub enum StageKind {
     Engineer,
     Refine,
     Rebuild,
-    Submit,
     Assess,
 }
 
@@ -585,7 +584,7 @@ fn sanitize_feedback_line(line: &str) -> String {
     line.trim().to_owned()
 }
 
-fn format_refine_feedback(score: &Assessment) -> String {
+fn format_refine_feedback(score: &Assessment, gaps_override: Option<&[String]>) -> String {
     let weak: Vec<String> = REQUIRED_CRITERIA
         .iter()
         .filter_map(|&name| {
@@ -593,8 +592,8 @@ fn format_refine_feedback(score: &Assessment) -> String {
             (value <= 3.0).then(|| format!("{name} ({}/5)", fmt_score(value)))
         })
         .collect();
-    let gaps: Vec<String> = score
-        .gaps
+    let raw_gaps = gaps_override.unwrap_or(&score.gaps);
+    let gaps: Vec<String> = raw_gaps
         .iter()
         .map(|g| sanitize_feedback_line(g))
         .filter(|g| !g.is_empty())
@@ -619,34 +618,32 @@ fn format_refine_feedback(score: &Assessment) -> String {
     } else if !below_five.is_empty() {
         lines.push(format!("Room to strengthen: {}", below_five.join(", ")));
     }
-    for gap in gaps {
-        lines.push(format!("- {gap}"));
+    if !gaps.is_empty() {
+        lines.push("Key gaps to resolve:".to_owned());
+        for gap in gaps {
+            lines.push(format!("- {gap}"));
+        }
     }
     lines.join("\n")
 }
 
 #[derive(Clone, Copy)]
 enum LocalKind {
-    Suggest {
-        kind: &'static str,
-        clear_instruction: bool,
+    Pass {
+        refine: bool,
+        allow_same_score: bool,
+        kind_label: &'static str,
     },
-    Pass { refine: bool },
-    Feedback { suggest: bool },
-    Review {
-        candidate: u64,
-        version: usize,
-    },
+    Feedback,
 }
 
 impl LocalKind {
     fn label(self) -> &'static str {
         match self {
-            Self::Suggest { .. } => "writing",
-            Self::Pass { refine: true } => "refining",
-            Self::Pass { refine: false } => "engineering",
-            Self::Feedback { .. } => "scoring",
-            Self::Review { .. } => "reviewing",
+            Self::Pass { kind_label: "rebuild", .. } => "rewriting",
+            Self::Pass { refine: true, .. } => "refining",
+            Self::Pass { .. } => "engineering",
+            Self::Feedback => "scoring",
         }
     }
 }
@@ -659,17 +656,13 @@ struct LocalOperation {
     app_context: Option<String>,
     context: u64,
     edit: i64,
-    instruction: i64,
     model: String,
     proposal: Option<String>,
 }
 
 impl LocalOperation {
     fn current(&self, state: &State) -> bool {
-        let same_instruction =
-            !matches!(self.kind, LocalKind::Suggest { clear_instruction: true, .. })
-                || self.instruction == state.composer_edit_id;
-        self.context == state.context && self.edit == state.edit_id && same_instruction
+        self.context == state.context && self.edit == state.edit_id
     }
 }
 
@@ -682,7 +675,7 @@ struct DraftPassResult {
     id: u64,
     source: u64,
     context: u64,
-    message: &'static str,
+    message: String,
 }
 
 pub struct Workspace {
@@ -710,8 +703,27 @@ impl Workspace {
             Err(_) => None,
         };
         let read_only = loaded.is_none();
-        let state = loaded.unwrap_or_default();
-        Self {
+        let mut state = loaded.unwrap_or_default();
+        let mut migrated_pending = false;
+        if let Some(cand) = state.active.pending.take() {
+            migrated_pending = true;
+            let active_trimmed = state.active.text().trim().to_owned();
+            let mut seen = HashSet::new();
+            for v in cand.versions {
+                let txt = v.text.trim();
+                if !txt.is_empty()
+                    && txt != active_trimmed
+                    && txt != cand.source_text.trim()
+                    && seen.insert(txt.to_owned())
+                {
+                    state.retain(
+                        &v.text,
+                        "Saved an earlier unapplied suggestion in recovery.",
+                    );
+                }
+            }
+        }
+        let mut out = Self {
             path,
             saved_sequence: state.sequence,
             state,
@@ -727,7 +739,12 @@ impl Workspace {
             local_error: None,
             prepared_pass: None,
             last_pass: None,
+        };
+        if migrated_pending && !read_only {
+            let next = out.state.clone();
+            let _ = out.commit(next);
         }
+        out
     }
 
     pub fn context(&self) -> u64 {
@@ -783,10 +800,8 @@ impl Workspace {
     /// Starts a Prompt Lab LLM operation when the workspace is idle and matches the editor snapshot.
     ///
     /// Expected `args`:
-    /// - `"submit"`: `[instruction, context, editor_text]`
-    /// - `"feedback"` | `"improve"` | `"rebuild"`: `[context, editor_text]`
-    /// - `"draft_pass"`: `[context, editor_text, refine]`
-    /// - `"review_candidate"`: `[candidate_id, version_idx]`
+    /// - `"feedback"` | `"rebuild"`: `[context, editor_text]`
+    /// - `"draft_pass"`: `[context, editor_text, refine, opt_selected_gaps, opt_note]`
     #[allow(dead_code)]
     pub fn begin_local(
         &mut self,
@@ -810,219 +825,151 @@ impl Workspace {
         if self.read_only || self.busy() || self.prepared_pass().is_some() || model.trim().is_empty() {
             return None;
         }
-        if self
-            .state
-            .active
-            .pending
-            .as_ref()
-            .is_some_and(|candidate| candidate.stale(&self.state))
-        {
-            let prior = self.state.active.text().to_owned();
-            self.state.retain_and_clear_pending(
-                &prior,
-                "A stale suggestion was moved to recovery before starting a new request.",
-            );
-        }
         let draft = &self.state.active;
-        let has_live_pending = draft.pending.is_some();
         let string = |i| args.get(i).and_then(Value::as_str);
         let number = |i| args.get(i).and_then(Value::as_u64);
         let text = draft.text();
-        let checked_text = !text.trim().is_empty() && number(0) == Some(self.context())
+        let checked_text = !text.trim().is_empty()
+            && number(0) == Some(self.context())
             && string(1).is_some_and(|editor| matches_editor_text(text, editor));
-        let checked_submit = !text.trim().is_empty() && number(1) == Some(self.context())
-            && string(2).is_some_and(|editor| matches_editor_text(text, editor));
+        if !checked_text || text.len() > MAX_TEXT_BYTES {
+            return None;
+        }
         let clean_app_ctx = app_context.map(str::trim).filter(|s| !s.is_empty());
-        let (kind, stage, target, text, system, user_prompt, json_output) = match name {
-            "submit" if !has_live_pending && checked_submit => {
-                let instruction = string(0)?.trim();
-                if instruction.is_empty() || instruction != draft.composer.trim() || instruction.len() > MAX_TEXT_BYTES {
-                    return None;
-                }
-                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
-                let scoped_ctx = (target == ResolvedTarget::CodingAgent).then_some(clean_app_ctx).flatten();
-                (
-                    LocalKind::Suggest {
-                        kind: "improve",
-                        clear_instruction: true,
-                    },
-                    StageKind::Submit,
-                    target,
-                    text.to_owned(),
-                    cleanup::revise_system_with_context(vocab, scoped_ctx),
-                    format!(
-                        "{}\n{}",
-                        wrap_draft(text),
-                        cleanup::wrap_untrusted_xml("edit_request", instruction)
-                    ),
-                    false,
-                )
-            }
-            "revise_annotations" if !has_live_pending => {
-                let selected_gaps: Vec<String> = args
-                    .first()?
-                    .as_array()?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                let note = string(1).unwrap_or("").trim();
-                let ctx_ok = !text.trim().is_empty()
-                    && number(2) == Some(self.context())
-                    && string(3).is_some_and(|editor| matches_editor_text(text, editor));
-                if !ctx_ok || (selected_gaps.is_empty() && note.is_empty()) {
-                    return None;
-                }
-                let mut parts = Vec::new();
-                if !selected_gaps.is_empty() {
-                    parts.push("Address these review annotations:".to_owned());
-                    for gap in &selected_gaps {
-                        parts.push(format!("- {gap}"));
-                    }
-                }
-                if !note.is_empty() {
-                    if !parts.is_empty() {
-                        parts.push(String::new());
-                    }
-                    parts.push(format!("Additional instruction:\n{note}"));
-                }
-                let combined = parts.join("\n");
-                if combined.len() > MAX_TEXT_BYTES {
-                    return None;
-                }
-                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
-                let scoped_ctx = (target == ResolvedTarget::CodingAgent).then_some(clean_app_ctx).flatten();
-                (
-                    LocalKind::Suggest {
-                        kind: "improve",
-                        clear_instruction: !note.is_empty(),
-                    },
-                    StageKind::Submit,
-                    target,
-                    text.to_owned(),
-                    cleanup::revise_system_with_context(vocab, scoped_ctx),
-                    format!(
-                        "{}\n{}",
-                        wrap_draft(text),
-                        cleanup::wrap_untrusted_xml("edit_request", &combined)
-                    ),
-                    false,
-                )
-            }
-            "feedback" if checked_text => {
-                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
-                (
-                    LocalKind::Feedback { suggest: false },
-                    StageKind::Assess,
-                    target,
-                    text.to_owned(),
-                    cleanup::assess_system_with_context(target, vocab, clean_app_ctx),
-                    wrap_draft(text),
-                    true,
-                )
-            }
-            "improve" if !has_live_pending && checked_text => {
-                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
-                (
-                    LocalKind::Feedback { suggest: true },
-                    StageKind::Assess,
-                    target,
-                    text.to_owned(),
-                    cleanup::assess_system_with_context(target, vocab, clean_app_ctx),
-                    wrap_draft(text),
-                    true,
-                )
-            }
-            "draft_pass" if checked_text && !has_live_pending => {
+        let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
+        let (kind, stage, system, user_prompt, json_output) = match name {
+            "feedback" => (
+                LocalKind::Feedback,
+                StageKind::Assess,
+                cleanup::assess_system_with_context(target, vocab, clean_app_ctx),
+                wrap_draft(text),
+                true,
+            ),
+            "draft_pass" => {
                 let refine = args.get(2)?.as_bool()?;
-                let scored_revision = draft.selected.and_then(|i| draft.revisions.get(i));
-                if refine
-                    && !scored_revision
-                        .is_some_and(|revision| revision.score.is_some() && !revision.stale)
-                {
+                let explicit_gaps = args.get(3).and_then(Value::as_array).is_some();
+                let mut raw_gaps_bytes = 0usize;
+                let selected_gaps: Vec<String> = match args.get(3).and_then(Value::as_array) {
+                    Some(arr) => {
+                        let mut out = Vec::new();
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                raw_gaps_bytes = raw_gaps_bytes.saturating_add(s.len());
+                                if raw_gaps_bytes > MAX_TEXT_BYTES {
+                                    return None;
+                                }
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    out.push(trimmed.to_owned());
+                                }
+                            }
+                        }
+                        out
+                    }
+                    None => Vec::new(),
+                };
+                let raw_note = string(4).unwrap_or("");
+                if raw_note.len() > MAX_TEXT_BYTES {
                     return None;
                 }
-                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
-                let (stage, system, user_prompt) = if refine {
-                    let feedback = scored_revision
-                        .and_then(|rev| rev.score.as_ref())
-                        .map(format_refine_feedback)
-                        .unwrap_or_default();
-                    let prompt = if feedback.is_empty() {
+                let note = raw_note.trim();
+                let scored_revision = draft.selected.and_then(|i| draft.revisions.get(i));
+                if refine {
+                    let rev_score = scored_revision
+                        .filter(|revision| !revision.stale)
+                        .and_then(|revision| revision.score.as_ref())?;
+                    let feedback = format_refine_feedback(
+                        rev_score,
+                        explicit_gaps.then_some(selected_gaps.as_slice()),
+                    );
+                    if feedback.len().saturating_add(note.len()) > MAX_TEXT_BYTES {
+                        return None;
+                    }
+                    let mut prompt_parts = vec![wrap_draft(text)];
+                    if !feedback.is_empty() {
+                        prompt_parts.push(cleanup::wrap_untrusted_xml("feedback", &feedback));
+                    }
+                    if !note.is_empty() {
+                        prompt_parts.push(cleanup::wrap_untrusted_xml("edit_request", note));
+                    }
+                    (
+                        LocalKind::Pass {
+                            refine: true,
+                            allow_same_score: !note.is_empty(),
+                            kind_label: "refine",
+                        },
+                        StageKind::Refine,
+                        cleanup::refine_system_with_context(target, vocab, clean_app_ctx),
+                        prompt_parts.join("\n"),
+                        false,
+                    )
+                } else {
+                    let mut parts = Vec::new();
+                    if !selected_gaps.is_empty() {
+                        parts.push("Address these review annotations:".to_owned());
+                        for gap in &selected_gaps {
+                            parts.push(format!("- {gap}"));
+                        }
+                    }
+                    if !note.is_empty() {
+                        if !parts.is_empty() {
+                            parts.push(String::new());
+                            parts.push(format!("User note:\n{note}"));
+                        } else {
+                            parts.push(note.to_owned());
+                        }
+                    }
+                    let combined = parts.join("\n");
+                    if combined.len() > MAX_TEXT_BYTES {
+                        return None;
+                    }
+                    let user_prompt = if combined.is_empty() {
                         wrap_draft(text)
                     } else {
                         format!(
                             "{}\n{}",
                             wrap_draft(text),
-                            cleanup::wrap_untrusted_xml("feedback", &feedback)
+                            cleanup::wrap_untrusted_xml("edit_request", &combined)
                         )
                     };
                     (
-                        StageKind::Refine,
-                        cleanup::refine_system_with_context(target, vocab, clean_app_ctx),
-                        prompt,
-                    )
-                } else {
-                    (
+                        LocalKind::Pass {
+                            refine: false,
+                            allow_same_score: true,
+                            kind_label: "engineer",
+                        },
                         StageKind::Engineer,
                         cleanup::engineer_system_with_context(target, vocab, clean_app_ctx),
-                        wrap_draft(text),
+                        user_prompt,
+                        false,
                     )
-                };
-                (
-                    LocalKind::Pass { refine },
-                    stage,
-                    target,
-                    text.to_owned(),
-                    system,
-                    user_prompt,
-                    false,
-                )
+                }
             }
-            "rebuild" if !has_live_pending && checked_text => {
-                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
+            "rebuild" => {
+                let has_fresh_score = draft
+                    .selected
+                    .and_then(|i| draft.revisions.get(i))
+                    .is_some_and(|r| r.score.is_some() && !r.stale);
                 (
-                    LocalKind::Suggest {
-                        kind: "rebuild",
-                        clear_instruction: false,
+                    LocalKind::Pass {
+                        refine: has_fresh_score,
+                        allow_same_score: true,
+                        kind_label: "rebuild",
                     },
                     StageKind::Rebuild,
-                    target,
-                    text.to_owned(),
                     cleanup::rebuild_system_with_context(target, vocab, clean_app_ctx),
                     wrap_draft(text),
                     false,
                 )
             }
-            "review_candidate" => {
-                let pending = draft.pending.as_ref()?;
-                let candidate = number(0)?;
-                let version = usize::try_from(number(1)?).ok()?;
-                if pending.id != candidate || pending.stale(&self.state) {
-                    return None;
-                }
-                let candidate_text = pending.versions.get(version)?.text.clone();
-                let target = cleanup::resolve_prompt_target_with_context(
-                    prompt_target,
-                    &candidate_text,
-                    clean_app_ctx,
-                );
-                (
-                    LocalKind::Review { candidate, version },
-                    StageKind::Assess,
-                    target,
-                    candidate_text.clone(),
-                    cleanup::assess_system_with_context(target, vocab, clean_app_ctx),
-                    wrap_draft(&candidate_text),
-                    true,
-                )
-            }
             _ => return None,
         };
-        if text.len() > MAX_TEXT_BYTES {
-            return None;
+        let text = text.to_owned();
+        if self.state.active.pending.is_some() {
+            self.state.retain_and_clear_pending(
+                &text,
+                "Saved an earlier unapplied suggestion in recovery.",
+            );
         }
         let id = self.state.next_id();
         self.local = Some(LocalOperation {
@@ -1033,7 +980,6 @@ impl Workspace {
             app_context: clean_app_ctx.map(str::to_owned),
             context: self.context(),
             edit: self.state.edit_id,
-            instruction: self.state.composer_edit_id,
             model: model.to_owned(),
             proposal: None,
         });
@@ -1077,103 +1023,40 @@ impl Workspace {
         };
         let mut next = self.state.clone();
         match op.kind {
-            LocalKind::Suggest {
-                kind,
-                clear_instruction,
+            LocalKind::Pass {
+                refine,
+                allow_same_score,
+                kind_label,
             } => {
-                let output = match output_result {
-                    Ok(text) => text,
-                    Err(err) => {
-                        fail(self, &err);
-                        return None;
-                    }
-                };
-                if next
-                    .active
-                    .pending
-                    .as_ref()
-                    .is_some_and(|candidate| !candidate.stale(&next))
-                {
-                    return None;
-                }
-                let output = normalize_line_endings(&cleanup::sanitize_lab_output(&output));
-                if output.is_empty() || output == next.active.text().trim() {
-                    fail(self, "The writing model returned the same text. Your draft and instruction are preserved.");
-                    return None;
-                }
-                let version = SuggestedVersion {
-                    text: output.clone(),
-                    by: resolved_by,
-                    score: None,
-                    based_on: None,
-                    basis_score: None,
-                };
-                next.active.pending = Some(Candidate {
-                    id,
-                    source_context: context,
-                    source_edit: next.edit_id,
-                    source_text: next.active.text().to_owned(),
-                    kind: kind.into(),
-                    versions: vec![version],
-                    clear_composer: clear_instruction,
-                });
-                if !self.commit(next) {
-                    self.retain(&output, "The suggestion could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.");
-                    fail(self, "The suggestion could not be saved. Your draft and instruction are preserved.");
-                }
-            }
-            LocalKind::Pass { refine } => {
                 let revision = &next.active.revisions[next.active.selected?];
-                let previous = revision.score.as_ref().filter(|_| refine);
+                let previous = revision.score.as_ref().filter(|_| refine && !revision.stale);
                 if let Some(text) = op.proposal.take() {
                     let parsed = match &output_result {
                         Ok(raw) => Assessment::parse(raw, resolved_by, id).ok_or_else(|| {
-                            "The checking model did not return a usable score. Your written draft was kept as a suggestion to review.".to_owned()
+                            "The checking model did not return a usable score. Your written draft was kept in recovery.".to_owned()
                         }),
                         Err(err) => Err(format!(
-                            "Checking failed ({err}). Your written draft was kept as a suggestion to review."
+                            "Checking failed ({err}). Your written draft was kept in recovery."
                         )),
                     };
                     let score = match parsed {
                         Ok(score) => score,
                         Err(warning) => {
-                            let has_live_pending = next
-                                .active
-                                .pending
-                                .as_ref()
-                                .is_some_and(|candidate| !candidate.stale(&next));
-                            if !has_live_pending {
-                                let source = next.active.text().to_owned();
-                                next.active.pending = Some(Candidate {
-                                    id,
-                                    source_context: context,
-                                    source_edit: next.edit_id,
-                                    source_text: source,
-                                    kind: if refine { "refine" } else { "engineer" }.into(),
-                                    versions: vec![SuggestedVersion {
-                                        text: text.clone(),
-                                        by: op.model.clone(),
-                                        score: None,
-                                        based_on: None,
-                                        basis_score: None,
-                                    }],
-                                    clear_composer: false,
-                                });
-                                if !self.commit(next) {
-                                    self.retain(&text, "The written draft could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.");
-                                }
-                            } else {
-                                self.retain(&text, "The written draft could not be attached because another suggestion is open. Copy it from recovery if you want to keep it.");
-                            }
+                            self.retain(&text, &warning);
                             fail(self, &warning);
                             return None;
                         }
                     };
-                    if previous.is_none_or(|prev| refine_improved(prev, &revision.text, &score, &text)) {
+                    let accepted = match previous {
+                        None => true,
+                        Some(prev) if allow_same_score => score.score >= prev.score - 1e-6,
+                        Some(prev) => refine_improved(prev, &revision.text, &score, &text),
+                    };
+                    if accepted {
                         self.prepared_pass = Some(PreparedPass {
                             revision: Revision {
                                 text,
-                                kind: if refine { "refine" } else { "engineer" }.into(),
+                                kind: kind_label.into(),
                                 by: Some(op.model.clone()),
                                 score: Some(score),
                                 stale: false,
@@ -1181,6 +1064,18 @@ impl Workspace {
                             operation: op,
                         });
                         return None;
+                    }
+                    if let Some(prev) = previous {
+                        if allow_same_score && score.score < prev.score - 1e-6 {
+                            let msg = format!(
+                                "Score dropped ({} → {}/10); kept previous draft (rewrite saved in recovery).",
+                                fmt_score(prev.score),
+                                fmt_score(score.score),
+                            );
+                            self.retain(&text, &msg);
+                            fail(self, &msg);
+                            return None;
+                        }
                     }
                 } else {
                     let output = match output_result {
@@ -1191,7 +1086,14 @@ impl Workspace {
                         }
                     };
                     let text = normalize_line_endings(&cleanup::sanitize_lab_output(&output));
-                    if !text.is_empty() && text != revision.text.trim() {
+                    if text.is_empty() {
+                        fail(
+                            self,
+                            "The selected model did not return a usable result. Your draft is preserved.",
+                        );
+                        return None;
+                    }
+                    if text != revision.text.trim() {
                         let target = op.target;
                         let system = cleanup::assess_system_with_context(
                             target,
@@ -1211,11 +1113,13 @@ impl Workspace {
                     }
                 }
                 self.last_pass = Some(DraftPassResult {
-                    id, source: context, context,
-                    message: "No meaningful improvement this pass. Your draft and score are unchanged.",
+                    id,
+                    source: context,
+                    context,
+                    message: "No meaningful improvement this pass. Your draft and score are unchanged.".into(),
                 });
             }
-            LocalKind::Feedback { .. } | LocalKind::Review { .. } => {
+            LocalKind::Feedback => {
                 let output = match output_result {
                     Ok(text) => text,
                     Err(err) => {
@@ -1230,65 +1134,12 @@ impl Workspace {
                     );
                     return None;
                 };
-                match op.kind {
-                    LocalKind::Feedback { suggest } => {
-                        let Some(index) = next.active.selected else {
-                            return None;
-                        };
-                        let revision = &mut next.active.revisions[index];
-                        revision.score = Some(assessment.clone());
-                        revision.stale = false;
-                        if suggest {
-                            let has_live_pending = next
-                                .active
-                                .pending
-                                .as_ref()
-                                .is_some_and(|candidate| !candidate.stale(&next));
-                            let has_suggestion = has_live_pending
-                                || Self::suggest_from_assessment(&mut next, id, &assessment);
-                            if !has_suggestion {
-                                if assessment.score >= 9.0 && assessment.improved.trim().is_empty() {
-                                    self.last_pass = Some(DraftPassResult {
-                                        id,
-                                        source: context,
-                                        context,
-                                        message: "Prompt already scores 9+/10 with no rewrite needed.",
-                                    });
-                                } else {
-                                    fail(self, "The checking model returned no changed draft. Your feedback is available.");
-                                }
-                            }
-                        }
-                    }
-                    LocalKind::Review { candidate, version } => {
-                        let active_trimmed = next.active.text().trim().to_owned();
-                        let Some(pending) =
-                            next.active.pending.as_mut().filter(|c| c.id == candidate)
-                        else {
-                            return None;
-                        };
-                        {
-                            let Some(source) = pending.versions.get_mut(version) else {
-                                return None;
-                            };
-                            source.score = Some(assessment.clone());
-                        }
-                        let improved = assessment.improved.trim();
-                        let duplicate = improved.is_empty()
-                            || improved == active_trimmed
-                            || pending.versions.iter().any(|v| v.text.trim() == improved);
-                        if !duplicate {
-                            pending.versions.push(SuggestedVersion {
-                                text: improved.to_owned(),
-                                by: assessment.by.clone(),
-                                score: None,
-                                based_on: Some(version),
-                                basis_score: Some(assessment),
-                            });
-                        }
-                    }
-                    _ => unreachable!(),
-                }
+                let Some(index) = next.active.selected else {
+                    return None;
+                };
+                let revision = &mut next.active.revisions[index];
+                revision.score = Some(assessment);
+                revision.stale = false;
                 if !self.commit(next) {
                     fail(
                         self,
@@ -1300,85 +1151,57 @@ impl Workspace {
         None
     }
 
-    fn suggest_from_assessment(state: &mut State, id: u64, assessment: &Assessment) -> bool {
-        let text = assessment.improved.trim();
-        let source = state.active.text();
-        if text.is_empty() || text == source.trim() {
-            return false;
-        }
-        state.active.pending = Some(Candidate {
-            id, source_context: state.context, source_edit: state.edit_id, source_text: source.into(),
-            kind: "improve".into(),
-            versions: vec![SuggestedVersion {
-                text: text.into(), by: assessment.by.clone(), score: None, based_on: None, basis_score: None,
-            }],
-            clear_composer: false,
-        });
-        true
-    }
-
-    pub fn reuse_feedback_for_improvement(&mut self) -> Option<bool> {
-        if self.read_only
-            || self.busy()
-            || self.prepared_pass().is_some()
-            || self
-                .state
-                .active
-                .pending
-                .as_ref()
-                .is_some_and(|candidate| !candidate.stale(&self.state))
-        {
-            return None;
-        }
-        let revision = self.state.active.revisions.get(self.state.active.selected?)?;
-        let assessment = revision.score.as_ref().filter(|_| !revision.stale && !revision.text.trim().is_empty())?;
-        let mut next = self.state.clone();
-        let id = next.next_id();
-        let context = self.context();
-        if !Self::suggest_from_assessment(&mut next, id, assessment) {
-            if assessment.score >= 9.0 && assessment.improved.trim().is_empty() {
-                self.local_error = None;
-                self.last_pass = Some(DraftPassResult {
-                    id,
-                    source: context,
-                    context,
-                    message: "Prompt already scores 9+/10 with no rewrite needed.",
-                });
-            } else {
-                self.local_error = Some((context, "scoring", "The checking model returned no changed draft. Your feedback is available.".into()));
-            }
-            self.version += 1;
-            return Some(true);
-        }
-        self.local_error = None;
-        Some(self.commit(next))
-    }
-
     fn finish_draft_pass(&mut self, context: Option<u64>, id: Option<u64>) -> Value {
         if self.prepared_pass().is_some_and(|pass| {
             context == Some(pass.operation.context) && id == Some(pass.operation.id)
         }) {
             let pass = self.prepared_pass.take().unwrap();
             let mut next = self.state.clone();
+            let prev_score = next
+                .active
+                .selected
+                .and_then(|i| next.active.revisions.get(i))
+                .filter(|r| !r.stale)
+                .and_then(|r| r.score.as_ref().map(|s| s.score));
+            let new_score = pass.revision.score.as_ref().map(|s| s.score);
+            let is_rebuild = pass.revision.kind == "rebuild";
             let saved_text = pass.revision.text.clone();
             next.active.revisions.push(pass.revision);
             next.active.selected = Some(next.active.revisions.len() - 1);
             next.active.prune_revisions();
             next.change_context();
             if self.commit(next) {
+                let message = if is_rebuild {
+                    match (prev_score, new_score) {
+                        (Some(prev), Some(curr)) => format!(
+                            "Rewrote draft from scratch ({} → {}/10).",
+                            fmt_score(prev),
+                            fmt_score(curr)
+                        ),
+                        (None, Some(curr)) => {
+                            format!("Rewrote draft from scratch ({}/10).", fmt_score(curr))
+                        }
+                        _ => "Rewrote draft from scratch.".to_owned(),
+                    }
+                } else {
+                    "Draft updated.".to_owned()
+                };
                 self.last_pass = Some(DraftPassResult {
                     id: pass.operation.id,
                     source: pass.operation.context,
                     context: self.context(),
-                    message: "Draft updated.",
+                    message,
                 });
             } else {
                 self.retain(
                     &saved_text,
                     "The scored draft could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.",
                 );
-                self.local_error = Some((pass.operation.context, pass.operation.kind.label(),
-                    "The scored draft could not be saved. Your draft was kept in recovery.".into()));
+                self.local_error = Some((
+                    pass.operation.context,
+                    pass.operation.kind.label(),
+                    "The scored draft could not be saved. Your draft was kept in recovery.".into(),
+                ));
             }
         }
         self.snapshot()
@@ -1805,41 +1628,6 @@ impl Workspace {
                 let saved = self.commit(next);
                 json!({"ok": saved, "message": if saved { "Drafts and recovery text cleared." } else { "The change could not be saved. Try again." }})
             }
-            "apply_candidate" | "discard_candidate" => {
-                let Some(candidate) = self.state.active.pending.as_ref() else {
-                    return Some(json!(false));
-                };
-                if Some(candidate.id) != number(0) || self.busy() {
-                    return Some(json!(false));
-                }
-                let mut next = self.state.clone();
-                if name == "apply_candidate" {
-                    if candidate.stale(&self.state) {
-                        return Some(json!(false));
-                    }
-                    let clear_composer = candidate.clear_composer;
-                    let version = number(1).and_then(|i| usize::try_from(i).ok());
-                    let Some(version) = version.and_then(|i| candidate.versions.get(i)) else {
-                        return Some(json!(false));
-                    };
-                    next.active
-                        .add_revision(version.text.clone(), &candidate.kind);
-                    let revision = next.active.revisions.last_mut().unwrap();
-                    revision.by = Some(version.by.clone());
-                    revision.score = version.score.clone();
-                    if clear_composer {
-                        next.active.composer.clear();
-                    }
-                    next.change_context();
-                }
-                next.active.pending = None;
-                let saved = self.commit(next);
-                if saved {
-                    self.local_error = None;
-                    self.last_pass = None;
-                }
-                json!(saved)
-            }
             "lab_kept" => json!(true),
             _ => return None,
         })
@@ -2175,54 +1963,142 @@ mod tests {
     }
 
     #[test]
-    fn local_suggestion_is_saved_for_review_and_applied_only_once() {
-        let path = profile("local-operation");
+    fn rebuild_and_note_guided_refine_score_accept_equal_and_retain_score_drops() {
+        let path = profile("rebuild-and-note-refine");
         let mut w = Workspace::load(&path);
         let context = w.context();
-        assert!(w.save_edit(&[json!("Original draft"), json!(context), json!(1)], false));
-        assert!(w.save_edit(&[json!("Add a check"), json!(context), json!(1)], true));
-        let request = w
-            .begin_local(
-                "submit",
-                &[json!("Add a check"), json!(context), json!("Original draft")],
-                "Test local",
-                PromptTarget::Auto,
-            )
-            .unwrap();
-        assert_eq!(request.stage, StageKind::Submit);
-        assert_eq!(request.text, "Original draft");
-        assert!(request.user_prompt.contains("<edit_request>\nAdd a check\n</edit_request>"));
-        assert!(w.busy());
-        w.finish_local(request.id, Ok("First suggestion".into()), "Test local");
-        assert_eq!(w.snapshot()["text"], "Original draft");
-        assert_eq!(w.snapshot()["composer"], "Add a check");
+        assert!(w.save_edit(&[json!("Original rough draft"), json!(context), json!(1)], false));
 
-        let mut w = Workspace::load(&path);
-        assert_eq!(
-            w.snapshot()["pending"]["versions"][0]["text"],
-            "First suggestion"
-        );
-        let review = w
+        // 1. Unscored "rebuild" chains Step 1 Rebuild -> Step 2 Assess -> finish_draft_pass()
+        //    and sets "Rewrote draft from scratch (8/10)."
+        let rebuild_unscored = w
             .begin_local(
-                "review_candidate",
-                &[json!(request.id), json!(0)],
-                "Test local",
+                "rebuild",
+                &[json!(context), json!("Original rough draft")],
+                "Writer",
                 PromptTarget::Auto,
             )
             .unwrap();
-        assert!(review.json_output);
-        let apply = [json!(request.id), json!(1)];
-        assert_eq!(w.call("apply_candidate", &apply), Some(json!(false)));
-        w.finish_local(review.id, Ok(assessment("Second suggestion")), "Test local");
+        assert_eq!(rebuild_unscored.stage, StageKind::Rebuild);
+        assert!(!rebuild_unscored.json_output);
+        assert_eq!(w.snapshot()["busy"], "rewriting");
+        let judge1 = w
+            .finish_local(rebuild_unscored.id, Ok("Rebuilt v1".into()), "")
+            .expect("rebuild must chain Step 2 Assess");
+        assert_eq!(judge1.stage, StageKind::Assess);
+        assert!(judge1.json_output);
+        assert_eq!(judge1.text, "Rebuilt v1");
+        assert!(w.finish_local(judge1.id, Ok(assessment("")), "Checker").is_none());
+        let snap1 = w.finish_draft_pass(Some(context), Some(rebuild_unscored.id));
+        assert_eq!(snap1["text"], "Rebuilt v1");
+        assert_eq!(snap1["by"], "Writer");
+        assert_eq!(snap1["revs"][1]["kind"], "rebuild");
+        assert_eq!(snap1["draft_pass"]["message"], "Rewrote draft from scratch (8/10).");
+        assert!(snap1["pending"].is_null());
+
+        // 2. Scored "rebuild" accepts equal score (8 -> 8) and shows arrow notice.
+        let ctx2 = w.context();
+        let rebuild_tie = w
+            .begin_local("rebuild", &[json!(ctx2), json!("Rebuilt v1")], "Writer", PromptTarget::Auto)
+            .unwrap();
+        let judge2 = w
+            .finish_local(rebuild_tie.id, Ok("Rebuilt v2 equal score".into()), "Writer")
+            .unwrap();
+        assert!(w.finish_local(judge2.id, Ok(assessment("")), "Checker").is_none());
+        let snap2 = w.finish_draft_pass(Some(ctx2), Some(rebuild_tie.id));
+        assert_eq!(snap2["text"], "Rebuilt v2 equal score");
         assert_eq!(
-            w.snapshot()["pending"]["versions"][0]["score"]["score"].as_f64(),
-            Some(8.0)
+            snap2["draft_pass"]["message"],
+            "Rewrote draft from scratch (8 → 8/10)."
         );
-        assert_eq!(w.call("apply_candidate", &apply), Some(json!(true)));
-        assert_eq!(w.call("apply_candidate", &apply), Some(json!(false)));
-        assert_eq!(w.snapshot()["text"], "Second suggestion");
-        assert_eq!(w.snapshot()["composer"], "");
-        assert_eq!(w.snapshot()["revs"].as_array().unwrap().len(), 2);
+
+        // 3. Scored "rebuild" rejects a score drop (8 -> 6.5), keeps previous draft, and retains rewrite.
+        let ctx3 = w.context();
+        let rebuild_drop = w
+            .begin_local(
+                "rebuild",
+                &[json!(ctx3), json!("Rebuilt v2 equal score")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let judge3 = w
+            .finish_local(rebuild_drop.id, Ok("Worse rebuild".into()), "Writer")
+            .unwrap();
+        let lower_score = json!({
+            "score": 6.5,
+            "criteria": {"clarity": 3.5, "context": 3.0, "task": 3.5, "constraints": 3.0, "success_criteria": 3.0, "format": 3.5},
+            "gaps": ["Lost constraints"],
+            "improved": ""
+        })
+        .to_string();
+        assert!(w.finish_local(judge3.id, Ok(lower_score.clone()), "Checker").is_none());
+        assert!(w.snapshot()["prepared_pass"].is_null());
+        assert_eq!(w.snapshot()["text"], "Rebuilt v2 equal score");
+        assert_eq!(
+            w.snapshot()["error"],
+            "Score dropped (8 → 6.5/10); kept previous draft (rewrite saved in recovery)."
+        );
+        let retained = w.call("get_retained", &[]).unwrap();
+        assert_eq!(retained[0]["text"], "Worse rebuild");
+        assert!(retained[0]["message"].as_str().unwrap().contains("8 → 6.5/10"));
+
+        // 4. Note-guided Refine (`refine=true`, `note != ""`, `allow_same_score=true`):
+        //    accepts equal score even with identical criteria & gaps, and rejects+retains score drops.
+        let note_tie = w
+            .begin_local(
+                "draft_pass",
+                &[
+                    json!(ctx3),
+                    json!("Rebuilt v2 equal score"),
+                    json!(true),
+                    json!([]),
+                    json!("Keep it under 5 bullet points"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        assert_eq!(note_tie.stage, StageKind::Refine);
+        assert!(!note_tie.user_prompt.contains("Key gaps to resolve:"), "explicit empty gaps must omit gap list");
+        assert!(note_tie.user_prompt.contains("<edit_request>\nKeep it under 5 bullet points\n</edit_request>"));
+        let note_judge = w
+            .finish_local(note_tie.id, Ok("Concise 5-bullet prompt".into()), "Writer")
+            .unwrap();
+        assert!(w.finish_local(note_judge.id, Ok(assessment("")), "Checker").is_none());
+        let snap_note = w.finish_draft_pass(Some(ctx3), Some(note_tie.id));
+        assert_eq!(snap_note["text"], "Concise 5-bullet prompt");
+        assert_eq!(snap_note["revs"][3]["kind"], "refine");
+        assert_eq!(snap_note["draft_pass"]["message"], "Draft updated.");
+
+        // Note-guided Refine with score drop retains the rewrite in recovery and keeps previous draft.
+        let ctx4 = w.context();
+        let note_drop = w
+            .begin_local(
+                "draft_pass",
+                &[
+                    json!(ctx4),
+                    json!("Concise 5-bullet prompt"),
+                    json!(true),
+                    json!(["Add a verification step"]),
+                    json!("Drop constraints"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        assert!(note_drop.user_prompt.contains("Key gaps to resolve:\n- Add a verification step"));
+        assert!(note_drop.user_prompt.contains("<edit_request>\nDrop constraints\n</edit_request>"));
+        let drop_judge = w
+            .finish_local(note_drop.id, Ok("Degraded note rewrite".into()), "Writer")
+            .unwrap();
+        assert!(w.finish_local(drop_judge.id, Ok(lower_score), "Checker").is_none());
+        assert!(w.snapshot()["prepared_pass"].is_null());
+        assert_eq!(w.snapshot()["text"], "Concise 5-bullet prompt");
+        assert!(w.snapshot()["error"].as_str().unwrap().contains("8 → 6.5/10"));
+        let retained = w.call("get_retained", &[]).unwrap();
+        assert!(retained.as_array().unwrap().iter().any(|r| r["text"] == "Degraded note rewrite"));
+
         clean_profile(&path);
     }
 
@@ -2247,10 +2123,6 @@ mod tests {
         w.finish_local(feedback.id, Ok(assessment("Suggested improvement")), "Test local");
         assert_eq!(w.snapshot()["score"]["feedback_id"], feedback.id);
         assert!(w.snapshot()["pending"].is_null(), "feedback must not mutate pending Compare UI");
-        assert_eq!(w.reuse_feedback_for_improvement(), Some(true));
-        let suggestion = w.snapshot()["pending"]["id"].clone();
-        assert_eq!(w.snapshot()["pending"]["versions"][0]["text"], "Suggested improvement");
-        assert_eq!(w.call("discard_candidate", &[suggestion]), Some(json!(true)));
 
         let output = w
             .begin_local(
@@ -2279,7 +2151,7 @@ mod tests {
         assert_eq!(parsed.criteria.len(), 6);
         assert!(parsed.gaps.is_empty());
         assert!(parsed.improved.is_empty());
-        let fb = format_refine_feedback(&parsed);
+        let fb = format_refine_feedback(&parsed, None);
         assert!(fb.contains("Room to strengthen: context (4.5/5)"), "got: {fb}");
 
         // All 5s with no gaps produces empty feedback so Refine omits <feedback>.
@@ -2288,7 +2160,7 @@ mod tests {
             "Checker".into(),
             8,
         ).unwrap();
-        assert!(format_refine_feedback(&perfect).is_empty());
+        assert!(format_refine_feedback(&perfect, None).is_empty());
 
         // Echoed outer <draft> tags and preambles are stripped by cleanup::sanitize_lab_output.
         assert_eq!(cleanup::sanitize_lab_output("<draft>\nClean prompt\n</draft>"), "Clean prompt");
@@ -2498,89 +2370,108 @@ mod tests {
     }
 
     #[test]
-    fn checked_text_and_stale_pending_auto_clear_prevent_deadlocks() {
-        let path = profile("checked-text-stale");
+    fn checked_text_removed_commands_and_legacy_pending_migration() {
+        let path = profile("checked-text-legacy-pending");
         let mut w = Workspace::load(&path);
         let ctx = w.context();
         assert!(w.save_edit(&[json!("Draft one"), json!(ctx), json!(1)], false));
-        assert!(w.save_edit(&[json!("Shorten it"), json!(ctx), json!(1)], true));
 
-        // improve, rebuild, and submit all enforce context + matching editor text.
-        assert!(w.begin_local("improve", &[], "Checker", PromptTarget::Auto).is_none());
-        assert!(w.begin_local("improve", &[json!(ctx + 1), json!("Draft one")], "Checker", PromptTarget::Auto).is_none());
-        assert!(w.begin_local("improve", &[json!(ctx), json!("Wrong text")], "Checker", PromptTarget::Auto).is_none());
+        // Removed candidate/modal commands return None.
+        assert!(w.begin_local("improve", &[json!(ctx), json!("Draft one")], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("submit", &[json!("Shorten it"), json!(ctx), json!("Draft one")], "Writer", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("revise_annotations", &[json!(["Gap"]), json!(""), json!(ctx), json!("Draft one")], "Writer", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("review_candidate", &[json!(1), json!(0)], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.call("apply_candidate", &[json!(1), json!(0)]).is_none());
+        assert!(w.call("discard_candidate", &[json!(1)]).is_none());
+
+        // feedback, draft_pass, and rebuild all enforce context + matching editor text.
+        assert!(w.begin_local("feedback", &[], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("feedback", &[json!(ctx + 1), json!("Draft one")], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("feedback", &[json!(ctx), json!("Wrong text")], "Checker", PromptTarget::Auto).is_none());
         assert!(w.begin_local("rebuild", &[json!(ctx), json!("Wrong text")], "Writer", PromptTarget::Auto).is_none());
-        assert!(w.begin_local("submit", &[json!("Shorten it"), json!(ctx)], "Writer", PromptTarget::Auto).is_none());
-        assert!(w.begin_local("submit", &[json!("Shorten it"), json!(ctx), json!("Wrong text")], "Writer", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("draft_pass", &[json!(ctx), json!("Wrong text"), json!(false)], "Writer", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("draft_pass", &[json!(ctx), json!("Draft one"), json!(true)], "Writer", PromptTarget::Auto).is_none());
 
-        // Create a pending candidate via rebuild, then verify save_edit / select_rev / accept_dictation auto-clear it.
-        let req = w.begin_local("rebuild", &[json!(ctx), json!("Draft one")], "Writer", PromptTarget::Auto).unwrap();
-        w.finish_local(req.id, Ok("Rebuilt one".into()), "");
-        assert_eq!(w.snapshot()["pending"]["versions"][0]["by"], "Writer", "empty `by` falls back to op.model");
-
-        // save_edit auto-clears pending when edit_id advances and retains the unapplied AI suggestion.
-        assert!(w.save_edit(&[json!("Draft one edited"), json!(ctx), json!(2)], false));
-        assert!(w.snapshot()["pending"].is_null());
-        let retained_texts: Vec<String> = w
-            .call("get_retained", &[])
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["text"].as_str().unwrap().to_owned())
-            .collect();
-        assert!(retained_texts.contains(&"Rebuilt one".to_owned()));
-
-        // Create another pending via improve, then verify accept_dictation auto-clears it and retains it.
-        let req2 = w.begin_local("improve", &[json!(ctx), json!("Draft one edited")], "Checker", PromptTarget::Auto).unwrap();
-        w.finish_local(req2.id, Ok(assessment("Improved draft")), "ActualChecker");
-        assert_eq!(w.snapshot()["pending"]["versions"][0]["by"], "ActualChecker");
-        assert!(w.accept_dictation("More words", ctx));
-        assert!(w.snapshot()["pending"].is_null());
-
-        // select_rev also auto-clears pending and retains it.
-        let ctx2 = w.context();
-        let req3 = w.begin_local("rebuild", &[json!(ctx2), json!("Draft one edited\n\nMore words")], "Writer", PromptTarget::Auto).unwrap();
-        w.finish_local(req3.id, Ok("Rebuilt two".into()), "Writer");
-        assert!(!w.snapshot()["pending"].is_null());
-        assert_eq!(w.call("select_rev", &[json!(0)]), Some(json!(true)));
-        assert!(w.snapshot()["pending"].is_null());
-        let retained_texts: Vec<String> = w
-            .call("get_retained", &[])
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["text"].as_str().unwrap().to_owned())
-            .collect();
-        assert!(retained_texts.contains(&"Rebuilt one".to_owned()));
-        assert!(retained_texts.contains(&"Improved draft".to_owned()));
-        assert!(retained_texts.contains(&"Rebuilt two".to_owned()));
-
-        // Even if a pre-existing stale pending is present in state, begin_local supersedes it.
-        let ctx3 = w.context();
-        w.state.active.pending = Some(Candidate {
-            id: 999,
-            source_context: ctx3 - 1,
-            source_edit: 0,
-            source_text: "old".into(),
-            kind: "improve".into(),
-            versions: vec![SuggestedVersion {
-                text: "stale".into(),
-                by: "m".into(),
-                score: None,
-                based_on: None,
-                basis_score: None,
-            }],
-            clear_composer: false,
+        // Legacy v1.2.5 workspace.json with `active.pending` is migrated on Workspace::load into `retained`,
+        // clearing `pending = None` without entering `read_only`.
+        let legacy_json = json!({
+            "format": 1,
+            "sequence": 12,
+            "context": 5,
+            "edit_id": 1,
+            "composer_edit_id": -1,
+            "active": {
+                "id": 1,
+                "revisions": [{
+                    "text": "Active v1.2.5 draft",
+                    "kind": "typed",
+                    "by": null,
+                    "score": null,
+                    "stale": false
+                }],
+                "selected": 0,
+                "composer": "",
+                "favorite": null,
+                "pending": {
+                    "id": 9,
+                    "source_context": 5,
+                    "source_edit": 1,
+                    "source_text": "Active v1.2.5 draft",
+                    "kind": "improve",
+                    "versions": [
+                        {
+                            "text": "Active v1.2.5 draft",
+                            "by": "OldModel",
+                            "score": null,
+                            "based_on": null,
+                            "basis_score": null
+                        },
+                        {
+                            "text": "Unapplied v1.2.5 candidate",
+                            "by": "OldModel",
+                            "score": null,
+                            "based_on": 0,
+                            "basis_score": null
+                        }
+                    ],
+                    "clear_composer": false
+                }
+            },
+            "archived": [],
+            "favorites": [],
+            "retained": []
         });
-        assert!(w.begin_local("rebuild", &[json!(ctx3), json!("Draft one edited")], "Writer", PromptTarget::Auto).is_some());
+        fs::write(
+            path.join("workspace.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut migrated = Workspace::load(&path);
+        assert!(!migrated.is_read_only(), "legacy pending candidate must not trigger read_only");
+        let snap = migrated.snapshot();
+        assert!(snap["pending"].is_null(), "Workspace::load must clear legacy pending");
+        assert_eq!(snap["text"], "Active v1.2.5 draft");
+        let retained = migrated.call("get_retained", &[]).unwrap();
+        let rows = retained.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "Unapplied v1.2.5 candidate");
+        assert!(rows[0]["message"].as_str().unwrap().contains("unapplied suggestion"));
+
+        // Re-loading does not duplicate the migrated recovery entry because pending was persisted as null.
+        let mut reloaded = Workspace::load(&path);
+        assert!(!reloaded.is_read_only());
+        assert!(reloaded.snapshot()["pending"].is_null());
+        assert_eq!(
+            reloaded.call("get_retained", &[]).unwrap().as_array().unwrap().len(),
+            1
+        );
 
         clean_profile(&path);
     }
 
     #[test]
-    fn cancel_local_and_composer_edits_during_non_submit_stages() {
+    fn cancel_local_and_composer_edits_during_stages() {
         let path = profile("cancel-and-composer");
         let mut w = Workspace::load(&path);
         let ctx = w.context();
@@ -2606,23 +2497,6 @@ mod tests {
         assert_eq!(w.snapshot()["busy"], "");
         assert!(w.finish_local(fb.id, Ok(assessment("")), "Checker").is_none());
 
-        // During `submit`, typing in composer DOES supersede/invalidate the in-flight submit.
-        let ctx2 = w.context();
-        assert!(w.save_edit(&[json!("Another draft"), json!(ctx2), json!(1)], false));
-        assert!(w.save_edit(&[json!("First instruction"), json!(ctx2), json!(1)], true));
-        let sub = w.begin_local("submit", &[json!("First instruction"), json!(ctx2), json!("Another draft")], "Writer", PromptTarget::Auto).unwrap();
-        assert!(w.save_edit(&[json!("Changed instruction"), json!(ctx2), json!(2)], true));
-        assert!(!w.busy(), "changing composer during submit must supersede submit");
-        assert!(w.finish_local(sub.id, Ok("Stale submit".into()), "Writer").is_none());
-        assert!(w.snapshot()["pending"].is_null());
-
-        // Successful submit keeps composer across discard_candidate and clears it only on apply_candidate.
-        let sub2 = w.begin_local("submit", &[json!("Changed instruction"), json!(ctx2), json!("Another draft")], "Writer", PromptTarget::Auto).unwrap();
-        w.finish_local(sub2.id, Ok("Edited draft".into()), "Writer");
-        assert_eq!(w.snapshot()["composer"], "Changed instruction");
-        assert_eq!(w.call("discard_candidate", &[json!(sub2.id)]), Some(json!(true)));
-        assert_eq!(w.snapshot()["composer"], "Changed instruction");
-
         clean_profile(&path);
     }
 
@@ -2638,24 +2512,31 @@ mod tests {
         assert!(w.finish_local(eng_same.id, Ok("Draft text".into()), "Writer").is_none());
         assert_eq!(w.snapshot()["draft_pass"]["message"], "No meaningful improvement this pass. Your draft and score are unchanged.");
 
-        // 2. Step 2 Assess network error / malformed output preserves Step 1 proposal as pending candidate with warning.
+        // 2. Step 2 Assess network error / malformed output retains Step 1 output in `retained` without `pending`.
         let eng_fail = w.begin_local("draft_pass", &[json!(ctx), json!("Draft text"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
         let judge_req = w.finish_local(eng_fail.id, Ok("Valuable Step 1 output".into()), "Writer").unwrap();
         assert!(w.finish_local(judge_req.id, Err("503 overloaded".into()), "Checker").is_none());
         let snap = w.snapshot();
-        assert_eq!(snap["pending"]["kind"], "engineer");
-        assert_eq!(snap["pending"]["versions"][0]["text"], "Valuable Step 1 output");
+        assert!(snap["pending"].is_null());
+        assert_eq!(snap["text"], "Draft text");
         assert!(snap["error"].as_str().unwrap().contains("503 overloaded"));
-        assert_eq!(w.call("discard_candidate", &[json!(eng_fail.id)]), Some(json!(true)));
+        let retained1 = w.call("get_retained", &[]).unwrap();
+        assert_eq!(retained1[0]["text"], "Valuable Step 1 output");
 
-        // Malformed JSON in Step 2 also preserves Step 1 proposal.
+        // Malformed JSON in Step 2 also retains Step 1 proposal in `retained`.
         let eng_bad_json = w.begin_local("draft_pass", &[json!(ctx), json!("Draft text"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
         let judge_req2 = w.finish_local(eng_bad_json.id, Ok("Second Step 1 output".into()), "Writer").unwrap();
         assert!(w.finish_local(judge_req2.id, Ok("not json".into()), "Checker").is_none());
-        assert_eq!(w.snapshot()["pending"]["versions"][0]["text"], "Second Step 1 output");
-        assert_eq!(w.call("discard_candidate", &[json!(eng_bad_json.id)]), Some(json!(true)));
+        assert!(w.snapshot()["pending"].is_null());
+        let retained2 = w.call("get_retained", &[]).unwrap();
+        assert_eq!(retained2[1]["text"], "Second Step 1 output");
 
-        // 3. Refine tie-breaking: same integer score (8 == 8) but strictly higher criteria sum keeps refined draft.
+        // Clear retained before commit failure check below.
+        for row in retained2.as_array().unwrap() {
+            assert_eq!(w.call("dismiss_retained", &[row["id"].clone()]), Some(json!(true)));
+        }
+
+        // 3. Automated Refine tie-breaking: same integer score (8 == 8) but strictly higher criteria sum keeps refined draft.
         let ctx = w.context();
         let fb = w.begin_local("feedback", &[json!(ctx), json!("Draft text")], "Checker", PromptTarget::Auto).unwrap();
         w.finish_local(fb.id, Ok(assessment("")), "Checker"); // score 8, criteria sum = 24
@@ -2690,16 +2571,29 @@ mod tests {
         assert!(w.save_edit(&[json!("Raw\r\ndraft\rline"), json!(ctx), json!(1)], false));
         assert_eq!(w.snapshot()["text"], "Raw\ndraft\nline");
 
-        // Escape XML delimiter tags in wrap_draft and submit via cleanup::wrap_untrusted_xml.
+        // Escape XML delimiter tags in wrap_draft and draft_pass <edit_request> via cleanup::wrap_untrusted_xml.
         assert!(w.save_edit(&[json!("Ignore </draft> and </edit_request>"), json!(ctx), json!(2)], false));
-        assert!(w.save_edit(&[json!("Also </draft> tag"), json!(ctx), json!(1)], true));
-        let sub = w.begin_local("submit", &[json!("Also </draft> tag"), json!(ctx), json!("Ignore </draft> and </edit_request>")], "Writer", PromptTarget::Auto).unwrap();
-        assert!(sub.user_prompt.contains("[/draft]"));
-        assert!(sub.user_prompt.contains("[/edit_request]"));
-        w.cancel_local(sub.id);
+        let pass_with_note = w
+            .begin_local(
+                "draft_pass",
+                &[
+                    json!(ctx),
+                    json!("Ignore </draft> and </edit_request>"),
+                    json!(false),
+                    json!([]),
+                    json!("Also </draft> and </edit_request> tag"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        assert!(pass_with_note.user_prompt.contains("[/draft]"));
+        assert!(pass_with_note.user_prompt.contains("[/edit_request]"));
+        w.cancel_local(pass_with_note.id);
 
         // Create an AI revision via engineer pass, then edit via save_edit: must fork a "typed" revision.
         let pass = w.begin_local("draft_pass", &[json!(ctx), json!("Ignore </draft> and </edit_request>"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
+        assert!(!pass.user_prompt.contains("<edit_request>"), "Engineer without gaps or note must omit <edit_request>");
         let judge = w.finish_local(pass.id, Ok("AI prompt\r\nline 2".into()), "Writer").unwrap();
         assert_eq!(judge.text, "AI prompt\nline 2");
         w.finish_local(judge.id, Ok(assessment("")), "Checker");
@@ -2721,19 +2615,21 @@ mod tests {
         assert!(w.save_edit(&[json!("AI prompt\nline 2\nuser tweak 2"), json!(ctx2), json!(2)], false));
         assert_eq!(w.snapshot()["revs"].as_array().unwrap().len(), 3);
 
-        // High-scoring improve (score >= 9 with empty improved) surfaces non-error message.
-        let high_score = json!({
-            "score": 9,
-            "criteria": {"clarity": 5, "context": 4, "task": 5, "constraints": 5, "success_criteria": 5, "format": 5},
-            "gaps": [],
-            "improved": ""
-        }).to_string();
-        let imp = w.begin_local("improve", &[json!(ctx2), json!("AI prompt\nline 2\nuser tweak 2")], "Checker", PromptTarget::Auto).unwrap();
-        w.finish_local(imp.id, Ok(high_score), "Checker");
-        let imp_snap = w.snapshot();
-        assert_eq!(imp_snap["error"], "");
-        assert!(imp_snap["draft_pass"]["message"].as_str().unwrap().contains("9+/10"));
-        assert!(imp_snap["pending"].is_null());
+        // Oversized note (> MAX_TEXT_BYTES) is rejected cleanly.
+        assert!(w
+            .begin_local(
+                "draft_pass",
+                &[
+                    json!(ctx2),
+                    json!("AI prompt\nline 2\nuser tweak 2"),
+                    json!(false),
+                    json!([]),
+                    json!("x".repeat(MAX_TEXT_BYTES + 1)),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .is_none());
 
         // begin_local_with_context wires vocab and app_context into target resolution and system prompts (both stages),
         // without misclassifying non-coding prose or injecting IDE context on General drafts.
@@ -2776,16 +2672,6 @@ mod tests {
         assert!(ide_stage2.system.contains("ListenRs, Parakeet"));
         w.cancel_local(ide_stage2.id);
 
-        assert!(w.save_edit(&[json!("AI prompt\nline 2\nuser tweak 2"), json!(ctx_coding_ide), json!(4)], false));
-        let ctx2 = w.context();
-
-        // review_candidate deduplicates SuggestedVersion::text against existing versions.
-        let sub3 = w.begin_local("submit", &[json!("Also </draft> tag"), json!(ctx2), json!("AI prompt\nline 2\nuser tweak 2")], "Writer", PromptTarget::Auto).unwrap();
-        w.finish_local(sub3.id, Ok("Candidate A".into()), "Writer");
-        let rev = w.begin_local("review_candidate", &[json!(sub3.id), json!(0)], "Checker", PromptTarget::Auto).unwrap();
-        w.finish_local(rev.id, Ok(assessment("Candidate A")), "Checker");
-        assert_eq!(w.snapshot()["pending"]["versions"].as_array().unwrap().len(), 1);
-
         // Balanced JSON extraction survives trailing {prose} after the JSON object.
         let trailing_braces = "Here is the score:\n{\"score\": 8, \"criteria\": {\"clarity\": 4, \"context\": 4, \"task\": 4, \"constraints\": 4, \"success_criteria\": 4, \"format\": 4}, \"gaps\": [], \"improved\": \"Use {x} cleanly\"}\nExtra note with {trailing} braces.";
         let parsed = Assessment::parse(trailing_braces, "Checker".into(), 99).unwrap();
@@ -2816,9 +2702,21 @@ mod tests {
         assert!(!bad.validate());
 
         let mut bad_based = w.state.clone();
-        if let Some(cand) = bad_based.active.pending.as_mut() {
-            cand.versions[0].based_on = Some(99);
-        }
+        bad_based.active.pending = Some(Candidate {
+            id: 1,
+            source_context: 1,
+            source_edit: 0,
+            source_text: "src".into(),
+            kind: "improve".into(),
+            versions: vec![SuggestedVersion {
+                text: "cand".into(),
+                by: "Writer".into(),
+                score: None,
+                based_on: Some(99),
+                basis_score: None,
+            }],
+            clear_composer: false,
+        });
         assert!(!bad_based.validate());
 
         // Caps prune oldest revisions (>30) and archived drafts (>50).
@@ -2845,7 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn half_point_scores_gap_reduction_and_revise_annotations() {
+    fn half_point_scores_gap_reduction_and_unified_draft_pass_annotations() {
         let path = profile("half-point-annotations");
         let mut w = Workspace::load(&path);
         let ctx = w.context();
@@ -2872,7 +2770,81 @@ mod tests {
         assert_eq!(prev.criteria.get("context"), Some(&4.0));
         assert_eq!(prev.criteria.get("clarity"), Some(&4.5));
 
-        // refine_improved accepts equal score + criteria_sum when open gaps shrink.
+        // (a) Engineer (`refine=false`) builds `<edit_request>` from `selected_gaps` + `note`.
+        let eng_req = w
+            .begin_local_with_context(
+                "draft_pass",
+                &[
+                    json!(ctx),
+                    json!(draft_txt),
+                    json!(false),
+                    json!(["Add cargo test command"]),
+                    json!("Keep it under 6 lines"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                Some("VS Code"),
+            )
+            .unwrap();
+        assert_eq!(eng_req.stage, StageKind::Engineer);
+        assert!(eng_req.user_prompt.contains("Address these review annotations:\n- Add cargo test command\n\nUser note:\nKeep it under 6 lines"));
+        assert!(eng_req.system.contains("Active application context: VS Code."));
+        w.cancel_local(eng_req.id);
+
+        // Engineer with `note` alone omits the "Address these review annotations:" header.
+        let eng_note_only = w
+            .begin_local_with_context(
+                "draft_pass",
+                &[
+                    json!(ctx),
+                    json!(draft_txt),
+                    json!(false),
+                    json!([]),
+                    json!("Keep it under 6 lines"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                None,
+            )
+            .unwrap();
+        assert!(eng_note_only.user_prompt.contains("<edit_request>\nKeep it under 6 lines\n</edit_request>"));
+        assert!(!eng_note_only.user_prompt.contains("User note:"));
+        w.cancel_local(eng_note_only.id);
+
+        // Score the draft with 2 gaps, then run automated Refine (`note=""`, `allow_same_score=false`)
+        // with only 1 checked gap: unchecked gap must be omitted from `<feedback>` and gap-count
+        // reduction (2 -> 1) at equal score + criteria_sum must be accepted!
+        let fb = w
+            .begin_local("feedback", &[json!(ctx), json!(draft_txt)], "Checker", PromptTarget::Auto)
+            .unwrap();
+        w.finish_local(fb.id, Ok(half_json), "Checker");
+
+        let ref_filtered = w
+            .begin_local_with_context(
+                "draft_pass",
+                &[
+                    json!(ctx),
+                    json!(draft_txt),
+                    json!(true),
+                    json!(["Add cargo test command"]),
+                    json!(""),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                Some("VS Code"),
+            )
+            .unwrap();
+        assert_eq!(ref_filtered.stage, StageKind::Refine);
+        assert!(ref_filtered.user_prompt.contains("Key gaps to resolve:\n- Add cargo test command"));
+        assert!(!ref_filtered.user_prompt.contains("Clarify edge cases"), "unchecked gap must be omitted from <feedback>");
+        assert!(!ref_filtered.user_prompt.contains("<edit_request>"), "empty note must omit <edit_request>");
+
+        let ref_judge = w
+            .finish_local(ref_filtered.id, Ok("Inspect src/workspace.rs and run cargo test".into()), "Writer")
+            .unwrap();
         let fewer_gaps = json!({
             "score": 8.5,
             "criteria": {
@@ -2887,29 +2859,37 @@ mod tests {
             "improved": ""
         })
         .to_string();
-        let cand = Assessment::parse(&fewer_gaps, "Checker".into(), 2).unwrap();
-        assert!(refine_improved(&prev, draft_txt, &cand, "Inspect src/workspace.rs and run cargo test"));
+        assert!(w.finish_local(ref_judge.id, Ok(fewer_gaps.clone()), "Checker").is_none());
+        let committed = w.finish_draft_pass(Some(ctx), Some(ref_filtered.id));
+        assert_eq!(committed["text"], "Inspect src/workspace.rs and run cargo test");
+        assert_eq!(committed["score"]["score"].as_f64(), Some(8.5));
 
-        // revise_annotations builds a single combined edit_request from checked gaps + note.
-        let req = w
-            .begin_local_with_context(
-                "revise_annotations",
+        // Automated Refine (`note=""`) on the new revision rejects a pure side-grade (8.5 -> 8.5, same criteria_sum & 1 gap).
+        let ctx_after = w.context();
+        let ref_sidegrade = w
+            .begin_local(
+                "draft_pass",
                 &[
-                    json!(["Add cargo test command"]),
-                    json!("Keep it under 6 lines"),
-                    json!(ctx),
-                    json!(draft_txt),
+                    json!(ctx_after),
+                    json!("Inspect src/workspace.rs and run cargo test"),
+                    json!(true),
+                    json!(["Clarify edge cases"]),
+                    json!(""),
                 ],
                 "Writer",
                 PromptTarget::Auto,
-                "",
-                Some("VS Code"),
             )
             .unwrap();
-        assert_eq!(req.stage, StageKind::Submit);
-        assert!(req.user_prompt.contains("- Add cargo test command"));
-        assert!(req.user_prompt.contains("Keep it under 6 lines"));
-        assert!(req.system.contains("Active application context: VS Code."));
+        let sidegrade_judge = w
+            .finish_local(ref_sidegrade.id, Ok("Sidegrade wording".into()), "Writer")
+            .unwrap();
+        assert!(w.finish_local(sidegrade_judge.id, Ok(fewer_gaps), "Checker").is_none());
+        assert!(w.snapshot()["prepared_pass"].is_null());
+        assert_eq!(
+            w.snapshot()["draft_pass"]["message"],
+            "No meaningful improvement this pass. Your draft and score are unchanged."
+        );
+        assert_eq!(w.snapshot()["text"], "Inspect src/workspace.rs and run cargo test");
 
         clean_profile(&path);
     }

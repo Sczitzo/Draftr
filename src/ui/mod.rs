@@ -2,7 +2,7 @@
 //!
 //! Modular split:
 //! - `widgets`: shared visual primitives (border-inline frames, pill toggles, 3-band theme tiles, sparklines, icons)
-//! - `dictate_lab`: Dictate page + Prompt Lab page + Compare suggestion modal
+//! - `dictate_lab`: Dictate page + Prompt Lab page
 //! - `meetings_history`: Local Meeting Notetaker page + History & 4-week stats page
 //! - `settings`: Direction A filterable split-pane Settings + interactive Hotkey Picker modal
 
@@ -84,18 +84,6 @@ pub struct LabAssessmentView {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct LabCandidateView {
-    pub id: u64,
-    pub version_idx: usize,
-    pub original: String,
-    pub suggestion: String,
-    pub label: String,
-    pub model: String,
-    pub note: String,
-    pub assessment: Option<LabAssessmentView>,
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct ArchivedDraftItem {
     pub id: String,
     pub label: String,
@@ -104,7 +92,6 @@ pub struct ArchivedDraftItem {
 #[derive(Clone, Debug, Default)]
 pub struct LabUiState {
     pub draft: String,
-    pub instruction: String,
     pub busy_label: String,
     pub stream_chars: usize,
     pub status_note: String,
@@ -115,9 +102,6 @@ pub struct LabUiState {
     pub current_rev: usize,
     pub assessment: Option<LabAssessmentView>,
     pub assessment_stale: bool,
-    pub candidate: Option<LabCandidateView>,
-    pub compare_open: bool,
-    pub compare_show_original: bool,
     pub show_models_popover: bool,
     pub show_more_menu: bool,
     pub show_library: bool,
@@ -268,21 +252,14 @@ pub enum UiAction {
     // Prompt Lab
     LabDraftChanged(String),
     LabDraftBlurred,
-    LabInstructionChanged(String),
     LabCancel,
     LabNewDraft,
-    LabEngineer,
-    LabSuggestChanges,
-    LabRewriteScratch,
-    LabApplyInstruction(String),
-    LabReviseAnnotations {
+    LabEngineer {
         selected_gaps: Vec<String>,
         note: String,
     },
+    LabRewriteScratch,
     LabScoreDraft,
-    LabApplyCandidate,
-    LabDiscardCandidate,
-    LabReviewCandidate,
     LabSelectRevision(usize),
     LabPasteDraft,
     LabSaveFavorite(String),

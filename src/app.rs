@@ -14,8 +14,8 @@ use crate::storage::{
 use crate::theme::{self, blend, LayoutId, Palette, ThemeId};
 use crate::ui::{
     self, ArchivedDraftItem, HistoryStatsView, HistoryUiState, HotkeyModalState,
-    LabAssessmentView, LabCandidateView, LabUiState, MeetingUiState, ModelStatusSnapshot,
-    SettingsSection, SettingsUiState, UiAction, UiView,
+    LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, SettingsSection,
+    SettingsUiState, UiAction, UiView,
 };
 use crate::workspace::StageKind;
 use crate::{audio, lantern, models, updater, winput};
@@ -195,11 +195,8 @@ pub struct ListenApp {
 
     lab_ui: LabUiState,
     lab_edit_id: i64,
-    lab_composer_edit_id: i64,
     lab_draft_dirty: Option<DebouncedEdit>,
-    lab_instruction_dirty: Option<DebouncedEdit>,
     lab_draft_save_error: Option<String>,
-    lab_instruction_save_error: Option<String>,
     pending_claude_model: Option<(String, DebouncedEdit)>,
     active_lab_job: Option<ActiveLabJob>,
     lab_app_context: Option<String>,
@@ -453,11 +450,8 @@ impl ListenApp {
             recent_open: false,
             lab_ui: LabUiState::default(),
             lab_edit_id: 0,
-            lab_composer_edit_id: 0,
             lab_draft_dirty: None,
-            lab_instruction_dirty: None,
             lab_draft_save_error: None,
-            lab_instruction_save_error: None,
             pending_claude_model: None,
             active_lab_job: None,
             lab_app_context,
@@ -524,9 +518,10 @@ impl ListenApp {
             return;
         }
         self.lab_ui.draft = "Update the Draft card in src/ui/dictate_lab.rs so hovering the Score 8/10 pill explains how the score was calculated from the 6 criteria. Match theme colors and keep the tooltip compact using native egui 0.31 primitives.".into();
-        self.lab_ui.saved_note = "✓ Saved locally".into();
+        self.lab_ui.saved_note = "Saved locally".into();
         self.lab_ui.version_label = "v2 of 2".into();
         self.lab_ui.assessment_stale = false;
+        self.lab_ui.selected_gaps = (0..2).collect();
         self.lab_ui.assessment = Some(LabAssessmentView {
             score: Some(8.0),
             prev_score: Some(6.0),
@@ -614,9 +609,6 @@ impl ListenApp {
         if let Some(eid) = snap.get("edit_id").and_then(Value::as_i64) {
             self.lab_edit_id = eid;
         }
-        if let Some(cid) = snap.get("composer_edit_id").and_then(Value::as_i64) {
-            self.lab_composer_edit_id = cid;
-        }
         if self.lab_draft_dirty.is_none()
             && self.lab_draft_save_error.is_none()
             && !self.workspace.is_read_only()
@@ -627,22 +619,12 @@ impl ListenApp {
                 }
             }
         }
-        if self.lab_instruction_dirty.is_none()
-            && self.lab_instruction_save_error.is_none()
-            && !self.workspace.is_read_only()
-        {
-            if let Some(composer) = snap.get("composer").and_then(Value::as_str) {
-                if self.lab_ui.instruction != composer {
-                    self.lab_ui.instruction = composer.to_owned();
-                }
-            }
-        }
         self.core.shared.lock().unwrap().active_draft =
             Some((self.workspace.context(), self.draft_change_stamp));
 
-        self.lab_ui.saved_note = if self.lab_draft_dirty.is_some() || self.lab_instruction_dirty.is_some() {
+        self.lab_ui.saved_note = if self.lab_draft_dirty.is_some() {
             "Unsaved edits…".into()
-        } else if self.lab_draft_save_error.is_some() || self.lab_instruction_save_error.is_some() {
+        } else if self.lab_draft_save_error.is_some() {
             if snap.get("saved").and_then(Value::as_bool) == Some(false) {
                 snap.get("save_error").and_then(Value::as_str).unwrap_or("Save failed").to_owned()
             } else {
@@ -713,42 +695,12 @@ impl ListenApp {
             .to_owned();
         if let Some(err) = snap.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.lab_ui.error = Some(err.to_owned());
-        } else if let Some(err) = self
-            .lab_draft_save_error
-            .as_deref()
-            .or(self.lab_instruction_save_error.as_deref())
-        {
+        } else if let Some(err) = self.lab_draft_save_error.as_deref() {
             self.lab_ui.error = Some(err.to_owned());
         } else if !self.workspace.busy() {
             self.lab_ui.error = None;
         }
 
-        // Pending candidate ("pending": { id, source_text, kind, versions: [...] })
-        let had_candidate = self.lab_ui.candidate.is_some();
-        self.lab_ui.candidate = snap.get("pending").and_then(|c| {
-            if c.is_null() {
-                return None;
-            }
-            let id = c.get("id").and_then(Value::as_u64)?;
-            let versions = c.get("versions").and_then(Value::as_array)?;
-            let version_idx = versions.len().checked_sub(1)?;
-            let latest = versions.get(version_idx)?;
-            let suggestion = latest.get("text").and_then(Value::as_str)?.to_owned();
-            Some(LabCandidateView {
-                id,
-                version_idx,
-                original: c.get("source_text").and_then(Value::as_str).unwrap_or(&self.lab_ui.draft).to_owned(),
-                suggestion,
-                label: c.get("kind").and_then(Value::as_str).unwrap_or("Suggestion").to_owned(),
-                model: latest.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
-                note: latest.get("note").and_then(Value::as_str).unwrap_or("").to_owned(),
-                assessment: latest.get("score").and_then(parse_assessment_view),
-            })
-        });
-        if !had_candidate && self.lab_ui.candidate.is_some() {
-            self.lab_ui.busy_label.clear();
-            self.lab_ui.stream_chars = 0;
-        }
         let busy_str = snap.get("busy").and_then(Value::as_str).unwrap_or("");
         if !busy_str.is_empty() {
             if self.lab_ui.busy_label.is_empty() {
@@ -790,9 +742,9 @@ impl ListenApp {
         }
     }
 
-    fn lab_save_failure_message(&mut self, text: &str, label: &str, capitalized: &str) -> String {
+    fn lab_save_failure_message(&mut self, text: &str) -> String {
         if text.len() > MAX_LAB_TEXT_BYTES {
-            format!("{capitalized} exceeds the 1 MiB limit and could not be saved locally.")
+            "Draft exceeds the 1 MiB limit and could not be saved locally.".to_owned()
         } else if self.workspace.is_read_only() {
             "Prompt Lab is read-only; edits stay in this session until recovery is resolved.".to_owned()
         } else {
@@ -805,7 +757,7 @@ impl ListenApp {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| {
-                    format!("Could not save {label} locally; your unsaved edits remain in the editor.")
+                    "Could not save draft locally; your unsaved edits remain in the editor.".to_owned()
                 })
         }
     }
@@ -821,25 +773,8 @@ impl ListenApp {
         if saved {
             self.lab_draft_save_error = None;
         } else {
-            let msg = self.lab_save_failure_message(text, "draft", "Draft");
+            let msg = self.lab_save_failure_message(text);
             self.lab_draft_save_error = Some(msg.clone());
-            self.lab_ui.error = Some(msg);
-        }
-        saved
-    }
-
-    fn save_lab_composer(&mut self, instr: &str) -> bool {
-        self.lab_composer_edit_id += 1;
-        let ctx_id = self.workspace.context();
-        let saved = self.workspace.call(
-            "set_composer",
-            &[json!(instr), json!(ctx_id), json!(self.lab_composer_edit_id)],
-        ) == Some(json!(true));
-        if saved {
-            self.lab_instruction_save_error = None;
-        } else {
-            let msg = self.lab_save_failure_message(instr, "instruction", "Instruction");
-            self.lab_instruction_save_error = Some(msg.clone());
             self.lab_ui.error = Some(msg);
         }
         saved
@@ -853,35 +788,13 @@ impl ListenApp {
         }
     }
 
-    fn flush_lab_instruction(&mut self) {
-        if self.lab_instruction_dirty.take().is_some() {
-            let instr = self.lab_ui.instruction.clone();
-            let _ = self.save_lab_composer(&instr);
-            self.sync_lab_ui();
-        }
-    }
-
     fn flush_lab_edits(&mut self) {
-        let had_draft = self.lab_draft_dirty.take().is_some();
-        let had_instr = self.lab_instruction_dirty.take().is_some();
-        if had_draft {
-            let text = self.lab_ui.draft.clone();
-            let _ = self.save_lab_text(&text);
-        }
-        if had_instr {
-            let instr = self.lab_ui.instruction.clone();
-            let _ = self.save_lab_composer(&instr);
-        }
-        if had_draft || had_instr {
-            self.sync_lab_ui();
-        }
+        self.flush_lab_draft();
     }
 
     fn clear_lab_unsaved_guards(&mut self) {
         self.lab_draft_dirty = None;
-        self.lab_instruction_dirty = None;
         self.lab_draft_save_error = None;
-        self.lab_instruction_save_error = None;
     }
 
     fn flush_claude_model(&mut self) {
@@ -901,9 +814,6 @@ impl ListenApp {
         if self.lab_draft_dirty.is_some_and(|d| d.due(now)) {
             self.flush_lab_draft();
         }
-        if self.lab_instruction_dirty.is_some_and(|d| d.due(now)) {
-            self.flush_lab_instruction();
-        }
         let claude_focused = ctx.memory(|m| m.has_focus(egui::Id::new("settings_claude_model")));
         if self
             .pending_claude_model
@@ -912,10 +822,7 @@ impl ListenApp {
         {
             self.flush_claude_model();
         }
-        if self.lab_draft_dirty.is_some()
-            || self.lab_instruction_dirty.is_some()
-            || self.pending_claude_model.is_some()
-        {
+        if self.lab_draft_dirty.is_some() || self.pending_claude_model.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -935,8 +842,9 @@ impl ListenApp {
             StageKind::Engineer => "engineer",
             StageKind::Refine => "refine",
             StageKind::Rebuild => "rebuild",
-            StageKind::Submit => "submit",
             StageKind::Assess => "assess",
+            #[allow(unreachable_patterns)]
+            _ => "other",
         };
         if self.lab_metrics.len() >= LAB_METRICS_CAP {
             self.lab_metrics.pop_front();
@@ -1190,7 +1098,9 @@ impl ListenApp {
             StageKind::Assess => format!("Checking prompt with {model}…"),
             StageKind::Refine => format!("Refining and scoring with {model}…"),
             StageKind::Engineer => format!("Engineering and scoring with {model}…"),
-            StageKind::Rebuild | StageKind::Submit => format!("Writing with {model}…"),
+            StageKind::Rebuild => format!("Rewriting and checking with {model}…"),
+            #[allow(unreachable_patterns)]
+            _ => format!("Writing with {model}…"),
         };
         self.lab_ui.stream_chars = 0;
         self.lab_ui.error = None;
@@ -1259,11 +1169,7 @@ impl ListenApp {
         true
     }
 
-    fn lab_stage_blocked_error(
-        &self,
-        requires_no_pending: bool,
-        check_instruction_save: bool,
-    ) -> Option<String> {
+    fn lab_stage_blocked_error(&self) -> Option<String> {
         if self.core.phase() != Phase::Idle {
             return Some("Finish the active recording first.".into());
         }
@@ -1273,34 +1179,17 @@ impl ListenApp {
         if let Some(err) = self.lab_draft_save_error.as_ref() {
             return Some(err.clone());
         }
-        if check_instruction_save {
-            if let Some(err) = self.lab_instruction_save_error.as_ref() {
-                return Some(err.clone());
-            }
-        }
-        if requires_no_pending && self.lab_ui.candidate.is_some() {
-            return Some(
-                "Open Compare suggestion to apply or discard the earlier suggestion before continuing.".into(),
-            );
-        }
         None
     }
 
     fn trigger_lab_stage(&mut self, name: &str, args: &[Value]) {
         self.flush_all_debounced();
-        let requires_no_pending = matches!(name, "improve" | "rebuild" | "submit");
-        if let Some(err) = self.lab_stage_blocked_error(requires_no_pending, name == "submit") {
+        if let Some(err) = self.lab_stage_blocked_error() {
             self.lab_ui.error = Some(err);
             return;
         }
-        if name == "improve" {
-            if let Some(true) = self.workspace.reuse_feedback_for_improvement() {
-                self.sync_lab_ui();
-                return;
-            }
-        }
         let settings = self.settings.clone();
-        let checking = matches!(name, "feedback" | "review_candidate" | "improve");
+        let checking = name == "feedback";
         let (_, model) = cleanup::prompt_route(&settings, checking);
         let Some(request) = self.workspace.begin_local_with_context(
             name,
@@ -1311,11 +1200,14 @@ impl ListenApp {
             self.lab_app_context.as_deref(),
         ) else {
             self.lab_ui.error = Some(
-                self.lab_stage_blocked_error(requires_no_pending, name == "submit")
+                self.lab_stage_blocked_error()
                     .unwrap_or_else(|| "Draft is empty or a Prompt Lab request is already running.".into()),
             );
             return;
         };
+        if name != "feedback" {
+            self.lab_ui.status_note.clear();
+        }
         self.run_workspace_stage(request, settings, checking);
     }
 
@@ -1464,22 +1356,6 @@ impl ListenApp {
                 UiAction::LabDraftBlurred => {
                     self.flush_lab_draft();
                 }
-                UiAction::LabInstructionChanged(instr) => {
-                    self.lab_ui.instruction = instr;
-                    if self
-                        .active_lab_job
-                        .as_ref()
-                        .is_some_and(|job| job.stage == StageKind::Submit)
-                    {
-                        self.cancel_active_lab_job();
-                    }
-                    self.lab_ui.saved_note = "Unsaved edits…".into();
-                    let now = Instant::now();
-                    match &mut self.lab_instruction_dirty {
-                        Some(d) => d.touch(now),
-                        slot => *slot = Some(DebouncedEdit::new(now)),
-                    }
-                }
                 UiAction::LabCancel => {
                     self.cancel_active_lab_job();
                     self.sync_lab_ui();
@@ -1492,17 +1368,18 @@ impl ListenApp {
                     self.lab_app_context = None;
                     let _ = self.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
-                    self.lab_ui.instruction.clear();
+                    self.lab_ui.gaps_signature.clear();
                     self.lab_ui.custom_annotations.clear();
                     self.lab_ui.annotation_draft.clear();
                     self.lab_ui.expanded_annotations.clear();
-                    self.lab_ui.candidate = None;
-                    self.lab_ui.compare_open = false;
                     self.sync_lab_ui();
                 }
-                UiAction::LabEngineer => {
+                UiAction::LabEngineer {
+                    selected_gaps,
+                    note,
+                } => {
                     self.flush_all_debounced();
-                    if let Some(err) = self.lab_stage_blocked_error(true, false) {
+                    if let Some(err) = self.lab_stage_blocked_error() {
                         self.lab_ui.error = Some(err);
                         continue;
                     }
@@ -1510,13 +1387,25 @@ impl ListenApp {
                     let text = self.lab_ui.draft.clone();
                     let settings = self.settings.clone();
                     let model_name = cleanup::prompt_route(&settings, false).1.to_owned();
-                    let try_refine = self.lab_ui.assessment.is_some() && !self.lab_ui.assessment_stale;
+                    let try_refine = self
+                        .lab_ui
+                        .assessment
+                        .as_ref()
+                        .and_then(|a| a.score)
+                        .is_some()
+                        && !self.lab_ui.assessment_stale;
                     let app_ctx = self.lab_app_context.as_deref();
                     let req = if try_refine {
                         self.workspace
                             .begin_local_with_context(
                                 "draft_pass",
-                                &[json!(ctx_id), json!(text), json!(true)],
+                                &[
+                                    json!(ctx_id),
+                                    json!(text),
+                                    json!(true),
+                                    json!(selected_gaps),
+                                    json!(note),
+                                ],
                                 &model_name,
                                 settings.prompt_target,
                                 &settings.vocab,
@@ -1525,7 +1414,13 @@ impl ListenApp {
                             .or_else(|| {
                                 self.workspace.begin_local_with_context(
                                     "draft_pass",
-                                    &[json!(ctx_id), json!(text), json!(false)],
+                                    &[
+                                        json!(ctx_id),
+                                        json!(text),
+                                        json!(false),
+                                        json!(selected_gaps),
+                                        json!(note),
+                                    ],
                                     &model_name,
                                     settings.prompt_target,
                                     &settings.vocab,
@@ -1535,7 +1430,13 @@ impl ListenApp {
                     } else {
                         self.workspace.begin_local_with_context(
                             "draft_pass",
-                            &[json!(ctx_id), json!(text), json!(false)],
+                            &[
+                                json!(ctx_id),
+                                json!(text),
+                                json!(false),
+                                json!(selected_gaps),
+                                json!(note),
+                            ],
                             &model_name,
                             settings.prompt_target,
                             &settings.vocab,
@@ -1547,16 +1448,11 @@ impl ListenApp {
                         self.run_workspace_stage(request, settings, false);
                     } else {
                         self.lab_ui.error = Some(
-                            self.lab_stage_blocked_error(true, false)
-                                .unwrap_or_else(|| "Draft is empty or a Prompt Lab request is already running.".into()),
+                            self.lab_stage_blocked_error().unwrap_or_else(|| {
+                                "Draft is empty or a Prompt Lab request is already running.".into()
+                            }),
                         );
                     }
-                }
-                UiAction::LabSuggestChanges => {
-                    self.flush_lab_edits();
-                    let ctx_id = self.workspace.context();
-                    let text = self.lab_ui.draft.clone();
-                    self.trigger_lab_stage("improve", &[json!(ctx_id), json!(text)]);
                 }
                 UiAction::LabRewriteScratch => {
                     self.flush_lab_edits();
@@ -1564,80 +1460,11 @@ impl ListenApp {
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("rebuild", &[json!(ctx_id), json!(text)]);
                 }
-                UiAction::LabApplyInstruction(instr) => {
-                    self.flush_lab_edits();
-                    self.lab_instruction_dirty = None;
-                    if !self.save_lab_composer(&instr) {
-                        if let Some(err) = self.lab_stage_blocked_error(true, true) {
-                            self.lab_ui.error = Some(err);
-                        }
-                        continue;
-                    }
-                    let ctx_id = self.workspace.context();
-                    let text = self.lab_ui.draft.clone();
-                    self.trigger_lab_stage("submit", &[json!(instr), json!(ctx_id), json!(text)]);
-                }
-                UiAction::LabReviseAnnotations { selected_gaps, note } => {
-                    self.flush_lab_edits();
-                    self.lab_instruction_dirty = None;
-                    let trimmed_note = note.trim();
-                    if !trimmed_note.is_empty() && !self.save_lab_composer(trimmed_note) {
-                        if let Some(err) = self.lab_stage_blocked_error(true, true) {
-                            self.lab_ui.error = Some(err);
-                        }
-                        continue;
-                    }
-                    let ctx_id = self.workspace.context();
-                    let text = self.lab_ui.draft.clone();
-                    self.trigger_lab_stage(
-                        "revise_annotations",
-                        &[json!(selected_gaps), json!(trimmed_note), json!(ctx_id), json!(text)],
-                    );
-                }
                 UiAction::LabScoreDraft => {
                     self.flush_lab_edits();
                     let ctx_id = self.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("feedback", &[json!(ctx_id), json!(text)]);
-                }
-                UiAction::LabApplyCandidate => {
-                    self.flush_lab_edits();
-                    if let Some(cand) = &self.lab_ui.candidate {
-                        let applied = self.workspace.call(
-                            "apply_candidate",
-                            &[json!(cand.id), json!(cand.version_idx as u64)],
-                        ) == Some(json!(true));
-                        if applied {
-                            self.lab_draft_dirty = None;
-                            self.lab_draft_save_error = None;
-                            self.lab_ui.custom_annotations.clear();
-                            self.lab_ui.annotation_draft.clear();
-                            self.lab_ui.expanded_annotations.clear();
-                        }
-                        self.lab_ui.compare_open = false;
-                        self.sync_lab_ui();
-                        if applied {
-                            self.toast("Applied suggestion");
-                        } else {
-                            self.toast("Could not apply suggestion — the draft changed.");
-                        }
-                    }
-                }
-                UiAction::LabDiscardCandidate => {
-                    self.flush_lab_edits();
-                    if let Some(cand) = &self.lab_ui.candidate {
-                        let _ = self.workspace.call("discard_candidate", &[json!(cand.id)]);
-                        self.lab_ui.compare_open = false;
-                        self.sync_lab_ui();
-                    }
-                }
-                UiAction::LabReviewCandidate => {
-                    self.flush_lab_edits();
-                    if let Some(cand) = &self.lab_ui.candidate {
-                        let id = cand.id;
-                        let ver = cand.version_idx as u64;
-                        self.trigger_lab_stage("review_candidate", &[json!(id), json!(ver)]);
-                    }
                 }
                 UiAction::LabSelectRevision(idx) => {
                     self.cancel_active_lab_job();
@@ -1691,19 +1518,17 @@ impl ListenApp {
                                 self.push_storage_warning(format!("Could not save favorite use count: {e}"));
                             }
                         }
-                        if !self.lab_ui.draft.trim().is_empty()
-                            || self.lab_ui.candidate.is_some()
-                            || !self.lab_ui.instruction.trim().is_empty()
-                        {
+                        if !self.lab_ui.draft.trim().is_empty() {
                             let _ = self.workspace.call("new_draft", &[]);
                         }
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                         self.lab_app_context = None;
                         self.clear_lab_unsaved_guards();
                         self.lab_ui.draft = text.clone();
-                        self.lab_ui.instruction.clear();
-                        self.lab_ui.candidate = None;
-                        self.lab_ui.compare_open = false;
+                        self.lab_ui.gaps_signature.clear();
+                        self.lab_ui.custom_annotations.clear();
+                        self.lab_ui.annotation_draft.clear();
+                        self.lab_ui.expanded_annotations.clear();
                         let _ = self.save_lab_text(&text);
                         self.sync_lab_ui();
                         if self.workspace.is_read_only() {
@@ -1733,6 +1558,10 @@ impl ListenApp {
                     self.lab_app_context = None;
                     if self.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
                         self.clear_lab_unsaved_guards();
+                        self.lab_ui.gaps_signature.clear();
+                        self.lab_ui.custom_annotations.clear();
+                        self.lab_ui.annotation_draft.clear();
+                        self.lab_ui.expanded_annotations.clear();
                     }
                     self.sync_lab_ui();
                     self.toast("Restored draft");
@@ -2012,12 +1841,10 @@ impl ListenApp {
                     self.lab_app_context = None;
                     let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
                     self.lab_ui.draft.clear();
-                    self.lab_ui.instruction.clear();
+                    self.lab_ui.gaps_signature.clear();
                     self.lab_ui.custom_annotations.clear();
                     self.lab_ui.annotation_draft.clear();
                     self.lab_ui.expanded_annotations.clear();
-                    self.lab_ui.candidate = None;
-                    self.lab_ui.compare_open = false;
                     self.sync_lab_ui();
                     self.settings_ui.confirm_clear_drafts = false;
                     let msg = res
@@ -2244,6 +2071,14 @@ impl ListenApp {
                         let _ = self
                             .workspace
                             .call("finish_draft_pass", &[json!(ctx_id), json!(pass_id)]);
+                        if self.workspace.context() != ctx_id {
+                            self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                            self.lab_draft_dirty = None;
+                            self.lab_draft_save_error = None;
+                            self.lab_ui.custom_annotations.clear();
+                            self.lab_ui.annotation_draft.clear();
+                            self.lab_ui.expanded_annotations.clear();
+                        }
                     }
                     self.sync_lab_ui();
                 }
@@ -2304,9 +2139,11 @@ impl ListenApp {
         }
         let c = Modifiers::COMMAND;
         let handles_esc = self.palette_open
-            || self.lab_ui.compare_open
             || self.snap.phase == Phase::Recording
             || self.history_ui.confirm_clear;
+        let note_focused = ctx.memory(|m| {
+            m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID))
+        });
         let (p1, p2, p3, p4, p5, k, enter, t, l, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(c, Key::Num1),
@@ -2315,7 +2152,7 @@ impl ListenApp {
                 i.consume_key(c, Key::Num4),
                 i.consume_key(c, Key::Num5),
                 i.consume_key(c, Key::K),
-                i.consume_key(c, Key::Enter),
+                !self.palette_open && !note_focused && i.consume_key(c, Key::Enter),
                 i.consume_key(c, Key::T),
                 i.consume_key(c, Key::L),
                 handles_esc && i.consume_key(Modifiers::NONE, Key::Escape),
@@ -2338,8 +2175,6 @@ impl ListenApp {
         if esc {
             if self.palette_open {
                 self.palette_open = false;
-            } else if self.lab_ui.compare_open {
-                self.lab_ui.compare_open = false;
             } else if self.snap.phase == Phase::Recording {
                 self.core.send(Cmd::Cancel);
             } else if self.history_ui.confirm_clear {
@@ -2856,7 +2691,7 @@ impl ListenApp {
                                     ui, p, &view, &mut self.vocab_buf, &mut self.show_how, &mut self.recent_open, actions,
                                 ),
                                 Page::Lab => ui::dictate_lab::render_lab(
-                                    ui, ctx, p, &view, &mut self.lab_ui, actions,
+                                    ui, p, &view, &mut self.lab_ui, actions,
                                 ),
                                 Page::Meetings => ui::meetings_history::render_meetings(
                                     ui, p, &view, &mut self.meeting_ui, actions,
@@ -4063,11 +3898,8 @@ mod close_policy_tests {
             recent_open: false,
             lab_ui: crate::ui::LabUiState::default(),
             lab_edit_id: 0,
-            lab_composer_edit_id: 0,
             lab_draft_dirty: None,
-            lab_instruction_dirty: None,
             lab_draft_save_error: None,
-            lab_instruction_save_error: None,
             pending_claude_model: None,
             active_lab_job: None,
             lab_app_context: None,
@@ -4244,7 +4076,7 @@ mod close_policy_tests {
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
 
-        // Populate draft and verify `improve`, `rebuild`, and `submit` pass checked args
+        // Populate draft and verify `draft_pass`, `rebuild`, and `feedback` pass checked args
         // (in preview mode, begin_local succeeds and run_workspace_stage safely finishes without network).
         app.handle_actions(
             &ctx,
@@ -4252,9 +4084,12 @@ mod close_policy_tests {
         );
 
         for action in [
-            crate::ui::UiAction::LabSuggestChanges,
+            crate::ui::UiAction::LabEngineer {
+                selected_gaps: vec!["Add explicit output format".into()],
+                note: "Make it concise".into(),
+            },
             crate::ui::UiAction::LabRewriteScratch,
-            crate::ui::UiAction::LabApplyInstruction("Make it concise".into()),
+            crate::ui::UiAction::LabScoreDraft,
         ] {
             app.handle_actions(&ctx, vec![action]);
             assert!(!app.workspace.busy(), "preview guard must clear active local job");
@@ -4264,6 +4099,30 @@ mod close_policy_tests {
                 Some("Sample mode skips AI model requests.")
             );
         }
+
+        // Verify LocalSuggestion failure keeps user custom notes intact.
+        app.lab_ui.custom_annotations = vec!["Preserve Rust code fences.".into()];
+        app.lab_ui.annotation_draft = "Keep under 200 words.".into();
+        let err_id = 777;
+        app.active_lab_job = Some(super::ActiveLabJob {
+            id: err_id,
+            stage: crate::workspace::StageKind::Engineer,
+            provider: crate::storage::PromptProvider::Local,
+            model: "qwen3.5:2b".into(),
+            started_at: std::time::Instant::now(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_chars: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            json_output: false,
+        });
+        app.core.emit(UiEvent::LocalSuggestion {
+            id: err_id,
+            result: Err("Model unavailable.".into()),
+            model: "qwen3.5:2b".into(),
+            draft_stamp: app.draft_change_stamp,
+        });
+        app.drain_events();
+        assert_eq!(app.lab_ui.custom_annotations, vec!["Preserve Rust code fences."]);
+        assert_eq!(app.lab_ui.annotation_draft, "Keep under 200 words.");
 
         // Create second revision and verify LabSelectRevision bumps draft_change_stamp & cancels active token.
         assert!(app.workspace.accept_dictation("More text", app.workspace.context()));
@@ -4287,9 +4146,12 @@ mod close_policy_tests {
         assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(app.lab_ui.draft, "Draft v1");
 
-        // Archive current draft via LabNewDraft, then verify LabRestoreArchived bumps stamp.
+        // Archive current draft via LabNewDraft, then verify LabRestoreArchived bumps stamp and clears notes.
         app.handle_actions(&ctx, vec![crate::ui::UiAction::LabNewDraft]);
+        assert!(app.lab_ui.custom_annotations.is_empty());
+        assert!(app.lab_ui.annotation_draft.is_empty());
         let archived_id = app.lab_ui.archived[0].id.clone();
+        app.lab_ui.custom_annotations = vec!["Temp note".into()];
         let stamp_before_restore = app.draft_change_stamp;
         app.handle_actions(
             &ctx,
@@ -4297,6 +4159,7 @@ mod close_policy_tests {
         );
         assert_ne!(app.draft_change_stamp, stamp_before_restore);
         assert_eq!(app.lab_ui.draft, "Draft v1");
+        assert!(app.lab_ui.custom_annotations.is_empty());
 
         remove_test_profile(&path);
     }
@@ -4320,26 +4183,21 @@ mod close_policy_tests {
     }
 
     #[test]
-    fn save_lab_text_and_composer_failure_preserves_unsaved_edits_and_surfaces_error() {
+    fn save_lab_text_failure_preserves_unsaved_edits_and_surfaces_error() {
         let path = test_profile("save-failure-preserve");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
 
-        // Seed a valid saved draft and instruction first.
+        // Seed a valid saved draft first.
         app.handle_actions(
             &ctx,
             vec![
                 crate::ui::UiAction::LabDraftChanged("Saved base draft".into()),
-                crate::ui::UiAction::LabInstructionChanged("Saved base instruction".into()),
                 crate::ui::UiAction::LabDraftBlurred,
             ],
         );
         app.flush_lab_edits();
         assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
-        assert_eq!(
-            app.workspace.call("get_lab", &[]).unwrap()["composer"],
-            "Saved base instruction"
-        );
 
         // Oversized (> 1 MiB) draft edit fails `set_text`, sets error, and is preserved across flush + sync_lab_ui.
         let oversized_draft = "x".repeat(super::MAX_LAB_TEXT_BYTES + 1);
@@ -4362,42 +4220,31 @@ mod close_policy_tests {
             app.lab_ui.error
         );
 
-        // Oversized (> 1 MiB) instruction edit fails `set_composer`, sets error, and is preserved across flush + sync_lab_ui.
-        let oversized_instr = "y".repeat(super::MAX_LAB_TEXT_BYTES + 1);
+        // Stage actions block cleanly with the save-failure message until resolved.
+        app.lab_ui.error = None;
         app.handle_actions(
             &ctx,
-            vec![crate::ui::UiAction::LabInstructionChanged(oversized_instr.clone())],
-        );
-        app.flush_lab_edits();
-        app.sync_lab_ui();
-        assert_eq!(app.lab_ui.instruction, oversized_instr);
-        assert_eq!(
-            app.workspace.call("get_lab", &[]).unwrap()["composer"],
-            "Saved base instruction"
+            vec![crate::ui::UiAction::LabEngineer {
+                selected_gaps: Vec::new(),
+                note: String::new(),
+            }],
         );
         assert!(
             app.lab_ui
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains("1 MiB")),
-            "expected 1 MiB instruction error, got {:?}",
-            app.lab_ui.error
+                .is_some_and(|e| e.contains("1 MiB"))
         );
 
-        // Subsequent valid save clears the unsaved guards and error.
+        // Subsequent valid save clears the unsaved guard and error.
         app.handle_actions(
             &ctx,
-            vec![
-                crate::ui::UiAction::LabDraftChanged("Recovered valid draft".into()),
-                crate::ui::UiAction::LabInstructionChanged("Recovered valid instruction".into()),
-            ],
+            vec![crate::ui::UiAction::LabDraftChanged("Recovered valid draft".into())],
         );
         app.flush_lab_edits();
         app.sync_lab_ui();
         assert_eq!(app.lab_ui.draft, "Recovered valid draft");
-        assert_eq!(app.lab_ui.instruction, "Recovered valid instruction");
         assert!(app.lab_draft_save_error.is_none());
-        assert!(app.lab_instruction_save_error.is_none());
         assert!(app.lab_ui.error.is_none());
         assert_eq!(app.lab_ui.saved_note, "Saved locally");
 
@@ -4410,7 +4257,6 @@ mod close_policy_tests {
         assert!(app.lab_draft_save_error.is_some());
         app.handle_actions(&ctx, vec![crate::ui::UiAction::LabNewDraft]);
         assert!(app.lab_draft_save_error.is_none());
-        assert!(app.lab_instruction_save_error.is_none());
         assert!(app.lab_ui.draft.is_empty());
         assert!(app.lab_ui.error.is_none());
 
@@ -4418,7 +4264,7 @@ mod close_policy_tests {
     }
 
     #[test]
-    fn lab_engineer_and_trigger_lab_stage_surface_pending_and_read_only_errors() {
+    fn lab_engineer_and_trigger_lab_stage_surface_recording_and_read_only_errors() {
         let path = test_profile("stage-errors");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
@@ -4427,36 +4273,27 @@ mod close_policy_tests {
             &ctx,
             vec![
                 crate::ui::UiAction::LabDraftChanged("Prompt to improve".into()),
-                crate::ui::UiAction::LabInstructionChanged("Tighten tone".into()),
                 crate::ui::UiAction::LabDraftBlurred,
             ],
         );
         app.flush_lab_edits();
 
-        // Simulate a live pending suggestion waiting in Compare suggestion.
-        app.lab_ui.candidate = Some(crate::ui::LabCandidateView {
-            id: 42,
-            version_idx: 0,
-            original: "Prompt to improve".into(),
-            suggestion: "Improved prompt".into(),
-            label: "Suggestion".into(),
-            model: "claude-haiku-5-5".into(),
-            note: String::new(),
-            assessment: None,
-        });
-
-        let expected_pending =
-            "Open Compare suggestion to apply or discard the earlier suggestion before continuing.";
+        // Active recording blocks Prompt Lab stage requests cleanly.
+        app.core.shared.lock().unwrap().phase = crate::engine::Phase::Recording;
+        let expected_rec = "Finish the active recording first.";
         for action in [
-            crate::ui::UiAction::LabEngineer,
-            crate::ui::UiAction::LabSuggestChanges,
+            crate::ui::UiAction::LabEngineer {
+                selected_gaps: Vec::new(),
+                note: "Tighten tone".into(),
+            },
             crate::ui::UiAction::LabRewriteScratch,
-            crate::ui::UiAction::LabApplyInstruction("Tighten tone".into()),
+            crate::ui::UiAction::LabScoreDraft,
         ] {
             app.lab_ui.error = None;
             app.handle_actions(&ctx, vec![action]);
-            assert_eq!(app.lab_ui.error.as_deref(), Some(expected_pending));
+            assert_eq!(app.lab_ui.error.as_deref(), Some(expected_rec));
         }
+        app.core.shared.lock().unwrap().phase = crate::engine::Phase::Idle;
 
         remove_test_profile(&path);
 
@@ -4466,14 +4303,14 @@ mod close_policy_tests {
         let mut ro_app = make_test_app(&ro_path);
         assert!(ro_app.workspace.is_read_only());
         ro_app.lab_ui.draft = "Unsaved local draft".into();
-        ro_app.lab_ui.instruction = "Make shorter".into();
 
         let expected_ro = "Prompt Lab is read-only until draft recovery is resolved.";
         for action in [
-            crate::ui::UiAction::LabEngineer,
-            crate::ui::UiAction::LabSuggestChanges,
+            crate::ui::UiAction::LabEngineer {
+                selected_gaps: Vec::new(),
+                note: "Make shorter".into(),
+            },
             crate::ui::UiAction::LabRewriteScratch,
-            crate::ui::UiAction::LabApplyInstruction("Make shorter".into()),
             crate::ui::UiAction::LabScoreDraft,
         ] {
             ro_app.lab_ui.error = None;
@@ -4584,6 +4421,161 @@ mod close_policy_tests {
         app.maybe_flush_debounced(&ctx);
         assert!(app.pending_claude_model.is_none());
         assert_eq!(app.settings.claude_model, "claude-sonnet-4-5");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn ctrl_enter_in_annotation_draft_pins_note_without_pasting_and_resets_gaps_signature() {
+        let path = test_profile("ctrl-enter-pin-note");
+        let mut app = make_test_app(&path);
+        app.page = super::Page::Lab;
+
+        // Verify demo tooltip seed has ASCII "Saved locally" and both gaps checked.
+        app.demo_score_tooltip = true;
+        app.seed_demo_score_tooltip();
+        assert_eq!(app.lab_ui.saved_note, "Saved locally");
+        assert_eq!(app.lab_ui.selected_gaps.len(), 2);
+        app.demo_score_tooltip = false;
+
+        // Uncheck gap 0, then clear via LabNewDraft: gaps_signature must clear so identical gaps re-select.
+        let ctx = eframe::egui::Context::default();
+        app.lab_ui.gaps_signature = "Gap A\nGap B".into();
+        app.lab_ui.selected_gaps.remove(&0);
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabNewDraft]);
+        assert!(app.lab_ui.gaps_signature.is_empty());
+
+        // Set up a dirty draft (or empty draft) and focus `lab_annotation_draft`.
+        app.lab_ui.draft = String::new();
+        app.lab_ui.annotation_draft = "  Pin this review note  ".into();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let note_id = eframe::egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID);
+        let screen = Some(eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::vec2(920.0, 760.0),
+        ));
+
+        // Frame 1: focus the inline note TextEdit.
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|m| m.request_focus(note_id));
+                let p = app.settings.theme.palette();
+                let snap = app.snap.clone();
+                let levels = app.levels.clone();
+                let history_stats = crate::ui::HistoryStatsView::default();
+                let model_status = crate::ui::ModelStatusSnapshot::default();
+                let update_status = app.updater.snapshot();
+                let view = crate::ui::UiView {
+                    page: super::Page::Lab,
+                    settings: &app.settings,
+                    snap: &snap,
+                    levels: &levels,
+                    history: &app.history,
+                    history_stats: &history_stats,
+                    favorites: &app.favorites,
+                    vocab_suggestions: &[],
+                    models: &app.models,
+                    ollama_available: true,
+                    mics: &app.mics,
+                    model_status: &model_status,
+                    update_status: &update_status,
+                    api_keys_present: (false, false, false),
+                    hotkey_display: "",
+                    hotkey_parts: &[],
+                    demo_recording: false,
+                    demo_score_tooltip: false,
+                    retained: &[],
+                    clipboard_recovery: false,
+                    toast: None,
+                    time_secs: 0.0,
+                };
+                let mut actions = Vec::new();
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::dictate_lab::render_lab(ui, &p, &view, &mut app.lab_ui, &mut actions);
+                });
+                assert!(ctx.memory(|m| m.has_focus(note_id)));
+            },
+        );
+
+        // Frame 2: send Ctrl+Enter through ListenApp::shortcuts() + render_lab() in exact frame order.
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: screen,
+                modifiers: eframe::egui::Modifiers::COMMAND,
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.shortcuts(ctx);
+                let p = app.settings.theme.palette();
+                let snap = app.snap.clone();
+                let levels = app.levels.clone();
+                let history_stats = crate::ui::HistoryStatsView::default();
+                let model_status = crate::ui::ModelStatusSnapshot::default();
+                let update_status = app.updater.snapshot();
+                let view = crate::ui::UiView {
+                    page: super::Page::Lab,
+                    settings: &app.settings,
+                    snap: &snap,
+                    levels: &levels,
+                    history: &app.history,
+                    history_stats: &history_stats,
+                    favorites: &app.favorites,
+                    vocab_suggestions: &[],
+                    models: &app.models,
+                    ollama_available: true,
+                    mics: &app.mics,
+                    model_status: &model_status,
+                    update_status: &update_status,
+                    api_keys_present: (false, false, false),
+                    hotkey_display: "",
+                    hotkey_parts: &[],
+                    demo_recording: false,
+                    demo_score_tooltip: false,
+                    retained: &[],
+                    clipboard_recovery: false,
+                    toast: None,
+                    time_secs: 0.0,
+                };
+                let mut actions = Vec::new();
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::dictate_lab::render_lab(ui, &p, &view, &mut app.lab_ui, &mut actions);
+                });
+            },
+        );
+
+        assert!(
+            app.toast.is_none(),
+            "Ctrl+Enter in inline note must not trigger paste_draft toast: {:?}",
+            app.toast
+        );
+        assert_eq!(
+            app.lab_ui.custom_annotations,
+            vec!["Pin this review note".to_owned()]
+        );
+        assert!(app.lab_ui.annotation_draft.is_empty());
 
         remove_test_profile(&path);
     }
