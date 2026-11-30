@@ -659,6 +659,9 @@ impl<T: ClockPoint> MeetingMixBuffer<T> {
 
     fn set_loopback_active(&mut self, active: bool) {
         self.loopback_active = active;
+        if active && self.loop_ready.len() < self.mic_ready.len() {
+            self.loop_ready.resize(self.mic_ready.len(), 0.0);
+        }
     }
 
     fn mic_is_stalled(&self, now: Instant) -> bool {
@@ -729,7 +732,9 @@ impl<T: ClockPoint> MeetingMixBuffer<T> {
         if samples.is_empty() {
             return;
         }
-        self.loopback_active = true;
+        if !self.loopback_active {
+            self.set_loopback_active(true);
+        }
         self.last_loop_push = Some(now);
         let mic_len = self.mic_pending.len();
         let loop_len = self.loop_pending.len();
@@ -772,7 +777,9 @@ impl<T: ClockPoint> MeetingMixBuffer<T> {
         if samples.is_empty() {
             return;
         }
-        self.loopback_active = true;
+        if !self.loopback_active {
+            self.set_loopback_active(true);
+        }
         self.last_loop_push = Some(now);
         let target_start =
             self.sync
@@ -1976,5 +1983,55 @@ mod tests {
         let tracks = buf.finish_tracks();
         assert_eq!(tracks.mic.len(), 8_000);
         assert!(tracks.system.is_empty());
+    }
+
+    #[test]
+    fn set_loopback_active_pads_loop_ready_after_preactivation_mic_flushes() {
+        let t0 = Instant::now();
+        let q0 = TestQpc(10_000_000_000);
+        let mut buf: MeetingMixBuffer<TestQpc> =
+            MeetingMixBuffer::new_with_clock(MEETING_MAX_SAMPLES_16K);
+        buf.reset_for_gen(1);
+
+        // Simulate mic flushing into `mic_ready` before `open_loopback_stream` completes.
+        for i in 0..8u64 {
+            let cap = TestQpc(q0.0 + (i * 100_000_000) as i128);
+            let cb = TestQpc(cap.0 + 2_000_000);
+            buf.push_mic_with_clock(
+                &vec![0.15f32; 1_600],
+                Some(cap),
+                Some(cb),
+                t0 + Duration::from_millis((i + 1) * 100),
+            );
+        }
+        assert!(!buf.mic_ready.is_empty());
+        assert!(buf.loop_ready.is_empty());
+
+        // Now loopback activates: `loop_ready` must be zero-padded to match `mic_ready`.
+        buf.set_loopback_active(true);
+        assert_eq!(buf.loop_ready.len(), buf.mic_ready.len());
+
+        // Subsequent simultaneous mic + loopback packets stay aligned with equal track lengths.
+        for i in 8..12u64 {
+            let cap = TestQpc(q0.0 + (i * 100_000_000) as i128);
+            let cb = TestQpc(cap.0 + 2_000_000);
+            let now = t0 + Duration::from_millis((i + 1) * 100);
+            buf.push_mic_with_clock(&vec![0.15f32; 1_600], Some(cap), Some(cb), now);
+            buf.push_loop_with_clock(&vec![0.4f32; 1_600], Some(cap), Some(cb), now);
+        }
+        let chunk = buf.take_tracks();
+        assert_eq!(chunk.mic.len(), chunk.system.len());
+        let tail = buf.finish_tracks();
+        assert_eq!(tail.mic.len(), tail.system.len());
+        assert_eq!(chunk.mic.len() + tail.mic.len(), 19_200);
+        assert!(chunk.system[..12_800].iter().all(|&s| s == 0.0));
+        assert!(
+            chunk
+                .system
+                .iter()
+                .chain(tail.system.iter())
+                .skip(12_800)
+                .all(|&s| (s - 0.4).abs() < 1e-5)
+        );
     }
 }
