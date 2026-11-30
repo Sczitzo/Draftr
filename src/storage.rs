@@ -512,9 +512,15 @@ impl HistoryEntry {
     }
 }
 
+fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {
+    let mut rows = read_history_rows(&dir.join("history.1.jsonl"));
+    rows.extend(read_history_rows(&dir.join("history.jsonl")));
+    rows
+}
+
 pub fn load_history() -> Vec<HistoryEntry> {
     flush_history_updates();
-    read_history_rows(&data_dir().join("history.jsonl"))
+    load_history_from(&data_dir())
 }
 
 const API_ATTEMPTS_PRUNE_BYTES: u64 = 64 * 1024;
@@ -806,6 +812,21 @@ fn replace_history_outcome(path: &Path, entry: &HistoryEntry, outcome: &str) -> 
     atomic_write(path, &history)
 }
 
+fn trim_jsonl_tail(bytes: &[u8], max_len: usize) -> &[u8] {
+    if bytes.len() <= max_len {
+        return bytes;
+    }
+    let search_from = bytes.len() - max_len;
+    let tail_start = match bytes[search_from..].iter().position(|&b| b == b'\n') {
+        Some(rel) if search_from + rel + 1 < bytes.len() => search_from + rel + 1,
+        _ => bytes[..search_from]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |pos| pos + 1),
+    };
+    &bytes[tail_start..]
+}
+
 fn rotate_history_if_needed(
     path: &Path,
     max_bytes: u64,
@@ -823,21 +844,26 @@ fn rotate_history_if_needed(
     if bytes.len() <= keep_bytes {
         return Ok(false);
     }
-    let archive_name = path
-        .file_stem()
-        .map(|s| format!("{}.1.jsonl", s.to_string_lossy()))
-        .unwrap_or_else(|| "history.1.jsonl".into());
-    let _ = atomic_write(&path.with_file_name(archive_name), &bytes);
 
-    let search_from = bytes.len() - keep_bytes;
-    let tail_start = match bytes[search_from..].iter().position(|&b| b == b'\n') {
-        Some(rel) if search_from + rel + 1 < bytes.len() => search_from + rel + 1,
-        _ => bytes[..search_from]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |pos| pos + 1),
-    };
-    atomic_write(path, &bytes[tail_start..])?;
+    let kept_tail = trim_jsonl_tail(&bytes, keep_bytes);
+    let tail_start = bytes.len() - kept_tail.len();
+    let rotated_prefix = &bytes[..tail_start];
+    if !rotated_prefix.is_empty() {
+        let archive_name = path
+            .file_stem()
+            .map(|s| format!("{}.1.jsonl", s.to_string_lossy()))
+            .unwrap_or_else(|| "history.1.jsonl".into());
+        let archive_path = path.with_file_name(archive_name);
+        let mut combined = std::fs::read(&archive_path).unwrap_or_default();
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(rotated_prefix);
+        let bounded_archive = trim_jsonl_tail(&combined, max_bytes.min(usize::MAX as u64) as usize);
+        let _ = atomic_write(&archive_path, bounded_archive);
+    }
+
+    atomic_write(path, kept_tail)?;
     Ok(true)
 }
 
@@ -1225,10 +1251,25 @@ mod tests {
         let latest = rows.last().unwrap().clone();
         assert!(latest.raw.starts_with("Dictation number 11"));
 
+        // load_history_from merges history.1.jsonl + history.jsonl chronologically with zero duplicates.
+        let archived_rows = read_history_rows(&archive);
+        assert!(!archived_rows.is_empty());
+        let merged = load_history_from(&dir);
+        assert_eq!(merged.len(), archived_rows.len() + rows.len());
+        let unix_times: Vec<u64> = merged.iter().map(|r| r.unix).collect();
+        let mut sorted_times = unix_times.clone();
+        sorted_times.sort_unstable();
+        sorted_times.dedup();
+        assert_eq!(unix_times, sorted_times, "merged rotated history must stay chronological and deduplicated");
+
         // Outcome replacement still succeeds on the rotated active file.
         replace_history_outcome(&file, &latest, "paste confirmed").unwrap();
         assert_eq!(
             read_history_rows(&file).last().unwrap().outcome,
+            "paste confirmed"
+        );
+        assert_eq!(
+            load_history_from(&dir).last().unwrap().outcome,
             "paste confirmed"
         );
 

@@ -121,6 +121,7 @@ fn strip_think_blocks(input: &str) -> String {
         if let Some(close_rel) = lower[after_open..].find("</think>") {
             pos = after_open + close_rel + "</think>".len();
         } else {
+            out.push_str(&input[after_open..]);
             return out;
         }
     }
@@ -451,7 +452,42 @@ impl State {
             self.archived.push(old);
             self.prune_archived();
         }
+        let prior = self.active.text().to_owned();
+        self.retain_and_clear_pending(
+            &prior,
+            "The restored draft had an unapplied suggestion. It is kept here to copy.",
+        );
         self.change_context();
+    }
+
+    fn retain_and_clear_pending(&mut self, prior_active_text: &str, reason: &str) {
+        let Some(candidate) = self.active.pending.take() else {
+            return;
+        };
+        let source_trimmed = candidate.source_text.trim();
+        let prior_trimmed = prior_active_text.trim();
+        let active_trimmed = self.active.text().trim().to_owned();
+        let multi = candidate.versions.len() > 1;
+        let mut seen = HashSet::new();
+        for (idx, version) in candidate.versions.iter().enumerate() {
+            let trimmed = version.text.trim();
+            if trimmed.is_empty()
+                || (multi && idx == 0 && trimmed == source_trimmed)
+                || trimmed == source_trimmed
+                || trimmed == prior_trimmed
+                || trimmed == active_trimmed
+                || !seen.insert(trimmed.to_owned())
+            {
+                continue;
+            }
+            if !self
+                .retained
+                .iter()
+                .any(|r| r.text.trim() == trimmed && r.message == reason)
+            {
+                self.retain(&version.text, reason);
+            }
+        }
     }
 
     fn retain(&mut self, text: &str, message: &str) {
@@ -526,43 +562,70 @@ pub struct LocalRequest {
 fn escape_prompt_delimiters(input: &str) -> String {
     const TAGS: [&str; 3] = ["draft", "edit_request", "feedback"];
     let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0;
     while pos < input.len() {
-        let rest = &lower[pos..];
-        let mut matched_tag_end: Option<usize> = None;
-        if rest.starts_with('<') {
-            let after_lt = if rest.starts_with("</") { 2 } else { 1 };
+        if bytes[pos] == b'<' {
+            let mut cursor = pos + 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let has_ws_before_slash = cursor > pos + 1;
+            let mut is_close = false;
+            if cursor < bytes.len() && bytes[cursor] == b'/' {
+                is_close = true;
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+            }
+            let has_ws_after_slash = is_close && cursor > pos + 2;
+            let mut matched_exact_end: Option<usize> = None;
+            let mut matched_any = false;
             for tag in TAGS {
-                if rest[after_lt..].starts_with(tag) {
-                    let after_tag = after_lt + tag.len();
-                    if let Some(next_b) = rest.as_bytes().get(after_tag).copied() {
-                        if next_b == b'>' {
-                            matched_tag_end = Some(after_tag + 1);
-                            break;
-                        } else if next_b.is_ascii_whitespace() {
-                            matched_tag_end = Some(0);
+                if lower[cursor..].starts_with(tag) {
+                    let after_tag = cursor + tag.len();
+                    match bytes.get(after_tag).copied() {
+                        None => {
+                            matched_any = true;
                             break;
                         }
+                        Some(b'>') => {
+                            matched_any = true;
+                            if !has_ws_before_slash && !has_ws_after_slash {
+                                matched_exact_end = Some(after_tag + 1);
+                            }
+                            break;
+                        }
+                        Some(b'/') => {
+                            matched_any = true;
+                            break;
+                        }
+                        Some(next_b) if next_b.is_ascii_whitespace() => {
+                            matched_any = true;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
-        }
-        if let Some(tag_len) = matched_tag_end {
-            if tag_len > 0 {
-                out.push_str("&lt;");
-                out.push_str(&input[pos + 1..pos + tag_len - 1]);
-                out.push_str("&gt;");
-                pos += tag_len;
-            } else {
-                out.push_str("&lt;");
-                pos += 1;
+            if matched_any {
+                if let Some(end) = matched_exact_end {
+                    out.push_str("&lt;");
+                    out.push_str(&input[pos + 1..end - 1]);
+                    out.push_str("&gt;");
+                    pos = end;
+                } else {
+                    out.push_str("&lt;");
+                    pos += 1;
+                }
+                continue;
             }
-        } else {
-            let ch = input[pos..].chars().next().unwrap();
-            out.push(ch);
-            pos += ch.len_utf8();
         }
+        let ch = input[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
     }
     out
 }
@@ -839,7 +902,11 @@ impl Workspace {
             .as_ref()
             .is_some_and(|candidate| candidate.stale(&self.state))
         {
-            self.state.active.pending = None;
+            let prior = self.state.active.text().to_owned();
+            self.state.retain_and_clear_pending(
+                &prior,
+                "A stale suggestion was moved to recovery before starting a new request.",
+            );
         }
         let draft = &self.state.active;
         let has_live_pending = draft.pending.is_some();
@@ -1375,7 +1442,12 @@ impl Workspace {
             format!("{previous}\n\n{text}")
         };
         if combined.len() <= MAX_TEXT_BYTES {
+            let prior = next.active.text().to_owned();
             next.active.add_revision(combined, "typed");
+            next.retain_and_clear_pending(
+                &prior,
+                "Dictation updated the draft. Your unapplied suggestion is kept here to copy.",
+            );
             next.change_context();
             if self.commit(next) {
                 return true;
@@ -1477,6 +1549,7 @@ impl Workspace {
             next.active.composer = text;
             next.composer_edit_id = edit_id;
         } else {
+            let prior_text = next.active.text().to_owned();
             if let Some(i) = next.active.selected {
                 if next.active.revisions[i].text != text {
                     draft_changed = true;
@@ -1501,7 +1574,10 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|candidate| candidate.stale(&next))
             {
-                next.active.pending = None;
+                next.retain_and_clear_pending(
+                    &prior_text,
+                    "The draft was edited. Your unapplied suggestion is kept here to copy.",
+                );
             }
         }
         let committed = self.commit(next);
@@ -1573,7 +1649,12 @@ impl Workspace {
                     return Some(json!(false));
                 };
                 let mut next = self.state.clone();
+                let prior = next.active.text().to_owned();
                 next.active.selected = Some(index);
+                next.retain_and_clear_pending(
+                    &prior,
+                    "You switched revisions. Your unapplied suggestion is kept here to copy.",
+                );
                 next.change_context();
                 json!(self.commit(next))
             }
@@ -2437,24 +2518,44 @@ mod tests {
         w.finish_local(req.id, Ok("Rebuilt one".into()), "");
         assert_eq!(w.snapshot()["pending"]["versions"][0]["by"], "Writer", "empty `by` falls back to op.model");
 
-        // save_edit auto-clears pending when edit_id advances.
+        // save_edit auto-clears pending when edit_id advances and retains the unapplied AI suggestion.
         assert!(w.save_edit(&[json!("Draft one edited"), json!(ctx), json!(2)], false));
         assert!(w.snapshot()["pending"].is_null());
+        let retained_texts: Vec<String> = w
+            .call("get_retained", &[])
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(retained_texts.contains(&"Rebuilt one".to_owned()));
 
-        // Create another pending via improve, then verify accept_dictation auto-clears it.
+        // Create another pending via improve, then verify accept_dictation auto-clears it and retains it.
         let req2 = w.begin_local("improve", &[json!(ctx), json!("Draft one edited")], "Checker", PromptTarget::Auto).unwrap();
         w.finish_local(req2.id, Ok(assessment("Improved draft")), "ActualChecker");
         assert_eq!(w.snapshot()["pending"]["versions"][0]["by"], "ActualChecker");
         assert!(w.accept_dictation("More words", ctx));
         assert!(w.snapshot()["pending"].is_null());
 
-        // select_rev also auto-clears pending.
+        // select_rev also auto-clears pending and retains it.
         let ctx2 = w.context();
         let req3 = w.begin_local("rebuild", &[json!(ctx2), json!("Draft one edited\n\nMore words")], "Writer", PromptTarget::Auto).unwrap();
         w.finish_local(req3.id, Ok("Rebuilt two".into()), "Writer");
         assert!(!w.snapshot()["pending"].is_null());
         assert_eq!(w.call("select_rev", &[json!(0)]), Some(json!(true)));
         assert!(w.snapshot()["pending"].is_null());
+        let retained_texts: Vec<String> = w
+            .call("get_retained", &[])
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(retained_texts.contains(&"Rebuilt one".to_owned()));
+        assert!(retained_texts.contains(&"Improved draft".to_owned()));
+        assert!(retained_texts.contains(&"Rebuilt two".to_owned()));
 
         // Even if a pre-existing stale pending is present in state, begin_local supersedes it.
         let ctx3 = w.context();
@@ -2646,6 +2747,23 @@ mod tests {
         let parsed = Assessment::parse(trailing_braces, "Checker".into(), 99).unwrap();
         assert_eq!(parsed.score, 8.0);
         assert_eq!(parsed.improved, "Use {x} cleanly");
+
+        // Unclosed <think> preserves trailing content so JSON after an unclosed <think> still parses.
+        let unclosed_before_json = "<think>reasoning without close {\"score\": 9, \"criteria\": {\"clarity\": 5, \"context\": 4, \"task\": 5, \"constraints\": 4, \"success_criteria\": 5, \"format\": 4}, \"gaps\": [], \"improved\": \"\"}";
+        let parsed_unclosed = Assessment::parse(unclosed_before_json, "Checker".into(), 100).unwrap();
+        assert_eq!(parsed_unclosed.score, 9.0);
+
+        // XML delimiter escaping handles spaced closing tags, self-closing tags, and unclosed EOF tags
+        // while leaving non-delimiter angle brackets (Vec<String>, <drafting>) untouched.
+        let escaped = escape_prompt_delimiters(
+            "Keep Vec<String> and <drafting>; escape </ draft>, < /edit_request>, <draft/>, and </draft",
+        );
+        assert!(escaped.contains("Vec<String>"));
+        assert!(escaped.contains("<drafting>"));
+        assert!(escaped.contains("&lt;/ draft>"));
+        assert!(escaped.contains("&lt; /edit_request>"));
+        assert!(escaped.contains("&lt;draft/>"));
+        assert!(escaped.ends_with("&lt;/draft"));
 
         // State::validate checks Draft::id > 0, based_on bounds, and MAX_TEXT_BYTES.
         let mut bad = w.state.clone();
