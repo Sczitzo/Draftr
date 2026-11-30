@@ -1,6 +1,6 @@
 [package]
 name = "listen-rs"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 authors = ["Sczitzo"]
 description = "Fast, private, 100% pure-Rust local push-to-talk voice dictation, command mode, and meeting notetaker for Windows."
