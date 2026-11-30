@@ -1,72 +1,5 @@
-use crate::engine::{Core, EngineState, Phase};
 use crate::storage::HistoryEntry;
 use serde_json::{json, Value};
-
-pub fn state(core: &Core, history_len: usize, workspace_version: u64, workspace_busy: bool, models: &[String]) -> Value {
-    let state = core.shared.lock().unwrap();
-    let (speech, error) = match &state.engine {
-        EngineState::Loading => ("loading", ""),
-        EngineState::Ready(_) => ("ready", ""),
-        EngineState::Unavailable(error) => ("failed", error.as_str()),
-    };
-    let preview_phase = match state.phase {
-        Phase::Recording => "recording", Phase::Working => "finishing", Phase::Idle => "idle",
-    };
-    #[cfg(windows)]
-    let controller_capture = core.controller_capture.lock().unwrap().as_ref().and_then(|capture| {
-        capture.picked.map(|binding| json!({"token": capture.token, "binding": binding}))
-    });
-    #[cfg(not(windows))]
-    let controller_capture = Value::Null;
-    json!({
-        "state": if state.phase == Phase::Recording { "recording" } else if speech == "loading" { "loading" } else { "idle" },
-        "busy": if state.phase == Phase::Working { "processing" } else { "" },
-        "paste_waiting": state.paste_waiting,
-        "recording_ready": state.phase == Phase::Recording,
-        "speech_runtime": { "state": speech },
-        "speech_summary": match &state.engine {
-            EngineState::Ready(label) => label.as_str(), EngineState::Unavailable(error) => error.as_str(),
-            EngineState::Loading => "Starting local speech",
-        },
-        "speech_retry_ready": speech == "failed" && state.phase == Phase::Idle,
-        "last_error": if speech == "loading" { "" } else if !error.is_empty() { error } else if !state.shortcut_error.is_empty() {
-            &state.shortcut_error
-        } else { &state.recording_error },
-        "llm_ok": !models.is_empty(),
-        "lab_busy": if state.lab_busy || workspace_busy { "working" } else { "" }, "lab_ver": workspace_version,
-        "history_len": history_len, "retained_ver": workspace_version,
-        "levels": if state.phase == Phase::Recording { vec![core.level(); 20] } else { Vec::new() },
-        "locked": state.hands_free,
-        "controller_hotkey_capture": controller_capture,
-        "preview": { "version": state.rec_gen, "active": state.phase == Phase::Recording,
-            "phase": preview_phase, "text": state.live_text, "state": "ready" },
-    })
-}
-
-pub fn history(entries: &[HistoryEntry], all: bool, clipboard_recovery: bool) -> Value {
-    let entries = entries.iter().rev().take(if all { usize::MAX } else { 8 });
-    Value::Array(entries.map(|entry| {
-        let delivery = match entry.outcome.as_str() {
-            "paste confirmed" => "verified",
-            "text sent" => "sent",
-            "copied to clipboard" => "copied",
-            "kept in Listen" | "added to Prompt Lab" | "saved for Prompt Lab" => "retained",
-            "saved · delivery not confirmed" | "sent to Windows · paste not confirmed"
-            | "paste shortcut sent · check Craft Anything" => "uncertain",
-            _ => "unknown",
-        };
-        let app = (!entry.app_name.is_empty())
-            .then(|| json!({ "name": entry.app_name, "icon": entry.app_icon }));
-        let kind = if entry.kind.is_empty() {
-            "dictate"
-        } else {
-            entry.kind.as_str()
-        };
-        json!({ "ts": entry.when.replace(' ', "T"), "kind": kind, "text": entry.text(),
-            "raw": entry.raw, "secs": entry.seconds, "latency": entry.processing_secs, "cost": 0,
-            "delivery_status": delivery, "clipboard_recovery": clipboard_recovery, "app": app })
-    }).collect())
-}
 
 pub fn stats(entries: &[HistoryEntry], unpriced: usize) -> Value {
     let (when, unix) = crate::storage::now_stamp();
@@ -226,51 +159,9 @@ mod tests {
     }
 
     #[test]
-    fn recent_history_returns_the_newest_eight_entries() {
-        let entries: Vec<_> = (0..10).map(|i| HistoryEntry {
-            raw: format!("Sample {i}"), ..Default::default()
-        }).collect();
-        let recent = history(&entries, false, false);
-        let labels: Vec<_> = recent.as_array().unwrap().iter()
-            .map(|row| row["text"].as_str().unwrap()).collect();
-        assert_eq!(labels, ["Sample 9", "Sample 8", "Sample 7", "Sample 6",
-            "Sample 5", "Sample 4", "Sample 3", "Sample 2"]);
-        assert_eq!(history(&entries, true, false).as_array().unwrap().len(), entries.len());
-    }
-
-    #[test]
-    fn saved_and_paste_status_are_distinct() {
-        let rows = history(&[HistoryEntry {
-            raw: "Sample words".into(), outcome: "saved · delivery not confirmed".into(),
-            ..Default::default()
-        }], true, true);
-        assert_eq!(rows[0]["text"], "Sample words");
-        assert_eq!(rows[0]["delivery_status"], "uncertain");
-        assert_eq!(rows[0]["clipboard_recovery"], true);
-        assert!(rows[0]["app"].is_null());
-        let rows = history(&[HistoryEntry {
-            raw: "One\nTwo".into(), outcome: "paste confirmed".into(), app_name: "Notepad".into(),
-            app_icon: Some("sample icon".into()), ..Default::default()
-        }], true, false);
-        assert_eq!(rows[0]["text"], "One\nTwo");
-        assert_eq!(rows[0]["delivery_status"], "verified");
-        assert_eq!(rows[0]["clipboard_recovery"], false);
-        assert_eq!(rows[0]["app"]["name"], "Notepad");
-        assert_eq!(rows[0]["app"]["icon"], "sample icon");
-        let copied = history(&[HistoryEntry {
-            raw: "Sample clipboard recovery".into(), outcome: "copied to clipboard".into(), ..Default::default()
-        }], true, false);
-        assert_eq!(copied[0]["delivery_status"], "copied");
-        let sent = history(&[HistoryEntry {
-            raw: "Sample direct typing".into(), outcome: "text sent".into(), ..Default::default()
-        }], true, false);
-        assert_eq!(sent[0]["delivery_status"], "sent");
-    }
-
-    #[test]
     fn command_mode_history_entries_excluded_from_wpm_and_labeled_command() {
-        // Legacy history.jsonl row without `kind` deserializes cleanly as empty `kind`,
-        // emits `"kind": "dictate"`, and counts toward WPM.
+        // Legacy history.jsonl row without `kind` deserializes cleanly as empty `kind`
+        // and counts toward WPM.
         let legacy: HistoryEntry = serde_json::from_str(
             r#"{"when":"2026-11-21 11:55","raw":"one two three four five six seven eight nine ten","seconds":40.0,"processing_secs":0.4,"outcome":"paste confirmed"}"#,
         )
@@ -288,7 +179,7 @@ mod tests {
         };
 
         // Command Mode entry with large rewritten selection & tiny voice command duration:
-        // must be labeled `"command"` and excluded from words_week / minutes_week / wpm!
+        // must be excluded from words_week / minutes_week / wpm!
         let command_entry = HistoryEntry {
             when: "2026-11-21 11:59".into(),
             raw: "make this formal".into(),
@@ -301,10 +192,6 @@ mod tests {
         };
 
         let entries = [legacy, explicit_dictate, command_entry];
-        let rows = history(&entries, true, false);
-        assert_eq!(rows[0]["kind"], "command");
-        assert_eq!(rows[1]["kind"], "dictate");
-        assert_eq!(rows[2]["kind"], "dictate");
 
         // Total dictation words = 10 + 10 = 20 over 40 + 20 = 60s => 20 WPM.
         // If command entry were included, words_week would be 320 and WPM would jump to ~310!

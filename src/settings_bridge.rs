@@ -4,6 +4,7 @@ use crate::storage::{
 };
 use crate::{audio, cleanup, models, speech};
 use serde_json::{json, Map, Value};
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -13,6 +14,39 @@ const WINDOWS_MIC: &str = "Use Windows default microphone";
 const MAX_VOCAB: usize = 16_000;
 const MAX_SNIPPETS: usize = 200;
 const MAX_APP_TONE_RULES: usize = 100;
+
+pub use crate::storage::validate_claude_model;
+
+pub fn validate_command_hotkey(hotkey: &str, dict_hotkey: &str) -> Result<String, String> {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(key) = parse_hotkey(trimmed) else {
+        return Err("Choose a supported Command Mode hotkey.".into());
+    };
+    let dict_trimmed = dict_hotkey.trim();
+    if trimmed.eq_ignore_ascii_case(dict_trimmed) || parse_hotkey(dict_trimmed) == Some(key) {
+        return Err("Command Mode hotkey cannot match the dictation hotkey.".into());
+    }
+    Ok(hotkey_id(key).to_owned())
+}
+
+#[allow(dead_code)]
+pub fn validate_command_hotkey_choice(
+    command_hotkey: Option<Hotkey>,
+    settings: &Settings,
+) -> Result<Option<Hotkey>, String> {
+    let Some(key) = command_hotkey else {
+        return Ok(None);
+    };
+    let dict_hk = settings
+        .registered_hotkey
+        .as_deref()
+        .unwrap_or_else(|| hotkey_id(settings.hotkey));
+    let clean = validate_command_hotkey(hotkey_id(key), dict_hk)?;
+    Ok(parse_hotkey(&clean))
+}
 
 pub(crate) fn hotkey_id(hotkey: Hotkey) -> &'static str {
     match hotkey {
@@ -258,15 +292,19 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("restore_clipboard", _, Some(on)) => s.restore_clipboard = on,
             ("quiet_mode", _, Some(on)) => s.quiet_mode = on,
             ("auto_app_tone", _, Some(on)) => s.auto_app_tone = on,
-            ("command_hotkey", Some(""), _) => s.command_hotkey = None,
             ("command_hotkey", Some(id), _) => {
-                let Some(key) = parse_hotkey(id) else { return false };
-                let conflicts = s.registered_hotkey.as_deref() == Some(id)
-                    || (s.registered_hotkey.is_none() && key == s.hotkey);
-                if conflicts {
+                let dict_hk = s
+                    .registered_hotkey
+                    .as_deref()
+                    .unwrap_or_else(|| hotkey_id(s.hotkey));
+                let Ok(clean) = validate_command_hotkey(id, dict_hk) else {
                     return false;
-                }
-                s.command_hotkey = Some(key);
+                };
+                s.command_hotkey = if clean.is_empty() {
+                    None
+                } else {
+                    parse_hotkey(&clean)
+                };
             }
             ("destination", Some("last_app"), _) => s.destination = Destination::LastApp,
             ("destination", Some("workspace"), _) => s.destination = Destination::Workspace,
@@ -286,7 +324,10 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 let Some(provider) = PromptProvider::ALL.into_iter().find(|route| route.id() == id) else { return false };
                 if key == "engine" { s.prompt_engine = provider; } else { s.prompt_judge = provider; }
             }
-            ("judge_model", Some(model @ ("claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5")), _) => s.claude_model = model.into(),
+            ("judge_model", Some(model), _) => match validate_claude_model(model) {
+                Ok(clean) => s.claude_model = clean,
+                Err(_) => return false,
+            },
             _ => return false,
         }
         true
@@ -1175,5 +1216,53 @@ mod tests {
         assert_eq!(direct[0].tone, crate::app_tone::TonePreset::Polished);
         assert!(upsert_app_tone_rule(&mut direct, "NewApp101", crate::app_tone::TonePreset::Technical).is_err());
         assert_eq!(direct.len(), MAX_APP_TONE_RULES);
+    }
+
+    #[test]
+    fn shared_claude_model_and_command_hotkey_validators_enforce_invariants() {
+        // claude_model validation
+        assert_eq!(validate_claude_model("  claude-haiku-5-5  ").unwrap(), "claude-haiku-5-5");
+        assert_eq!(validate_claude_model("claude-sonnet-4-5").unwrap(), "claude-sonnet-4-5");
+        assert!(validate_claude_model("").is_err());
+        assert!(validate_claude_model("   ").is_err());
+        assert!(validate_claude_model("gpt-5").is_err());
+        assert!(validate_claude_model("claude-").is_err());
+        assert!(validate_claude_model("claude-haiku bad").is_err());
+        assert!(validate_claude_model("claude-haiku\n5").is_err());
+        assert!(validate_claude_model(&format!("claude-{}", "a".repeat(125))).is_err());
+
+        // command_hotkey validation
+        assert_eq!(validate_command_hotkey("", "ctrl_r").unwrap(), "");
+        assert_eq!(validate_command_hotkey("  shift_r ", "ctrl_r").unwrap(), "shift_r");
+        assert!(validate_command_hotkey("ctrl_r", "ctrl_r").is_err());
+        assert!(validate_command_hotkey("invalid", "ctrl_r").is_err());
+
+        // Registered custom dictation hotkey frees legacy primary hotkey for Command Mode,
+        // while conflicting with the matching registered key id.
+        let custom_dict = Settings {
+            hotkey: Hotkey::RightCtrl,
+            registered_hotkey: Some("ctrl+alt+d".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_command_hotkey_choice(Some(Hotkey::RightCtrl), &custom_dict).unwrap(),
+            Some(Hotkey::RightCtrl)
+        );
+        let default_dict = Settings::default();
+        assert!(validate_command_hotkey_choice(Some(Hotkey::RightCtrl), &default_dict).is_err());
+        assert_eq!(
+            validate_command_hotkey_choice(Some(Hotkey::Pause), &default_dict).unwrap(),
+            Some(Hotkey::Pause)
+        );
+        assert_eq!(
+            validate_command_hotkey_choice(None, &default_dict).unwrap(),
+            None
+        );
+
+        // Bridge set_setting uses the exact same validators.
+        let (core, _) = Core::new(Settings::default(), true);
+        assert_eq!(call(&core, "set_setting", &[json!("judge_model"), json!("gpt-5")]), Some(json!(false)));
+        assert_eq!(call(&core, "set_setting", &[json!("judge_model"), json!("  claude-sonnet-4-5 ")]), Some(json!(true)));
+        assert_eq!(call(&core, "get_settings", &[]).unwrap()["judge_model"], "claude-sonnet-4-5");
     }
 }

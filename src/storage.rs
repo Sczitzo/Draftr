@@ -5,7 +5,40 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
+pub fn validate_claude_model(model: &str) -> Result<String, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err("Claude model cannot be empty.".into());
+    }
+    if trimmed.len() > 128 {
+        return Err("Claude model identifier is too long (maximum 128 characters).".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(
+            "Claude model identifier may only contain ASCII letters, digits, '-', '_', and '.'."
+                .into(),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(suffix) = lower.strip_prefix("claude-") else {
+        return Err("Claude model identifier must start with \"claude-\".".into());
+    };
+    if !suffix.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return Err("Enter a complete Claude model identifier (for example, claude-haiku-5-5).".into());
+    }
+    Ok(trimmed.to_owned())
+}
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -144,6 +177,8 @@ impl Destination {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub hotkey: Hotkey,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered_hotkey: Option<String>,
@@ -270,6 +305,7 @@ fn default_speech_threads() -> i32 {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            schema_version: CURRENT_SCHEMA_VERSION,
             hotkey: Hotkey::RightCtrl,
             registered_hotkey: None,
             command_hotkey: None,
@@ -327,11 +363,87 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+fn quarantine_corrupt_file(path: &Path) -> std::io::Result<PathBuf> {
+    let (_, unix) = now_stamp();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data.json".into());
+    for attempt in 0..100u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.corrupt.{unix}")
+        } else {
+            format!("{file_name}.corrupt.{unix}.{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if !candidate.exists() {
+            std::fs::rename(path, &candidate)?;
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not allocate quarantine filename",
+    ))
+}
+
+fn load_json_with_quarantine<T>(
+    path: &Path,
+    label: &str,
+    parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
+    default: impl FnOnce() -> T,
+) -> (T, Option<String>) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default(), None),
+        Err(e) => {
+            return (
+                default(),
+                Some(format!("Could not read {label} ({e}). Using defaults.")),
+            )
+        }
+    };
+    if raw.trim().is_empty() {
+        return (default(), None);
+    }
+    match parse(&raw) {
+        Ok(value) => (value, None),
+        Err(parse_err) => {
+            let warning = match quarantine_corrupt_file(path) {
+                Ok(backup) => {
+                    let backup_name = backup
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| backup.display().to_string());
+                    format!(
+                        "Your saved {label} file was unreadable ({parse_err}) and was moved to {backup_name}. Using defaults."
+                    )
+                }
+                Err(rename_err) => format!(
+                    "Your saved {label} file was unreadable ({parse_err}) and could not be quarantined ({rename_err}). Using defaults."
+                ),
+            };
+            (default(), Some(warning))
+        }
+    }
+}
+
+fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
+    load_json_with_quarantine(
+        path,
+        "settings",
+        |s| serde_json::from_str::<Settings>(s),
+        Settings::default,
+    )
+}
+
+#[allow(dead_code)]
+pub fn load_settings_with_warning() -> (Settings, Option<String>) {
+    load_settings_from(&data_dir().join("settings.json"))
+}
+
 pub fn load_settings() -> Settings {
-    std::fs::read_to_string(data_dir().join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_settings_with_warning().0
 }
 
 pub fn save_settings(s: &Settings) {
@@ -405,17 +517,50 @@ pub fn load_history() -> Vec<HistoryEntry> {
     read_history_rows(&data_dir().join("history.jsonl"))
 }
 
+const API_ATTEMPTS_PRUNE_BYTES: u64 = 64 * 1024;
+const API_ATTEMPTS_MAX_LINES: usize = 50_000;
+
+fn record_api_attempt_at(path: &Path, month: &str) -> std::io::Result<()> {
+    let needs_prune = std::fs::metadata(path)
+        .map(|m| m.len() >= API_ATTEMPTS_PRUNE_BYTES)
+        .unwrap_or(false);
+    if needs_prune {
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            let mut kept: Vec<&str> = existing
+                .lines()
+                .filter(|line| *line == month)
+                .collect();
+            if kept.len() >= API_ATTEMPTS_MAX_LINES {
+                let drop_n = kept.len() - (API_ATTEMPTS_MAX_LINES - 1);
+                kept.drain(0..drop_n);
+            }
+            kept.push(month);
+            let mut payload = kept.join("\n");
+            payload.push('\n');
+            return atomic_write(path, payload.as_bytes());
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{month}")
+}
+
 pub fn record_api_attempt() -> std::io::Result<()> {
     let (date, _) = now_stamp();
     let month = date.get(..7).ok_or_else(|| std::io::Error::other("Date unavailable"))?;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("api-attempts.txt"))?;
-    writeln!(file, "{month}")
+    record_api_attempt_at(&data_dir().join("api-attempts.txt"), month)
+}
+
+fn unpriced_api_attempts_from(path: &Path, month: &str) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().filter(|line| *line == month).count())
 }
 
 pub fn unpriced_api_attempts() -> usize {
     let (date, _) = now_stamp();
     let Some(month) = date.get(..7) else { return 0 };
-    std::fs::read_to_string(data_dir().join("api-attempts.txt")).map_or(0, |text| text.lines().filter(|line| *line == month).count())
+    unpriced_api_attempts_from(&data_dir().join("api-attempts.txt"), month)
 }
 
 fn read_history_rows(path: &Path) -> Vec<HistoryEntry> {
@@ -575,6 +720,19 @@ enum HistoryJob {
 }
 
 static HISTORY_WRITER: OnceLock<mpsc::Sender<HistoryJob>> = OnceLock::new();
+static LAST_HISTORY_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn last_history_error_cell() -> &'static Mutex<Option<String>> {
+    LAST_HISTORY_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+#[allow(dead_code)]
+pub fn take_history_error() -> Option<String> {
+    last_history_error_cell().lock().unwrap().take()
+}
+
+const HISTORY_ROTATE_BYTES: u64 = 6 * 1024 * 1024;
+const HISTORY_KEEP_BYTES: usize = 4 * 1024 * 1024;
 
 fn history_writer() -> &'static mpsc::Sender<HistoryJob> {
     HISTORY_WRITER.get_or_init(|| {
@@ -585,7 +743,14 @@ fn history_writer() -> &'static mpsc::Sender<HistoryJob> {
                 for job in rx {
                     match job {
                         HistoryJob::UpdateOutcome { path, entry, outcome } => {
-                            let _ = replace_history_outcome(&path, &entry, &outcome);
+                            if let Err(err) = replace_history_outcome(&path, &entry, &outcome) {
+                                let msg = format!("Could not update history outcome: {err}");
+                                eprintln!("{msg}");
+                                *last_history_error_cell().lock().unwrap() = Some(msg.clone());
+                                if path == data_dir().join("history.jsonl") {
+                                    crate::diagnostics::error(&msg);
+                                }
+                            }
                         }
                         HistoryJob::Flush(done) => {
                             let _ = done.send(());
@@ -641,8 +806,49 @@ fn replace_history_outcome(path: &Path, entry: &HistoryEntry, outcome: &str) -> 
     atomic_write(path, &history)
 }
 
-fn append_history_row(path: &Path, entry: &HistoryEntry) -> std::io::Result<()> {
+fn rotate_history_if_needed(
+    path: &Path,
+    max_bytes: u64,
+    keep_bytes: usize,
+) -> std::io::Result<bool> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.len() <= max_bytes {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.len() <= keep_bytes {
+        return Ok(false);
+    }
+    let archive_name = path
+        .file_stem()
+        .map(|s| format!("{}.1.jsonl", s.to_string_lossy()))
+        .unwrap_or_else(|| "history.1.jsonl".into());
+    let _ = atomic_write(&path.with_file_name(archive_name), &bytes);
+
+    let search_from = bytes.len() - keep_bytes;
+    let tail_start = match bytes[search_from..].iter().position(|&b| b == b'\n') {
+        Some(rel) if search_from + rel + 1 < bytes.len() => search_from + rel + 1,
+        _ => bytes[..search_from]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |pos| pos + 1),
+    };
+    atomic_write(path, &bytes[tail_start..])?;
+    Ok(true)
+}
+
+fn append_history_row_with_limits(
+    path: &Path,
+    entry: &HistoryEntry,
+    max_bytes: u64,
+    keep_bytes: usize,
+) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
+    rotate_history_if_needed(path, max_bytes, keep_bytes)?;
     let mut bytes = serde_json::to_vec(entry)?;
     bytes.push(b'\n');
     let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
@@ -657,6 +863,10 @@ fn append_history_row(path: &Path, entry: &HistoryEntry) -> std::io::Result<()> 
     }
     file.write_all(&bytes)?;
     file.sync_all()
+}
+
+fn append_history_row(path: &Path, entry: &HistoryEntry) -> std::io::Result<()> {
+    append_history_row_with_limits(path, entry, HISTORY_ROTATE_BYTES, HISTORY_KEEP_BYTES)
 }
 
 #[cfg(test)]
@@ -709,7 +919,9 @@ fn remove_history_file(path: &Path) -> std::io::Result<()> {
 
 pub fn clear_history() -> std::io::Result<()> {
     flush_history_updates();
-    remove_history_file(&data_dir().join("history.jsonl"))
+    let dir = data_dir();
+    remove_history_file(&dir.join("history.jsonl"))?;
+    remove_history_file(&dir.join("history.1.jsonl"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -722,11 +934,33 @@ pub struct Favorite {
     pub uses: u32,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct FavoritesFile {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    favorites: Vec<Favorite>,
+}
+
+fn parse_favorites_json(raw: &str) -> Result<Vec<Favorite>, serde_json::Error> {
+    if raw.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<Favorite>>(raw)
+    } else {
+        serde_json::from_str::<FavoritesFile>(raw).map(|file| file.favorites)
+    }
+}
+
+fn load_favorites_from(path: &Path) -> (Vec<Favorite>, Option<String>) {
+    load_json_with_quarantine(path, "favorites", parse_favorites_json, Vec::new)
+}
+
+#[allow(dead_code)]
+pub fn load_favorites_with_warning() -> (Vec<Favorite>, Option<String>) {
+    load_favorites_from(&data_dir().join("favorites.json"))
+}
+
 pub fn load_favorites() -> Vec<Favorite> {
-    std::fs::read_to_string(data_dir().join("favorites.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_favorites_with_warning().0
 }
 
 pub fn save_favorites(f: &[Favorite]) -> std::io::Result<()> {
@@ -734,16 +968,12 @@ pub fn save_favorites(f: &[Favorite]) -> std::io::Result<()> {
 }
 
 fn save_favorites_to(path: &Path, f: &[Favorite]) -> std::io::Result<()> {
-    let json = serde_json::to_vec_pretty(f).map_err(std::io::Error::other)?;
+    let payload = FavoritesFile {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        favorites: f.to_vec(),
+    };
+    let json = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
     atomic_write(path, &json)
-}
-
-pub fn load_draft() -> String {
-    std::fs::read_to_string(data_dir().join("draft.txt")).unwrap_or_default()
-}
-
-pub fn save_draft(s: &str) -> std::io::Result<()> {
-    atomic_write(&data_dir().join("draft.txt"), s.as_bytes())
 }
 
 /// Local time as "YYYY-MM-DD HH:MM" plus Unix seconds.
@@ -896,14 +1126,132 @@ mod tests {
         std::fs::create_dir(&dir_as_file).unwrap();
         assert!(save_favorites_to(&dir_as_file, &favs).is_err());
 
-        // Writing to a normal file succeeds and round-trips cleanly.
+        // Writing to a normal file writes schema_version wrapper and round-trips cleanly.
         let file = dir.join("favorites.json");
         save_favorites_to(&file, &favs).unwrap();
-        let loaded: Vec<Favorite> =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&file).unwrap();
+        let wrapped: FavoritesFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(wrapped.schema_version, CURRENT_SCHEMA_VERSION);
+        let (loaded, warning) = load_favorites_from(&file);
+        assert!(warning.is_none());
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Standup");
         assert_eq!(loaded[0].uses, 2);
+
+        // Legacy bare array favorites.json still loads with no warning.
+        std::fs::write(&file, serde_json::to_vec(&favs).unwrap()).unwrap();
+        let (legacy_loaded, legacy_warning) = load_favorites_from(&file);
+        assert!(legacy_warning.is_none());
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].name, "Standup");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_and_favorites_are_quarantined_with_warning_and_schema_defaults() {
+        let dir = std::env::temp_dir().join(format!("listen-rs-corrupt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> defaults with no warning.
+        let settings_path = dir.join("settings.json");
+        let (missing_settings, missing_warn) = load_settings_from(&settings_path);
+        assert_eq!(missing_settings.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(missing_warn.is_none());
+
+        // Legacy JSON missing schema_version gets schema_version == 1.
+        std::fs::write(&settings_path, r#"{"hotkey":"Pause","cleanup":false}"#).unwrap();
+        let (legacy, legacy_warn) = load_settings_from(&settings_path);
+        assert!(legacy_warn.is_none());
+        assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(legacy.hotkey, Hotkey::Pause);
+        assert!(!legacy.cleanup);
+
+        // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>.
+        std::fs::write(&settings_path, "{broken settings json").unwrap();
+        let (recovered, warn) = load_settings_from(&settings_path);
+        assert_eq!(recovered.schema_version, CURRENT_SCHEMA_VERSION);
+        let warn = warn.expect("corrupt settings should emit a warning");
+        assert!(warn.contains("settings.json.corrupt."), "got: {warn}");
+        assert!(!settings_path.exists(), "corrupt settings.json should be moved aside");
+        let quarantined_settings: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("settings.json.corrupt."))
+            .collect();
+        assert_eq!(quarantined_settings.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(quarantined_settings[0].path()).unwrap(),
+            "{broken settings json"
+        );
+
+        // Corrupt non-empty favorites.json is quarantined to favorites.json.corrupt.<ts>.
+        let fav_path = dir.join("favorites.json");
+        std::fs::write(&fav_path, "[broken favorites").unwrap();
+        let (favs, fav_warn) = load_favorites_from(&fav_path);
+        assert!(favs.is_empty());
+        let fav_warn = fav_warn.expect("corrupt favorites should emit a warning");
+        assert!(fav_warn.contains("favorites.json.corrupt."), "got: {fav_warn}");
+        assert!(!fav_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_rotation_preserves_latest_rows_and_allows_outcome_replacement() {
+        let dir = std::env::temp_dir().join(format!("listen-rs-rotate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.jsonl");
+
+        for i in 0..12u32 {
+            let entry = HistoryEntry {
+                when: "2026-11-29 10:00".into(),
+                unix: 1_700_000_000 + u64::from(i),
+                raw: format!("Dictation number {i} with enough padding text to trigger rotation"),
+                outcome: "saved · delivery not confirmed".into(),
+                ..Default::default()
+            };
+            append_history_row_with_limits(&file, &entry, 450, 300).unwrap();
+        }
+
+        let archive = dir.join("history.1.jsonl");
+        assert!(archive.exists(), "rotation should create history.1.jsonl");
+        assert!(std::fs::metadata(&file).unwrap().len() <= 550);
+
+        let rows = read_history_rows(&file);
+        assert!(!rows.is_empty());
+        let latest = rows.last().unwrap().clone();
+        assert!(latest.raw.starts_with("Dictation number 11"));
+
+        // Outcome replacement still succeeds on the rotated active file.
+        replace_history_outcome(&file, &latest, "paste confirmed").unwrap();
+        assert_eq!(
+            read_history_rows(&file).last().unwrap().outcome,
+            "paste confirmed"
+        );
+
+        // Background writer records an error instead of silently swallowing it when confirmation fails.
+        let _ = take_history_error();
+        let bogus = HistoryEntry { raw: "missing row".into(), ..Default::default() };
+        let _ = history_writer().send(HistoryJob::UpdateOutcome {
+            path: file.clone(),
+            entry: bogus,
+            outcome: "paste confirmed".into(),
+        });
+        flush_history_updates();
+        assert!(take_history_error().is_some());
+
+        // api-attempts.txt prunes stale months once size threshold is crossed.
+        let attempts_path = dir.join("api-attempts.txt");
+        let mut stale = "2026-10\n".repeat(9_000); // > 64 KiB
+        stale.push_str("2026-11\n");
+        std::fs::write(&attempts_path, stale).unwrap();
+        record_api_attempt_at(&attempts_path, "2026-11").unwrap();
+        let after = std::fs::read_to_string(&attempts_path).unwrap();
+        assert!(!after.contains("2026-10"));
+        assert_eq!(unpriced_api_attempts_from(&attempts_path, "2026-11"), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

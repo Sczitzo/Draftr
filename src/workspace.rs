@@ -9,9 +9,20 @@ use std::path::{Path, PathBuf};
 
 const MAX_TEXT_BYTES: usize = 1_048_576;
 const FORMAT_VERSION: u8 = 1;
+const MAX_ARCHIVED_DRAFTS: usize = 50;
+const MAX_REVISIONS_PER_DRAFT: usize = 30;
+const MAX_RETAINED_ITEMS: usize = 50;
+
+fn normalize_line_endings(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.to_owned()
+    }
+}
 
 fn matches_editor_text(saved: &str, editor: &str) -> bool {
-    saved == editor || saved.contains('\r') && saved.replace("\r\n", "\n").replace('\r', "\n") == editor
+    saved == editor || normalize_line_endings(saved) == normalize_line_endings(editor)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -194,13 +205,51 @@ struct Assessment {
 impl Assessment {
     fn parse_json_candidate(text: &str) -> Option<Self> {
         let trimmed = text.trim();
-        serde_json::from_str::<Self>(trimmed).ok().or_else(|| {
-            let start = trimmed.find('{')?;
-            let end = trimmed.rfind('}')?;
-            (start < end)
-                .then(|| serde_json::from_str::<Self>(&trimmed[start..=end]).ok())
-                .flatten()
-        })
+        if let Ok(parsed) = serde_json::from_str::<Self>(trimmed) {
+            return Some(parsed);
+        }
+        let mut idx = 0;
+        while idx < trimmed.len() {
+            let Some(rel) = trimmed[idx..].find('{') else {
+                break;
+            };
+            let start = idx + rel;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut end_pos = None;
+            for (offset, ch) in trimmed[start..].char_indices() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_string = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end_pos = Some(start + offset);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(end) = end_pos {
+                if let Ok(parsed) = serde_json::from_str::<Self>(&trimmed[start..=end]) {
+                    return Some(parsed);
+                }
+            }
+            idx = start + 1;
+        }
+        None
     }
 
     fn parse(output: &str, by: String, id: u64) -> Option<Self> {
@@ -233,7 +282,7 @@ impl Assessment {
         {
             result.score = (result.score * 2.0).clamp(1.0, 10.0);
         }
-        result.improved = strip_echoed_draft_tags(&result.improved, "");
+        result.improved = normalize_line_endings(&strip_echoed_draft_tags(&result.improved, ""));
         result.by = by;
         result.feedback_id = Some(id);
         Some(result)
@@ -257,6 +306,8 @@ struct Candidate {
     source_text: String,
     kind: String,
     versions: Vec<SuggestedVersion>,
+    #[serde(default)]
+    clear_composer: bool,
 }
 
 impl Candidate {
@@ -304,6 +355,19 @@ impl Draft {
             score: None,
             stale: false,
         });
+        self.prune_revisions();
+    }
+
+    fn prune_revisions(&mut self) {
+        while self.revisions.len() > MAX_REVISIONS_PER_DRAFT {
+            let drop_idx = if self.selected == Some(0) { 1 } else { 0 };
+            self.revisions.remove(drop_idx);
+            if let Some(sel) = self.selected.as_mut() {
+                if *sel > drop_idx {
+                    *sel -= 1;
+                }
+            }
+        }
     }
 
     fn has_work(&self) -> bool {
@@ -313,13 +377,15 @@ impl Draft {
     }
 
     fn title(&self) -> String {
-        let first = self.revisions.iter().find(|r| !r.text.trim().is_empty());
-        first
-            .map_or(self.composer.as_str(), |r| &r.text)
-            .trim()
-            .chars()
-            .take(80)
-            .collect()
+        let selected = self
+            .selected
+            .and_then(|i| self.revisions.get(i))
+            .filter(|r| !r.text.trim().is_empty());
+        let text = selected
+            .or_else(|| self.revisions.iter().rev().find(|r| !r.text.trim().is_empty()))
+            .map_or(self.composer.as_str(), |r| r.text.as_str());
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.chars().take(80).collect()
     }
 }
 
@@ -369,12 +435,21 @@ impl State {
         self.context = self.next_id();
         self.edit_id = -1;
         self.composer_edit_id = -1;
+        self.active.pending = None;
+    }
+
+    fn prune_archived(&mut self) {
+        if self.archived.len() > MAX_ARCHIVED_DRAFTS {
+            let excess = self.archived.len() - MAX_ARCHIVED_DRAFTS;
+            self.archived.drain(0..excess);
+        }
     }
 
     fn switch_draft(&mut self, draft: Draft) {
         let old = std::mem::replace(&mut self.active, draft);
         if old.has_work() {
             self.archived.push(old);
+            self.prune_archived();
         }
         self.change_context();
     }
@@ -386,11 +461,17 @@ impl State {
             text: text.to_owned(),
             message: message.to_owned(),
         });
+        if self.retained.len() > MAX_RETAINED_ITEMS {
+            let excess = self.retained.len() - MAX_RETAINED_ITEMS;
+            self.retained.drain(0..excess);
+        }
     }
 
     fn validate(&self) -> bool {
         if self.format != FORMAT_VERSION
+            || self.sequence == 0
             || self.sequence >= (1u64 << 52)
+            || self.context == 0
             || self.context > self.sequence
         {
             return false;
@@ -398,13 +479,27 @@ impl State {
         std::iter::once(&self.active)
             .chain(&self.archived)
             .all(|draft| {
-                draft.id <= self.sequence
+                draft.id > 0
+                    && draft.id <= self.sequence
+                    && draft.composer.len() <= MAX_TEXT_BYTES
+                    && draft.revisions.iter().all(|r| r.text.len() <= MAX_TEXT_BYTES)
                     && draft.selected.is_none_or(|i| i < draft.revisions.len())
                     && draft.pending.as_ref().is_none_or(|candidate| {
-                        candidate.id <= self.sequence && !candidate.versions.is_empty()
+                        candidate.id > 0
+                            && candidate.id <= self.sequence
+                            && !candidate.versions.is_empty()
+                            && candidate.source_text.len() <= MAX_TEXT_BYTES
+                            && candidate.versions.iter().all(|version| {
+                                version.text.len() <= MAX_TEXT_BYTES
+                                    && version
+                                        .based_on
+                                        .is_none_or(|idx| idx < candidate.versions.len())
+                            })
                     })
             })
-            && self.retained.iter().all(|r| r.id <= self.sequence)
+            && self.retained.iter().all(|r| {
+                r.id > 0 && r.id <= self.sequence && r.text.len() <= MAX_TEXT_BYTES
+            })
     }
 }
 
@@ -419,15 +514,61 @@ pub enum StageKind {
 
 pub struct LocalRequest {
     pub id: u64,
+    #[allow(dead_code)]
     pub stage: StageKind,
     pub system: String,
     pub user_prompt: String,
+    #[allow(dead_code)]
     pub text: String,
     pub json_output: bool,
 }
 
+fn escape_prompt_delimiters(input: &str) -> String {
+    const TAGS: [&str; 3] = ["draft", "edit_request", "feedback"];
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        let rest = &lower[pos..];
+        let mut matched_tag_end: Option<usize> = None;
+        if rest.starts_with('<') {
+            let after_lt = if rest.starts_with("</") { 2 } else { 1 };
+            for tag in TAGS {
+                if rest[after_lt..].starts_with(tag) {
+                    let after_tag = after_lt + tag.len();
+                    if let Some(next_b) = rest.as_bytes().get(after_tag).copied() {
+                        if next_b == b'>' {
+                            matched_tag_end = Some(after_tag + 1);
+                            break;
+                        } else if next_b.is_ascii_whitespace() {
+                            matched_tag_end = Some(0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tag_len) = matched_tag_end {
+            if tag_len > 0 {
+                out.push_str("&lt;");
+                out.push_str(&input[pos + 1..pos + tag_len - 1]);
+                out.push_str("&gt;");
+                pos += tag_len;
+            } else {
+                out.push_str("&lt;");
+                pos += 1;
+            }
+        } else {
+            let ch = input[pos..].chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn wrap_draft(text: &str) -> String {
-    format!("<draft>\n{text}\n</draft>")
+    format!("<draft>\n{}\n</draft>", escape_prompt_delimiters(text))
 }
 
 fn strip_echoed_draft_tags(output: &str, source: &str) -> String {
@@ -452,13 +593,32 @@ fn fmt_score(v: f64) -> String {
     }
 }
 
+fn criteria_sum(assessment: &Assessment) -> f64 {
+    REQUIRED_CRITERIA
+        .iter()
+        .filter_map(|k| assessment.criteria.get(*k))
+        .copied()
+        .sum()
+}
+
+fn refine_improved(
+    previous: &Assessment,
+    previous_text: &str,
+    candidate: &Assessment,
+    candidate_text: &str,
+) -> bool {
+    if candidate_text.trim() == previous_text.trim() {
+        return false;
+    }
+    if candidate.score > previous.score + 1e-6 {
+        return true;
+    }
+    (candidate.score - previous.score).abs() <= 1e-6
+        && criteria_sum(candidate) > criteria_sum(previous) + 1e-6
+}
+
 fn sanitize_feedback_line(line: &str) -> String {
-    line.trim()
-        .replace("</feedback>", "")
-        .replace("<feedback>", "")
-        .replace("</draft>", "")
-        .trim()
-        .to_owned()
+    escape_prompt_delimiters(line.trim()).trim().to_owned()
 }
 
 fn format_refine_feedback(score: &Assessment) -> String {
@@ -540,9 +700,10 @@ struct LocalOperation {
 
 impl LocalOperation {
     fn current(&self, state: &State) -> bool {
-        self.context == state.context
-            && self.edit == state.edit_id
-            && self.instruction == state.composer_edit_id
+        let same_instruction =
+            !matches!(self.kind, LocalKind::Suggest { clear_instruction: true, .. })
+                || self.instruction == state.composer_edit_id;
+        self.context == state.context && self.edit == state.edit_id && same_instruction
     }
 }
 
@@ -603,15 +764,6 @@ impl Workspace {
         }
     }
 
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
-    pub fn saved_draft_matches(&self, text: &str) -> bool {
-        !self.read_only && self.save_error.is_empty() && !text.trim().is_empty()
-            && matches_editor_text(self.state.active.text(), text)
-    }
-
     pub fn context(&self) -> u64 {
         self.state.context
     }
@@ -624,7 +776,7 @@ impl Workspace {
     }
 
     pub fn busy(&self) -> bool {
-        self.local.is_some()
+        self.local.as_ref().is_some_and(|op| op.current(&self.state))
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -640,20 +792,36 @@ impl Workspace {
     }
 
     pub fn cancel_local(&mut self, id: u64) {
+        let mut changed = false;
         if self.local.as_ref().is_some_and(|op| op.id == id) {
             self.local = None;
+            changed = true;
+        }
+        if self
+            .prepared_pass
+            .as_ref()
+            .is_some_and(|pass| pass.operation.id == id)
+        {
+            self.prepared_pass = None;
+            changed = true;
+        }
+        if changed {
             self.version += 1;
         }
     }
 
-    pub fn retained_text(&self, id: u64) -> Option<&str> {
-        self.state
-            .retained
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.text.as_str())
+    #[allow(dead_code)]
+    pub fn retain_text(&mut self, text: &str, reason: &str) -> bool {
+        self.retain(text, reason)
     }
 
+    /// Starts a Prompt Lab LLM operation when the workspace is idle and matches the editor snapshot.
+    ///
+    /// Expected `args`:
+    /// - `"submit"`: `[instruction, context, editor_text]`
+    /// - `"feedback"` | `"improve"` | `"rebuild"`: `[context, editor_text]`
+    /// - `"draft_pass"`: `[context, editor_text, refine]`
+    /// - `"review_candidate"`: `[candidate_id, version_idx]`
     pub fn begin_local(
         &mut self,
         name: &str,
@@ -664,29 +832,41 @@ impl Workspace {
         if self.read_only || self.busy() || self.prepared_pass().is_some() || model.trim().is_empty() {
             return None;
         }
+        if self
+            .state
+            .active
+            .pending
+            .as_ref()
+            .is_some_and(|candidate| candidate.stale(&self.state))
+        {
+            self.state.active.pending = None;
+        }
         let draft = &self.state.active;
+        let has_live_pending = draft.pending.is_some();
         let string = |i| args.get(i).and_then(Value::as_str);
         let number = |i| args.get(i).and_then(Value::as_u64);
         let text = draft.text();
         let checked_text = !text.trim().is_empty() && number(0) == Some(self.context())
             && string(1).is_some_and(|editor| matches_editor_text(text, editor));
+        let checked_submit = !text.trim().is_empty() && number(1) == Some(self.context())
+            && string(2).is_some_and(|editor| matches_editor_text(text, editor));
         let (kind, stage, target, text, system, user_prompt, json_output) = match name {
-            "submit" if draft.pending.is_none() && number(1) == Some(self.context()) => {
+            "submit" if !has_live_pending && checked_submit => {
                 let instruction = string(0)?.trim();
                 if instruction.is_empty() || instruction != draft.composer.trim() || instruction.len() > MAX_TEXT_BYTES {
                     return None;
                 }
-                let target = cleanup::resolve_prompt_target(prompt_target, text);
+                let escaped_instruction = escape_prompt_delimiters(instruction);
                 (
                     LocalKind::Suggest {
                         kind: "improve",
                         clear_instruction: true,
                     },
                     StageKind::Submit,
-                    target,
+                    ResolvedTarget::General,
                     text.to_owned(),
                     cleanup::revise_system().to_owned(),
-                    format!("{}\n<edit_request>\n{instruction}\n</edit_request>", wrap_draft(text)),
+                    format!("{}\n<edit_request>\n{escaped_instruction}\n</edit_request>", wrap_draft(text)),
                     false,
                 )
             }
@@ -702,7 +882,7 @@ impl Workspace {
                     true,
                 )
             }
-            "improve" if draft.pending.is_none() && !text.trim().is_empty() => {
+            "improve" if !has_live_pending && checked_text => {
                 let target = cleanup::resolve_prompt_target(prompt_target, text);
                 (
                     LocalKind::Feedback { suggest: true },
@@ -714,7 +894,7 @@ impl Workspace {
                     true,
                 )
             }
-            "draft_pass" if checked_text && draft.pending.is_none() => {
+            "draft_pass" if checked_text && !has_live_pending => {
                 let refine = args.get(2)?.as_bool()?;
                 let scored_revision = draft.selected.and_then(|i| draft.revisions.get(i));
                 if refine
@@ -748,7 +928,7 @@ impl Workspace {
                     false,
                 )
             }
-            "rebuild" if draft.pending.is_none() && !text.trim().is_empty() => {
+            "rebuild" if !has_live_pending && checked_text => {
                 let target = cleanup::resolve_prompt_target(prompt_target, text);
                 (
                     LocalKind::Suggest {
@@ -826,16 +1006,15 @@ impl Workspace {
         let fail = |this: &mut Self, message: &str| {
             this.local_error = Some((context, operation, message.into()));
         };
-        let output = match output {
-            Ok(text) if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES => text,
-            Ok(_) => {
-                fail(self, "The selected model did not return a usable result. Your draft and instruction are preserved.");
-                return None;
-            }
-            Err(error) => {
-                fail(self, &error);
-                return None;
-            }
+        let resolved_by = if by.trim().is_empty() {
+            op.model.clone()
+        } else {
+            by.trim().to_owned()
+        };
+        let output_result = match output {
+            Ok(text) if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES => Ok(text),
+            Ok(_) => Err("The selected model did not return a usable result. Your draft and instruction are preserved.".to_owned()),
+            Err(error) => Err(error),
         };
         let mut next = self.state.clone();
         match op.kind {
@@ -843,17 +1022,29 @@ impl Workspace {
                 kind,
                 clear_instruction,
             } => {
-                if next.active.pending.is_some() {
+                let output = match output_result {
+                    Ok(text) => text,
+                    Err(err) => {
+                        fail(self, &err);
+                        return None;
+                    }
+                };
+                if next
+                    .active
+                    .pending
+                    .as_ref()
+                    .is_some_and(|candidate| !candidate.stale(&next))
+                {
                     return None;
                 }
-                let output = strip_echoed_draft_tags(&output, next.active.text());
+                let output = normalize_line_endings(&strip_echoed_draft_tags(&output, next.active.text()));
                 if output.is_empty() || output == next.active.text().trim() {
                     fail(self, "The writing model returned the same text. Your draft and instruction are preserved.");
                     return None;
                 }
                 let version = SuggestedVersion {
                     text: output.clone(),
-                    by: op.model,
+                    by: resolved_by,
                     score: None,
                     based_on: None,
                     basis_score: None,
@@ -865,10 +1056,8 @@ impl Workspace {
                     source_text: next.active.text().to_owned(),
                     kind: kind.into(),
                     versions: vec![version],
+                    clear_composer: clear_instruction,
                 });
-                if clear_instruction {
-                    next.active.composer.clear();
-                }
                 if !self.commit(next) {
                     self.retain(&output, "The suggestion could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.");
                     fail(self, "The suggestion could not be saved. Your draft and instruction are preserved.");
@@ -876,13 +1065,52 @@ impl Workspace {
             }
             LocalKind::Pass { refine } => {
                 let revision = &next.active.revisions[next.active.selected?];
-                let previous = revision.score.as_ref().filter(|_| refine).map(|score| score.score);
+                let previous = revision.score.as_ref().filter(|_| refine);
                 if let Some(text) = op.proposal.take() {
-                    let Some(score) = Assessment::parse(&output, by.to_owned(), id) else {
-                        fail(self, "The checking model did not return a usable score. Your draft is preserved.");
-                        return None;
+                    let parsed = match &output_result {
+                        Ok(raw) => Assessment::parse(raw, resolved_by, id).ok_or_else(|| {
+                            "The checking model did not return a usable score. Your written draft was kept as a suggestion to review.".to_owned()
+                        }),
+                        Err(err) => Err(format!(
+                            "Checking failed ({err}). Your written draft was kept as a suggestion to review."
+                        )),
                     };
-                    if previous.is_none_or(|previous| score.score > previous) {
+                    let score = match parsed {
+                        Ok(score) => score,
+                        Err(warning) => {
+                            let has_live_pending = next
+                                .active
+                                .pending
+                                .as_ref()
+                                .is_some_and(|candidate| !candidate.stale(&next));
+                            if !has_live_pending {
+                                let source = next.active.text().to_owned();
+                                next.active.pending = Some(Candidate {
+                                    id,
+                                    source_context: context,
+                                    source_edit: next.edit_id,
+                                    source_text: source,
+                                    kind: if refine { "refine" } else { "engineer" }.into(),
+                                    versions: vec![SuggestedVersion {
+                                        text: text.clone(),
+                                        by: op.model.clone(),
+                                        score: None,
+                                        based_on: None,
+                                        basis_score: None,
+                                    }],
+                                    clear_composer: false,
+                                });
+                                if !self.commit(next) {
+                                    self.retain(&text, "The written draft could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.");
+                                }
+                            } else {
+                                self.retain(&text, "The written draft could not be attached because another suggestion is open. Copy it from recovery if you want to keep it.");
+                            }
+                            fail(self, &warning);
+                            return None;
+                        }
+                    };
+                    if previous.is_none_or(|prev| refine_improved(prev, &revision.text, &score, &text)) {
                         self.prepared_pass = Some(PreparedPass {
                             revision: Revision {
                                 text,
@@ -896,10 +1124,15 @@ impl Workspace {
                         return None;
                     }
                 } else {
-                    let text = strip_echoed_draft_tags(&output, &revision.text)
-                        .replace("\r\n", "\n")
-                        .replace('\r', "\n");
-                    if !text.is_empty() && (!refine || text != revision.text.trim()) {
+                    let output = match output_result {
+                        Ok(text) => text,
+                        Err(err) => {
+                            fail(self, &err);
+                            return None;
+                        }
+                    };
+                    let text = normalize_line_endings(&strip_echoed_draft_tags(&output, &revision.text));
+                    if !text.is_empty() && text != revision.text.trim() {
                         let target = op.target;
                         op.proposal = Some(text.clone());
                         self.local = Some(op);
@@ -919,7 +1152,14 @@ impl Workspace {
                 });
             }
             LocalKind::Feedback { .. } | LocalKind::Review { .. } => {
-                let Some(assessment) = Assessment::parse(&output, op.model, id) else {
+                let output = match output_result {
+                    Ok(text) => text,
+                    Err(err) => {
+                        fail(self, &err);
+                        return None;
+                    }
+                };
+                let Some(assessment) = Assessment::parse(&output, resolved_by, id) else {
                     fail(
                         self,
                         "The checking model did not return usable feedback. Your draft is preserved.",
@@ -934,27 +1174,48 @@ impl Workspace {
                         let revision = &mut next.active.revisions[index];
                         revision.score = Some(assessment.clone());
                         revision.stale = false;
-                        let has_suggestion = next.active.pending.is_some()
-                            || Self::suggest_from_assessment(&mut next, id, &assessment);
-                        if suggest && !has_suggestion {
-                            fail(self, "The checking model returned no changed draft. Your feedback is available.");
+                        if suggest {
+                            let has_live_pending = next
+                                .active
+                                .pending
+                                .as_ref()
+                                .is_some_and(|candidate| !candidate.stale(&next));
+                            let has_suggestion = has_live_pending
+                                || Self::suggest_from_assessment(&mut next, id, &assessment);
+                            if !has_suggestion {
+                                if assessment.score >= 9.0 && assessment.improved.trim().is_empty() {
+                                    self.last_pass = Some(DraftPassResult {
+                                        id,
+                                        source: context,
+                                        context,
+                                        message: "Prompt already scores 9+/10 with no rewrite needed.",
+                                    });
+                                } else {
+                                    fail(self, "The checking model returned no changed draft. Your feedback is available.");
+                                }
+                            }
                         }
                     }
                     LocalKind::Review { candidate, version } => {
+                        let active_trimmed = next.active.text().trim().to_owned();
                         let Some(pending) =
                             next.active.pending.as_mut().filter(|c| c.id == candidate)
                         else {
                             return None;
                         };
-                        let Some(source) = pending.versions.get_mut(version) else {
-                            return None;
-                        };
-                        source.score = Some(assessment.clone());
-                        if !assessment.improved.trim().is_empty()
-                            && assessment.improved.trim() != source.text.trim()
                         {
+                            let Some(source) = pending.versions.get_mut(version) else {
+                                return None;
+                            };
+                            source.score = Some(assessment.clone());
+                        }
+                        let improved = assessment.improved.trim();
+                        let duplicate = improved.is_empty()
+                            || improved == active_trimmed
+                            || pending.versions.iter().any(|v| v.text.trim() == improved);
+                        if !duplicate {
                             pending.versions.push(SuggestedVersion {
-                                text: assessment.improved.clone(),
+                                text: improved.to_owned(),
                                 by: assessment.by.clone(),
                                 score: None,
                                 based_on: Some(version),
@@ -987,12 +1248,22 @@ impl Workspace {
             versions: vec![SuggestedVersion {
                 text: text.into(), by: assessment.by.clone(), score: None, based_on: None, basis_score: None,
             }],
+            clear_composer: false,
         });
         true
     }
 
     pub fn reuse_feedback_for_improvement(&mut self) -> Option<bool> {
-        if self.read_only || self.busy() || self.prepared_pass().is_some() || self.state.active.pending.is_some() {
+        if self.read_only
+            || self.busy()
+            || self.prepared_pass().is_some()
+            || self
+                .state
+                .active
+                .pending
+                .as_ref()
+                .is_some_and(|candidate| !candidate.stale(&self.state))
+        {
             return None;
         }
         let revision = self.state.active.revisions.get(self.state.active.selected?)?;
@@ -1001,7 +1272,17 @@ impl Workspace {
         let id = next.next_id();
         let context = self.context();
         if !Self::suggest_from_assessment(&mut next, id, assessment) {
-            self.local_error = Some((context, "scoring", "The checking model returned no changed draft. Your feedback is available.".into()));
+            if assessment.score >= 9.0 && assessment.improved.trim().is_empty() {
+                self.local_error = None;
+                self.last_pass = Some(DraftPassResult {
+                    id,
+                    source: context,
+                    context,
+                    message: "Prompt already scores 9+/10 with no rewrite needed.",
+                });
+            } else {
+                self.local_error = Some((context, "scoring", "The checking model returned no changed draft. Your feedback is available.".into()));
+            }
             self.version += 1;
             return Some(true);
         }
@@ -1015,8 +1296,10 @@ impl Workspace {
         }) {
             let pass = self.prepared_pass.take().unwrap();
             let mut next = self.state.clone();
+            let saved_text = pass.revision.text.clone();
             next.active.revisions.push(pass.revision);
             next.active.selected = Some(next.active.revisions.len() - 1);
+            next.active.prune_revisions();
             next.change_context();
             if self.commit(next) {
                 self.last_pass = Some(DraftPassResult {
@@ -1026,8 +1309,12 @@ impl Workspace {
                     message: "Draft updated.",
                 });
             } else {
+                self.retain(
+                    &saved_text,
+                    "The scored draft could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.",
+                );
                 self.local_error = Some((pass.operation.context, pass.operation.kind.label(),
-                    "The scored draft could not be saved. Your draft and score were kept.".into()));
+                    "The scored draft could not be saved. Your draft was kept in recovery.".into()));
             }
         }
         self.snapshot()
@@ -1047,6 +1334,9 @@ impl Workspace {
         }
         self.saved_sequence = next.sequence;
         self.state = next;
+        if self.local.as_ref().is_some_and(|op| !op.current(&self.state)) {
+            self.local = None;
+        }
         if self.prepared_pass().is_none() {
             self.prepared_pass = None;
         }
@@ -1060,7 +1350,7 @@ impl Workspace {
         }
         let mut next = self.state.clone();
         next.retain(text, reason);
-        if self.commit(next.clone()) {
+        if !self.read_only && self.commit(next.clone()) {
             return true;
         }
         self.state = next;
@@ -1069,17 +1359,18 @@ impl Workspace {
     }
 
     pub fn accept_dictation(&mut self, text: &str, context: u64) -> bool {
+        let text = normalize_line_endings(text);
         if text.trim().is_empty() {
             return false;
         }
         if context != self.context() {
-            self.retain(text, "The active draft changed before this dictation finished. Copy it into the draft you want.");
+            self.retain(&text, "The active draft changed before this dictation finished. Copy it into the draft you want.");
             return false;
         }
         let mut next = self.state.clone();
         let previous = next.active.text().trim_end();
         let combined = if previous.is_empty() {
-            text.to_owned()
+            text.clone()
         } else {
             format!("{previous}\n\n{text}")
         };
@@ -1091,7 +1382,7 @@ impl Workspace {
             }
         }
         self.retain(
-            text,
+            &text,
             "The dictation could not be saved to the draft. Copy it where you want it.",
         );
         false
@@ -1143,19 +1434,20 @@ impl Workspace {
                 "id": pass.id, "draft_id": pass.context, "source_id": pass.source,
                 "message": pass.message,
             })),
-            "busy": self.local.as_ref().map_or("", |op| op.kind.label()),
+            "busy": self.local.as_ref().filter(|op| op.current(state)).map_or("", |op| op.kind.label()),
             "error": error, "error_op": operation, "session_cost": 0, "session_unpriced": 0,
         })
     }
 
     fn save_edit(&mut self, args: &[Value], composer: bool) -> bool {
-        let Some(text) = args
+        let Some(raw_text) = args
             .first()
             .and_then(Value::as_str)
             .filter(|s| s.len() <= MAX_TEXT_BYTES)
         else {
             return false;
         };
+        let text = normalize_line_endings(raw_text);
         let Some(context) = args.get(1).and_then(Value::as_u64) else {
             return false;
         };
@@ -1173,29 +1465,50 @@ impl Workspace {
         } else {
             (self.state.edit_id, self.state.active.text())
         };
-        if edit_id < last_edit || (edit_id == last_edit && current != text) {
+        if edit_id < last_edit || (edit_id == last_edit && !matches_editor_text(current, &text)) {
             return false;
         }
         if edit_id == last_edit && self.save_error.is_empty() {
             return true;
         }
         let mut next = self.state.clone();
+        let mut draft_changed = false;
         if composer {
-            next.active.composer = text.to_owned();
+            next.active.composer = text;
             next.composer_edit_id = edit_id;
         } else {
             if let Some(i) = next.active.selected {
-                let revision = &mut next.active.revisions[i];
-                if revision.text != text && revision.score.is_some() {
-                    revision.stale = true;
+                if next.active.revisions[i].text != text {
+                    draft_changed = true;
+                    if next.active.revisions[i].kind != "typed" {
+                        next.active.add_revision(text, "typed");
+                    } else {
+                        let revision = &mut next.active.revisions[i];
+                        if revision.score.is_some() {
+                            revision.stale = true;
+                        }
+                        revision.text = text;
+                    }
                 }
-                revision.text = text.to_owned();
             } else if !text.trim().is_empty() {
-                next.active.add_revision(text.to_owned(), "typed");
+                draft_changed = true;
+                next.active.add_revision(text, "typed");
             }
             next.edit_id = edit_id;
+            if next
+                .active
+                .pending
+                .as_ref()
+                .is_some_and(|candidate| candidate.stale(&next))
+            {
+                next.active.pending = None;
+            }
         }
-        self.commit(next)
+        let committed = self.commit(next);
+        if committed && draft_changed {
+            self.last_pass = None;
+        }
+        committed
     }
 
     fn save_favorite(
@@ -1225,6 +1538,7 @@ impl Workspace {
                 let mut previous = Draft::new(next.next_id());
                 previous.add_revision(next.favorites[i].text.clone(), "favorite");
                 next.archived.push(previous);
+                next.prune_archived();
                 next.favorites[i].text = text.to_owned();
             }
         } else {
@@ -1425,6 +1739,7 @@ impl Workspace {
                     if candidate.stale(&self.state) {
                         return Some(json!(false));
                     }
+                    let clear_composer = candidate.clear_composer;
                     let version = number(1).and_then(|i| usize::try_from(i).ok());
                     let Some(version) = version.and_then(|i| candidate.versions.get(i)) else {
                         return Some(json!(false));
@@ -1434,6 +1749,9 @@ impl Workspace {
                     let revision = next.active.revisions.last_mut().unwrap();
                     revision.by = Some(version.by.clone());
                     revision.score = version.score.clone();
+                    if clear_composer {
+                        next.active.composer.clear();
+                    }
                     next.change_context();
                 }
                 next.active.pending = None;
@@ -1511,7 +1829,16 @@ pub fn migrate_legacy_favorites_once(
 fn migrate_legacy(profile: &Path) -> io::Result<State> {
     let mut state = State::default();
     match fs::read_to_string(profile.join("draft.txt")) {
-        Ok(text) if !text.is_empty() => state.active.add_revision(text, "typed"),
+        Ok(text) if !text.is_empty() => {
+            let normalized = normalize_line_endings(&text);
+            if normalized.len() > MAX_TEXT_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "legacy draft exceeds maximum size",
+                ));
+            }
+            state.active.add_revision(normalized, "typed");
+        }
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -1583,7 +1910,7 @@ mod tests {
 
         let mut reopened = Workspace::load(&path);
         let archives = reopened.call("list_drafts", &[]).unwrap();
-        assert_eq!(archives[0]["title"], "First revision");
+        assert_eq!(archives[0]["title"], "First revision Second revision");
         assert_eq!(
             reopened.call("restore_draft", &[archives[0]["id"].clone()]),
             Some(json!(true))
@@ -1726,7 +2053,7 @@ mod tests {
         assert_eq!(w.snapshot()["draft_pass"]["id"], run.id);
         assert!(w.snapshot()["prepared_pass"].is_null());
         assert_eq!(w.snapshot()["text"], "Engineered draft");
-        assert!(w.saved_draft_matches("Engineered draft"));
+        assert_eq!(w.snapshot()["saved"], true);
 
         let run = w.begin_local("draft_pass", &args, "Writer", PromptTarget::ClaudeCode).unwrap();
         assert!(run.system.contains("coding-agent"));
@@ -1779,7 +2106,7 @@ mod tests {
         let request = w
             .begin_local(
                 "submit",
-                &[json!("Add a check"), json!(context)],
+                &[json!("Add a check"), json!(context), json!("Original draft")],
                 "Test local",
                 PromptTarget::Auto,
             )
@@ -1790,7 +2117,7 @@ mod tests {
         assert!(w.busy());
         w.finish_local(request.id, Ok("First suggestion".into()), "Test local");
         assert_eq!(w.snapshot()["text"], "Original draft");
-        assert_eq!(w.snapshot()["composer"], "");
+        assert_eq!(w.snapshot()["composer"], "Add a check");
 
         let mut w = Workspace::load(&path);
         assert_eq!(
@@ -1816,6 +2143,7 @@ mod tests {
         assert_eq!(w.call("apply_candidate", &apply), Some(json!(true)));
         assert_eq!(w.call("apply_candidate", &apply), Some(json!(false)));
         assert_eq!(w.snapshot()["text"], "Second suggestion");
+        assert_eq!(w.snapshot()["composer"], "");
         assert_eq!(w.snapshot()["revs"].as_array().unwrap().len(), 2);
         clean_profile(&path);
     }
@@ -1840,8 +2168,7 @@ mod tests {
         let feedback = w.begin_local("feedback", &args, "Test local", PromptTarget::Auto).unwrap();
         w.finish_local(feedback.id, Ok(assessment("Suggested improvement")), "Test local");
         assert_eq!(w.snapshot()["score"]["feedback_id"], feedback.id);
-        assert_eq!(w.snapshot()["pending"]["versions"][0]["text"], "Suggested improvement");
-        assert_eq!(w.call("discard_candidate", &[json!(feedback.id)]), Some(json!(true)));
+        assert!(w.snapshot()["pending"].is_null(), "feedback must not mutate pending Compare UI");
         assert_eq!(w.reuse_feedback_for_improvement(), Some(true));
         let suggestion = w.snapshot()["pending"]["id"].clone();
         assert_eq!(w.snapshot()["pending"]["versions"][0]["text"], "Suggested improvement");
@@ -2085,6 +2412,271 @@ mod tests {
         assert!(!second);
         assert_eq!(favs.len(), 1);
         assert_eq!(favs[0].text, "Edited newer text");
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn checked_text_and_stale_pending_auto_clear_prevent_deadlocks() {
+        let path = profile("checked-text-stale");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        assert!(w.save_edit(&[json!("Draft one"), json!(ctx), json!(1)], false));
+        assert!(w.save_edit(&[json!("Shorten it"), json!(ctx), json!(1)], true));
+
+        // improve, rebuild, and submit all enforce context + matching editor text.
+        assert!(w.begin_local("improve", &[], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("improve", &[json!(ctx + 1), json!("Draft one")], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("improve", &[json!(ctx), json!("Wrong text")], "Checker", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("rebuild", &[json!(ctx), json!("Wrong text")], "Writer", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("submit", &[json!("Shorten it"), json!(ctx)], "Writer", PromptTarget::Auto).is_none());
+        assert!(w.begin_local("submit", &[json!("Shorten it"), json!(ctx), json!("Wrong text")], "Writer", PromptTarget::Auto).is_none());
+
+        // Create a pending candidate via rebuild, then verify save_edit / select_rev / accept_dictation auto-clear it.
+        let req = w.begin_local("rebuild", &[json!(ctx), json!("Draft one")], "Writer", PromptTarget::Auto).unwrap();
+        w.finish_local(req.id, Ok("Rebuilt one".into()), "");
+        assert_eq!(w.snapshot()["pending"]["versions"][0]["by"], "Writer", "empty `by` falls back to op.model");
+
+        // save_edit auto-clears pending when edit_id advances.
+        assert!(w.save_edit(&[json!("Draft one edited"), json!(ctx), json!(2)], false));
+        assert!(w.snapshot()["pending"].is_null());
+
+        // Create another pending via improve, then verify accept_dictation auto-clears it.
+        let req2 = w.begin_local("improve", &[json!(ctx), json!("Draft one edited")], "Checker", PromptTarget::Auto).unwrap();
+        w.finish_local(req2.id, Ok(assessment("Improved draft")), "ActualChecker");
+        assert_eq!(w.snapshot()["pending"]["versions"][0]["by"], "ActualChecker");
+        assert!(w.accept_dictation("More words", ctx));
+        assert!(w.snapshot()["pending"].is_null());
+
+        // select_rev also auto-clears pending.
+        let ctx2 = w.context();
+        let req3 = w.begin_local("rebuild", &[json!(ctx2), json!("Draft one edited\n\nMore words")], "Writer", PromptTarget::Auto).unwrap();
+        w.finish_local(req3.id, Ok("Rebuilt two".into()), "Writer");
+        assert!(!w.snapshot()["pending"].is_null());
+        assert_eq!(w.call("select_rev", &[json!(0)]), Some(json!(true)));
+        assert!(w.snapshot()["pending"].is_null());
+
+        // Even if a pre-existing stale pending is present in state, begin_local supersedes it.
+        let ctx3 = w.context();
+        w.state.active.pending = Some(Candidate {
+            id: 999,
+            source_context: ctx3 - 1,
+            source_edit: 0,
+            source_text: "old".into(),
+            kind: "improve".into(),
+            versions: vec![SuggestedVersion {
+                text: "stale".into(),
+                by: "m".into(),
+                score: None,
+                based_on: None,
+                basis_score: None,
+            }],
+            clear_composer: false,
+        });
+        assert!(w.begin_local("rebuild", &[json!(ctx3), json!("Draft one edited")], "Writer", PromptTarget::Auto).is_some());
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn cancel_local_and_composer_edits_during_non_submit_stages() {
+        let path = profile("cancel-and-composer");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        assert!(w.save_edit(&[json!("Base draft"), json!(ctx), json!(1)], false));
+
+        // Typing in composer during Pass / Feedback / Rebuild does not drop the in-flight result.
+        let pass = w.begin_local("draft_pass", &[json!(ctx), json!("Base draft"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
+        assert!(w.save_edit(&[json!("Typing instruction while pass runs"), json!(ctx), json!(1)], true));
+        assert!(w.busy());
+        let assess = w.finish_local(pass.id, Ok("Engineered draft".into()), "Writer").expect("composer edit must not drop Pass");
+        assert_eq!(assess.stage, StageKind::Assess);
+
+        // cancel_local cleanly clears busy() and allows a new request.
+        w.cancel_local(pass.id);
+        assert!(!w.busy());
+        assert_eq!(w.snapshot()["busy"], "");
+
+        // Switching drafts supersedes an in-flight request so the new draft isn't locked by busy().
+        let fb = w.begin_local("feedback", &[json!(ctx), json!("Base draft")], "Checker", PromptTarget::Auto).unwrap();
+        assert!(w.busy());
+        assert_eq!(w.call("new_draft", &[]), Some(json!(true)));
+        assert!(!w.busy());
+        assert_eq!(w.snapshot()["busy"], "");
+        assert!(w.finish_local(fb.id, Ok(assessment("")), "Checker").is_none());
+
+        // During `submit`, typing in composer DOES supersede/invalidate the in-flight submit.
+        let ctx2 = w.context();
+        assert!(w.save_edit(&[json!("Another draft"), json!(ctx2), json!(1)], false));
+        assert!(w.save_edit(&[json!("First instruction"), json!(ctx2), json!(1)], true));
+        let sub = w.begin_local("submit", &[json!("First instruction"), json!(ctx2), json!("Another draft")], "Writer", PromptTarget::Auto).unwrap();
+        assert!(w.save_edit(&[json!("Changed instruction"), json!(ctx2), json!(2)], true));
+        assert!(!w.busy(), "changing composer during submit must supersede submit");
+        assert!(w.finish_local(sub.id, Ok("Stale submit".into()), "Writer").is_none());
+        assert!(w.snapshot()["pending"].is_null());
+
+        // Successful submit keeps composer across discard_candidate and clears it only on apply_candidate.
+        let sub2 = w.begin_local("submit", &[json!("Changed instruction"), json!(ctx2), json!("Another draft")], "Writer", PromptTarget::Auto).unwrap();
+        w.finish_local(sub2.id, Ok("Edited draft".into()), "Writer");
+        assert_eq!(w.snapshot()["composer"], "Changed instruction");
+        assert_eq!(w.call("discard_candidate", &[json!(sub2.id)]), Some(json!(true)));
+        assert_eq!(w.snapshot()["composer"], "Changed instruction");
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn draft_pass_handles_step2_failure_ties_identical_engineer_and_commit_failure() {
+        let path = profile("pass-edge-cases");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        assert!(w.save_edit(&[json!("Draft text"), json!(ctx), json!(1)], false));
+
+        // 1. Engineer returning identical text skips redundant Step 2 Assess.
+        let eng_same = w.begin_local("draft_pass", &[json!(ctx), json!("Draft text"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
+        assert!(w.finish_local(eng_same.id, Ok("Draft text".into()), "Writer").is_none());
+        assert_eq!(w.snapshot()["draft_pass"]["message"], "No meaningful improvement this pass. Your draft and score are unchanged.");
+
+        // 2. Step 2 Assess network error / malformed output preserves Step 1 proposal as pending candidate with warning.
+        let eng_fail = w.begin_local("draft_pass", &[json!(ctx), json!("Draft text"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
+        let judge_req = w.finish_local(eng_fail.id, Ok("Valuable Step 1 output".into()), "Writer").unwrap();
+        assert!(w.finish_local(judge_req.id, Err("503 overloaded".into()), "Checker").is_none());
+        let snap = w.snapshot();
+        assert_eq!(snap["pending"]["kind"], "engineer");
+        assert_eq!(snap["pending"]["versions"][0]["text"], "Valuable Step 1 output");
+        assert!(snap["error"].as_str().unwrap().contains("503 overloaded"));
+        assert_eq!(w.call("discard_candidate", &[json!(eng_fail.id)]), Some(json!(true)));
+
+        // Malformed JSON in Step 2 also preserves Step 1 proposal.
+        let eng_bad_json = w.begin_local("draft_pass", &[json!(ctx), json!("Draft text"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
+        let judge_req2 = w.finish_local(eng_bad_json.id, Ok("Second Step 1 output".into()), "Writer").unwrap();
+        assert!(w.finish_local(judge_req2.id, Ok("not json".into()), "Checker").is_none());
+        assert_eq!(w.snapshot()["pending"]["versions"][0]["text"], "Second Step 1 output");
+        assert_eq!(w.call("discard_candidate", &[json!(eng_bad_json.id)]), Some(json!(true)));
+
+        // 3. Refine tie-breaking: same integer score (8 == 8) but strictly higher criteria sum keeps refined draft.
+        let ctx = w.context();
+        let fb = w.begin_local("feedback", &[json!(ctx), json!("Draft text")], "Checker", PromptTarget::Auto).unwrap();
+        w.finish_local(fb.id, Ok(assessment("")), "Checker"); // score 8, criteria sum = 24
+
+        let ref_run = w.begin_local("draft_pass", &[json!(ctx), json!("Draft text"), json!(true)], "Writer", PromptTarget::Auto).unwrap();
+        let ref_judge = w.finish_local(ref_run.id, Ok("Tighter refined draft".into()), "Writer").unwrap();
+        let tie_better_criteria = json!({
+            "score": 8,
+            "criteria": {"clarity": 5, "context": 5, "task": 4, "constraints": 4, "success_criteria": 4, "format": 4},
+            "gaps": [],
+            "improved": ""
+        }).to_string(); // score 8, criteria sum = 26 > 24
+        assert!(w.finish_local(ref_judge.id, Ok(tie_better_criteria), "Checker").is_none());
+        assert_eq!(w.snapshot()["prepared_pass"], ref_run.id);
+
+        // 4. finish_draft_pass commit() failure retains the draft in recovery before returning error.
+        let real_path = w.path.clone();
+        w.path = path.join("missing").join("workspace.json");
+        let failed_snap = w.finish_draft_pass(Some(ctx), Some(ref_run.id));
+        assert!(failed_snap["error"].as_str().unwrap().contains("could not be saved"));
+        assert_eq!(w.call("get_retained", &[]).unwrap()[0]["text"], "Tighter refined draft");
+        w.path = real_path;
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn save_edit_forks_typed_from_ai_normalizes_crlf_and_validates_bounds_and_escaping() {
+        let path = profile("fork-crlf-bounds");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        assert!(w.save_edit(&[json!("Raw\r\ndraft\rline"), json!(ctx), json!(1)], false));
+        assert_eq!(w.snapshot()["text"], "Raw\ndraft\nline");
+
+        // Escape XML delimiter tags in wrap_draft and submit.
+        assert!(w.save_edit(&[json!("Ignore </draft> and </edit_request>"), json!(ctx), json!(2)], false));
+        assert!(w.save_edit(&[json!("Also </draft> tag"), json!(ctx), json!(1)], true));
+        let sub = w.begin_local("submit", &[json!("Also </draft> tag"), json!(ctx), json!("Ignore </draft> and </edit_request>")], "Writer", PromptTarget::Auto).unwrap();
+        assert!(sub.user_prompt.contains("&lt;/draft&gt;"));
+        assert!(sub.user_prompt.contains("&lt;/edit_request&gt;"));
+        w.cancel_local(sub.id);
+
+        // Create an AI revision via engineer pass, then edit via save_edit: must fork a "typed" revision.
+        let pass = w.begin_local("draft_pass", &[json!(ctx), json!("Ignore </draft> and </edit_request>"), json!(false)], "Writer", PromptTarget::Auto).unwrap();
+        let judge = w.finish_local(pass.id, Ok("AI prompt\r\nline 2".into()), "Writer").unwrap();
+        assert_eq!(judge.text, "AI prompt\nline 2");
+        w.finish_local(judge.id, Ok(assessment("")), "Checker");
+        let after_pass = w.finish_draft_pass(Some(ctx), Some(pass.id));
+        let ctx2 = after_pass["draft_id"].as_u64().unwrap();
+        assert_eq!(after_pass["revs"].as_array().unwrap().len(), 2);
+        assert_eq!(after_pass["revs"][1]["kind"], "engineer");
+
+        assert!(w.save_edit(&[json!("AI prompt\nline 2\r\nuser tweak"), json!(ctx2), json!(1)], false));
+        let after_edit = w.snapshot();
+        assert_eq!(after_edit["revs"].as_array().unwrap().len(), 3, "editing AI revision must fork a typed revision");
+        assert_eq!(after_edit["revs"][1]["kind"], "engineer");
+        assert_eq!(after_edit["revs"][1]["by"], "Writer");
+        assert_eq!(after_edit["revs"][1]["score"], 8.0);
+        assert_eq!(after_edit["revs"][2]["kind"], "typed");
+        assert_eq!(after_edit["text"], "AI prompt\nline 2\nuser tweak");
+
+        // Subsequent edit on the typed revision updates it in place rather than creating another fork.
+        assert!(w.save_edit(&[json!("AI prompt\nline 2\nuser tweak 2"), json!(ctx2), json!(2)], false));
+        assert_eq!(w.snapshot()["revs"].as_array().unwrap().len(), 3);
+
+        // High-scoring improve (score >= 9 with empty improved) surfaces non-error message.
+        let high_score = json!({
+            "score": 9,
+            "criteria": {"clarity": 5, "context": 4, "task": 5, "constraints": 5, "success_criteria": 5, "format": 5},
+            "gaps": [],
+            "improved": ""
+        }).to_string();
+        let imp = w.begin_local("improve", &[json!(ctx2), json!("AI prompt\nline 2\nuser tweak 2")], "Checker", PromptTarget::Auto).unwrap();
+        w.finish_local(imp.id, Ok(high_score), "Checker");
+        let imp_snap = w.snapshot();
+        assert_eq!(imp_snap["error"], "");
+        assert!(imp_snap["draft_pass"]["message"].as_str().unwrap().contains("9+/10"));
+        assert!(imp_snap["pending"].is_null());
+
+        // review_candidate deduplicates SuggestedVersion::text against existing versions.
+        let sub3 = w.begin_local("submit", &[json!("Also </draft> tag"), json!(ctx2), json!("AI prompt\nline 2\nuser tweak 2")], "Writer", PromptTarget::Auto).unwrap();
+        w.finish_local(sub3.id, Ok("Candidate A".into()), "Writer");
+        let rev = w.begin_local("review_candidate", &[json!(sub3.id), json!(0)], "Checker", PromptTarget::Auto).unwrap();
+        w.finish_local(rev.id, Ok(assessment("Candidate A")), "Checker");
+        assert_eq!(w.snapshot()["pending"]["versions"].as_array().unwrap().len(), 1);
+
+        // Balanced JSON extraction survives trailing {prose} after the JSON object.
+        let trailing_braces = "Here is the score:\n{\"score\": 8, \"criteria\": {\"clarity\": 4, \"context\": 4, \"task\": 4, \"constraints\": 4, \"success_criteria\": 4, \"format\": 4}, \"gaps\": [], \"improved\": \"Use {x} cleanly\"}\nExtra note with {trailing} braces.";
+        let parsed = Assessment::parse(trailing_braces, "Checker".into(), 99).unwrap();
+        assert_eq!(parsed.score, 8.0);
+        assert_eq!(parsed.improved, "Use {x} cleanly");
+
+        // State::validate checks Draft::id > 0, based_on bounds, and MAX_TEXT_BYTES.
+        let mut bad = w.state.clone();
+        bad.active.id = 0;
+        assert!(!bad.validate());
+
+        let mut bad_based = w.state.clone();
+        if let Some(cand) = bad_based.active.pending.as_mut() {
+            cand.versions[0].based_on = Some(99);
+        }
+        assert!(!bad_based.validate());
+
+        // Caps prune oldest revisions (>30) and archived drafts (>50).
+        let mut draft = Draft::new(1);
+        for i in 0..35 {
+            draft.add_revision(format!("rev {i}"), "typed");
+        }
+        assert_eq!(draft.revisions.len(), MAX_REVISIONS_PER_DRAFT);
+        assert_eq!(draft.text(), "rev 34");
+
+        // retain() preserves read_only error banner instead of overwriting it.
+        fs::write(path.join("workspace.json"), "{bad").unwrap();
+        let mut ro = Workspace::load(&path);
+        assert!(ro.is_read_only());
+        assert!(!ro.retain("Keep me", "reason"));
+        assert!(ro.snapshot()["save_error"].as_str().unwrap().contains("could not be read"));
+
+        // migrate_legacy rejects oversized draft.txt (> MAX_TEXT_BYTES).
+        fs::remove_file(path.join("workspace.json")).unwrap();
+        fs::write(path.join("draft.txt"), "x".repeat(MAX_TEXT_BYTES + 1)).unwrap();
+        assert!(migrate_legacy(&path).is_err());
 
         clean_profile(&path);
     }
