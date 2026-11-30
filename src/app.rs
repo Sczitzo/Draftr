@@ -13,7 +13,7 @@ use crate::storage::{
 };
 use crate::theme::{self, blend, LayoutId, Palette, ThemeId};
 use crate::ui::{
-    self, ArchivedDraftItem, HistoryStatsView, HistoryUiState, HotkeyModalState,
+    self, ArchivedDraftItem, DictateUiState, HistoryStatsView, HistoryUiState, HotkeyModalState,
     LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, SettingsSection,
     SettingsUiState, UiAction, UiView,
 };
@@ -21,7 +21,7 @@ use crate::workspace::StageKind;
 use crate::{audio, lantern, models, updater, winput};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Stroke, Ui, ViewportCommand,
+    FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Sense, Stroke, Ui, ViewportCommand,
 };
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -94,6 +94,7 @@ pub struct Snap {
     pub status: String,
     pub live_text: String,
     pub live_note: String,
+    pub recording_error: String,
     pub outcome: Option<String>,
 }
 
@@ -155,9 +156,38 @@ struct CachedDiskModels {
     was_busy: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RetainedSource {
+    App(usize),
+    Workspace(u64),
+}
+
+pub(crate) fn is_missed_delivery_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome.trim(),
+        "Open Listen to recover text" | "Check the original app first"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum FocusedListenField {
+    #[default]
+    None,
+    DictateSandbox,
+    Vocab,
+    LabDraft,
+    LabAnnotationNote,
+    LabFloatingAnnotation,
+    HistorySearch,
+    MeetingsSearch,
+    SnippetTrigger,
+    SnippetExpansion,
+}
+
 #[derive(Clone)]
 enum PCmd {
     Go(Page),
+    SettingsSection(SettingsSection),
     Theme(ThemeId),
     Layout(LayoutId),
     ToggleCleanup,
@@ -167,8 +197,13 @@ enum PCmd {
     Finish,
     Cancel,
     PasteDraft,
+    NewLabDraft,
+    ToggleMeeting,
     ReloadEngine,
     CheckUpdates,
+    CopyHistory(String),
+    JumpMeeting(u64),
+    LoadFavorite(usize),
 }
 
 pub struct ListenApp {
@@ -190,6 +225,8 @@ pub struct ListenApp {
     retained: Vec<(String, String)>,
     workspace_retained: Vec<(u64, String, String)>,
     vocab_buf: String,
+    dictate_ui: DictateUiState,
+    focused_listen_field: FocusedListenField,
     show_how: bool,
     recent_open: bool,
 
@@ -221,6 +258,8 @@ pub struct ListenApp {
     launch_target: Option<winput::Target>,
     palette_open: bool,
     palette_query: String,
+    palette_selected: usize,
+    palette_last_query: String,
     levels: VecDeque<f32>,
     models: Vec<String>,
     ollama_available: bool,
@@ -446,6 +485,8 @@ impl ListenApp {
             retained: Vec::new(),
             workspace_retained: Vec::new(),
             vocab_buf,
+            dictate_ui: DictateUiState::default(),
+            focused_listen_field: FocusedListenField::None,
             show_how: false,
             recent_open: false,
             lab_ui: LabUiState::default(),
@@ -475,6 +516,8 @@ impl ListenApp {
             launch_target: opts.launch_target,
             palette_open: false,
             palette_query: String::new(),
+            palette_selected: 0,
+            palette_last_query: String::new(),
             levels: VecDeque::from(vec![0.0; METER_LEN]),
             models: if preview { vec!["qwen3.5:2b".into(), "qwen2.5:7b".into()] } else { Vec::new() },
             ollama_available: preview,
@@ -494,6 +537,7 @@ impl ListenApp {
                 status: String::new(),
                 live_text: String::new(),
                 live_note: String::new(),
+                recording_error: String::new(),
                 outcome: None,
             },
             demo_recording: preview && opts.demo_recording,
@@ -616,8 +660,17 @@ impl ListenApp {
             if let Some(text) = snap.get("text").and_then(Value::as_str) {
                 if self.lab_ui.draft != text {
                     self.lab_ui.draft = text.to_owned();
+                    self.lab_ui.floating_annotation = None;
+                    self.lab_ui.draft_selection = None;
                 }
             }
+        }
+        self.lab_ui.prev_draft = snap
+            .get("prev_text")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if self.lab_ui.prev_draft.is_none() {
+            self.lab_ui.show_diff = false;
         }
         self.core.shared.lock().unwrap().active_draft =
             Some((self.workspace.context(), self.draft_change_stamp));
@@ -1255,6 +1308,10 @@ impl ListenApp {
     fn switch_page(&mut self, next: Page) {
         if self.page != next {
             self.flush_all_debounced();
+            if self.page == Page::Lab {
+                self.lab_ui.floating_annotation = None;
+                self.lab_ui.draft_selection = None;
+            }
             if matches!(next, Page::Lab | Page::Settings) {
                 self.refresh_api_keys();
             }
@@ -1344,6 +1401,9 @@ impl ListenApp {
                 }
                 UiAction::FinishDictation => self.core.send(Cmd::Finish),
                 UiAction::CancelDictation => self.core.send(Cmd::Cancel),
+                UiAction::ClearDictateSandbox => {
+                    self.dictate_ui.sandbox_text.clear();
+                }
                 UiAction::UpdateVocab(v) => match crate::settings_bridge::sanitize_vocab(&v) {
                     Ok(clean) => {
                         self.vocab_buf = clean.clone();
@@ -1418,6 +1478,8 @@ impl ListenApp {
                     self.lab_ui.custom_annotations.clear();
                     self.lab_ui.annotation_draft.clear();
                     self.lab_ui.expanded_annotations.clear();
+                    self.lab_ui.floating_annotation = None;
+                    self.lab_ui.draft_selection = None;
                     self.sync_lab_ui();
                 }
                 UiAction::LabEngineer {
@@ -1495,6 +1557,8 @@ impl ListenApp {
                         )
                     };
                     if let Some(request) = req {
+                        self.lab_ui.floating_annotation = None;
+                        self.lab_ui.draft_selection = None;
                         self.lab_ui.status_note.clear();
                         self.lab_ui.status_kind.clear();
                         self.lab_ui.status_retained = false;
@@ -1509,6 +1573,8 @@ impl ListenApp {
                 }
                 UiAction::LabRewriteScratch => {
                     self.flush_lab_edits();
+                    self.lab_ui.floating_annotation = None;
+                    self.lab_ui.draft_selection = None;
                     let ctx_id = self.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("rebuild", &[json!(ctx_id), json!(text)]);
@@ -1528,6 +1594,8 @@ impl ListenApp {
                         self.lab_draft_save_error = None;
                         self.lab_ui.gaps_signature.clear();
                         self.lab_ui.expanded_annotations.clear();
+                        self.lab_ui.floating_annotation = None;
+                        self.lab_ui.draft_selection = None;
                     }
                     self.sync_lab_ui();
                 }
@@ -1583,6 +1651,8 @@ impl ListenApp {
                         self.lab_ui.custom_annotations.clear();
                         self.lab_ui.annotation_draft.clear();
                         self.lab_ui.expanded_annotations.clear();
+                        self.lab_ui.floating_annotation = None;
+                        self.lab_ui.draft_selection = None;
                         let _ = self.save_lab_text(&text);
                         self.sync_lab_ui();
                         if self.workspace.is_read_only() {
@@ -1642,6 +1712,8 @@ impl ListenApp {
                         self.lab_ui.custom_annotations.clear();
                         self.lab_ui.annotation_draft.clear();
                         self.lab_ui.expanded_annotations.clear();
+                        self.lab_ui.floating_annotation = None;
+                        self.lab_ui.draft_selection = None;
                     }
                     self.sync_lab_ui();
                     self.toast("Restored draft");
@@ -1872,7 +1944,29 @@ impl ListenApp {
                             self.settings_ui.snippet_trigger.clear();
                             self.settings_ui.snippet_expansion.clear();
                             self.settings_ui.snippet_error = None;
+                            self.settings_ui.editing_snippet_idx = None;
                             self.toast("Saved voice snippet");
+                        }
+                        Err(e) => self.settings_ui.snippet_error = Some(e),
+                    }
+                }
+                UiAction::UpdateSnippet {
+                    index,
+                    trigger,
+                    expansion,
+                } => {
+                    match update_snippet_at(
+                        &mut self.settings.snippets,
+                        index,
+                        &trigger,
+                        &expansion,
+                    ) {
+                        Ok(()) => {
+                            self.settings_ui.snippet_trigger.clear();
+                            self.settings_ui.snippet_expansion.clear();
+                            self.settings_ui.snippet_error = None;
+                            self.settings_ui.editing_snippet_idx = None;
+                            self.toast("Updated voice snippet");
                         }
                         Err(e) => self.settings_ui.snippet_error = Some(e),
                     }
@@ -1880,6 +1974,16 @@ impl ListenApp {
                 UiAction::DeleteSnippet(idx) => {
                     if idx < self.settings.snippets.len() {
                         self.settings.snippets.remove(idx);
+                        if let Some(editing) = self.settings_ui.editing_snippet_idx {
+                            if editing == idx {
+                                self.settings_ui.editing_snippet_idx = None;
+                                self.settings_ui.snippet_trigger.clear();
+                                self.settings_ui.snippet_expansion.clear();
+                                self.settings_ui.snippet_error = None;
+                            } else if editing > idx {
+                                self.settings_ui.editing_snippet_idx = Some(editing - 1);
+                            }
+                        }
                     }
                 }
                 UiAction::SetTheme(t) => self.settings.theme = t,
@@ -1925,6 +2029,8 @@ impl ListenApp {
                     self.lab_ui.custom_annotations.clear();
                     self.lab_ui.annotation_draft.clear();
                     self.lab_ui.expanded_annotations.clear();
+                    self.lab_ui.floating_annotation = None;
+                    self.lab_ui.draft_selection = None;
                     self.sync_lab_ui();
                     self.settings_ui.confirm_clear_drafts = false;
                     let msg = res
@@ -2027,6 +2133,7 @@ impl ListenApp {
             status: sh.status.clone(),
             live_text: sh.live_text.clone(),
             live_note: sh.live_note.clone(),
+            recording_error: sh.recording_error.clone(),
             outcome,
         };
         drop(sh);
@@ -2085,7 +2192,15 @@ impl ListenApp {
                     self.invalidate_vocab_cache();
                 }
                 UiEvent::Retained { text, reason } => self.retained.push((text, reason)),
-                UiEvent::ToWorkspace(t, draft, app_label) => {
+                UiEvent::ToWorkspace {
+                    text: t,
+                    draft,
+                    app_label,
+                    target_is_ours,
+                } => {
+                    if target_is_ours && self.route_focused_in_app_dictation(&t) {
+                        continue;
+                    }
                     self.flush_lab_edits();
                     if self.workspace.is_read_only() {
                         self.workspace.retain_text(
@@ -2219,7 +2334,8 @@ impl ListenApp {
         }
         let c = Modifiers::COMMAND;
         let has_lab_overlay = self.page == Page::Lab
-            && (self.lab_ui.save_fav_open
+            && (self.lab_ui.floating_annotation.is_some()
+                || self.lab_ui.save_fav_open
                 || self.lab_ui.show_library
                 || self.lab_ui.show_archived
                 || self.lab_ui.show_recovery
@@ -2232,10 +2348,14 @@ impl ListenApp {
             || has_lab_overlay;
         let note_focused = ctx.memory(|m| {
             m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID))
+                || m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID))
+                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_TRIGGER_ID))
+                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_EXPANSION_ID))
         });
+        let can_find = !self.palette_open && matches!(self.page, Page::History | Page::Meetings);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-        let (p1, p2, p3, p4, p5, k, paste_shortcut, enter, t, l, esc) = ctx.input_mut(|i| {
+        let (p1, p2, p3, p4, p5, k, find, paste_shortcut, enter, t, l, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(c, Key::Num1),
                 i.consume_key(c, Key::Num2),
@@ -2243,6 +2363,7 @@ impl ListenApp {
                 i.consume_key(c, Key::Num4),
                 i.consume_key(c, Key::Num5),
                 i.consume_key(c, Key::K),
+                can_find && i.consume_key(c, Key::F),
                 !self.palette_open
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
@@ -2262,6 +2383,17 @@ impl ListenApp {
         if k {
             self.palette_open = !self.palette_open;
             self.palette_query.clear();
+            self.palette_selected = 0;
+        }
+        if find {
+            let target_id = match self.page {
+                Page::History => Some(egui::Id::new(crate::ui::meetings_history::HISTORY_SEARCH_ID)),
+                Page::Meetings => Some(egui::Id::new(crate::ui::meetings_history::MEETINGS_SEARCH_ID)),
+                _ => None,
+            };
+            if let Some(id) = target_id {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
         }
         if paste_shortcut && self.page == Page::Lab {
             if self.lab_ui.busy_label.is_empty() && !self.workspace.busy() {
@@ -2297,13 +2429,17 @@ impl ListenApp {
             } else if self.snap.phase == Phase::Recording {
                 self.core.send(Cmd::Cancel);
             } else if has_lab_overlay {
-                self.lab_ui.save_fav_open = false;
-                self.lab_ui.show_library = false;
-                self.lab_ui.show_archived = false;
-                self.lab_ui.show_recovery = false;
-                self.lab_ui.show_more_menu = false;
-                self.lab_ui.show_models_popover = false;
-                self.lab_ui.score_breakdown_pinned = false;
+                if self.lab_ui.floating_annotation.is_some() {
+                    self.lab_ui.floating_annotation = None;
+                } else {
+                    self.lab_ui.save_fav_open = false;
+                    self.lab_ui.show_library = false;
+                    self.lab_ui.show_archived = false;
+                    self.lab_ui.show_recovery = false;
+                    self.lab_ui.show_more_menu = false;
+                    self.lab_ui.show_models_popover = false;
+                    self.lab_ui.score_breakdown_pinned = false;
+                }
             } else if self.history_ui.confirm_clear {
                 self.history_ui.confirm_clear = false;
             }
@@ -2347,6 +2483,37 @@ impl ListenApp {
                 TrayAction::Open => {}
                 TrayAction::PromptLab => self.switch_page(Page::Lab),
                 TrayAction::Settings => self.switch_page(Page::Settings),
+                TrayAction::CopyLastDictation => {
+                    if !self.preview() && winput::clipboard_recovery_pending() {
+                        self.toast("Resolve clipboard recovery in Listen first");
+                    } else if let Some(entry) = self.history.last() {
+                        let text = entry.text().to_owned();
+                        if !text.is_empty()
+                            && arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
+                        {
+                            self.core.cue(audio::Cue::Copied);
+                            self.toast("Copied last dictation");
+                        } else {
+                            self.toast("Could not reach the clipboard.");
+                        }
+                    } else {
+                        self.toast("No dictation history yet");
+                    }
+                }
+                TrayAction::ToggleMeeting => {
+                    let act = if self.meeting_ui.active {
+                        UiAction::MeetingStopAndSummarize
+                    } else {
+                        UiAction::MeetingStart
+                    };
+                    self.handle_actions(ctx, vec![act]);
+                }
+                TrayAction::ToggleQuietMode => {
+                    self.settings.quiet_mode = !self.settings.quiet_mode;
+                    let on = self.settings.quiet_mode;
+                    self.persist();
+                    self.toast(if on { "Quiet mode enabled" } else { "Quiet mode disabled" });
+                }
                 TrayAction::CopyFavorite(i) => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
                         self.toast("Resolve clipboard recovery in Listen first");
@@ -2389,7 +2556,15 @@ impl ListenApp {
             (EngineState::Ready(_), _) => "ready",
         };
         if let Some(t) = self.tray.as_mut() {
-            t.sync(state, status, &self.favorites);
+            t.sync(
+                state,
+                status,
+                &self.favorites,
+                !self.history.is_empty(),
+                self.meeting_ui.active,
+                self.meeting_ui.summarizing,
+                self.settings.quiet_mode,
+            );
         }
         if let Ok(path) = std::env::var("LISTEN_HIDE_TEST") {
             match self.hide_test {
@@ -2590,6 +2765,10 @@ impl ListenApp {
                             {
                                 actions.push(UiAction::RequestQuit);
                             }
+                            if self.meeting_ui.active || self.meeting_ui.summarizing {
+                                ui.add_space(6.0);
+                                self.render_live_meeting_pill_rtl(ui, p, nav.show_wordmark, &mut actions);
+                            }
                             ui.add_space(8.0);
                             let left_w = ui.available_width().max(120.0);
                             ui.allocate_ui_with_layout(
@@ -2673,6 +2852,10 @@ impl ListenApp {
                             if nav_pill(ui, p, "Quit", false, true).clicked() {
                                 actions.push(UiAction::RequestQuit);
                             }
+                            if self.meeting_ui.active || self.meeting_ui.summarizing {
+                                ui.add_space(8.0);
+                                self.render_live_meeting_sidebar_card(ui, p, &mut actions);
+                            }
                         });
                     });
                 self.render_central(ctx, p, 920.0, Margin::symmetric(28, 22), &mut actions);
@@ -2694,6 +2877,10 @@ impl ListenApp {
                                 .clicked()
                             {
                                 actions.push(UiAction::RequestQuit);
+                            }
+                            if self.meeting_ui.active || self.meeting_ui.summarizing {
+                                ui.add_space(4.0);
+                                self.render_live_meeting_pill_rtl(ui, p, false, &mut actions);
                             }
                             ui.add_space(6.0);
                             let left_w = ui.available_width().max(120.0);
@@ -2869,7 +3056,14 @@ impl ListenApp {
                             }
                             match self.page {
                                 Page::Dictate => ui::dictate_lab::render_dictate(
-                                    ui, p, &view, &mut self.vocab_buf, &mut self.show_how, &mut self.recent_open, actions,
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.dictate_ui,
+                                    &mut self.vocab_buf,
+                                    &mut self.show_how,
+                                    &mut self.recent_open,
+                                    actions,
                                 ),
                                 Page::Lab => ui::dictate_lab::render_lab_with_footer_mode(
                                     ui,
@@ -2931,13 +3125,133 @@ impl ListenApp {
         }
     }
 
+    fn update_focused_listen_field(&mut self, ctx: &egui::Context) {
+        if self.snap.phase != Phase::Idle
+            || self.palette_open
+            || self.hotkey_modal.open
+            || !ctx.input(|i| i.focused)
+        {
+            return;
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let Some(fid) = focused else {
+            self.focused_listen_field = FocusedListenField::None;
+            return;
+        };
+        let next = if fid == egui::Id::new(ui::dictate_lab::DICTATE_SANDBOX_ID) {
+            FocusedListenField::DictateSandbox
+        } else if fid == egui::Id::new(ui::dictate_lab::DICTATE_VOCAB_ID) {
+            FocusedListenField::Vocab
+        } else if fid == egui::Id::new(ui::dictate_lab::LAB_DRAFT_ID) {
+            FocusedListenField::LabDraft
+        } else if fid == egui::Id::new(ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID) {
+            FocusedListenField::LabAnnotationNote
+        } else if fid == egui::Id::new(ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID) {
+            FocusedListenField::LabFloatingAnnotation
+        } else if fid == egui::Id::new(ui::meetings_history::HISTORY_SEARCH_ID) {
+            FocusedListenField::HistorySearch
+        } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
+            FocusedListenField::MeetingsSearch
+        } else if fid == egui::Id::new(ui::settings::SNIPPET_TRIGGER_ID) {
+            FocusedListenField::SnippetTrigger
+        } else if fid == egui::Id::new(ui::settings::SNIPPET_EXPANSION_ID) {
+            FocusedListenField::SnippetExpansion
+        } else {
+            FocusedListenField::None
+        };
+        self.focused_listen_field = next;
+    }
+
+    fn route_focused_in_app_dictation(&mut self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match self.focused_listen_field {
+            FocusedListenField::LabFloatingAnnotation => {
+                if let Some(ref mut floating) = self.lab_ui.floating_annotation {
+                    append_inline_text(&mut floating.note, trimmed);
+                    return true;
+                }
+            }
+            FocusedListenField::LabAnnotationNote => {
+                append_inline_text(&mut self.lab_ui.annotation_draft, trimmed);
+                return true;
+            }
+            FocusedListenField::DictateSandbox => {
+                append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
+                return true;
+            }
+            FocusedListenField::Vocab => {
+                let mut candidate = self.vocab_buf.trim().to_owned();
+                if !candidate.is_empty() && !candidate.ends_with(',') {
+                    candidate.push_str(", ");
+                }
+                candidate.push_str(trimmed);
+                match crate::settings_bridge::sanitize_vocab(&candidate) {
+                    Ok(clean) => {
+                        self.vocab_buf = clean.clone();
+                        self.settings.vocab = clean;
+                        self.invalidate_vocab_cache();
+                    }
+                    Err(msg) => self.toast(msg),
+                }
+                return true;
+            }
+            FocusedListenField::HistorySearch => {
+                append_inline_text(&mut self.history_ui.filter, trimmed);
+                return true;
+            }
+            FocusedListenField::MeetingsSearch => {
+                append_inline_text(&mut self.meeting_ui.filter, trimmed);
+                return true;
+            }
+            FocusedListenField::SnippetTrigger => {
+                append_inline_text(&mut self.settings_ui.snippet_trigger, trimmed);
+                return true;
+            }
+            FocusedListenField::SnippetExpansion => {
+                append_inline_text(&mut self.settings_ui.snippet_expansion, trimmed);
+                return true;
+            }
+            FocusedListenField::LabDraft => return false,
+            FocusedListenField::None => {
+                if self.page == Page::Dictate {
+                    append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
+                    return true;
+                }
+                if self.page == Page::Lab {
+                    if let Some(ref mut floating) = self.lab_ui.floating_annotation {
+                        append_inline_text(&mut floating.note, trimmed);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn command_palette(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.palette_query != self.palette_last_query {
+            self.palette_last_query = self.palette_query.clone();
+            self.palette_selected = 0;
+        }
         let mut cmds: Vec<(&str, String, PCmd)> = vec![
             ("Go", "Dictate".into(), PCmd::Go(Page::Dictate)),
             ("Go", "Prompt Lab".into(), PCmd::Go(Page::Lab)),
             ("Go", "Meetings".into(), PCmd::Go(Page::Meetings)),
             ("Go", "History".into(), PCmd::Go(Page::History)),
             ("Go", "Settings".into(), PCmd::Go(Page::Settings)),
+            ("Action", "New Prompt Lab draft".into(), PCmd::NewLabDraft),
+            (
+                "Action",
+                if self.meeting_ui.active {
+                    "Stop & summarize meeting".into()
+                } else {
+                    "Start meeting notes".into()
+                },
+                PCmd::ToggleMeeting,
+            ),
             ("Action", "Start dictation".into(), PCmd::Start),
             ("Action", "Finish recording".into(), PCmd::Finish),
             ("Action", "Cancel recording".into(), PCmd::Cancel),
@@ -2948,6 +3262,44 @@ impl ListenApp {
             ("Action", "Reload speech engine".into(), PCmd::ReloadEngine),
             ("Action", "Check for updates".into(), PCmd::CheckUpdates),
         ];
+        for sec in SettingsSection::ALL {
+            cmds.push((
+                "Settings",
+                format!("Settings · {}", sec.label()),
+                PCmd::SettingsSection(sec),
+            ));
+        }
+        for (idx, fav) in self.favorites.iter().enumerate() {
+            cmds.push(("Favorite", fav.name.clone(), PCmd::LoadFavorite(idx)));
+        }
+        for note in &self.meeting_ui.notes {
+            let title = if note.title.trim().is_empty() {
+                "Untitled meeting"
+            } else {
+                note.title.trim()
+            };
+            cmds.push((
+                "Meeting",
+                format!("{title} — {}", palette_clip(&note.summary, 48)),
+                PCmd::JumpMeeting(note.id),
+            ));
+        }
+        for entry in self.history.iter().rev().take(40) {
+            let app = entry.app_name.trim();
+            let prefix = if app.is_empty() {
+                String::new()
+            } else {
+                format!("{app}: ")
+            };
+            let text = entry.text();
+            if !text.trim().is_empty() {
+                cmds.push((
+                    "History",
+                    format!("{prefix}{}", palette_clip(text, 56)),
+                    PCmd::CopyHistory(text.to_owned()),
+                ));
+            }
+        }
         for t in ThemeId::ALL {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
         }
@@ -2955,21 +3307,62 @@ impl ListenApp {
             cmds.push(("Layout", l.label().into(), PCmd::Layout(l)));
         }
 
-        let q = self.palette_query.trim().to_lowercase();
+        let tokens: Vec<String> = self
+            .palette_query
+            .trim()
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
         let filtered: Vec<_> = cmds
             .into_iter()
-            .filter(|(k, name, _)| q.is_empty() || name.to_lowercase().contains(&q) || k.to_lowercase().contains(&q))
+            .filter(|(k, name, _)| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!("{} {}", k.to_ascii_lowercase(), name.to_ascii_lowercase());
+                tokens.iter().all(|tok| hay.contains(tok))
+            })
+            .take(16)
             .collect();
 
+        if filtered.is_empty() {
+            self.palette_selected = 0;
+        } else if self.palette_selected >= filtered.len() {
+            self.palette_selected = filtered.len() - 1;
+        }
+
+        let (down_pressed, up_pressed, enter_pressed) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+            )
+        });
+        if !filtered.is_empty() {
+            if down_pressed {
+                self.palette_selected = (self.palette_selected + 1) % filtered.len();
+            }
+            if up_pressed {
+                self.palette_selected = if self.palette_selected == 0 {
+                    filtered.len() - 1
+                } else {
+                    self.palette_selected - 1
+                };
+            }
+        }
+
         let mut picked: Option<PCmd> = None;
+        let palette_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 480.0);
+        let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         egui::Window::new("Command Palette")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_TOP, vec2(0.0, 72.0))
-            .default_width(440.0)
-            .min_width(440.0)
-            .max_width(440.0)
+            .default_width(palette_w)
+            .min_width(palette_w)
+            .max_width(palette_w)
             .frame(
                 Frame::default()
                     .fill(p.surface)
@@ -2981,36 +3374,65 @@ impl ListenApp {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.palette_query)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Type a command, page, or theme…"),
+                        .hint_text("Jump to anything: pages, history, meetings, favorites, settings…"),
                 );
                 edit.request_focus();
-                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                    if let Some((_, _, c)) = filtered.first() {
+                if enter_pressed {
+                    if let Some((_, _, c)) = filtered.get(self.palette_selected) {
                         picked = Some(c.clone());
                     }
                 }
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for (kind, label, cmd) in filtered.iter().take(12) {
-                        let resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(format!("{kind:<8}  {label}")).size(13.0).color(p.fg),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .min_size(vec2(ui.available_width(), 28.0)),
-                        );
-                        if resp.clicked() {
-                            picked = Some(cmd.clone());
+                if filtered.is_empty() {
+                    ui.label(RichText::new("No matching commands or items").size(12.5).color(p.muted));
+                } else {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (row_idx, (kind, label, cmd)) in filtered.iter().enumerate() {
+                            let selected = row_idx == self.palette_selected;
+                            let fill = if selected {
+                                blend(p.surface, p.accent, 0.16)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let stroke = if selected {
+                                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55))
+                            } else {
+                                Stroke::NONE
+                            };
+                            ui.push_id(row_idx, |ui| {
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{kind:<8}  {label}"))
+                                            .size(13.0)
+                                            .color(p.fg),
+                                    )
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(vec2(ui.available_width(), 28.0)),
+                                );
+                                if selected && (down_pressed || up_pressed) {
+                                    resp.scroll_to_me(Some(Align::Center));
+                                }
+                                if pointer_moved && resp.hovered() {
+                                    self.palette_selected = row_idx;
+                                }
+                                if resp.clicked() {
+                                    picked = Some(cmd.clone());
+                                }
+                            });
                         }
-                    }
-                });
+                    });
+                }
             });
 
         if let Some(cmd) = picked {
             self.palette_open = false;
             match cmd {
                 PCmd::Go(pg) => self.switch_page(pg),
+                PCmd::SettingsSection(sec) => {
+                    self.handle_actions(ctx, vec![UiAction::OpenSettingsSection(sec)]);
+                }
                 PCmd::Theme(t) => self.settings.theme = t,
                 PCmd::Layout(l) => self.settings.layout = l,
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
@@ -3025,6 +3447,18 @@ impl ListenApp {
                 PCmd::Finish => self.core.send(Cmd::Finish),
                 PCmd::Cancel => self.core.send(Cmd::Cancel),
                 PCmd::PasteDraft => self.paste_draft(ctx),
+                PCmd::NewLabDraft => {
+                    self.switch_page(Page::Lab);
+                    self.handle_actions(ctx, vec![UiAction::LabNewDraft]);
+                }
+                PCmd::ToggleMeeting => {
+                    let act = if self.meeting_ui.active {
+                        UiAction::MeetingStopAndSummarize
+                    } else {
+                        UiAction::MeetingStart
+                    };
+                    self.handle_actions(ctx, vec![act]);
+                }
                 PCmd::ReloadEngine => {
                     if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
                         self.toast("The speech model is already loading.");
@@ -3046,8 +3480,161 @@ impl ListenApp {
                         self.updater.check_async(Duration::ZERO, false);
                     }
                 }
+                PCmd::CopyHistory(text) => {
+                    self.handle_actions(ctx, vec![UiAction::CopyText(text, "Copied from History")]);
+                }
+                PCmd::JumpMeeting(id) => {
+                    self.meeting_ui.filter.clear();
+                    self.meeting_ui.expanded_transcripts.insert(id.to_string());
+                    self.switch_page(Page::Meetings);
+                }
+                PCmd::LoadFavorite(idx) => {
+                    self.switch_page(Page::Lab);
+                    self.handle_actions(ctx, vec![UiAction::LabLoadFavorite(idx)]);
+                }
             }
         }
+    }
+
+    fn render_live_meeting_pill_rtl(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        show_prefix: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let summarizing = self.meeting_ui.summarizing && !self.meeting_ui.active;
+        let tone = if summarizing { p.amber } else { p.rec };
+        let secs = self.meeting_ui.elapsed_secs.max(0.0).floor() as u64;
+        let timer = format!("{}:{:02}", secs / 60, secs % 60);
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if summarizing {
+            let status_btn = egui::Button::new(RichText::new("Summarizing…").size(11.5).color(p.amber))
+                .fill(blend(p.surface, p.amber, 0.14))
+                .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.55)))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(vec2(0.0, 26.0));
+            if ui
+                .add(status_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open Meetings")
+                .clicked()
+            {
+                actions.push(UiAction::GoPage(Page::Meetings));
+            }
+        } else {
+            let stop_btn = egui::Button::new(RichText::new("Stop").size(11.5).strong().color(p.fg))
+                .fill(blend(p.surface, p.rec, 0.20))
+                .stroke(Stroke::new(1.0_f32, p.rec.gamma_multiply(0.65)))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(vec2(0.0, 26.0));
+            if ui
+                .add(stop_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Stop recording and summarize meeting")
+                .clicked()
+            {
+                actions.push(UiAction::MeetingStopAndSummarize);
+            }
+
+            let lbl_text = if show_prefix {
+                format!("Meeting {timer}")
+            } else {
+                timer
+            };
+            let time_btn = egui::Button::new(
+                RichText::new(lbl_text)
+                    .font(FontId::monospace(12.0))
+                    .strong()
+                    .color(tone),
+            )
+            .fill(blend(p.surface, tone, 0.10))
+            .stroke(Stroke::new(1.0_f32, tone.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, 26.0));
+            if ui
+                .add(time_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open live meeting note")
+                .clicked()
+            {
+                actions.push(UiAction::GoPage(Page::Meetings));
+            }
+
+            let (dot_rect, dot_resp) = ui.allocate_exact_size(vec2(10.0, 26.0), Sense::click());
+            let t = ui.ctx().input(|i| i.time);
+            let alpha = 0.55 + 0.45 * ((t * 3.6).sin() as f32 * 0.5 + 0.5);
+            ui.painter()
+                .circle_filled(dot_rect.center(), 4.0, tone.gamma_multiply(alpha));
+            if dot_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open live meeting note")
+                .clicked()
+            {
+                actions.push(UiAction::GoPage(Page::Meetings));
+            }
+        }
+    }
+
+    fn render_live_meeting_sidebar_card(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let summarizing = self.meeting_ui.summarizing && !self.meeting_ui.active;
+        let tone = if summarizing { p.amber } else { p.rec };
+        let secs = self.meeting_ui.elapsed_secs.max(0.0).floor() as u64;
+        let timer = format!("{}:{:02}", secs / 60, secs % 60);
+        Frame::default()
+            .fill(blend(p.surface, tone, 0.12))
+            .stroke(Stroke::new(1.0_f32, tone.gamma_multiply(0.50)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.0, tone);
+                    let lbl = if summarizing {
+                        "Summarizing…".to_owned()
+                    } else {
+                        format!("Meeting {timer}")
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(lbl).size(12.0).strong().color(tone),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.push(UiAction::GoPage(Page::Meetings));
+                    }
+                });
+                if !summarizing {
+                    ui.add_space(6.0);
+                    if ui::widgets::secondary_btn(ui, p, "Stop & summarize", true).clicked() {
+                        actions.push(UiAction::MeetingStopAndSummarize);
+                    }
+                }
+            });
+    }
+
+    fn latest_retained_source(&self) -> Option<(RetainedSource, String)> {
+        if let Some((idx, (text, _))) = self.retained.iter().enumerate().last() {
+            if !text.trim().is_empty() {
+                return Some((RetainedSource::App(idx), text.clone()));
+            }
+        }
+        if let Some((id, text, _)) = self.workspace_retained.last() {
+            if !text.trim().is_empty() {
+                return Some((RetainedSource::Workspace(*id), text.clone()));
+            }
+        }
+        None
     }
 
     fn floating_card(&mut self, ctx: &egui::Context) {
@@ -3057,6 +3644,14 @@ impl ListenApp {
             .outcome
             .as_deref()
             .filter(|o| !matches!(*o, "Text typed" | "Text pasted"));
+        let retained_src = if !recording {
+            self.latest_retained_source()
+        } else {
+            None
+        };
+        let recovery = !recording
+            && retained_outcome.is_some_and(is_missed_delivery_outcome)
+            && retained_src.is_some();
         if self.preview()
             || !self.settings.floating_card
             || (snap.phase == Phase::Idle && retained_outcome.is_none())
@@ -3074,18 +3669,26 @@ impl ListenApp {
             (_, Phase::Working) => "Working…",
             _ => snap.outcome.as_deref().unwrap_or("Ready"),
         };
+        let body_text = if recording && self.settings.live_preview {
+            snap.live_text.as_str()
+        } else if recovery {
+            retained_src.as_ref().map(|(_, t)| t.as_str()).unwrap_or("")
+        } else {
+            ""
+        };
         let card = lantern::Card {
             generation: snap.generation,
             recording,
+            recovery,
             caption,
-            text: if recording && self.settings.live_preview { &snap.live_text } else { "" },
+            text: body_text,
             status,
         };
         let t = ctx.input(|i| i.time);
         self.lantern.update(&card, t, self.core.level(), self.lantern_animation);
         let size = self.lantern.size(ctx, lantern::work_area_size(ctx, snap.anchor), &card);
         let title = self.lantern.window_title();
-        let cancel = ctx.show_viewport_immediate(
+        let action = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("listen-lantern"),
             egui::ViewportBuilder::default()
                 .with_title(&title)
@@ -3105,12 +3708,13 @@ impl ListenApp {
                         snap.anchor,
                         ctx.pixels_per_point(),
                         recording,
+                        recovery,
                         t,
                         self.lantern_animation,
                         pointer_down,
                     )
                 {
-                    return false;
+                    return lantern::Action::None;
                 }
                 let delay = self.lantern.repaint_delay(recording);
                 ctx.request_repaint_after(delay);
@@ -3118,8 +3722,92 @@ impl ListenApp {
             },
         );
         ctx.request_repaint_after(self.lantern.repaint_delay(recording));
-        if cancel {
-            self.core.send(Cmd::CancelLantern { generation: card.generation });
+        match action {
+            lantern::Action::None => {}
+            lantern::Action::Cancel => {
+                self.core.send(Cmd::CancelLantern { generation: card.generation });
+            }
+            lantern::Action::Copy => {
+                if winput::clipboard_recovery_pending() {
+                    winput::show_window(self.hwnd);
+                    self.toast("Resolve clipboard recovery in Listen first.");
+                } else if let Some((src, text)) = retained_src {
+                    if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
+                        match src {
+                            RetainedSource::App(idx) if idx < self.retained.len() => {
+                                self.retained.remove(idx);
+                            }
+                            RetainedSource::Workspace(id) => {
+                                let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
+                                self.sync_lab_ui();
+                            }
+                            _ => {}
+                        }
+                        self.core.cue(audio::Cue::Copied);
+                        self.core.shared.lock().unwrap().outcome = None;
+                        self.toast("Copied recovery text");
+                    } else {
+                        self.toast("Could not reach the clipboard.");
+                    }
+                }
+            }
+            lantern::Action::SendToLab => {
+                if let Some((src, text)) = retained_src {
+                    if self.workspace.is_read_only() {
+                        self.lab_ui.show_recovery = true;
+                        self.switch_page(Page::Lab);
+                        winput::show_window(self.hwnd);
+                        self.core.shared.lock().unwrap().outcome = None;
+                        self.toast("Prompt Lab is read-only · opened Recovery");
+                    } else {
+                        self.cancel_active_lab_job();
+                        self.flush_lab_edits();
+                        if !self.lab_ui.draft.trim().is_empty() {
+                            let _ = self.workspace.call("new_draft", &[]);
+                        }
+                        match src {
+                            RetainedSource::App(idx) if idx < self.retained.len() => {
+                                self.retained.remove(idx);
+                            }
+                            RetainedSource::Workspace(id) => {
+                                let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
+                            }
+                            _ => {}
+                        }
+                        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                        self.lab_app_context = None;
+                        self.clear_lab_unsaved_guards();
+                        self.lab_ui.draft = text.clone();
+                        self.lab_ui.gaps_signature.clear();
+                        self.lab_ui.custom_annotations.clear();
+                        self.lab_ui.annotation_draft.clear();
+                        self.lab_ui.expanded_annotations.clear();
+                        self.lab_ui.floating_annotation = None;
+                        self.lab_ui.draft_selection = None;
+                        let _ = self.save_lab_text(&text);
+                        self.sync_lab_ui();
+                        self.switch_page(Page::Lab);
+                        winput::show_window(self.hwnd);
+                        self.core.shared.lock().unwrap().outcome = None;
+                        self.toast("Sent to Prompt Lab");
+                    }
+                }
+            }
+            lantern::Action::Dismiss => {
+                if let Some((src, _)) = retained_src {
+                    match src {
+                        RetainedSource::App(idx) if idx < self.retained.len() => {
+                            self.retained.remove(idx);
+                        }
+                        RetainedSource::Workspace(id) => {
+                            let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
+                            self.sync_lab_ui();
+                        }
+                        _ => {}
+                    }
+                }
+                self.core.shared.lock().unwrap().outcome = None;
+            }
         }
     }
 
@@ -3205,6 +3893,7 @@ impl eframe::App for ListenApp {
             let card = lantern::Card {
                 generation: 1,
                 recording: true,
+                recovery: false,
                 caption: "Live preview",
                 text: lantern::SAMPLE_TEXT,
                 status: "",
@@ -3231,6 +3920,7 @@ impl eframe::App for ListenApp {
 
         let p = self.settings.theme.palette();
         let actions = self.render_shell(ctx, &p);
+        self.update_focused_listen_field(ctx);
         self.handle_actions(ctx, actions);
 
         if self.palette_open {
@@ -3655,6 +4345,67 @@ fn parse_assessment_view(val: &Value) -> Option<LabAssessmentView> {
         criteria,
         by,
     })
+}
+
+fn append_block_text(buf: &mut String, incoming: &str) {
+    let clean = incoming.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if buf.trim().is_empty() {
+        *buf = clean.to_owned();
+    } else {
+        let sep = if buf.ends_with('\n') { "" } else { "\n\n" };
+        buf.push_str(sep);
+        buf.push_str(clean);
+    }
+}
+
+fn append_inline_text(buf: &mut String, incoming: &str) {
+    let clean = incoming.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if buf.trim().is_empty() {
+        *buf = clean.to_owned();
+    } else {
+        if !buf.ends_with(char::is_whitespace) {
+            buf.push(' ');
+        }
+        buf.push_str(clean);
+    }
+}
+
+fn palette_clip(text: &str, max_chars: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub(crate) fn update_snippet_at(
+    snippets: &mut [crate::snippets::Snippet],
+    index: usize,
+    trigger: &str,
+    expansion: &str,
+) -> Result<(), String> {
+    if index >= snippets.len() {
+        return Err("That snippet no longer exists.".into());
+    }
+    let updated = crate::snippets::validate_snippet(trigger, expansion)?;
+    if snippets
+        .iter()
+        .enumerate()
+        .any(|(i, existing)| i != index && crate::snippets::triggers_equal(&existing.trigger, &updated.trigger))
+    {
+        return Err(format!("A snippet named “{}” already exists.", updated.trigger));
+    }
+    snippets[index] = updated;
+    Ok(())
 }
 
 fn format_hotkey_label(val: &str) -> String {
@@ -4086,6 +4837,8 @@ mod close_policy_tests {
             retained: Vec::new(),
             workspace_retained: Vec::new(),
             vocab_buf: String::new(),
+            dictate_ui: crate::ui::DictateUiState::default(),
+            focused_listen_field: super::FocusedListenField::None,
             show_how: false,
             recent_open: false,
             lab_ui: crate::ui::LabUiState::default(),
@@ -4115,6 +4868,8 @@ mod close_policy_tests {
             launch_target: None,
             palette_open: false,
             palette_query: String::new(),
+            palette_selected: 0,
+            palette_last_query: String::new(),
             levels: std::collections::VecDeque::new(),
             models: Vec::new(),
             ollama_available: false,
@@ -4134,6 +4889,7 @@ mod close_policy_tests {
                 status: String::new(),
                 live_text: String::new(),
                 live_note: String::new(),
+                recording_error: String::new(),
                 outcome: None,
             },
             demo_recording: false,
@@ -4218,11 +4974,12 @@ mod close_policy_tests {
             &ctx,
             vec![crate::ui::UiAction::LabDraftChanged("Base draft edited".into())],
         );
-        app.core.emit(UiEvent::ToWorkspace(
-            "Late dictation".into(),
-            Some(captured),
-            Some("VS Code".into()),
-        ));
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Late dictation".into(),
+            draft: Some(captured),
+            app_label: Some("VS Code".into()),
+            target_is_ours: false,
+        });
         app.drain_events();
 
         assert_eq!(app.lab_ui.draft, "Base draft edited");
@@ -4232,11 +4989,12 @@ mod close_policy_tests {
 
         // Matching stamp accepts dictation and captures sanitized external app_label.
         let matching = (app.workspace.context(), app.draft_change_stamp);
-        app.core.emit(UiEvent::ToWorkspace(
-            "Appended dictation".into(),
-            Some(matching),
-            Some("VS Code".into()),
-        ));
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Appended dictation".into(),
+            draft: Some(matching),
+            app_label: Some("VS Code".into()),
+            target_is_ours: false,
+        });
         app.drain_events();
         assert_eq!(app.lab_ui.draft, "Base draft edited\n\nAppended dictation");
         assert_eq!(app.lab_app_context.as_deref(), Some("VS Code"));
@@ -4250,11 +5008,12 @@ mod close_policy_tests {
         assert!(ro_app.workspace.is_read_only());
         ro_app.lab_ui.draft = "Unsaved local editor text".into();
         let ro_match = (ro_app.workspace.context(), ro_app.draft_change_stamp);
-        ro_app.core.emit(UiEvent::ToWorkspace(
-            "Dictation in read-only".into(),
-            Some(ro_match),
-            None,
-        ));
+        ro_app.core.emit(UiEvent::ToWorkspace {
+            text: "Dictation in read-only".into(),
+            draft: Some(ro_match),
+            app_label: None,
+            target_is_ours: false,
+        });
         ro_app.drain_events();
         assert_eq!(ro_app.lab_ui.draft, "Unsaved local editor text");
         assert_eq!(ro_app.workspace_retained.len(), 1);
@@ -4916,5 +5675,165 @@ mod close_policy_tests {
         assert_eq!(app.settings_ui.section, SettingsSection::PromptLab);
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn floating_annotation_guards_ctrl_enter_closes_first_on_esc_and_routes_speech_safely() {
+        let path = test_profile("floating-anno-guards");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Original Prompt v2".into()),
+                crate::ui::UiAction::LabDraftBlurred,
+            ],
+        );
+        app.lab_ui.assessment = Some(crate::ui::LabAssessmentView {
+            score: Some(8.0),
+            prev_score: Some(6.0),
+            summary: "Good".into(),
+            gaps: vec!["Add exact CLI flag".into()],
+            criteria: vec![],
+            by: "Claude".into(),
+        });
+        app.lab_ui.assessment_stale = false;
+        app.lab_ui.show_library = true;
+        app.lab_ui.floating_annotation = Some(crate::ui::FloatingAnnotationState {
+            quote: "Original Prompt".into(),
+            note: String::new(),
+            anchor_pos: [100.0, 200.0],
+            opened_frame: 1,
+            needs_focus: true,
+        });
+
+        // Request focus on the floating annotation input, then press Ctrl+Enter:
+        // global shortcuts() must NOT trigger Engineer/Refine!
+        let note_id = eframe::egui::Id::new(crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID);
+        let _ = ctx.run(Default::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                let mut tmp = String::new();
+                let resp = ui.add(eframe::egui::TextEdit::multiline(&mut tmp).id(note_id));
+                resp.request_focus();
+            });
+        });
+        app.lab_ui.error = None;
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                modifiers: eframe::egui::Modifiers::COMMAND,
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.shortcuts(ctx);
+            },
+        );
+        assert!(
+            app.lab_ui.error.is_none(),
+            "Ctrl+Enter inside floating annotation box must not trigger Engineer/Refine"
+        );
+
+        // Focused voice routing while in LabFloatingAnnotation / LabAnnotationNote preserves Prompt Lab draft & score.
+        app.focused_listen_field = super::FocusedListenField::LabFloatingAnnotation;
+        let matching = (app.workspace.context(), app.draft_change_stamp);
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Specify timeout".into(),
+            draft: Some(matching),
+            app_label: None,
+            target_is_ours: true,
+        });
+        app.drain_events();
+        assert_eq!(app.lab_ui.draft, "Original Prompt v2");
+        assert_eq!(app.lab_ui.assessment.as_ref().unwrap().score, Some(8.0));
+        assert_eq!(
+            app.lab_ui.floating_annotation.as_ref().unwrap().note,
+            "Specify timeout"
+        );
+
+        app.focused_listen_field = super::FocusedListenField::LabAnnotationNote;
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Keep under 5 lines".into(),
+            draft: Some(matching),
+            app_label: None,
+            target_is_ours: true,
+        });
+        app.drain_events();
+        assert_eq!(app.lab_ui.draft, "Original Prompt v2");
+        assert_eq!(app.lab_ui.annotation_draft, "Keep under 5 lines");
+
+        // External dictation (target_is_ours: false) still appends into workspace draft even if focused_listen_field was set.
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "External thought".into(),
+            draft: Some(matching),
+            app_label: Some("VS Code".into()),
+            target_is_ours: false,
+        });
+        app.drain_events();
+        assert_eq!(app.lab_ui.draft, "Original Prompt v2\n\nExternal thought");
+
+        // Esc closes floating_annotation FIRST before closing show_library.
+        app.lab_ui.floating_annotation = Some(crate::ui::FloatingAnnotationState {
+            quote: "x".into(),
+            note: "y".into(),
+            anchor_pos: [10.0, 20.0],
+            opened_frame: 1,
+            needs_focus: false,
+        });
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.shortcuts(ctx);
+            },
+        );
+        assert!(app.lab_ui.floating_annotation.is_none());
+        assert!(app.lab_ui.show_library, "Esc should dismiss floating box first");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn missed_delivery_outcome_filter_and_snippet_in_place_rename() {
+        assert!(super::is_missed_delivery_outcome("Open Listen to recover text"));
+        assert!(super::is_missed_delivery_outcome("Check the original app first"));
+        assert!(!super::is_missed_delivery_outcome("Copied · Press Ctrl+V"));
+        assert!(!super::is_missed_delivery_outcome("Review in Listen"));
+        assert!(!super::is_missed_delivery_outcome("Paste confirmed"));
+        assert!(!super::is_missed_delivery_outcome("No speech heard"));
+
+        let mut snippets = vec![
+            crate::snippets::Snippet {
+                trigger: "my email".into(),
+                expansion: "a@example.com".into(),
+            },
+            crate::snippets::Snippet {
+                trigger: "sign off".into(),
+                expansion: "Best,\nCam".into(),
+            },
+        ];
+        // Renaming index 0 in-place updates without duplicating.
+        assert!(super::update_snippet_at(&mut snippets, 0, "work email", "cam@example.com").is_ok());
+        assert_eq!(snippets.len(), 2);
+        assert_eq!(snippets[0].trigger, "work email");
+        assert_eq!(snippets[0].expansion, "cam@example.com");
+
+        // Rejects collision with index 1.
+        assert!(super::update_snippet_at(&mut snippets, 0, "Sign Off", "dup").is_err());
+        assert_eq!(snippets[0].trigger, "work email");
     }
 }

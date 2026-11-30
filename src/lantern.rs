@@ -16,9 +16,20 @@ const TEXT: Color32 = Color32::from_rgb(241, 233, 221);
 const MUTED: Color32 = Color32::from_rgb(200, 189, 175);
 const ACCENT: Color32 = Color32::from_rgb(220, 192, 154);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Action {
+    #[default]
+    None,
+    Cancel,
+    Copy,
+    SendToLab,
+    Dismiss,
+}
+
 pub struct Card<'a> {
     pub generation: u64,
     pub recording: bool,
+    pub recovery: bool,
     pub caption: &'a str,
     pub text: &'a str,
     pub status: &'a str,
@@ -121,12 +132,12 @@ impl State {
         vec2(width, height)
     }
 
-    pub fn draw(&self, ctx: &egui::Context, card: &Card<'_>, t: f64, demo: bool) -> bool {
-        let mut cancel = false;
+    pub fn draw(&self, ctx: &egui::Context, card: &Card<'_>, t: f64, demo: bool) -> Action {
+        let mut action = Action::None;
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let rect = ui.max_rect().shrink(1.0);
             let painter = ui.painter().clone();
-            let dent = if demo { None } else { self.avoid.active_dent(rect) };
+            let dent = if demo || card.recovery { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent);
 
             let header = if card.recording { HEADER } else { 0.0 };
@@ -153,7 +164,7 @@ impl State {
                     egui::ScrollArea::vertical()
                         .id_salt(("lantern-text", card.generation))
                         .max_height(body.height())
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(!card.recovery)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(card.text).font(transcript_font()).color(TEXT)).wrap().selectable(false));
@@ -162,8 +173,8 @@ impl State {
             }
 
             let footer_y = rect.bottom() - 24.0;
-            painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Listen", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
             if card.recording {
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Listen", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
                 let button_rect = cancel_button_rect(rect);
                 let button = ui.put(button_rect, egui::Button::new(egui::RichText::new("Cancel").size(13.0).color(TEXT)).frame(false));
                 if !demo {
@@ -175,26 +186,71 @@ impl State {
                     });
                     let key = button.id.with("recording-at-press");
                     let clicked = button.clicked_by(egui::PointerButton::Primary);
-                    cancel = ctx.data_mut(|data| {
+                    let cancelled = ctx.data_mut(|data| {
                         if pressed_here { data.insert_temp(key, card.generation); }
                         let matched = clicked && data.get_temp::<u64>(key) == Some(card.generation);
                         if released { data.remove::<u64>(key); }
                         matched
                     });
+                    if cancelled {
+                        action = Action::Cancel;
+                    }
+                }
+            } else if card.recovery {
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Kept · Ready to copy", FontId::proportional(12.5), ACCENT);
+                let dismiss_rect = Rect::from_min_size(pos2(rect.right() - 36.0, footer_y - 13.0), vec2(26.0, 26.0));
+                let lab_rect = Rect::from_min_size(pos2(dismiss_rect.left() - 62.0, footer_y - 13.0), vec2(58.0, 26.0));
+                let copy_rect = Rect::from_min_size(pos2(lab_rect.left() - 58.0, footer_y - 13.0), vec2(54.0, 26.0));
+                let copy_btn = ui
+                    .put(
+                        copy_rect,
+                        egui::Button::new(egui::RichText::new("Copy").size(12.5).strong().color(BG))
+                            .fill(ACCENT)
+                            .corner_radius(egui::CornerRadius::same(7)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Copy recovered dictation to clipboard");
+                let lab_btn = ui
+                    .put(
+                        lab_rect,
+                        egui::Button::new(egui::RichText::new("to Lab").size(12.0).color(TEXT))
+                            .fill(Color32::from_rgb(64, 58, 52))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(egui::CornerRadius::same(7)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open in Prompt Lab");
+                let dismiss_btn = ui
+                    .put(
+                        dismiss_rect,
+                        egui::Button::new(egui::RichText::new("×").size(14.0).strong().color(MUTED))
+                            .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss recovery card");
+                if copy_btn.clicked() {
+                    action = Action::Copy;
+                } else if lab_btn.clicked() {
+                    action = Action::SendToLab;
+                } else if dismiss_btn.clicked() {
+                    action = Action::Dismiss;
                 }
             } else {
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Listen", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
                 painter.text(pos2(rect.right() - 14.0, footer_y), Align2::RIGHT_CENTER, card.status, FontId::proportional(13.0), MUTED);
             }
         });
-        cancel
+        action
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_without_focus(
         &mut self,
         _title: &str,
         _anchor: isize,
         _scale: f32,
         _recording: bool,
+        _recovery: bool,
         _t: f64,
         _animated: bool,
         _pointer_down: bool,
@@ -207,6 +263,7 @@ impl State {
                 _scale,
                 &mut self.avoid,
                 _recording,
+                _recovery,
                 _t,
                 _animated,
                 _pointer_down,
@@ -288,6 +345,7 @@ impl Avoidance {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
@@ -296,6 +354,32 @@ impl Avoidance {
         scale: f32,
         cursor: Option<Pos2>,
         recording: bool,
+        t: f64,
+        animated: bool,
+        pointer_down: bool,
+    ) -> Pos2 {
+        self.step_interactive(
+            work,
+            card_size,
+            scale,
+            cursor,
+            recording,
+            false,
+            t,
+            animated,
+            pointer_down,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_interactive(
+        &mut self,
+        work: Rect,
+        card_size: Vec2,
+        scale: f32,
+        cursor: Option<Pos2>,
+        recording: bool,
+        recovery: bool,
         t: f64,
         animated: bool,
         pointer_down: bool,
@@ -375,7 +459,15 @@ impl Avoidance {
         let mut target_dent = 0.0_f32;
         self.cursor_near = false;
 
-        if let Some(cur) = cursor {
+        if recovery {
+            // Stay settled in place while clickable recovery actions are shown so the card never dodges clicks.
+            self.slot = DockSlot::Home;
+            self.returning_home = false;
+            self.pressure = 0.0;
+            self.cooldown = 0.0;
+            self.return_timer = 0.0;
+            target_dent = 0.0;
+        } else if let Some(cur) = cursor {
             let local_cur = pos2(cur.x - current_pos.x, cur.y - current_pos.y);
             let (sd, closest, outward) = rounded_rect_sdf(local_bounds, CARD_RADIUS, local_cur);
             self.cursor_near = sd < AVOID_HALO + 28.0;
@@ -1064,16 +1156,18 @@ fn protected_window(
     scale: f32,
 ) -> Option<windows_sys::Win32::Foundation::HWND> {
     let mut avoid = Avoidance::default();
-    protected_window_with_avoidance(title, anchor, scale, &mut avoid, false, 0.0, false, false)
+    protected_window_with_avoidance(title, anchor, scale, &mut avoid, false, false, 0.0, false, false)
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn protected_window_with_avoidance(
     title: &str,
     anchor: isize,
     scale: f32,
     avoid: &mut Avoidance,
     recording: bool,
+    recovery: bool,
     t: f64,
     animated: bool,
     pointer_down: bool,
@@ -1156,12 +1250,13 @@ fn protected_window_with_avoidance(
         } else {
             None
         };
-        let target_logical = avoid.step(
+        let target_logical = avoid.step_interactive(
             work_logical,
             card_logical,
             scale,
             cursor_logical,
             recording,
+            recovery,
             t,
             animated,
             pointer_down,
@@ -1415,7 +1510,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&FontFamily::Proportional].clone();
-        fonts.families.insert(FontFamily::Name("humanist".into()), proportional);
+        fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
+        fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
         ctx.set_fonts(fonts);
         let state = State::default();
         let (width, height) = (380.0, 144.0);
@@ -1436,8 +1532,8 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let card = Card { generation, recording: true, caption: "", text: "", status: "" };
-                cancelled = state.draw(ctx, &card, 0.0, false);
+                let card = Card { generation, recording: true, recovery: false, caption: "", text: "", status: "" };
+                cancelled = state.draw(ctx, &card, 0.0, false) == Action::Cancel;
             });
             cancelled
         };
@@ -1601,11 +1697,11 @@ mod tests {
         state.clear();
         assert_eq!(state.window_title(), first);
 
-        let card1 = Card { generation: 1, recording: true, caption: "", text: "", status: "" };
+        let card1 = Card { generation: 1, recording: true, recovery: false, caption: "", text: "", status: "" };
         state.update(&card1, 0.0, 0.0, false);
         assert_eq!(state.window_title(), first);
 
-        let card2 = Card { generation: 2, recording: true, caption: "", text: "", status: "" };
+        let card2 = Card { generation: 2, recording: true, recovery: false, caption: "", text: "", status: "" };
         state.update(&card2, 0.0, 0.0, false);
         assert_eq!(state.window_title(), first);
 
@@ -1950,10 +2046,83 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn shadow_is_empty_inside_the_card_and_feathers_outside() {
-        let alpha = |y| native_shadow::shadow_alpha(0.0, y, 380.0, 200.0, 24.0, 1.0);
+            let alpha = |y| native_shadow::shadow_alpha(0.0, y, 380.0, 200.0, 24.0, 1.0);
         assert_eq!(alpha(50.0), 0);
         assert!(alpha(101.0) > alpha(112.0));
         assert!(alpha(112.0) > alpha(123.0));
         assert!(alpha(102.0) > alpha(-102.0));
+    }
+
+    #[test]
+    fn recovery_card_stays_settled_and_emits_copy_send_and_dismiss_actions() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1040.0));
+        let card = vec2(WIDTH, 144.0);
+        let home = dock_origin(DockSlot::Home, work, card);
+        let mut avoid = Avoidance::default();
+
+        // Pushing directly onto a recovery card must NOT dodge or dent.
+        let mut t = 1.0;
+        for step in 1..=25 {
+            t += 1.0 / 60.0;
+            let cursor = pos2(home.x + step as f32 * 4.0, home.y + 72.0);
+            avoid.step_interactive(work, card, 1.0, Some(cursor), false, true, t, true, false);
+            assert_eq!(avoid.slot, DockSlot::Home);
+        }
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
+        fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
+        ctx.set_fonts(fonts);
+        let state = State::default();
+        let (w, h) = (380.0, 160.0);
+        let recovery_card = Card {
+            generation: 5,
+            recording: false,
+            recovery: true,
+            caption: "Ready",
+            text: "Recovered dictation text",
+            status: "Open Listen to recover text",
+        };
+        let click_at = |x: f32, y: f32| {
+            let mut out = Action::None;
+            for events in [
+                vec![egui::Event::PointerMoved(pos2(x, y))],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    out = state.draw(ctx, &recovery_card, 0.0, false);
+                });
+            }
+            out
+        };
+        let footer_y = h - 1.0 - 24.0;
+        let r = w - 1.0;
+        assert_eq!(click_at(r - 36.0 - 62.0 - 58.0 + 27.0, footer_y), Action::Copy);
+        assert_eq!(click_at(r - 36.0 - 62.0 + 29.0, footer_y), Action::SendToLab);
+        assert_eq!(click_at(r - 36.0 + 13.0, footer_y), Action::Dismiss);
     }
 }

@@ -1500,6 +1500,12 @@ impl Workspace {
             .active
             .selected
             .and_then(|i| state.active.revisions.get(i));
+        let prev_text = state
+            .active
+            .selected
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|p| state.active.revisions.get(p))
+            .map(|r| r.text.as_str());
         let prev_score = state.active.selected.and_then(|i| {
             state.active.revisions[..i]
                 .iter()
@@ -1529,7 +1535,7 @@ impl Workspace {
         json!({
             "workspace_id": state.active.id, "draft_id": state.context,
             "edit_id": state.edit_id, "composer_edit_id": state.composer_edit_id,
-            "text": state.active.text(), "revs": revisions,
+            "text": state.active.text(), "prev_text": prev_text, "revs": revisions,
             "cur": state.active.selected.map_or(-1, |i| i as i64),
             "composer": state.active.composer, "fav": state.active.favorite,
             "saved": self.save_error.is_empty(), "save_error": self.save_error,

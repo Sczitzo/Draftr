@@ -15,6 +15,9 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 pub enum TrayAction {
     Open,
     PromptLab,
+    CopyLastDictation,
+    ToggleMeeting,
+    ToggleQuietMode,
     Settings,
     CopyFavorite(usize),
     Quit,
@@ -45,6 +48,10 @@ pub struct Tray {
     tooltip: String,
     /// Names and use counts the menu was last built from, to rebuild only on change.
     fav_key: Vec<(String, u32)>,
+    has_last_dictation: bool,
+    meeting_active: bool,
+    meeting_summarizing: bool,
+    quiet_mode: bool,
     rx: Receiver<TrayAction>,
 }
 
@@ -59,10 +66,41 @@ fn fav_label(f: &Favorite) -> String {
     format!("{name}  ({})", f.uses)
 }
 
-fn build_menu(favs: &[Favorite]) -> Menu {
+fn build_menu(
+    favs: &[Favorite],
+    has_last_dictation: bool,
+    meeting_active: bool,
+    meeting_summarizing: bool,
+    quiet_mode: bool,
+) -> Menu {
     let menu = Menu::new();
     let _ = menu.append(&MenuItem::with_id("open", "Open Listen", true, None));
     let _ = menu.append(&MenuItem::with_id("lab", "Prompt Lab", true, None));
+    let _ = menu.append(&MenuItem::with_id(
+        "copy_last",
+        "Copy last dictation",
+        has_last_dictation,
+        None,
+    ));
+    let (meeting_label, meeting_enabled) = if meeting_active {
+        ("Stop & summarize meeting", true)
+    } else if meeting_summarizing {
+        ("Summarizing meeting…", false)
+    } else {
+        ("Start meeting notes", true)
+    };
+    let _ = menu.append(&MenuItem::with_id(
+        "toggle_meeting",
+        meeting_label,
+        meeting_enabled,
+        None,
+    ));
+    let quiet_label = if quiet_mode {
+        "Quiet mode: On"
+    } else {
+        "Quiet mode: Off"
+    };
+    let _ = menu.append(&MenuItem::with_id("toggle_quiet", quiet_label, true, None));
     let sub = Submenu::new("Copy favourite", true);
     if favs.is_empty() {
         let _ = sub.append(&MenuItem::new("(none saved yet)", false, None));
@@ -91,6 +129,9 @@ impl Tray {
                 let action = match id {
                     "open" => Some(TrayAction::Open),
                     "lab" => Some(TrayAction::PromptLab),
+                    "copy_last" => Some(TrayAction::CopyLastDictation),
+                    "toggle_meeting" => Some(TrayAction::ToggleMeeting),
+                    "toggle_quiet" => Some(TrayAction::ToggleQuietMode),
                     "settings" => Some(TrayAction::Settings),
                     "quit" => Some(TrayAction::Quit),
                     s => s.strip_prefix("fav:").and_then(|n| n.parse().ok()).map(TrayAction::CopyFavorite),
@@ -117,7 +158,7 @@ impl Tray {
             }));
         }
         let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(build_menu(favs)))
+            .with_menu(Box::new(build_menu(favs, false, false, false, false)))
             .with_menu_on_left_click(false)
             .with_tooltip("Listen: loading")
             .with_icon(make_icon(TrayState::Loading).ok_or("icon")?)
@@ -128,6 +169,10 @@ impl Tray {
             state: Some(TrayState::Loading),
             tooltip: "Listen: loading".into(),
             fav_key: favs.iter().map(|f| (f.name.clone(), f.uses)).collect(),
+            has_last_dictation: false,
+            meeting_active: false,
+            meeting_summarizing: false,
+            quiet_mode: false,
             rx,
         })
     }
@@ -137,7 +182,16 @@ impl Tray {
     }
 
     /// Recolour the icon, retitle the tooltip and rebuild the favourites menu only when they change.
-    pub fn sync(&mut self, state: TrayState, status: &str, favs: &[Favorite]) {
+    pub fn sync(
+        &mut self,
+        state: TrayState,
+        status: &str,
+        favs: &[Favorite],
+        has_last_dictation: bool,
+        meeting_active: bool,
+        meeting_summarizing: bool,
+        quiet_mode: bool,
+    ) {
         if self.state != Some(state) {
             let _ = self.icon.set_icon(make_icon(state));
             self.state = Some(state);
@@ -149,9 +203,24 @@ impl Tray {
             self.tooltip = tip;
         }
         let key: Vec<(String, u32)> = favs.iter().map(|f| (f.name.clone(), f.uses)).collect();
-        if key != self.fav_key {
-            self.icon.set_menu(Some(Box::new(build_menu(favs))));
+        if key != self.fav_key
+            || has_last_dictation != self.has_last_dictation
+            || meeting_active != self.meeting_active
+            || meeting_summarizing != self.meeting_summarizing
+            || quiet_mode != self.quiet_mode
+        {
+            self.icon.set_menu(Some(Box::new(build_menu(
+                favs,
+                has_last_dictation,
+                meeting_active,
+                meeting_summarizing,
+                quiet_mode,
+            ))));
             self.fav_key = key;
+            self.has_last_dictation = has_last_dictation;
+            self.meeting_active = meeting_active;
+            self.meeting_summarizing = meeting_summarizing;
+            self.quiet_mode = quiet_mode;
         }
     }
 }

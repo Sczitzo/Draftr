@@ -57,7 +57,12 @@ pub enum Cmd {
 pub enum UiEvent {
     History(HistoryEntry),
     Retained { text: String, reason: String },
-    ToWorkspace(String, Option<(u64, u64)>, Option<String>),
+    ToWorkspace {
+        text: String,
+        draft: Option<(u64, u64)>,
+        app_label: Option<String>,
+        target_is_ours: bool,
+    },
     LocalSuggestion { id: u64, result: Result<String, String>, model: String, draft_stamp: u64 },
     Models { models: Vec<String>, available: bool },
 }
@@ -3546,8 +3551,14 @@ fn save_and_deliver_with_store(
     }
     let outcome = if to_workspace {
         let draft = core.shared.lock().unwrap().captured_draft;
+        let target_is_ours = target.is_some_and(Target::is_ours);
         let app_label = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
-        core.emit(UiEvent::ToWorkspace(text.clone(), draft, app_label));
+        core.emit(UiEvent::ToWorkspace {
+            text: text.clone(),
+            draft,
+            app_label,
+            target_is_ours,
+        });
         core.set_outcome("Review in Listen", 3.0);
         "added to Prompt Lab".to_string()
     } else {

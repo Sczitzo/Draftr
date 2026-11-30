@@ -16,6 +16,8 @@ use eframe::egui::{
 const RAIL_WIDTH: f32 = 185.0;
 const SPLIT_MIN_WIDTH: f32 = 680.0;
 const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
+pub const SNIPPET_TRIGGER_ID: &str = "settings_snippet_trigger";
+pub const SNIPPET_EXPANSION_ID: &str = "settings_snippet_expansion";
 
 /// Render the Direction A filterable split-pane Settings screen.
 pub fn render_settings(
@@ -1024,12 +1026,29 @@ fn render_snippets(
 
     ui.add_space(12.0);
 
-    // Add snippet card
-    widgets::frame_titled(ui, p, "Add voice snippet", None, false, |ui| {
+    // Add or edit snippet card
+    if state.editing_snippet_idx.is_some_and(|i| i >= view.settings.snippets.len()) {
+        state.editing_snippet_idx = None;
+    }
+    let card_title = if state.editing_snippet_idx.is_some() {
+        "Edit voice snippet"
+    } else {
+        "Add voice snippet"
+    };
+    widgets::frame_titled(ui, p, card_title, None, false, |ui| {
+        let trigger_id = Id::new(SNIPPET_TRIGGER_ID);
+        let expansion_id = Id::new(SNIPPET_EXPANSION_ID);
+        let ctrl_enter = ui.memory(|m| m.has_focus(trigger_id) || m.has_focus(expansion_id))
+            && ui.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::Enter)
+                    || i.consume_key(Modifiers::CTRL, Key::Enter)
+            });
+
         ui.label(RichText::new("Spoken trigger").size(12.5).color(p.muted));
         ui.add_space(3.0);
         ui.add(
             TextEdit::singleline(&mut state.snippet_trigger)
+                .id(trigger_id)
                 .hint_text("e.g. my email")
                 .desired_width(ui.available_width()),
         );
@@ -1039,6 +1058,7 @@ fn render_snippets(
         ui.add_space(3.0);
         ui.add(
             TextEdit::multiline(&mut state.snippet_expansion)
+                .id(expansion_id)
                 .desired_rows(3)
                 .hint_text("e.g. alex@example.com")
                 .desired_width(ui.available_width()),
@@ -1051,11 +1071,30 @@ fn render_snippets(
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if widgets::primary_btn(ui, p, "Add snippet", true).clicked() {
-                actions.push(UiAction::AddSnippet {
-                    trigger: state.snippet_trigger.clone(),
-                    expansion: state.snippet_expansion.clone(),
-                });
+            let submit_lbl = if state.editing_snippet_idx.is_some() {
+                "Save snippet"
+            } else {
+                "Add snippet"
+            };
+            if widgets::primary_btn(ui, p, submit_lbl, true).clicked() || ctrl_enter {
+                if let Some(idx) = state.editing_snippet_idx {
+                    actions.push(UiAction::UpdateSnippet {
+                        index: idx,
+                        trigger: state.snippet_trigger.clone(),
+                        expansion: state.snippet_expansion.clone(),
+                    });
+                } else {
+                    actions.push(UiAction::AddSnippet {
+                        trigger: state.snippet_trigger.clone(),
+                        expansion: state.snippet_expansion.clone(),
+                    });
+                }
+            }
+            if state.editing_snippet_idx.is_some() && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                state.editing_snippet_idx = None;
+                state.snippet_trigger.clear();
+                state.snippet_expansion.clear();
+                state.snippet_error = None;
             }
         });
     });
@@ -1084,7 +1123,7 @@ fn render_snippets(
                     ui.add_space(6.0);
                 }
                 ui.horizontal(|ui| {
-                    let preview_w = (ui.available_width() - 80.0).max(140.0);
+                    let preview_w = (ui.available_width() - 135.0).max(140.0);
                     ui.allocate_ui_with_layout(
                         vec2(preview_w, 0.0),
                         Layout::left_to_right(Align::Center).with_main_wrap(true),
@@ -1098,8 +1137,16 @@ fn render_snippets(
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if widgets::ghost_btn(ui, p, "Delete", true).clicked() {
                             actions.push(UiAction::DeleteSnippet(idx));
+                        }
+                        if widgets::ghost_btn(ui, p, "Edit", true).clicked() {
+                            state.editing_snippet_idx = Some(idx);
+                            state.snippet_trigger = snippet.trigger.clone();
+                            state.snippet_expansion = snippet.expansion.clone();
+                            state.snippet_error = None;
+                            ui.ctx().memory_mut(|m| m.request_focus(Id::new(SNIPPET_TRIGGER_ID)));
                         }
                     });
                 });

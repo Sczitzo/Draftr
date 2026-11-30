@@ -90,8 +90,27 @@ pub struct ArchivedDraftItem {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct DictateUiState {
+    pub sandbox_text: String,
+    pub focus_vocab_pending: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FloatingAnnotationState {
+    pub quote: String,
+    pub note: String,
+    pub anchor_pos: [f32; 2],
+    pub opened_frame: u64,
+    pub needs_focus: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct LabUiState {
     pub draft: String,
+    pub prev_draft: Option<String>,
+    pub show_diff: bool,
+    pub draft_selection: Option<(usize, usize, String)>,
+    pub floating_annotation: Option<FloatingAnnotationState>,
     pub busy_label: String,
     pub stream_chars: usize,
     pub status_note: String,
@@ -131,6 +150,7 @@ pub struct MeetingUiState {
     pub status_text: String,
     pub notes: Vec<MeetingNote>,
     pub expanded_transcripts: HashSet<String>,
+    pub filter: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -179,6 +199,7 @@ pub struct SettingsUiState {
     pub snippet_trigger: String,
     pub snippet_expansion: String,
     pub snippet_error: Option<String>,
+    pub editing_snippet_idx: Option<usize>,
     pub tone_app_input: String,
     pub tone_preset_input: TonePreset,
     pub tone_error: Option<String>,
@@ -252,6 +273,7 @@ pub enum UiAction {
     StartDictation,
     FinishDictation,
     CancelDictation,
+    ClearDictateSandbox,
     UpdateVocab(String),
     AcceptVocabSuggestion(String),
     DismissVocabSuggestion(String),
@@ -311,6 +333,7 @@ pub enum UiAction {
     AddAppToneRule { app: String, tone: TonePreset },
     DeleteAppToneRule(usize),
     AddSnippet { trigger: String, expansion: String },
+    UpdateSnippet { index: usize, trigger: String, expansion: String },
     DeleteSnippet(usize),
     SetTheme(ThemeId),
     SetLayout(LayoutId),

@@ -15,6 +15,19 @@ use std::time::Duration;
 const HISTORY_PAGE_SIZE: usize = 100;
 const LONG_ENTRY_CHAR_LIMIT: usize = 420;
 const LONG_ENTRY_PREVIEW_CHARS: usize = 380;
+pub const HISTORY_SEARCH_ID: &str = "history_search_input";
+pub const MEETINGS_SEARCH_ID: &str = "meetings_search_input";
+
+pub(crate) fn matches_all_tokens(haystack: &str, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let hay = haystack.to_ascii_lowercase();
+    trimmed
+        .split_whitespace()
+        .all(|tok| hay.contains(&tok.to_ascii_lowercase()))
+}
 
 /// Render the local-first Meeting Notetaker screen.
 pub fn render_meetings(
@@ -191,16 +204,95 @@ pub fn render_meetings(
         return;
     }
 
+    // Search bar for saved meeting notes (Ctrl+F focuses)
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.line))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                widgets::draw_icon(ui.painter(), icon_rect, Icon::Search, p.faint);
+
+                let clear_reserve = if state.filter.is_empty() { 4.0 } else { 26.0 };
+                let input_w = (ui.available_width() - clear_reserve).max(80.0);
+                ui.add(
+                    TextEdit::singleline(&mut state.filter)
+                        .id(Id::new(MEETINGS_SEARCH_ID))
+                        .hint_text("Search meetings… (Ctrl+F)")
+                        .frame(false)
+                        .desired_width(input_w),
+                );
+                if !state.filter.is_empty() {
+                    let clear_btn = egui::Button::new(
+                        RichText::new("×").size(15.0).strong().color(p.muted),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .min_size(vec2(20.0, 20.0));
+                    if ui
+                        .add(clear_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Clear search")
+                        .clicked()
+                    {
+                        state.filter.clear();
+                    }
+                }
+            });
+        });
+    ui.add_space(8.0);
+
+    let filter = state.filter.trim().to_owned();
+    let matched_indices: Vec<usize> = state
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| meeting_matches_query(note, &filter))
+        .map(|(i, _)| i)
+        .collect();
+    let matched_count = matched_indices.len();
+    let list_lbl = if filter.is_empty() {
+        count_lbl
+    } else if matched_count == 1 {
+        format!("1 of {count} notes")
+    } else {
+        format!("{matched_count} of {count} notes")
+    };
+
     ui.horizontal(|ui| {
         ui.label(RichText::new("SAVED NOTES").size(11.5).strong().color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(&count_lbl).size(12.0).color(p.faint));
+            ui.label(RichText::new(&list_lbl).size(12.0).color(p.faint));
         });
     });
     ui.add_space(6.0);
 
+    if matched_indices.is_empty() {
+        widgets::frame_titled(ui, p, "Search results", Some("0 matches"), false, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("No meetings match \"{filter}\""))
+                        .size(14.0)
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.add_space(6.0);
+                if widgets::secondary_btn(ui, p, "Clear search", true).clicked() {
+                    state.filter.clear();
+                }
+                ui.add_space(8.0);
+            });
+        });
+        return;
+    }
+
     let can_resummarize = !state.active && !state.summarizing;
-    for note in &state.notes {
+    for idx in matched_indices {
+        let note = &state.notes[idx];
         ui.push_id(note.id, |ui| {
             render_meeting_note_card(
                 ui,
@@ -494,6 +586,7 @@ pub fn render_history(
                     render_history_groups_column(
                         ui,
                         p,
+                        view,
                         &groups,
                         &group_starts,
                         &icon_map,
@@ -511,6 +604,7 @@ pub fn render_history(
             render_history_groups_column(
                 ui,
                 p,
+                view,
                 &groups,
                 &group_starts,
                 &icon_map,
@@ -723,9 +817,11 @@ fn render_compact_jump_bar(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_history_groups_column(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     groups: &[(&str, Vec<&HistoryEntry>)],
     group_starts: &[usize],
     icon_map: &std::collections::HashMap<String, &str>,
@@ -844,7 +940,9 @@ fn render_history_groups_column(
                             render_history_entry_card(
                                 ui,
                                 p,
+                                view,
                                 entry,
+                                (group_idx, entry_idx),
                                 icon_map,
                                 !by_app,
                                 by_app,
@@ -1022,7 +1120,8 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
                     let input_w = (ui.available_width() - clear_reserve).max(60.0);
                     ui.add(
                         TextEdit::singleline(&mut state.filter)
-                            .hint_text("Find words or an app...")
+                            .id(Id::new(HISTORY_SEARCH_ID))
+                            .hint_text("Find words or an app… (Ctrl+F)")
                             .frame(false)
                             .desired_width(input_w),
                     );
@@ -1074,7 +1173,9 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
 fn render_history_entry_card(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     entry: &HistoryEntry,
+    id_key: (usize, usize),
     icon_map: &std::collections::HashMap<String, &str>,
     show_app: bool,
     show_short_date: bool,
@@ -1216,6 +1317,60 @@ fn render_history_entry_card(
                     && widgets::ghost_btn(ui, p, "Copy original", true).clicked()
                 {
                     actions.push(UiAction::CopyText(entry.raw.clone(), "Copied original"));
+                }
+                if !app.is_empty() {
+                    let rule_idx = view
+                        .settings
+                        .app_tone_rules
+                        .iter()
+                        .position(|r| crate::app_tone::same_app_rule(&r.app, app));
+                    let explicit_tone = rule_idx.map(|i| view.settings.app_tone_rules[i].tone);
+                    let current_label = match explicit_tone {
+                        Some(crate::app_tone::TonePreset::Default) => "Tone: Neutral".to_owned(),
+                        Some(t) => format!("Tone: {}", t.label()),
+                        None => "Tone: Auto".to_owned(),
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ComboBox::from_id_salt(("hist_tone", entry.unix, id_key))
+                            .width(128.0)
+                            .selected_text(current_label)
+                            .show_ui(ui, |ui| {
+                                if crate::app_tone::is_browser_app(app) {
+                                    ui.label(
+                                        RichText::new(format!("Overrides all sites in {app}"))
+                                            .size(11.5)
+                                            .color(p.amber),
+                                    );
+                                    ui.separator();
+                                }
+                                if ui
+                                    .selectable_label(explicit_tone.is_none(), "Auto (built-in)")
+                                    .clicked()
+                                {
+                                    if let Some(i) = rule_idx {
+                                        actions.push(UiAction::DeleteAppToneRule(i));
+                                    }
+                                }
+                                for preset in [
+                                    crate::app_tone::TonePreset::Casual,
+                                    crate::app_tone::TonePreset::Polished,
+                                    crate::app_tone::TonePreset::Technical,
+                                    crate::app_tone::TonePreset::Default,
+                                ] {
+                                    let lbl = match preset {
+                                        crate::app_tone::TonePreset::Default => "Neutral",
+                                        other => other.label(),
+                                    };
+                                    let active = explicit_tone == Some(preset);
+                                    if ui.selectable_label(active, lbl).clicked() && !active {
+                                        actions.push(UiAction::AddAppToneRule {
+                                            app: app.to_owned(),
+                                            tone: preset,
+                                        });
+                                    }
+                                }
+                            });
+                    });
                 }
             });
         });
@@ -1394,13 +1549,33 @@ fn format_meeting_summary_copy(note: &MeetingNote) -> String {
     out
 }
 
-fn entry_matches_query(entry: &HistoryEntry, lower_query: &str) -> bool {
-    if lower_query.is_empty() {
+fn meeting_matches_query(note: &MeetingNote, query: &str) -> bool {
+    if query.trim().is_empty() {
         return true;
     }
-    entry.text().to_ascii_lowercase().contains(lower_query)
-        || entry.raw.to_ascii_lowercase().contains(lower_query)
-        || entry.app_name.to_ascii_lowercase().contains(lower_query)
+    let hay = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        note.title,
+        note.ts,
+        note.summary,
+        note.action_items.join(" "),
+        note.transcript
+    );
+    matches_all_tokens(&hay, query)
+}
+
+fn entry_matches_query(entry: &HistoryEntry, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{}\n{}\n{}\n{}",
+        entry.text(),
+        entry.raw,
+        entry.app_name,
+        entry.when
+    );
+    matches_all_tokens(&hay, query)
 }
 
 fn group_entries<'a>(
@@ -1619,5 +1794,31 @@ mod tests {
         // 2 days stays compact without excess blank space.
         let few = jump_rail_scroll_height(2, 720.0);
         assert!((few - 60.0).abs() < 1.0, "expected compact ~60px rail for 2 days, got {few}");
+    }
+
+    #[test]
+    fn tokenized_search_matches_history_and_meetings_across_fields() {
+        let entry = HistoryEntry {
+            when: "2026-11-29 14:22:00".into(),
+            app_name: "Slack".into(),
+            raw: "let us ship rust build on tuesday".into(),
+            cleaned: "Let's ship the Rust build on Tuesday.".into(),
+            ..Default::default()
+        };
+        assert!(entry_matches_query(&entry, "tuesday slack rust"));
+        assert!(!entry_matches_query(&entry, "tuesday discord"));
+
+        let note = MeetingNote {
+            id: 7,
+            ts: "2026-11-29 10:00".into(),
+            title: "Architecture Sync".into(),
+            duration_secs: 90,
+            loopback_used: true,
+            summary: "Decided to ship v1.2.8 updater patch.".into(),
+            action_items: vec!["Verify ed25519 signature".into()],
+            transcript: "Let's test Parakeet latency locally.".into(),
+        };
+        assert!(meeting_matches_query(&note, "architecture ed25519 parakeet"));
+        assert!(!meeting_matches_query(&note, "architecture billing"));
     }
 }
