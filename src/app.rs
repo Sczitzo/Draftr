@@ -447,6 +447,7 @@ impl ListenApp {
                     "Run full offline verification suite before tagging".into(),
                 ],
                 transcript: "We reviewed the release checklist, verified local Parakeet latency, and confirmed zero WebView2 dependencies.".into(),
+                segments: Vec::new(),
             }];
         }
 
@@ -6156,6 +6157,7 @@ mod close_policy_tests {
             duration_secs: 185,
             loopback_used: true,
             transcript: "Checked layout and contrast.".into(),
+            segments: Vec::new(),
             summary: "Verified layout across Desk and Compact.".into(),
             action_items: vec!["Check dark and light contrast".into()],
         });

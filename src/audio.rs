@@ -358,6 +358,15 @@ pub struct MeetingStartInfo {
     pub loopback_warning: Option<String>,
 }
 
+/// Synchronized dual-channel 16 kHz mono audio chunk from a meeting recording.
+/// When `loopback_active` is `false` (mono fallback), `system` is empty.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeetingTracksChunk {
+    pub start_sample: u64,
+    pub mic: Vec<f32>,
+    pub system: Vec<f32>,
+}
+
 /// Mix microphone and system-loopback 16 kHz mono streams with smooth soft-knee limiting
 /// so neither side clips even when local and remote voices overlap loudly.
 #[allow(dead_code)]
@@ -436,40 +445,220 @@ impl StreamResampler {
     }
 }
 
-struct MeetingMixBuffer {
+const MAX_QPC_CAPTURE_AHEAD: Duration = Duration::from_millis(20);
+const MAX_QPC_CALLBACK_LAG: Duration = Duration::from_millis(1000);
+const MAX_QPC_DRIFT: Duration = Duration::from_millis(500);
+
+pub(crate) trait ClockPoint: Copy + Ord {
+    fn elapsed_since(self, earlier: Self) -> Option<Duration>;
+    fn checked_sub(self, dur: Duration) -> Option<Self>;
+}
+
+impl ClockPoint for cpal::StreamInstant {
+    fn elapsed_since(self, earlier: Self) -> Option<Duration> {
+        self.duration_since(&earlier)
+    }
+
+    fn checked_sub(self, dur: Duration) -> Option<Self> {
+        self.sub(dur)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TrackClockState<T> {
+    last_qpc: Option<T>,
+    last_wall: Option<Instant>,
+    qpc_broken: bool,
+}
+
+impl<T> Default for TrackClockState<T> {
+    fn default() -> Self {
+        Self {
+            last_qpc: None,
+            last_wall: None,
+            qpc_broken: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QpcTimeline<T = cpal::StreamInstant> {
+    wall_origin: Option<Instant>,
+    qpc_origin: Option<T>,
+    mic: TrackClockState<T>,
+    loopback: TrackClockState<T>,
+}
+
+impl<T> Default for QpcTimeline<T> {
+    fn default() -> Self {
+        Self {
+            wall_origin: None,
+            qpc_origin: None,
+            mic: TrackClockState::default(),
+            loopback: TrackClockState::default(),
+        }
+    }
+}
+
+impl<T: ClockPoint> QpcTimeline<T> {
+    fn resolve_packet_start_16k(
+        &mut self,
+        is_loopback: bool,
+        sample_count: usize,
+        qpc_capture: Option<T>,
+        qpc_callback: Option<T>,
+        now: Instant,
+    ) -> u64 {
+        let packet_dur =
+            Duration::from_secs_f64(sample_count as f64 / crate::speech::SAMPLE_RATE as f64);
+        let wall_capture = now.checked_sub(packet_dur).unwrap_or(now);
+        let wall_origin = *self.wall_origin.get_or_insert(wall_capture);
+        let wall_elapsed = wall_capture.saturating_duration_since(wall_origin);
+
+        let Some(cap) = qpc_capture else {
+            return (wall_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round() as u64;
+        };
+
+        let track = if is_loopback {
+            &mut self.loopback
+        } else {
+            &mut self.mic
+        };
+
+        if track.qpc_broken {
+            return (wall_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round() as u64;
+        }
+
+        if let Some(cb) = qpc_callback {
+            if cap
+                .elapsed_since(cb)
+                .is_some_and(|ahead| ahead > MAX_QPC_CAPTURE_AHEAD)
+                || cb
+                    .elapsed_since(cap)
+                    .is_some_and(|lag| lag > MAX_QPC_CALLBACK_LAG)
+            {
+                track.qpc_broken = true;
+                return (wall_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round()
+                    as u64;
+            }
+        }
+
+        if let (Some(prev_qpc), Some(prev_wall)) = (track.last_qpc, track.last_wall) {
+            match cap.elapsed_since(prev_qpc) {
+                None => {
+                    track.qpc_broken = true;
+                    return (wall_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round()
+                        as u64;
+                }
+                Some(qpc_step) => {
+                    let wall_step = now.saturating_duration_since(prev_wall);
+                    if qpc_step.abs_diff(wall_step) > MAX_QPC_DRIFT {
+                        track.qpc_broken = true;
+                        return (wall_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64)
+                            .round() as u64;
+                    }
+                }
+            }
+        }
+
+        if self.qpc_origin.is_none() {
+            self.qpc_origin = cap.checked_sub(wall_elapsed).or(Some(cap));
+        }
+
+        let chosen_elapsed = if let Some(origin_qpc) = self.qpc_origin {
+            if let Some(d) = cap.elapsed_since(origin_qpc) {
+                if d.abs_diff(wall_elapsed) > MAX_QPC_DRIFT {
+                    track.qpc_broken = true;
+                    wall_elapsed
+                } else {
+                    d
+                }
+            } else if let Some(neg) = origin_qpc.elapsed_since(cap) {
+                if neg > MAX_QPC_DRIFT {
+                    track.qpc_broken = true;
+                    wall_elapsed
+                } else {
+                    Duration::ZERO
+                }
+            } else {
+                wall_elapsed
+            }
+        } else {
+            wall_elapsed
+        };
+
+        if !track.qpc_broken {
+            track.last_qpc = Some(cap);
+            track.last_wall = Some(now);
+        }
+
+        (chosen_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round() as u64
+    }
+}
+
+struct MeetingMixBuffer<T: ClockPoint = cpal::StreamInstant> {
     gen: u64,
+    loopback_active: bool,
     mic_pending: Vec<f32>,
     loop_pending: Vec<f32>,
-    mixed: Vec<f32>,
+    mic_ready: Vec<f32>,
+    loop_ready: Vec<f32>,
+    base_sample_16k: u64,
+    ready_start_sample_16k: u64,
     total_samples_16k: u64,
     dropped_samples: u64,
     max_buffered_samples: usize,
     last_mic_push: Option<Instant>,
+    last_loop_push: Option<Instant>,
+    sync: QpcTimeline<T>,
 }
 
-impl MeetingMixBuffer {
+impl MeetingMixBuffer<cpal::StreamInstant> {
     fn new(max_buffered_samples: usize) -> Self {
+        Self::new_with_clock(max_buffered_samples)
+    }
+}
+
+impl<T: ClockPoint> MeetingMixBuffer<T> {
+    fn new_with_clock(max_buffered_samples: usize) -> Self {
         Self {
             gen: 0,
+            loopback_active: false,
             mic_pending: Vec::with_capacity(MEETING_SYNC_LAG_16K * 2),
             loop_pending: Vec::with_capacity(MEETING_SYNC_LAG_16K * 2),
-            mixed: Vec::with_capacity(crate::speech::SAMPLE_RATE * 30),
+            mic_ready: Vec::with_capacity(crate::speech::SAMPLE_RATE * 30),
+            loop_ready: Vec::with_capacity(crate::speech::SAMPLE_RATE * 30),
+            base_sample_16k: 0,
+            ready_start_sample_16k: 0,
             total_samples_16k: 0,
             dropped_samples: 0,
             max_buffered_samples,
             last_mic_push: None,
+            last_loop_push: None,
+            sync: QpcTimeline::default(),
         }
     }
 
     fn reset_for_gen(&mut self, gen: u64) {
         self.gen = gen;
+        self.loopback_active = false;
         self.mic_pending.clear();
         self.loop_pending.clear();
-        self.mixed.clear();
-        self.mixed.shrink_to(crate::speech::SAMPLE_RATE * 30);
+        self.mic_ready.clear();
+        self.mic_ready.shrink_to(crate::speech::SAMPLE_RATE * 30);
+        self.loop_ready.clear();
+        self.loop_ready.shrink_to(crate::speech::SAMPLE_RATE * 30);
+        self.base_sample_16k = 0;
+        self.ready_start_sample_16k = 0;
         self.total_samples_16k = 0;
         self.dropped_samples = 0;
         self.last_mic_push = None;
+        self.last_loop_push = None;
+        self.sync = QpcTimeline::default();
+    }
+
+    fn set_loopback_active(&mut self, active: bool) {
+        self.loopback_active = active;
     }
 
     fn mic_is_stalled(&self, now: Instant) -> bool {
@@ -479,27 +668,69 @@ impl MeetingMixBuffer {
         }
     }
 
+    fn loop_is_stalled(&self, now: Instant) -> bool {
+        match self.last_loop_push {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) > MEETING_MIC_STALL_TIMEOUT,
+        }
+    }
+
+    fn has_active_clock(&self) -> bool {
+        self.sync.wall_origin.is_some()
+    }
+
+    #[cfg(test)]
     fn push_mic(&mut self, samples: &[f32]) {
         self.push_mic_at(samples, Instant::now());
     }
 
+    #[cfg(test)]
     fn push_mic_at(&mut self, samples: &[f32], now: Instant) {
         if samples.is_empty() {
             return;
         }
         self.last_mic_push = Some(now);
-        self.mic_pending.extend_from_slice(samples);
-        self.flush_ready();
+        self.mic_pending.extend(samples.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
+        self.flush_ready_at(now);
     }
 
+    fn push_mic_with_clock(
+        &mut self,
+        samples: &[f32],
+        qpc_capture: Option<T>,
+        qpc_callback: Option<T>,
+        now: Instant,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        self.last_mic_push = Some(now);
+        let target_start =
+            self.sync
+                .resolve_packet_start_16k(false, samples.len(), qpc_capture, qpc_callback, now);
+        let max_pending = self.max_buffered_samples.saturating_add(MEETING_SYNC_LAG_16K * 2);
+        Self::append_aligned(
+            &mut self.mic_pending,
+            self.base_sample_16k,
+            target_start,
+            max_pending,
+            samples,
+        );
+        self.flush_ready_at(now);
+    }
+
+    #[cfg(test)]
     fn push_loopback(&mut self, samples: &[f32]) {
         self.push_loop_at(samples, Instant::now());
     }
 
+    #[cfg(test)]
     fn push_loop_at(&mut self, samples: &[f32], now: Instant) {
         if samples.is_empty() {
             return;
         }
+        self.loopback_active = true;
+        self.last_loop_push = Some(now);
         let mic_len = self.mic_pending.len();
         let loop_len = self.loop_pending.len();
         // WASAPI loopback stops delivering packets during system audio silence.
@@ -510,14 +741,15 @@ impl MeetingMixBuffer {
                 self.loop_pending.resize(target_start, 0.0);
             }
         }
-        self.loop_pending.extend_from_slice(samples);
+        self.loop_pending
+            .extend(samples.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
 
         let mic_len = self.mic_pending.len();
         let loop_len = self.loop_pending.len();
         if loop_len > mic_len + MEETING_SYNC_LAG_16K * 2 {
             if self.mic_is_stalled(now) {
                 // Mic is silent/stalled (> 500 ms or never pushed): flush loopback into
-                // `mixed` with zero mic samples instead of discarding remote speech.
+                // output with zero mic samples instead of discarding remote speech.
                 let flush = loop_len.saturating_sub(MEETING_SYNC_LAG_16K);
                 if flush > 0 {
                     self.mix_prefix(flush);
@@ -530,8 +762,79 @@ impl MeetingMixBuffer {
         }
     }
 
+    fn push_loop_with_clock(
+        &mut self,
+        samples: &[f32],
+        qpc_capture: Option<T>,
+        qpc_callback: Option<T>,
+        now: Instant,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        self.loopback_active = true;
+        self.last_loop_push = Some(now);
+        let target_start =
+            self.sync
+                .resolve_packet_start_16k(true, samples.len(), qpc_capture, qpc_callback, now);
+        let max_pending = self.max_buffered_samples.saturating_add(MEETING_SYNC_LAG_16K * 2);
+        Self::append_aligned(
+            &mut self.loop_pending,
+            self.base_sample_16k,
+            target_start,
+            max_pending,
+            samples,
+        );
+        self.flush_ready_at(now);
+    }
+
+    fn append_aligned(
+        pending: &mut Vec<f32>,
+        base_sample_16k: u64,
+        target_start: u64,
+        max_pending: usize,
+        samples: &[f32],
+    ) {
+        let cur_end = base_sample_16k + pending.len() as u64;
+        if target_start > cur_end {
+            let gap = (target_start - cur_end) as usize;
+            let initial_align = pending.is_empty() && base_sample_16k == 0;
+            if initial_align || gap > MEETING_RESYNC_DRIFT_16K {
+                let target_len = (target_start - base_sample_16k) as usize;
+                let capped = target_len.min(max_pending);
+                if capped > pending.len() {
+                    pending.resize(capped, 0.0);
+                }
+            }
+        }
+        let room = max_pending.saturating_sub(pending.len());
+        let take = samples.len().min(room);
+        pending.extend(
+            samples[..take]
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 }),
+        );
+    }
+
     fn flush_ready(&mut self) {
-        let ready = self.mic_pending.len().saturating_sub(MEETING_SYNC_LAG_16K);
+        self.flush_ready_at(Instant::now());
+    }
+
+    fn flush_ready_at(&mut self, now: Instant) {
+        let ready = if !self.has_active_clock() || !self.loopback_active {
+            self.mic_pending.len().saturating_sub(MEETING_SYNC_LAG_16K)
+        } else {
+            let mic_len = self.mic_pending.len();
+            let loop_len = self.loop_pending.len();
+            let mic_stalled = self.mic_is_stalled(now);
+            let loop_stalled = self.loop_is_stalled(now);
+            match (mic_stalled, loop_stalled) {
+                (false, false) => mic_len.min(loop_len).saturating_sub(MEETING_SYNC_LAG_16K),
+                (true, false) => loop_len.saturating_sub(MEETING_SYNC_LAG_16K),
+                (false, true) => mic_len.saturating_sub(MEETING_SYNC_LAG_16K),
+                (true, true) => mic_len.max(loop_len).saturating_sub(MEETING_SYNC_LAG_16K),
+            }
+        };
         if ready == 0 {
             return;
         }
@@ -539,12 +842,25 @@ impl MeetingMixBuffer {
     }
 
     fn mix_prefix(&mut self, count: usize) {
-        let room = self.max_buffered_samples.saturating_sub(self.mixed.len());
+        let room = self.max_buffered_samples.saturating_sub(self.mic_ready.len());
         let to_store = count.min(room);
         for i in 0..to_store {
-            let m = self.mic_pending.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-            let l = self.loop_pending.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-            self.mixed.push(soft_limit(m + l));
+            let m = self
+                .mic_pending
+                .get(i)
+                .copied()
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.0);
+            self.mic_ready.push(m);
+            if self.loopback_active {
+                let l = self
+                    .loop_pending
+                    .get(i)
+                    .copied()
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(0.0);
+                self.loop_ready.push(l);
+            }
         }
         if count > to_store {
             self.dropped_samples += (count - to_store) as u64;
@@ -553,30 +869,82 @@ impl MeetingMixBuffer {
         self.mic_pending.drain(..mic_drain);
         let loop_drain = count.min(self.loop_pending.len());
         self.loop_pending.drain(..loop_drain);
+        self.base_sample_16k += count as u64;
         self.total_samples_16k += count as u64;
     }
 
-    fn take_chunk(&mut self) -> Vec<f32> {
+    fn take_tracks(&mut self) -> MeetingTracksChunk {
         self.flush_ready();
-        std::mem::take(&mut self.mixed)
+        let start_sample = self.ready_start_sample_16k;
+        let mic = std::mem::take(&mut self.mic_ready);
+        let system = if self.loopback_active {
+            std::mem::take(&mut self.loop_ready)
+        } else {
+            self.loop_ready.clear();
+            Vec::new()
+        };
+        self.ready_start_sample_16k += mic.len() as u64;
+        MeetingTracksChunk {
+            start_sample,
+            mic,
+            system,
+        }
     }
 
-    fn finish(&mut self) -> Vec<f32> {
+    fn finish_tracks(&mut self) -> MeetingTracksChunk {
         let remaining = self.mic_pending.len().max(self.loop_pending.len());
         if remaining > 0 {
             self.mix_prefix(remaining);
         }
         self.mic_pending.clear();
         self.loop_pending.clear();
-        std::mem::take(&mut self.mixed)
+        let start_sample = self.ready_start_sample_16k;
+        let mic = std::mem::take(&mut self.mic_ready);
+        let system = if self.loopback_active {
+            std::mem::take(&mut self.loop_ready)
+        } else {
+            self.loop_ready.clear();
+            Vec::new()
+        };
+        self.ready_start_sample_16k += mic.len() as u64;
+        MeetingTracksChunk {
+            start_sample,
+            mic,
+            system,
+        }
+    }
+
+    fn take_chunk(&mut self) -> Vec<f32> {
+        let tracks = self.take_tracks();
+        mix_streams(&tracks.mic, &tracks.system)
+    }
+
+    #[cfg(test)]
+    fn finish(&mut self) -> Vec<f32> {
+        let tracks = self.finish_tracks();
+        mix_streams(&tracks.mic, &tracks.system)
     }
 
     fn buffered_len(&self) -> usize {
-        self.mixed.len() + self.mic_pending.len().saturating_sub(MEETING_SYNC_LAG_16K)
+        let pending_ready = if !self.has_active_clock() || !self.loopback_active {
+            self.mic_pending.len().saturating_sub(MEETING_SYNC_LAG_16K)
+        } else {
+            let mic_len = self.mic_pending.len();
+            let loop_len = self.loop_pending.len();
+            let now = Instant::now();
+            match (self.mic_is_stalled(now), self.loop_is_stalled(now)) {
+                (false, false) => mic_len.min(loop_len).saturating_sub(MEETING_SYNC_LAG_16K),
+                (true, false) => loop_len.saturating_sub(MEETING_SYNC_LAG_16K),
+                (false, true) => mic_len.saturating_sub(MEETING_SYNC_LAG_16K),
+                (true, true) => mic_len.max(loop_len).saturating_sub(MEETING_SYNC_LAG_16K),
+            }
+        };
+        self.mic_ready.len() + pending_ready
     }
 
     fn total_duration_secs(&self) -> u64 {
-        let total = self.total_samples_16k + self.mic_pending.len().max(self.loop_pending.len()) as u64;
+        let total =
+            self.total_samples_16k + self.mic_pending.len().max(self.loop_pending.len()) as u64;
         total / crate::speech::SAMPLE_RATE as u64
     }
 }
@@ -685,7 +1053,7 @@ impl MeetingLevels {
 
 enum MeetingCmd {
     Start(String, bool, u64, mpsc::Sender<Result<MeetingStartInfo, String>>),
-    Stop(mpsc::Sender<Vec<f32>>),
+    Stop(mpsc::Sender<MeetingTracksChunk>),
     Cancel,
 }
 
@@ -695,7 +1063,7 @@ struct ActiveMeeting {
 }
 
 /// Captures microphone + Windows WASAPI system-output loopback simultaneously on a dedicated thread,
-/// mixing both into 16 kHz mono with incremental chunk draining so long meetings stay low-memory.
+/// keeping bounded synchronized 16 kHz mono tracks (or mic-only mono fallback) with incremental draining.
 pub struct MeetingRecorder {
     tx: mpsc::Sender<MeetingCmd>,
     mix: Arc<Mutex<MeetingMixBuffer>>,
@@ -739,8 +1107,19 @@ impl MeetingRecorder {
         self.start_meeting_for_gen(device, include_system_audio, 0)
     }
 
+    /// Drain synchronized 16 kHz mono tracks (`mic` and `system`) accumulated since the last call,
+    /// atomically gated on `gen` so a detached drain thread from an earlier meeting gets nothing.
+    pub fn take_tracks_16k_for_gen(&self, gen: u64) -> MeetingTracksChunk {
+        let mut mix = self.mix.lock().unwrap();
+        if mix.gen != gen {
+            return MeetingTracksChunk::default();
+        }
+        mix.take_tracks()
+    }
+
     /// Drain all ready mixed 16 kHz mono samples accumulated since the last call without stopping,
     /// atomically gated on `gen` so a detached drain thread from an earlier meeting gets nothing.
+    #[allow(dead_code)]
     pub fn take_chunk_16k_for_gen(&self, gen: u64) -> Vec<f32> {
         let mut mix = self.mix.lock().unwrap();
         if mix.gen != gen {
@@ -785,11 +1164,18 @@ impl MeetingRecorder {
         self.mix.lock().unwrap().total_duration_secs()
     }
 
-    /// Stop both capture streams and return any remaining undrained 16 kHz mono samples.
-    pub fn stop(&self) -> Vec<f32> {
+    /// Stop both capture streams and return any remaining undrained synchronized tracks.
+    pub fn stop_tracks(&self) -> MeetingTracksChunk {
         let (t, r) = mpsc::channel();
         let _ = self.tx.send(MeetingCmd::Stop(t));
         r.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+    }
+
+    /// Stop both capture streams and return any remaining undrained mixed 16 kHz mono samples.
+    #[allow(dead_code)]
+    pub fn stop(&self) -> Vec<f32> {
+        let tracks = self.stop_tracks();
+        mix_streams(&tracks.mic, &tracks.system)
     }
 
     /// Stop both capture streams and discard any buffered audio.
@@ -820,6 +1206,7 @@ fn meeting_audio_thread(
                     levels.clone(),
                 ) {
                     Ok((active, info)) => {
+                        mix.lock().unwrap().set_loopback_active(info.loopback_active);
                         current = Some(active);
                         let _ = reply.send(Ok(info));
                     }
@@ -835,7 +1222,7 @@ fn meeting_audio_thread(
                 levels.reset();
                 let tail = {
                     let mut guard = mix.lock().unwrap();
-                    let tail = guard.finish();
+                    let tail = guard.finish_tracks();
                     guard.gen = 0;
                     tail
                 };
@@ -985,7 +1372,9 @@ where
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let ts = info.timestamp();
+                let now = Instant::now();
                 mono_scratch.clear();
                 let mut sum_sq = 0f32;
                 for frame in data.chunks(ch) {
@@ -1011,9 +1400,19 @@ where
                     if !out_16k.is_empty() {
                         let mut guard = mix.lock().unwrap();
                         if is_loopback {
-                            guard.push_loopback(&out_16k);
+                            guard.push_loop_with_clock(
+                                &out_16k,
+                                Some(ts.capture),
+                                Some(ts.callback),
+                                now,
+                            );
                         } else {
-                            guard.push_mic(&out_16k);
+                            guard.push_mic_with_clock(
+                                &out_16k,
+                                Some(ts.capture),
+                                Some(ts.callback),
+                                now,
+                            );
                         }
                     }
                 }
@@ -1457,5 +1856,125 @@ mod tests {
         assert_eq!(rec.buffered_len_16k_for_gen(2), 0);
         assert_eq!(rec.total_duration_secs_for_gen(2), None);
         assert!(rec.take_chunk_16k_for_gen(2).is_empty());
+    }
+
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+    struct TestQpc(i128);
+
+    impl ClockPoint for TestQpc {
+        fn elapsed_since(self, earlier: Self) -> Option<Duration> {
+            if self.0 < earlier.0 {
+                None
+            } else {
+                u64::try_from(self.0 - earlier.0).ok().map(Duration::from_nanos)
+            }
+        }
+
+        fn checked_sub(self, dur: Duration) -> Option<Self> {
+            self.0.checked_sub(dur.as_nanos() as i128).map(TestQpc)
+        }
+    }
+
+    #[test]
+    fn qpc_dual_channel_aligns_tracks_and_preserves_simultaneous_speech() {
+        let t0 = Instant::now();
+        let q0 = TestQpc(100_000_000_000); // arbitrary QPC epoch 100 s
+        let mut buf: MeetingMixBuffer<TestQpc> = MeetingMixBuffer::new_with_clock(MEETING_MAX_SAMPLES_16K);
+        buf.reset_for_gen(1);
+        buf.set_loopback_active(true);
+
+        // Push 1.0 s of mic audio (100 ms packets = 1,600 samples) while loopback is silent.
+        for i in 0..10u64 {
+            let cap = TestQpc(q0.0 + (i * 100_000_000) as i128);
+            let cb = TestQpc(cap.0 + 5_000_000);
+            let now = t0 + Duration::from_millis((i + 1) * 100);
+            buf.push_mic_with_clock(&vec![0.2f32; 1_600], Some(cap), Some(cb), now);
+        }
+
+        // Loopback resumes at t = 1.0 s with simultaneous speech on both tracks (0.5 s).
+        // Even if OS callback scheduling delays `now` by 80 ms, QPC `cap` keeps alignment exact!
+        for i in 10..15u64 {
+            let cap = TestQpc(q0.0 + (i * 100_000_000) as i128);
+            let cb = TestQpc(cap.0 + 5_000_000);
+            let mic_now = t0 + Duration::from_millis((i + 1) * 100);
+            let loop_now = mic_now + Duration::from_millis(80);
+            buf.push_mic_with_clock(&vec![0.2f32; 1_600], Some(cap), Some(cb), mic_now);
+            buf.push_loop_with_clock(&vec![-0.35f32; 1_600], Some(cap), Some(cb), loop_now);
+        }
+
+        let tracks = buf.finish_tracks();
+        assert_eq!(tracks.start_sample, 0);
+        assert_eq!(tracks.mic.len(), 24_000);
+        assert_eq!(tracks.system.len(), 24_000);
+
+        // First 1.0 s of system track is zero-padded; overlapping 0.5 s preserves BOTH voices!
+        assert!(tracks.system[..16_000].iter().all(|&s| s == 0.0));
+        assert!(tracks.system[16_000..].iter().all(|&s| (s + 0.35).abs() < 1e-5));
+        assert!(tracks.mic.iter().all(|&s| (s - 0.2).abs() < 1e-5));
+    }
+
+    #[test]
+    fn qpc_glitch_non_monotonic_and_drift_fallback_to_instant_now() {
+        let t0 = Instant::now();
+        let q0 = TestQpc(50_000_000_000);
+        let mut buf: MeetingMixBuffer<TestQpc> = MeetingMixBuffer::new_with_clock(MEETING_MAX_SAMPLES_16K);
+        buf.reset_for_gen(1);
+        buf.set_loopback_active(true);
+
+        // 1. Valid initial packet at t = 0..100ms
+        buf.push_mic_with_clock(
+            &vec![0.1f32; 1_600],
+            Some(q0),
+            Some(TestQpc(q0.0 + 2_000_000)),
+            t0 + Duration::from_millis(100),
+        );
+        // 2. Glitchy USB mic reports non-monotonic QPC (goes backwards by 50ms) -> falls back to Instant::now().
+        buf.push_mic_with_clock(
+            &vec![0.1f32; 1_600],
+            Some(TestQpc(q0.0 - 50_000_000)),
+            Some(TestQpc(q0.0 - 45_000_000)),
+            t0 + Duration::from_millis(200),
+        );
+        assert!(buf.sync.mic.qpc_broken);
+
+        // 3. Glitchy loopback reports huge QPC jump (+10s vs 100ms wall) -> falls back to Instant::now().
+        buf.push_loop_with_clock(
+            &vec![0.3f32; 1_600],
+            Some(TestQpc(q0.0 + 10_000_000_000)),
+            Some(TestQpc(q0.0 + 10_005_000_000)),
+            t0 + Duration::from_millis(200),
+        );
+        assert!(buf.sync.loopback.qpc_broken);
+
+        // Subsequent packets continue aligned via Instant::now() without dropping audio.
+        buf.push_mic_with_clock(
+            &vec![0.1f32; 1_600],
+            Some(TestQpc(0)),
+            Some(TestQpc(0)),
+            t0 + Duration::from_millis(300),
+        );
+        buf.push_loop_with_clock(
+            &vec![0.3f32; 1_600],
+            Some(TestQpc(0)),
+            Some(TestQpc(0)),
+            t0 + Duration::from_millis(300),
+        );
+
+        let tracks = buf.finish_tracks();
+        assert_eq!(tracks.mic.len(), 4_800);
+        assert_eq!(tracks.system.len(), 4_800);
+        assert!(tracks.system[..1_600].iter().all(|&s| s == 0.0));
+        assert!(tracks.system[1_600..].iter().all(|&s| (s - 0.3).abs() < 1e-5));
+    }
+
+    #[test]
+    fn meeting_mix_buffer_mono_fallback_leaves_system_empty() {
+        let mut buf = MeetingMixBuffer::new(MEETING_MAX_SAMPLES_16K);
+        buf.reset_for_gen(1);
+        buf.set_loopback_active(false);
+        buf.push_mic(&vec![0.25f32; 8_000]);
+        let tracks = buf.finish_tracks();
+        assert_eq!(tracks.mic.len(), 8_000);
+        assert!(tracks.system.is_empty());
     }
 }

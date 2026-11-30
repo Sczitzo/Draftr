@@ -1,6 +1,6 @@
 //! Pure-Rust native egui renderers for the Local Meeting Notetaker and History screens.
 
-use crate::meeting::MeetingNote;
+use crate::meeting::{MeetingNote, Speaker};
 use crate::storage::HistoryEntry;
 use crate::theme::{blend, Palette};
 use crate::ui::widgets::{self, Icon};
@@ -423,7 +423,33 @@ fn render_meeting_note_card(
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                if note.transcript.trim().is_empty() {
+                let turns = if !note.segments.is_empty() {
+                    crate::meeting::coalesce_segment_turns(&note.segments)
+                } else {
+                    Vec::new()
+                };
+                if !turns.is_empty() {
+                    for (idx, (speaker, start_ms, text)) in turns.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(8.0);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                            speaker_source_tag(ui, p, *speaker);
+                            ui.label(
+                                RichText::new(format_segment_ts(*start_ms))
+                                    .font(FontId::monospace(11.0))
+                                    .color(p.faint),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.add(
+                            Label::new(RichText::new(text).size(13.0).color(p.fg))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                } else if note.transcript.trim().is_empty() {
                     ui.label(
                         RichText::new("No transcript recorded.")
                             .size(12.8)
@@ -1410,6 +1436,42 @@ fn render_history_entry_card(
 // Local micro-widgets
 // ---------------------------------------------------------------------------
 
+fn speaker_source_tag(ui: &mut Ui, p: &Palette, speaker: Speaker) {
+    let is_sys = speaker == Speaker::SystemAudio;
+    let (fg, fill, stroke) = p.speaker_tag_colors(is_sys);
+    let dot_col = if is_sys { p.accent } else { p.muted };
+    Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+                let center = dot_rect.center();
+                if is_sys {
+                    ui.painter()
+                        .circle_stroke(center, 3.0, Stroke::new(1.4_f32, dot_col));
+                } else {
+                    ui.painter().circle_filled(center, 3.0, dot_col);
+                }
+                ui.label(
+                    RichText::new(speaker.label())
+                        .font(FontId::new(11.0, FontFamily::Name("semibold".into())))
+                        .color(fg),
+                );
+            });
+        });
+}
+
+fn format_segment_ts(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
 fn audio_source_pill(
     ui: &mut Ui,
     p: &Palette,
@@ -1847,8 +1909,176 @@ mod tests {
             summary: "Decided to ship v1.2.8 updater patch.".into(),
             action_items: vec!["Verify ed25519 signature".into()],
             transcript: "Let's test Parakeet latency locally.".into(),
+            segments: Vec::new(),
         };
         assert!(meeting_matches_query(&note, "architecture ed25519 parakeet"));
         assert!(!meeting_matches_query(&note, "architecture billing"));
+    }
+
+    #[test]
+    fn meetings_ui_renders_speaker_tags_cleanly_at_compact_and_legacy_notes() {
+        use crate::meeting::{Speaker, TranscriptSegment};
+        use crate::theme::{self, ThemeId};
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::WarmCharcoal.palette();
+        theme::apply(&ctx, &p, 1.0);
+
+        let dual_note = MeetingNote {
+            id: 101,
+            ts: "2026-11-30 12:00".into(),
+            title: "Headset Sync".into(),
+            duration_secs: 45,
+            loopback_used: true,
+            transcript: "Microphone: Let's ship today.\nSystem audio: Agreed, looks clean.".into(),
+            segments: vec![
+                TranscriptSegment {
+                    speaker: Speaker::Microphone,
+                    start_ms: 1_000,
+                    end_ms: 3_000,
+                    text: "Let's ship today.".into(),
+                },
+                TranscriptSegment {
+                    speaker: Speaker::SystemAudio,
+                    start_ms: 4_000,
+                    end_ms: 6_000,
+                    text: "Agreed, looks clean.".into(),
+                },
+            ],
+            summary: "Decided to ship today.".into(),
+            action_items: vec!["Run final tests".into()],
+        };
+        let legacy_note = MeetingNote {
+            id: 102,
+            ts: "2026-11-29 15:00".into(),
+            title: "Legacy Mono Note".into(),
+            duration_secs: 30,
+            loopback_used: false,
+            transcript: "Plain legacy transcript body.".into(),
+            segments: Vec::new(),
+            summary: "Legacy summary.".into(),
+            action_items: Vec::new(),
+        };
+
+        let mut state = MeetingUiState {
+            include_system_audio: true,
+            notes: vec![dual_note],
+            expanded_transcripts: ["101".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let view = UiView {
+            page: crate::app::Page::Meetings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "Ctrl+Space",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+        };
+        let mut actions = Vec::new();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    render_meetings(ui, &p, &view, &mut state, &mut actions);
+                });
+            });
+        });
+
+        let mut rendered_texts = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                rendered_texts.push(ts.galley.text().to_owned());
+            }
+        }
+        assert!(rendered_texts.iter().any(|t| t == "Microphone"));
+        assert!(rendered_texts.iter().any(|t| t == "System audio"));
+        assert!(rendered_texts.iter().any(|t| t.contains("Let's ship today.")));
+        assert!(rendered_texts.iter().any(|t| t.contains("Agreed, looks clean.")));
+        for txt in &rendered_texts {
+            assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
+        }
+
+        // Second pass at 480x760 Compact with only the legacy note so it is inside the viewport.
+        let mut legacy_state = MeetingUiState {
+            include_system_audio: true,
+            notes: vec![legacy_note],
+            expanded_transcripts: ["102".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let legacy_raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+            ..Default::default()
+        };
+        let legacy_out = ctx.run(legacy_raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    render_meetings(ui, &p, &view, &mut legacy_state, &mut actions);
+                });
+            });
+        });
+        let legacy_texts: Vec<String> = legacy_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(legacy_texts.iter().any(|t| t.contains("Plain legacy transcript body.")));
+        for txt in &legacy_texts {
+            assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
+        }
     }
 }

@@ -371,6 +371,18 @@ impl Palette {
     pub fn line_faint(&self) -> Color32 {
         blend(self.bg, self.line, 0.25)
     }
+
+    /// Subtle `(fg, fill, stroke)` colors for `Microphone` and `System audio` transcript tags,
+    /// meeting WCAG AA contrast (`>= 4.5:1`) across all 12 themes.
+    pub fn speaker_tag_colors(&self, is_system_audio: bool) -> (Color32, Color32, Color32) {
+        if is_system_audio {
+            let fill = blend(self.surface, self.accent, if self.dark { 0.20 } else { 0.12 });
+            let stroke = blend(self.line, self.accent, 0.50);
+            (self.fg, fill, stroke)
+        } else {
+            (self.fg, self.surface2, self.line_soft())
+        }
+    }
 }
 
 pub fn hex(v: u32) -> Color32 {
@@ -507,6 +519,12 @@ mod tests {
 
             let accent_pair = contrast_ratio(p.accent_fg, p.accent);
             assert!(accent_pair >= 4.5, "{name}: accent_fg vs accent = {accent_pair:.2} (< 4.5)");
+
+            for (tag_label, is_sys) in [("mic_tag", false), ("system_tag", true)] {
+                let (tag_fg, tag_fill, _) = p.speaker_tag_colors(is_sys);
+                let tag_cr = contrast_ratio(tag_fg, tag_fill);
+                assert!(tag_cr >= 4.5, "{name}: {tag_label} fg vs fill = {tag_cr:.2} (< 4.5)");
+            }
 
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);

@@ -178,6 +178,7 @@ fn sample_meeting_notes() -> Vec<crate::meeting::MeetingNote> {
         duration_secs: 185,
         loopback_used: true,
         transcript: "We reviewed the release checklist for Listen, confirmed local speech latency is under half a second, and agreed to test the new Meetings view across all themes.".into(),
+        segments: Vec::new(),
         summary: "Reviewed the upcoming release checklist and verified local speech performance across themes.".into(),
         action_items: vec![
             "Verify dark and light theme contrast in Meetings".into(),
@@ -730,6 +731,7 @@ impl Core {
                         duration_secs,
                         loopback_used: false,
                         transcript: cleaned_transcript.clone(),
+                        segments: Vec::new(),
                         summary: String::new(),
                         action_items: Vec::new(),
                     },
@@ -797,7 +799,11 @@ impl Core {
         }
     }
 
-    fn save_meeting_draft_for_gen(&self, my_gen: u64, draft: &crate::meeting::MeetingDraft) -> bool {
+    fn save_meeting_draft_for_gen(
+        &self,
+        my_gen: u64,
+        draft: &crate::meeting::MeetingDraft,
+    ) -> std::io::Result<bool> {
         self.save_meeting_draft_for_gen_with(my_gen, draft, crate::meeting::save_draft)
     }
 
@@ -806,16 +812,27 @@ impl Core {
         my_gen: u64,
         draft: &crate::meeting::MeetingDraft,
         save_draft: S,
-    ) -> bool
+    ) -> std::io::Result<bool>
     where
         S: FnOnce(&crate::meeting::MeetingDraft) -> std::io::Result<()>,
     {
         let _io = self.draft_io.lock().unwrap();
         if self.meeting.lock().unwrap().gen != my_gen {
-            return false;
+            return Ok(false);
         }
-        let _ = save_draft(draft);
-        true
+        match save_draft(draft) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                {
+                    let mut m = self.meeting.lock().unwrap();
+                    if m.gen == my_gen && m.active {
+                        m.status = format!("Warning: couldn't save meeting draft ({err}).");
+                    }
+                }
+                self.repaint();
+                Err(err)
+            }
+        }
     }
 
     pub fn cancel_meeting(&self) {
@@ -1781,6 +1798,7 @@ fn matched_snippet_triggers<'a>(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MeetingChunkResult {
     parts: Vec<String>,
+    segments: Vec<crate::meeting::TranscriptSegment>,
     failed_chunks: usize,
     last_error: Option<String>,
 }
@@ -1788,7 +1806,10 @@ struct MeetingChunkResult {
 #[derive(Default)]
 struct MeetingDrainOutput {
     parts: Vec<String>,
+    segments: Vec<crate::meeting::TranscriptSegment>,
     carry: Vec<f32>,
+    sys_carry: Vec<f32>,
+    carry_start_sample: u64,
     failed_chunks: usize,
     last_error: Option<String>,
 }
@@ -1851,15 +1872,97 @@ where
     result
 }
 
-fn transcribe_meeting_audio(
+fn transcribe_meeting_dual_with<F, C>(
+    mic: &[f32],
+    system: &[f32],
+    start_sample: u64,
+    loopback_active: bool,
+    use_cli_mixed: bool,
+    mut is_cancelled: C,
+    mut transcribe_chunk: F,
+) -> MeetingChunkResult
+where
+    C: FnMut() -> bool,
+    F: FnMut(&[f32]) -> Result<String, String>,
+{
+    // `Speech::Cli` spawns a separate `whisper-cli` process per call, so keep the
+    // single mixed path for `Speech::Cli` (and mono fallback when loopback is inactive)
+    // to prevent process spawn-storms during dual-channel meetings.
+    if !loopback_active || use_cli_mixed {
+        let mixed;
+        let mono_slice = if loopback_active {
+            mixed = audio::mix_streams(mic, system);
+            mixed.as_slice()
+        } else {
+            mic
+        };
+        let chunks = crate::meeting::chunk_audio_16k(mono_slice, 25);
+        return transcribe_meeting_chunks_with(&chunks, is_cancelled, transcribe_chunk);
+    }
+
+    let mut clips = crate::meeting::extract_speech_clips(
+        mic,
+        crate::meeting::Speaker::Microphone,
+        start_sample,
+    );
+    clips.extend(crate::meeting::extract_speech_clips(
+        system,
+        crate::meeting::Speaker::SystemAudio,
+        start_sample,
+    ));
+    crate::meeting::sort_speech_clips(&mut clips);
+
+    let mut result = MeetingChunkResult::default();
+    for clip in clips {
+        if is_cancelled() {
+            break;
+        }
+        match transcribe_chunk(&clip.samples) {
+            Ok(text) => {
+                if is_cancelled() {
+                    break;
+                }
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    result.segments.push(crate::meeting::TranscriptSegment {
+                        speaker: clip.speaker,
+                        start_ms: clip.start_ms(),
+                        end_ms: clip.end_ms(),
+                        text: trimmed.to_owned(),
+                    });
+                }
+            }
+            Err(err) => {
+                if is_cancelled() {
+                    break;
+                }
+                result.failed_chunks += 1;
+                result.last_error = Some(err);
+            }
+        }
+    }
+    result
+}
+
+fn transcribe_meeting_tracks(
     core: &Core,
-    samples: &[f32],
+    mic: &[f32],
+    system: &[f32],
+    start_sample: u64,
+    loopback_active: bool,
     vocab: &str,
     my_gen: u64,
 ) -> MeetingChunkResult {
-    let chunks = crate::meeting::chunk_audio_16k(samples, 25);
-    transcribe_meeting_chunks_with(
-        &chunks,
+    let use_cli_mixed = matches!(
+        core.engine.lock().unwrap().as_ref(),
+        Some(Speech::Cli { .. })
+    );
+    transcribe_meeting_dual_with(
+        mic,
+        system,
+        start_sample,
+        loopback_active,
+        use_cli_mixed,
         || core.meeting.lock().unwrap().gen != my_gen,
         |chunk| {
             let mut eng_guard = core.engine.lock().unwrap();
@@ -1869,6 +1972,16 @@ fn transcribe_meeting_audio(
             }
         },
     )
+}
+
+#[allow(dead_code)]
+fn transcribe_meeting_audio(
+    core: &Core,
+    samples: &[f32],
+    vocab: &str,
+    my_gen: u64,
+) -> MeetingChunkResult {
+    transcribe_meeting_tracks(core, samples, &[], 0, false, vocab, my_gen)
 }
 
 fn persist_meeting_notes_for_gen<M, S>(
@@ -1953,6 +2066,7 @@ where
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
     core: &Core,
@@ -1964,10 +2078,10 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
     drain_out: MeetingDrainOutput,
     tail: &[f32],
     transcribe_tail: T,
-    mut save_meetings: SM,
-    mut save_draft: SD,
-    mut load_draft: LD,
-    mut clear_draft: CD,
+    save_meetings: SM,
+    save_draft: SD,
+    load_draft: LD,
+    clear_draft: CD,
     summarize: SUM,
 ) where
     T: FnOnce(&[f32]) -> MeetingChunkResult,
@@ -1977,19 +2091,70 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
     CD: FnMut(),
     SUM: FnOnce(&str) -> Result<(String, String, Vec<String>), String>,
 {
+    finalize_meeting_tracks_with(
+        core,
+        my_gen,
+        draft_id,
+        draft_ts,
+        loopback_used,
+        duration_secs,
+        drain_out,
+        tail,
+        &[],
+        |mic, _sys, _start| transcribe_tail(mic),
+        save_meetings,
+        save_draft,
+        load_draft,
+        clear_draft,
+        summarize,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
+    core: &Core,
+    my_gen: u64,
+    draft_id: u64,
+    draft_ts: String,
+    loopback_used: bool,
+    duration_secs: u64,
+    drain_out: MeetingDrainOutput,
+    mic_tail: &[f32],
+    sys_tail: &[f32],
+    transcribe_tail: T,
+    mut save_meetings: SM,
+    mut save_draft: SD,
+    mut load_draft: LD,
+    mut clear_draft: CD,
+    summarize: SUM,
+) where
+    T: FnOnce(&[f32], &[f32], u64) -> MeetingChunkResult,
+    SM: FnMut(&[crate::meeting::MeetingNote]) -> std::io::Result<()>,
+    SD: FnMut(&crate::meeting::MeetingDraft) -> std::io::Result<()>,
+    LD: FnMut() -> Option<crate::meeting::MeetingDraft>,
+    CD: FnMut(),
+    SUM: FnOnce(&str) -> Result<(String, String, Vec<String>), String>,
+{
     let MeetingDrainOutput {
         mut parts,
+        mut segments,
         mut carry,
+        mut sys_carry,
+        carry_start_sample,
         mut failed_chunks,
         mut last_error,
     } = drain_out;
 
     let mut canceled = core.meeting.lock().unwrap().gen != my_gen;
     if !canceled {
-        carry.extend_from_slice(tail);
-        if !carry.is_empty() {
-            let tail_res = transcribe_tail(&carry);
+        carry.extend_from_slice(mic_tail);
+        if loopback_used {
+            sys_carry.extend_from_slice(sys_tail);
+        }
+        if !carry.is_empty() || !sys_carry.is_empty() {
+            let tail_res = transcribe_tail(&carry, &sys_carry, carry_start_sample);
             parts.extend(tail_res.parts);
+            segments.extend(tail_res.segments);
             failed_chunks += tail_res.failed_chunks;
             if tail_res.last_error.is_some() {
                 last_error = tail_res.last_error;
@@ -1999,7 +2164,16 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
     }
 
     let chunk_warning = meeting_chunk_error_warning(failed_chunks, last_error.as_deref());
-    let transcript = join_non_empty(&parts, "");
+    let transcript = if !segments.is_empty() {
+        let rendered = crate::meeting::format_segments_transcript(&segments);
+        if rendered.is_empty() {
+            join_non_empty(&parts, "")
+        } else {
+            rendered
+        }
+    } else {
+        join_non_empty(&parts, "")
+    };
     if transcript.is_empty() {
         {
             let mut m = core.meeting.lock().unwrap();
@@ -2026,7 +2200,6 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
     } else {
         draft_ts
     };
-    let base_id = draft_id.max(now_unix);
     let fallback_title = format!("Meeting — {ts}");
     let mut saved_note_id = 0u64;
     let preview = core.preview;
@@ -2034,7 +2207,11 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
         core,
         |notes| {
             let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
-            let id = base_id.max(max_existing.saturating_add(1));
+            let id = if draft_id != 0 && !notes.iter().any(|n| n.id == draft_id) {
+                draft_id
+            } else {
+                now_unix.max(max_existing.saturating_add(1))
+            };
             saved_note_id = id;
             notes.insert(
                 0,
@@ -2045,6 +2222,7 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
                     duration_secs,
                     loopback_used,
                     transcript: transcript.clone(),
+                    segments: segments.clone(),
                     summary: chunk_warning.clone().unwrap_or_default(),
                     action_items: Vec::new(),
                 },
@@ -2067,6 +2245,7 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
         }
         Ok(false) => return,
         Err(err) => {
+            let mut draft_err: Option<std::io::Error> = None;
             if !preview {
                 let _io = core.draft_io.lock().unwrap();
                 let (same_gen, idle) = {
@@ -2074,13 +2253,16 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
                     (m.gen == my_gen, !m.active && !m.transcribing)
                 };
                 if same_gen || (idle && load_draft().is_none_or(|d| d.id == draft_id)) {
-                    let _ = save_draft(&crate::meeting::MeetingDraft {
-                        id: if draft_id != 0 { draft_id } else { base_id },
+                    if let Err(e) = save_draft(&crate::meeting::MeetingDraft {
+                        id: if draft_id != 0 { draft_id } else { now_unix },
                         ts: ts.clone(),
                         loopback_used,
                         duration_secs,
                         parts,
-                    });
+                        segments,
+                    }) {
+                        draft_err = Some(e);
+                    }
                 }
             }
             let mut m = core.meeting.lock().unwrap();
@@ -2089,7 +2271,12 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
                     m.transcribing = false;
                     m.started = None;
                 }
-                m.status = format!("Couldn't save meeting note to disk: {err}");
+                m.status = match draft_err {
+                    Some(de) => {
+                        format!("Couldn't save meeting note to disk: {err} (draft backup failed: {de})")
+                    }
+                    None => format!("Couldn't save meeting note to disk: {err}"),
+                };
             }
             drop(m);
             core.repaint();
@@ -2207,7 +2394,20 @@ where
     C: FnOnce(),
 {
     let draft = draft?;
-    let transcript = join_non_empty(&draft.parts, "");
+    if draft.id != 0 && notes.iter().any(|n| n.id == draft.id) {
+        clear_draft();
+        return None;
+    }
+    let transcript = if !draft.segments.is_empty() {
+        let rendered = crate::meeting::format_segments_transcript(&draft.segments);
+        if rendered.is_empty() {
+            join_non_empty(&draft.parts, "")
+        } else {
+            rendered
+        }
+    } else {
+        join_non_empty(&draft.parts, "")
+    };
     if transcript.is_empty() {
         clear_draft();
         return None;
@@ -2218,7 +2418,11 @@ where
         draft.ts
     };
     let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
-    let id = draft.id.max(max_existing.saturating_add(1));
+    let id = if draft.id != 0 {
+        draft.id
+    } else {
+        max_existing.saturating_add(1)
+    };
     let mut candidate = notes.clone();
     candidate.insert(
         0,
@@ -2229,6 +2433,7 @@ where
             duration_secs: draft.duration_secs,
             loopback_used: draft.loopback_used,
             transcript,
+            segments: draft.segments,
             summary: String::new(),
             action_items: Vec::new(),
         },
@@ -2643,16 +2848,20 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         if !still_active {
                                             break;
                                         }
-                                        let pcm = drain_rec.lock().unwrap().take_chunk_16k_for_gen(my_gen);
+                                        let tracks = drain_rec.lock().unwrap().take_tracks_16k_for_gen(my_gen);
                                         let same_gen = drain_core.meeting.lock().unwrap().gen == my_gen;
                                         if !same_gen {
                                             break;
                                         }
-                                        out.carry.extend_from_slice(&pcm);
+                                        if out.carry.is_empty() && out.sys_carry.is_empty() {
+                                            out.carry_start_sample = tracks.start_sample;
+                                        }
+                                        out.carry.extend_from_slice(&tracks.mic);
+                                        if loopback_used {
+                                            out.sys_carry.extend_from_slice(&tracks.system);
+                                        }
                                     }
-                                    while let Some((chunk, tail)) =
-                                        crate::meeting::split_next_quiet_chunk_16k(&out.carry, MAX_CHUNK_SECS)
-                                    {
+                                    while out.carry.len() >= max_chunk_samples {
                                         let still_active = {
                                             let m = drain_core.meeting.lock().unwrap();
                                             m.active && m.gen == my_gen
@@ -2660,25 +2869,59 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         if !still_active {
                                             break;
                                         }
-                                        let chunk_owned = chunk.to_vec();
-                                        let tail_owned = tail.to_vec();
-                                        let chunk_res = transcribe_meeting_chunks_with(
-                                            &[chunk_owned.as_slice()],
-                                            || drain_core.meeting.lock().unwrap().gen != my_gen,
-                                            |slice| {
-                                                let mut eng_guard = drain_core.engine.lock().unwrap();
-                                                match eng_guard.as_mut() {
-                                                    Some(eng) => eng.transcribe(slice, &vocab),
-                                                    None => Err("speech engine isn't loaded".into()),
-                                                }
-                                            },
+                                        let cut = if loopback_used && !out.sys_carry.is_empty() {
+                                            let preview = audio::mix_streams(
+                                                &out.carry[..max_chunk_samples],
+                                                &out.sys_carry[..max_chunk_samples.min(out.sys_carry.len())],
+                                            );
+                                            let search_back = (5 * speech::SAMPLE_RATE).min(max_chunk_samples / 3);
+                                            crate::meeting::find_quiet_cut_16k(
+                                                &preview,
+                                                0,
+                                                max_chunk_samples,
+                                                search_back,
+                                            )
+                                        } else {
+                                            crate::meeting::split_next_quiet_chunk_16k(
+                                                &out.carry,
+                                                MAX_CHUNK_SECS,
+                                            )
+                                            .map(|(chunk, _)| chunk.len())
+                                            .unwrap_or(max_chunk_samples)
+                                        };
+                                        let mic_chunk = out.carry[..cut].to_vec();
+                                        let sys_take = if loopback_used {
+                                            cut.min(out.sys_carry.len())
+                                        } else {
+                                            0
+                                        };
+                                        let sys_chunk = if loopback_used {
+                                            out.sys_carry[..sys_take].to_vec()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let chunk_start_sample = out.carry_start_sample;
+                                        let chunk_res = transcribe_meeting_tracks(
+                                            &drain_core,
+                                            &mic_chunk,
+                                            &sys_chunk,
+                                            chunk_start_sample,
+                                            loopback_used,
+                                            &vocab,
+                                            my_gen,
                                         );
                                         if drain_core.meeting.lock().unwrap().gen != my_gen {
                                             return out;
                                         }
-                                        out.carry = tail_owned;
-                                        let added_text = !chunk_res.parts.is_empty();
+                                        out.carry.drain(..cut);
+                                        if loopback_used {
+                                            out.sys_carry.drain(..sys_take);
+                                        }
+                                        out.carry_start_sample += cut as u64;
+                                        let added_text = !chunk_res.parts.is_empty()
+                                            || !chunk_res.segments.is_empty();
                                         out.parts.extend(chunk_res.parts);
+                                        out.segments.extend(chunk_res.segments);
                                         if chunk_res.failed_chunks > 0 {
                                             out.failed_chunks += chunk_res.failed_chunks;
                                             if chunk_res.last_error.is_some() {
@@ -2710,8 +2953,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                                 loopback_used,
                                                 duration_secs,
                                                 parts: out.parts.clone(),
+                                                segments: out.segments.clone(),
                                             };
-                                            if !drain_core.save_meeting_draft_for_gen(my_gen, &draft) {
+                                            if matches!(
+                                                drain_core.save_meeting_draft_for_gen(my_gen, &draft),
+                                                Ok(false)
+                                            ) {
                                                 return out;
                                             }
                                         }
@@ -2754,10 +3001,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     let _ = reply.send(Err("No meeting recording is active.".into()));
                     continue;
                 };
-                let (audio_secs, tail) = {
+                let (audio_secs, tail_tracks) = {
                     let rec = meeting_recorder.lock().unwrap();
                     let secs = rec.total_duration_secs_for_gen(my_gen).unwrap_or(0);
-                    let tail = rec.stop();
+                    let tail = rec.stop_tracks();
                     (secs, tail)
                 };
                 let duration_secs = audio_secs.max(elapsed_wall);
@@ -2775,7 +3022,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             .and_then(|h| h.join().ok())
                             .unwrap_or_default();
                         let cancel_core = fin_core.clone();
-                        finalize_meeting_with(
+                        finalize_meeting_tracks_with(
                             &fin_core,
                             my_gen,
                             draft_id,
@@ -2783,8 +3030,19 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             loopback_used,
                             duration_secs,
                             drain_out,
-                            &tail,
-                            |audio| transcribe_meeting_audio(&fin_core, audio, &s.vocab, my_gen),
+                            &tail_tracks.mic,
+                            &tail_tracks.system,
+                            |mic, sys, start_sample| {
+                                transcribe_meeting_tracks(
+                                    &fin_core,
+                                    mic,
+                                    sys,
+                                    start_sample,
+                                    loopback_used,
+                                    &s.vocab,
+                                    my_gen,
+                                )
+                            },
                             crate::meeting::save_meetings,
                             crate::meeting::save_draft,
                             crate::meeting::load_draft,
@@ -4664,6 +4922,7 @@ mod tests {
             duration_secs: 90,
             loopback_used: true,
             transcript: "Alice: Ship Friday.".into(),
+            segments: Vec::new(),
             summary: "Team agreed to ship Friday.".into(),
             action_items: vec!["Alice to tag release".into()],
         }
@@ -4821,11 +5080,12 @@ mod tests {
     fn draft_recovery_commits_only_on_save_success_and_guards_benchmark_reload() {
         let mut notes = vec![sample_note(5, "Existing")];
         let draft = crate::meeting::MeetingDraft {
-            id: 5,
+            id: 6,
             ts: "2026-11-25 12:30".into(),
             loopback_used: true,
             duration_secs: 42,
             parts: vec!["Recovered line one.".into(), "Recovered line two.".into()],
+            segments: Vec::new(),
         };
 
         let mut cleared = false;
@@ -5425,6 +5685,7 @@ mod tests {
                 loopback_used: true,
                 duration_secs: 60,
                 parts: vec!["Already transcribed chunk.".into()],
+                segments: Vec::new(),
             }));
         let clear_calls = std::cell::Cell::new(0usize);
 
@@ -5438,8 +5699,7 @@ mod tests {
             MeetingDrainOutput {
                 parts: vec!["Already transcribed chunk.".into()],
                 carry: vec![0.2f32; 1600],
-                failed_chunks: 0,
-                last_error: None,
+                ..Default::default()
             },
             &[0.2f32; 1600],
             |_| panic!("canceled before tail must skip remaining tail transcription"),
@@ -5486,6 +5746,7 @@ mod tests {
             loopback_used: false,
             duration_secs: 15,
             parts: vec!["Meeting 2 live draft.".into()],
+            segments: Vec::new(),
         }));
         let newer_clear_calls = std::cell::Cell::new(0usize);
 
@@ -5501,9 +5762,7 @@ mod tests {
             30,
             MeetingDrainOutput {
                 parts: vec!["Chunk one.".into()],
-                carry: Vec::new(),
-                failed_chunks: 0,
-                last_error: None,
+                ..Default::default()
             },
             &[0.3f32; 1600],
             |_| {
@@ -5514,8 +5773,7 @@ mod tests {
                 m.draft_id = 200;
                 MeetingChunkResult {
                     parts: vec!["Tail part before cancel.".into()],
-                    failed_chunks: 0,
-                    last_error: None,
+                    ..Default::default()
                 }
             },
             |notes| {
@@ -5698,5 +5956,270 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(res.is_err());
         assert!(!core_live.file_import_active());
+    }
+
+    #[test]
+    fn save_meeting_draft_for_gen_with_propagates_and_surfaces_write_errors() {
+        let (core, _) = Core::new(Settings::default(), true);
+        {
+            let mut m = core.meeting.lock().unwrap();
+            m.gen = 7;
+            m.active = true;
+            m.status = "Recording meeting…".into();
+        }
+        let draft = crate::meeting::MeetingDraft {
+            id: 77,
+            ts: "2026-11-30 11:00".into(),
+            loopback_used: true,
+            duration_secs: 25,
+            parts: vec!["Part 1.".into()],
+            segments: Vec::new(),
+        };
+
+        // Stale gen returns Ok(false) without calling save_draft.
+        let stale = core
+            .save_meeting_draft_for_gen_with(6, &draft, |_| {
+                panic!("stale gen must not invoke save_draft");
+            })
+            .unwrap();
+        assert!(!stale);
+
+        // Disk error is propagated AND surfaced in m.status.
+        let err = core
+            .save_meeting_draft_for_gen_with(7, &draft, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "disk full",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(core
+            .meeting
+            .lock()
+            .unwrap()
+            .status
+            .contains("disk full"));
+
+        // Success returns Ok(true).
+        assert!(core.save_meeting_draft_for_gen_with(7, &draft, |_| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn finalize_meeting_with_preserves_draft_id_and_recover_is_idempotent() {
+        let (tx, _rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let core = Arc::new(Core {
+            shared: Mutex::new(Shared {
+                phase: Phase::Idle,
+                started: None,
+                engine: EngineState::Ready("Test".into()),
+                status: String::new(),
+                last_target: None,
+                live_text: String::new(),
+                live_note: String::new(),
+                outcome: None,
+                rec_gen: 0,
+                hands_free: false,
+                recording_error: String::new(),
+                shortcut_error: String::new(),
+                paste_waiting: false,
+                active_draft: None,
+                captured_draft: None,
+            }),
+            settings: Mutex::new(Settings::default()),
+            level: Arc::new(AtomicU32::new(0)),
+            engine: Mutex::new(None),
+            meeting: Mutex::new(MeetingState {
+                active: false,
+                transcribing: true,
+                started: None,
+                elapsed_secs: 30,
+                loopback_active: true,
+                loopback_warning: None,
+                status: String::new(),
+                notes: Vec::new(),
+                notes_ver: 0,
+                gen: 2,
+                draft_id: 42,
+                draft_ts: "2020-01-01 00:00".into(),
+            }),
+            meetings_io: Mutex::new(()),
+            draft_io: Mutex::new(()),
+            file_import: Mutex::new(FileImportState::default()),
+            live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
+            preview: false,
+            capture_paused: AtomicBool::new(false),
+            draft_delivery_pending: AtomicBool::new(false),
+            benchmark_active: AtomicBool::new(false),
+            engine_loading: AtomicBool::new(false),
+            #[cfg(windows)]
+            controller_capture: Mutex::new(None),
+            tx,
+            ui_tx,
+            ctx: Mutex::new(None),
+        });
+
+        let segs = vec![
+            crate::meeting::TranscriptSegment {
+                speaker: crate::meeting::Speaker::Microphone,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Testing draft id.".into(),
+            },
+            crate::meeting::TranscriptSegment {
+                speaker: crate::meeting::Speaker::SystemAudio,
+                start_ms: 1_200,
+                end_ms: 2_500,
+                text: "Confirmed.".into(),
+            },
+        ];
+
+        // 1. Finalize with draft_id = 42 (smaller than now_unix) and simulate crash before clear_draft.
+        let mut disk_notes: Vec<crate::meeting::MeetingNote> = Vec::new();
+        finalize_meeting_tracks_with(
+            &core,
+            2,
+            42,
+            "2020-01-01 00:00".into(),
+            true,
+            30,
+            MeetingDrainOutput {
+                segments: segs.clone(),
+                ..Default::default()
+            },
+            &[],
+            &[],
+            |_, _, _| MeetingChunkResult::default(),
+            |notes| {
+                disk_notes = notes.to_vec();
+                Ok(())
+            },
+            |_| Ok(()),
+            || None,
+            || {},
+            |t| {
+                assert_eq!(t, "Microphone: Testing draft id.\nSystem audio: Confirmed.");
+                Ok(("Synced".into(), "Summary.".into(), Vec::new()))
+            },
+        );
+        assert_eq!(disk_notes.len(), 1);
+        assert_eq!(disk_notes[0].id, 42, "finalize_meeting_with must preserve draft_id");
+        assert_eq!(disk_notes[0].segments, segs);
+
+        // 2. Crash between save_meetings and clear_draft: recover_meeting_draft_into must NOT duplicate!
+        let leftover_draft = crate::meeting::MeetingDraft {
+            id: 42,
+            ts: "2020-01-01 00:00".into(),
+            loopback_used: true,
+            duration_secs: 30,
+            parts: vec!["Testing draft id.".into()],
+            segments: segs.clone(),
+        };
+        let mut cleared = false;
+        let msg = recover_meeting_draft_into(
+            &mut disk_notes,
+            Some(leftover_draft),
+            |_| panic!("save_notes must not be called for already-finalized draft.id"),
+            || cleared = true,
+        );
+        assert!(msg.is_none());
+        assert!(cleared, "stale draft matching finalized note.id must be cleared");
+        assert_eq!(disk_notes.len(), 1, "note must not be duplicated");
+
+        // 3. Real unfinalized draft with segments recovers with draft.id and rendered speaker transcript.
+        let new_draft = crate::meeting::MeetingDraft {
+            id: 99,
+            ts: "2026-11-30 12:00".into(),
+            loopback_used: true,
+            duration_secs: 20,
+            parts: Vec::new(),
+            segments: segs,
+        };
+        let mut recovered_cleared = false;
+        let ok_msg = recover_meeting_draft_into(
+            &mut disk_notes,
+            Some(new_draft),
+            |saved| {
+                assert_eq!(saved.len(), 2);
+                assert_eq!(saved[0].id, 99);
+                Ok(())
+            },
+            || recovered_cleared = true,
+        );
+        assert!(ok_msg.is_some());
+        assert!(recovered_cleared);
+        assert_eq!(disk_notes[0].id, 99);
+        assert_eq!(
+            disk_notes[0].transcript,
+            "Microphone: Testing draft id.\nSystem audio: Confirmed."
+        );
+    }
+
+    #[test]
+    fn transcribe_meeting_dual_with_handles_parakeet_overlaps_cli_mixed_and_mono() {
+        let sr = speech::SAMPLE_RATE;
+        let mut mic = vec![0.0f32; 5 * sr];
+        let mut sys = vec![0.0f32; 5 * sr];
+        // Mic speaks at 0.5s..2.5s; System audio overlaps at 1.5s..4.0s.
+        mic[sr / 2..5 * sr / 2].fill(0.2);
+        sys[3 * sr / 2..4 * sr].fill(0.25);
+
+        // 1. Parakeet dual-channel path: per-channel clips sorted chronologically, overlap preserved.
+        let mut parakeet_calls = 0usize;
+        let dual_res = transcribe_meeting_dual_with(
+            &mic,
+            &sys,
+            0,
+            true,
+            false,
+            || false,
+            |_clip| {
+                parakeet_calls += 1;
+                Ok(format!("clip-{parakeet_calls}"))
+            },
+        );
+        assert_eq!(parakeet_calls, 2);
+        assert_eq!(dual_res.segments.len(), 2);
+        assert_eq!(dual_res.segments[0].speaker, crate::meeting::Speaker::Microphone);
+        assert_eq!(dual_res.segments[1].speaker, crate::meeting::Speaker::SystemAudio);
+        assert!(dual_res.segments[0].start_ms < dual_res.segments[1].start_ms);
+        assert!(dual_res.segments[0].end_ms > dual_res.segments[1].start_ms);
+
+        // 2. Speech::Cli mixed path: single chunk invocation instead of per-clip spawn storm.
+        let mut cli_calls = 0usize;
+        let cli_res = transcribe_meeting_dual_with(
+            &mic,
+            &sys,
+            0,
+            true,
+            true,
+            || false,
+            |_chunk| {
+                cli_calls += 1;
+                Ok("mixed cli transcript".into())
+            },
+        );
+        assert_eq!(cli_calls, 1, "Speech::Cli must use single mixed chunk path");
+        assert!(cli_res.segments.is_empty());
+        assert_eq!(cli_res.parts, vec!["mixed cli transcript"]);
+
+        // 3. Mono fallback when loopback is inactive.
+        let mut mono_calls = 0usize;
+        let mono_res = transcribe_meeting_dual_with(
+            &mic,
+            &sys,
+            0,
+            false,
+            false,
+            || false,
+            |_chunk| {
+                mono_calls += 1;
+                Ok("mono transcript".into())
+            },
+        );
+        assert_eq!(mono_calls, 1);
+        assert!(mono_res.segments.is_empty());
+        assert_eq!(mono_res.parts, vec!["mono transcript"]);
     }
 }
