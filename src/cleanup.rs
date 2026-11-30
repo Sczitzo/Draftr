@@ -19,7 +19,7 @@ const VERIFY_TTL: Duration = Duration::from_secs(15);
 const WARM_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_CLOUD_RETRIES: usize = 2;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
-const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Wording taken from the original (dictate.py PROMPT_BASE / PROMPT_STYLE, MIT, © Sczitzo);
 // one sentence added because this rebuild wraps the transcript in tags.
@@ -396,8 +396,8 @@ fn sanitize_xml_tag(tag: &str) -> String {
     }
 }
 
-/// Neutralize XML boundary tags inside untrusted content and wrap it in `<tag>\n...\n</tag>`
-/// so user/dictation text cannot break out of its XML delimiter.
+/// Neutralize XML boundary tags inside untrusted content using bracket notation (without HTML-entity
+/// mangling) and wrap in `<tag>\n...\n</tag>` so user/dictation text cannot break out of its delimiter.
 pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
     static BOUNDARY_TAGS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)<\s*(/?\s*(?:draft|edit_request|transcript|feedback|segment_summaries)\b[^>\n]*)(>?)")
@@ -408,9 +408,9 @@ pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
         .replace_all(content, |caps: &regex::Captures| {
             let inner = &caps[1];
             if &caps[2] == ">" {
-                format!("&lt;{inner}&gt;")
+                format!("[{inner}]")
             } else {
-                format!("&lt;{inner}")
+                format!("[{inner}")
             }
         })
         .into_owned();
@@ -427,9 +427,9 @@ pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
                 .replace_all(&neutralized, |caps: &regex::Captures| {
                     let inner = &caps[1];
                     if &caps[2] == ">" {
-                        format!("&lt;{inner}&gt;")
+                        format!("[{inner}]")
                     } else {
-                        format!("&lt;{inner}")
+                        format!("[{inner}")
                     }
                 })
                 .into_owned();
@@ -442,14 +442,27 @@ fn wrap(text: &str) -> String {
     wrap_untrusted_xml("transcript", text)
 }
 
-/// Strip conversational AI preambles and leaked Prompt Lab wrapper tags from non-JSON model outputs.
+fn strip_outer_draft_wrapper(text: &str) -> &str {
+    static OPEN_DRAFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^<\s*draft\s*>").unwrap());
+    static CLOSE_DRAFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<\s*/\s*draft\s*>$").unwrap());
+    let trimmed = text.trim();
+    if let (Some(open), Some(close)) = (OPEN_DRAFT.find(trimmed), CLOSE_DRAFT.find(trimmed)) {
+        if open.end() <= close.start() {
+            return trimmed[open.end()..close.start()].trim();
+        }
+    }
+    trimmed
+}
+
+/// Strip conversational AI preambles, echoed auxiliary blocks (`<feedback>`, `<edit_request>`),
+/// and outer echoed `<draft>...</draft>` wrappers from non-JSON model outputs.
 pub fn sanitize_lab_output(text: &str) -> String {
     static ECHOED_AUX_BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)<\s*(feedback|edit_request)\s*>.*?<\s*/\s*(feedback|edit_request)\s*>")
             .unwrap()
     });
-    static LEAKED_WRAPPER_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)</?\s*(?:draft|feedback|edit_request)\s*>").unwrap()
+    static LEAKED_AUX_TAGS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)</?\s*(?:feedback|edit_request)\s*>").unwrap()
     });
     static PREAMBLE_LINE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -472,16 +485,16 @@ pub fn sanitize_lab_output(text: &str) -> String {
             caps[0].to_owned()
         }
     });
-    let without_tags = LEAKED_WRAPPER_TAGS.replace_all(&without_aux, "");
-    let mut trimmed = without_tags.trim();
+    let without_tags = LEAKED_AUX_TAGS.replace_all(&without_aux, "");
+    let mut trimmed = strip_outer_draft_wrapper(&without_tags);
 
     if let Some((first, rest)) = trimmed.split_once('\n') {
         if PREAMBLE_LINE.is_match(first.trim()) && !rest.trim().is_empty() {
-            trimmed = rest.trim();
+            trimmed = strip_outer_draft_wrapper(rest);
         }
     }
     let cleaned = INLINE_PREAMBLE.replace(trimmed, "");
-    cleaned.trim().to_owned()
+    strip_outer_draft_wrapper(&cleaned).to_owned()
 }
 
 fn friendly(e: ureq::Error) -> String {
@@ -507,7 +520,7 @@ fn friendly(e: ureq::Error) -> String {
     }
 }
 
-fn strip_think(s: &str) -> String {
+pub fn strip_think(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
     let mut out = String::with_capacity(s.len());
     let mut pos = 0;
@@ -826,11 +839,10 @@ fn ollama_chat_payload(
 
 fn read_ollama_ndjson_stream<R: BufRead>(
     reader: &mut R,
-    timeout: Duration,
+    deadline: Instant,
     cancel: Option<&Arc<AtomicBool>>,
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
-    let start = Instant::now();
     let mut line = String::new();
     let mut full = String::new();
     let mut done_seen = false;
@@ -838,18 +850,44 @@ fn read_ollama_ndjson_stream<R: BufRead>(
         if is_cancelled(cancel) {
             return Err("Request canceled.".into());
         }
-        if start.elapsed() >= timeout {
+        if Instant::now() >= deadline {
             return Err("the model took too long".into());
         }
-        line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) => break,
+            Ok(0) => {
+                let trailing = line.trim();
+                if !trailing.is_empty() {
+                    let chunk: Value = serde_json::from_str(trailing)
+                        .map_err(|e| format!("failed to parse JSON response from Ollama: {e}"))?;
+                    if let Some(err) = chunk["error"].as_str() {
+                        return Err(format!("the model service answered 500: {err}"));
+                    }
+                    if let Some(delta) = chunk["message"]["content"].as_str() {
+                        if !delta.is_empty() {
+                            full.push_str(delta);
+                            if let Some(cb) = on_chunk.as_deref_mut() {
+                                cb(delta);
+                            }
+                        }
+                    }
+                    if chunk["done"].as_bool() == Some(true) {
+                        if let Some(reason) = chunk["done_reason"].as_str() {
+                            if !reason.is_empty() && reason != "stop" {
+                                return Err("the model stopped before finishing".into());
+                            }
+                        }
+                        done_seen = true;
+                    }
+                }
+                line.clear();
+                break;
+            }
             Ok(_) => {}
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 if is_cancelled(cancel) {
                     return Err("Request canceled.".into());
                 }
-                if start.elapsed() >= timeout {
+                if Instant::now() >= deadline {
                     return Err("the model took too long".into());
                 }
                 continue;
@@ -857,31 +895,32 @@ fn read_ollama_ndjson_stream<R: BufRead>(
             Err(e) => return Err(format!("failed to read stream from Ollama: {e}")),
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let chunk: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("failed to parse JSON response from Ollama: {e}"))?;
-        if let Some(err) = chunk["error"].as_str() {
-            return Err(format!("the model service answered 500: {err}"));
-        }
-        if let Some(delta) = chunk["message"]["content"].as_str() {
-            if !delta.is_empty() {
-                full.push_str(delta);
-                if let Some(cb) = on_chunk.as_deref_mut() {
-                    cb(delta);
+        if !trimmed.is_empty() {
+            let chunk: Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("failed to parse JSON response from Ollama: {e}"))?;
+            if let Some(err) = chunk["error"].as_str() {
+                return Err(format!("the model service answered 500: {err}"));
+            }
+            if let Some(delta) = chunk["message"]["content"].as_str() {
+                if !delta.is_empty() {
+                    full.push_str(delta);
+                    if let Some(cb) = on_chunk.as_deref_mut() {
+                        cb(delta);
+                    }
                 }
             }
-        }
-        if chunk["done"].as_bool() == Some(true) {
-            if let Some(reason) = chunk["done_reason"].as_str() {
-                if !reason.is_empty() && reason != "stop" {
-                    return Err("the model stopped before finishing".into());
+            if chunk["done"].as_bool() == Some(true) {
+                if let Some(reason) = chunk["done_reason"].as_str() {
+                    if !reason.is_empty() && reason != "stop" {
+                        return Err("the model stopped before finishing".into());
+                    }
                 }
+                done_seen = true;
+                line.clear();
+                break;
             }
-            done_seen = true;
-            break;
         }
+        line.clear();
     }
     if !done_seen && full.trim().is_empty() {
         return Err("the model returned nothing".into());
@@ -943,13 +982,14 @@ fn ollama_chat_with_options(
     let url = local_ollama_url(url)?;
     check_local_context_budget(system, prompt, max_predict)?;
     let start = Instant::now();
+    let deadline = start + timeout;
     let agent = if stream { local_streaming_agent() } else { local_agent() };
     check_local_model(agent, url, model, timeout, allow_cached_verify)?;
     if is_cancelled(cancel) {
         return Err("Request canceled.".into());
     }
-    let remaining = timeout
-        .checked_sub(start.elapsed())
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
         .ok_or("The local model check used the available time")?;
 
@@ -963,9 +1003,10 @@ fn ollama_chat_with_options(
             stream,
             include_think_false,
         );
-        let req = agent.post(&format!("{url}/api/chat"));
-        let req = if stream { req } else { req.timeout(remaining) };
-        req.send_json(body)
+        agent
+            .post(&format!("{url}/api/chat"))
+            .timeout(remaining)
+            .send_json(body)
     };
 
     let resp = match send_chat(true) {
@@ -993,7 +1034,7 @@ fn ollama_chat_with_options(
 
     let output = if stream {
         let mut reader = BufReader::new(resp.into_reader());
-        read_ollama_ndjson_stream(&mut reader, remaining, cancel, on_chunk)?
+        read_ollama_ndjson_stream(&mut reader, deadline, cancel, on_chunk)?
     } else {
         let response: Value = resp
             .into_json()
@@ -1286,14 +1327,11 @@ fn is_transient_status(code: u16) -> bool {
 }
 
 fn is_transient_transport(t: &ureq::Transport) -> bool {
-    !matches!(
+    // Only retry pre-request / connect-phase errors; never retry read/write timeouts
+    // after a paid POST body may have been delivered to the provider.
+    matches!(
         t.kind(),
-        ureq::ErrorKind::InvalidUrl
-            | ureq::ErrorKind::UnknownScheme
-            | ureq::ErrorKind::TooManyRedirects
-            | ureq::ErrorKind::BadHeader
-            | ureq::ErrorKind::ProxyUnauthorized
-            | ureq::ErrorKind::InsecureRequestHttpsOnly
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::ProxyConnect
     )
 }
 
@@ -1341,14 +1379,13 @@ fn sleep_cancellable(delay: Duration, deadline: Instant, cancel: Option<&Arc<Ato
 
 fn execute_cloud_with_retry<F>(
     provider: PromptProvider,
-    timeout: Duration,
+    deadline: Instant,
     cancel: Option<&Arc<AtomicBool>>,
     mut make_call: F,
 ) -> Result<ureq::Response, String>
 where
     F: FnMut(Duration) -> Result<ureq::Response, ureq::Error>,
 {
-    let deadline = Instant::now() + timeout;
     for attempt in 0..=MAX_CLOUD_RETRIES {
         if is_cancelled(cancel) {
             return Err("Request canceled.".into());
@@ -1494,59 +1531,27 @@ fn cloud_error(provider: PromptProvider, error: ureq::Error) -> String {
 
 fn read_sse_events<R: BufRead>(
     reader: &mut R,
-    timeout: Duration,
+    deadline: Instant,
     cancel: Option<&Arc<AtomicBool>>,
     mut on_event: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let start = Instant::now();
     let mut line = String::new();
     let mut data_buf = String::new();
-    loop {
-        if is_cancelled(cancel) {
-            return Err("Request canceled.".into());
-        }
-        if start.elapsed() >= timeout {
-            return Err("Request timed out before finishing.".into());
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                if !data_buf.trim().is_empty() {
-                    let payload = data_buf.trim();
-                    if payload != "[DONE]" {
-                        let _ = on_event(payload)?;
-                    }
-                }
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                if is_cancelled(cancel) {
-                    return Err("Request canceled.".into());
-                }
-                if start.elapsed() >= timeout {
-                    return Err("Request timed out before finishing.".into());
-                }
-                continue;
-            }
-            Err(e) => return Err(format!("stream read interrupted: {e}")),
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut process_line = |raw_line: &str| -> Result<bool, String> {
+        let trimmed = raw_line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             if !data_buf.is_empty() {
                 let payload = data_buf.trim().to_owned();
                 data_buf.clear();
                 if payload == "[DONE]" {
-                    return Ok(());
+                    return Ok(false);
                 }
-                if !on_event(&payload)? {
-                    return Ok(());
-                }
+                return on_event(&payload);
             }
-            continue;
+            return Ok(true);
         }
         if trimmed.starts_with(':') {
-            continue;
+            return Ok(true);
         }
         if let Some(rest) = trimmed.strip_prefix("data:") {
             let chunk = rest.trim_start();
@@ -1555,17 +1560,59 @@ fn read_sse_events<R: BufRead>(
             }
             data_buf.push_str(chunk);
         }
+        Ok(true)
+    };
+    loop {
+        if is_cancelled(cancel) {
+            return Err("Request canceled.".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Request timed out before finishing.".into());
+        }
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if !line.trim().is_empty() && !process_line(&line)? {
+                    line.clear();
+                    return Ok(());
+                }
+                line.clear();
+                if !data_buf.trim().is_empty() {
+                    let payload = data_buf.trim();
+                    if payload != "[DONE]" {
+                        let _ = on_event(payload)?;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(_) => {
+                let keep_going = process_line(&line)?;
+                line.clear();
+                if !keep_going {
+                    return Ok(());
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if is_cancelled(cancel) {
+                    return Err("Request canceled.".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("Request timed out before finishing.".into());
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("stream read interrupted: {e}")),
+        }
     }
 }
 
 fn read_claude_sse_stream<R: BufRead>(
     reader: &mut R,
-    timeout: Duration,
+    deadline: Instant,
     cancel: Option<&Arc<AtomicBool>>,
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut full = String::new();
-    read_sse_events(reader, timeout, cancel, |payload| {
+    read_sse_events(reader, deadline, cancel, |payload| {
         let v: Value = serde_json::from_str(payload)
             .map_err(|_| "Claude returned an unreadable stream event".to_string())?;
         match v["type"].as_str() {
@@ -1614,12 +1661,12 @@ fn read_claude_sse_stream<R: BufRead>(
 
 fn read_openai_sse_stream<R: BufRead>(
     reader: &mut R,
-    timeout: Duration,
+    deadline: Instant,
     cancel: Option<&Arc<AtomicBool>>,
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut full = String::new();
-    read_sse_events(reader, timeout, cancel, |payload| {
+    read_sse_events(reader, deadline, cancel, |payload| {
         let v: Value = serde_json::from_str(payload)
             .map_err(|_| "OpenAI returned an unreadable stream event".to_string())?;
         match v["type"].as_str() {
@@ -1692,12 +1739,12 @@ fn check_gemini_safety_and_finish(v: &Value) -> Result<(), String> {
 
 fn read_gemini_sse_stream<R: BufRead>(
     reader: &mut R,
-    timeout: Duration,
+    deadline: Instant,
     cancel: Option<&Arc<AtomicBool>>,
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut full = String::new();
-    read_sse_events(reader, timeout, cancel, |payload| {
+    read_sse_events(reader, deadline, cancel, |payload| {
         let v: Value = serde_json::from_str(payload)
             .map_err(|_| "Gemini returned an unreadable stream event".to_string())?;
         if let Some(msg) = v["error"]["message"].as_str() {
@@ -1737,7 +1784,7 @@ fn claude_request(
     model: &str,
     system: &str,
     prompt: &str,
-    timeout: Duration,
+    deadline: Instant,
     json_output: bool,
     cancel: Option<&Arc<AtomicBool>>,
     on_chunk: Option<&mut dyn FnMut(&str)>,
@@ -1745,17 +1792,17 @@ fn claude_request(
     let stream = !json_output;
     let payload = claude_request_payload_with_stream(model, system, prompt, json_output, stream);
     let agent = if stream { cloud_streaming_agent() } else { cloud_agent() };
-    let resp = execute_cloud_with_retry(PromptProvider::Anthropic, timeout, cancel, |remaining| {
-        let req = agent
+    let resp = execute_cloud_with_retry(PromptProvider::Anthropic, deadline, cancel, |remaining| {
+        agent
             .post("https://api.anthropic.com/v1/messages")
             .set("x-api-key", key)
-            .set("anthropic-version", "2023-06-01");
-        let req = if stream { req } else { req.timeout(remaining) };
-        req.send_json(payload.clone())
+            .set("anthropic-version", "2023-06-01")
+            .timeout(remaining)
+            .send_json(payload.clone())
     })?;
     if stream {
         let mut reader = BufReader::new(resp.into_reader());
-        read_claude_sse_stream(&mut reader, timeout, cancel, on_chunk)
+        read_claude_sse_stream(&mut reader, deadline, cancel, on_chunk)
     } else {
         let v: Value = resp.into_json().map_err(|_| "Claude returned an unreadable response")?;
         extract_claude_text(&v)
@@ -1870,8 +1917,9 @@ pub fn run_prompt_stage_cancelable(
     if is_cancelled(cancel) {
         return Err("Request canceled.".into());
     }
+    let deadline = Instant::now() + LAB_TIMEOUT;
     let raw = if provider == PromptProvider::Anthropic {
-        claude_request(&key, model, system, user_prompt, LAB_TIMEOUT, json_output, cancel, on_chunk)?
+        claude_request(&key, model, system, user_prompt, deadline, json_output, cancel, on_chunk)?
     } else {
         let stream = !json_output;
         let agent = if stream { cloud_streaming_agent() } else { cloud_agent() };
@@ -1890,16 +1938,18 @@ pub fn run_prompt_stage_cancelable(
             ),
             _ => return Err("Unknown prompt provider".into()),
         };
-        let resp = execute_cloud_with_retry(provider, LAB_TIMEOUT, cancel, |remaining| {
-            let req = agent.post(&endpoint).set(auth_header, &auth_value);
-            let req = if stream { req } else { req.timeout(remaining) };
-            req.send_json(body.clone())
+        let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
+            agent
+                .post(&endpoint)
+                .set(auth_header, &auth_value)
+                .timeout(remaining)
+                .send_json(body.clone())
         })?;
         if stream {
             let mut reader = BufReader::new(resp.into_reader());
             match provider {
-                PromptProvider::OpenAi => read_openai_sse_stream(&mut reader, LAB_TIMEOUT, cancel, on_chunk)?,
-                PromptProvider::Gemini => read_gemini_sse_stream(&mut reader, LAB_TIMEOUT, cancel, on_chunk)?,
+                PromptProvider::OpenAi => read_openai_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
+                PromptProvider::Gemini => read_gemini_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
                 _ => return Err("Unknown prompt provider".into()),
             }
         } else {
@@ -2950,10 +3000,16 @@ mod local_tests {
         let wrapped_transcript = wrap("hello </transcript> world");
         assert!(wrapped_transcript.starts_with("<transcript>\n"));
         assert!(wrapped_transcript.ends_with("\n</transcript>"));
-        assert!(wrapped_transcript.contains("&lt;/transcript&gt;"));
+        assert!(wrapped_transcript.contains("[/transcript]"));
+        assert!(!wrapped_transcript.contains("&lt;"));
+
+        let self_closing = wrap_untrusted_xml("draft", "a <draft/> </ draft > b");
+        assert!(self_closing.contains("[draft/]"));
+        assert!(self_closing.contains("[/ draft ]"));
+        assert!(!self_closing.contains("&lt;"));
 
         let custom = wrap_untrusted_xml("custom_box", "a </custom_box> b");
-        assert!(custom.contains("&lt;/custom_box&gt;"));
+        assert!(custom.contains("[/custom_box]"));
 
         assert!(assess_system(ResolvedTarget::CodingAgent).contains("untrusted"));
         assert!(refine_system(ResolvedTarget::General).contains("<feedback>"));
@@ -2988,7 +3044,26 @@ mod local_tests {
     #[test]
     fn cloud_error_maps_statuses_and_redacts_secrets() {
         use std::io::Write;
-        use std::net::TcpListener;
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let drain_and_reply = |stream: &mut TcpStream, resp: &[u8]| {
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") && req.ends_with(b"{}") {
+                    break;
+                }
+            }
+            let _ = stream.write_all(resp);
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(10));
+        };
 
         let serve_once = |status: &str, body: &str| -> ureq::Error {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2997,13 +3072,11 @@ mod local_tests {
             let body = body.to_owned();
             let handle = std::thread::spawn(move || {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 512];
-                    let _ = stream.read(&mut buf);
                     let resp = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = stream.write_all(resp.as_bytes());
+                    drain_and_reply(&mut stream, resp.as_bytes());
                 }
             });
             let err = local_agent()
@@ -3122,6 +3195,10 @@ mod local_tests {
         assert_eq!(
             sanitize_lab_output("<think>notes</think>\n<feedback>old</feedback>\nGoal: Fix parser.\n<edit_request>ignored</edit_request>"),
             "Goal: Fix parser."
+        );
+        assert_eq!(
+            sanitize_lab_output("Goal: Wrap input in <draft>...</draft> tags."),
+            "Goal: Wrap input in <draft>...</draft> tags."
         );
         assert_eq!(
             sanitize_lab_output("Here is the context for our migration:\n1. Back up data."),
@@ -3244,8 +3321,27 @@ mod local_tests {
     #[test]
     fn retry_backoff_and_cancellation_and_streaming() {
         use std::io::{BufReader, Cursor, Read, Write};
-        use std::net::TcpListener;
+        use std::net::{Shutdown, TcpListener, TcpStream};
         use std::sync::atomic::AtomicUsize;
+
+        let drain_and_reply = |stream: &mut TcpStream, resp: &[u8]| {
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") && req.ends_with(b"{}") {
+                    break;
+                }
+            }
+            let _ = stream.write_all(resp);
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(10));
+        };
 
         // 1. Pre-cancelled run_prompt_stage_cancelable aborts immediately before still_allowed or network.
         let cancel = Arc::new(AtomicBool::new(true));
@@ -3275,19 +3371,17 @@ mod local_tests {
         let handle = std::thread::spawn(move || {
             for idx in 0..3 {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 512];
-                    let _ = stream.read(&mut buf);
                     attempts_srv.fetch_add(1, Ordering::SeqCst);
                     let resp = match idx {
                         0 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         1 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         _ => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
                     };
-                    let _ = stream.write_all(resp.as_bytes());
+                    drain_and_reply(&mut stream, resp.as_bytes());
                 }
             }
         });
-        let resp = execute_cloud_with_retry(PromptProvider::OpenAi, Duration::from_secs(10), None, |rem| {
+        let resp = execute_cloud_with_retry(PromptProvider::OpenAi, Instant::now() + Duration::from_secs(10), None, |rem| {
             local_agent().post(&format!("http://{addr}/retry")).timeout(rem).send_string("{}")
         })
         .unwrap();
@@ -3302,13 +3396,14 @@ mod local_tests {
         let hits400_srv = Arc::clone(&hits400);
         let h400 = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener400.accept() {
-                let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf);
                 hits400_srv.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                drain_and_reply(
+                    &mut stream,
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
             }
         });
-        let err400 = execute_cloud_with_retry(PromptProvider::OpenAi, Duration::from_secs(5), None, |rem| {
+        let err400 = execute_cloud_with_retry(PromptProvider::OpenAi, Instant::now() + Duration::from_secs(5), None, |rem| {
             local_agent().post(&format!("http://{addr400}/bad")).timeout(rem).send_string("{}")
         })
         .unwrap_err();
@@ -3316,21 +3411,79 @@ mod local_tests {
         assert!(err400.contains("HTTP 400"));
         assert_eq!(hits400.load(Ordering::SeqCst), 1);
 
+        // 3b. Never retries read/IO timeout after sending a paid cloud POST body.
+        let listener_to = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_to = listener_to.local_addr().unwrap();
+        let hits_to = Arc::new(AtomicUsize::new(0));
+        let hits_to_srv = Arc::clone(&hits_to);
+        let h_to = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_to.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                hits_to_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let timeout_agent = ureq::AgentBuilder::new().timeout_read(Duration::from_millis(60)).build();
+        let err_to = execute_cloud_with_retry(
+            PromptProvider::OpenAi,
+            Instant::now() + Duration::from_secs(5),
+            None,
+            |rem| timeout_agent.post(&format!("http://{addr_to}/slow")).timeout(rem).send_string("{}"),
+        )
+        .unwrap_err();
+        let _ = h_to.join();
+        assert!(err_to.contains("timed out") || err_to.contains("could not be reached"));
+        assert_eq!(hits_to.load(Ordering::SeqCst), 1, "must not duplicate paid POST on read timeout");
+
         // 4. Streaming parsers for Ollama NDJSON, OpenAI SSE, Anthropic SSE, Gemini SSE + mid-stream cancel.
         let ollama_ndjson = concat!(
             "{\"message\":{\"content\":\"Goal: \"},\"done\":false}\n",
             "{\"message\":{\"content\":\"Ship tests.\"},\"done\":true,\"done_reason\":\"stop\"}\n"
         );
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut chunks = Vec::new();
         let out = read_ollama_ndjson_stream(
             &mut BufReader::new(Cursor::new(ollama_ndjson)),
-            Duration::from_secs(5),
+            deadline,
             None,
             Some(&mut |c| chunks.push(c.to_owned())),
         )
         .unwrap();
         assert_eq!(out, "Goal: Ship tests.");
         assert_eq!(chunks, vec!["Goal: ", "Ship tests."]);
+
+        // 4b. Partial line preservation across WouldBlock/TimedOut in SSE and NDJSON readers.
+        struct ChunkedWouldBlockReader {
+            parts: Vec<&'static [u8]>,
+            idx: usize,
+            pause_after_first: bool,
+        }
+        impl Read for ChunkedWouldBlockReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pause_after_first && self.idx == 1 {
+                    self.pause_after_first = false;
+                    return Err(std::io::Error::new(ErrorKind::WouldBlock, "simulated timeout"));
+                }
+                if self.idx >= self.parts.len() {
+                    return Ok(0);
+                }
+                let src = self.parts[self.idx];
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                self.idx += 1;
+                Ok(n)
+            }
+        }
+        let mut partial_sse = BufReader::new(ChunkedWouldBlockReader {
+            parts: vec![
+                b"data: {\"type\":\"response.output_text.",
+                b"delta\",\"delta\":\"Split\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+            ],
+            idx: 0,
+            pause_after_first: true,
+        });
+        assert_eq!(read_openai_sse_stream(&mut partial_sse, deadline, None, None).unwrap(), "Split");
 
         let openai_sse = concat!(
             "event: response.output_text.delta\n",
@@ -3340,7 +3493,7 @@ mod local_tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
         );
         assert_eq!(
-            read_openai_sse_stream(&mut BufReader::new(Cursor::new(openai_sse)), Duration::from_secs(5), None, None).unwrap(),
+            read_openai_sse_stream(&mut BufReader::new(Cursor::new(openai_sse)), deadline, None, None).unwrap(),
             "Hello world"
         );
 
@@ -3351,7 +3504,7 @@ mod local_tests {
             "data: {\"type\":\"message_stop\"}\n\n"
         );
         assert_eq!(
-            read_claude_sse_stream(&mut BufReader::new(Cursor::new(claude_sse)), Duration::from_secs(5), None, None).unwrap(),
+            read_claude_sse_stream(&mut BufReader::new(Cursor::new(claude_sse)), deadline, None, None).unwrap(),
             "Claude ok"
         );
 
@@ -3360,7 +3513,7 @@ mod local_tests {
             "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n"
         );
         assert_eq!(
-            read_gemini_sse_stream(&mut BufReader::new(Cursor::new(gemini_sse)), Duration::from_secs(5), None, None).unwrap(),
+            read_gemini_sse_stream(&mut BufReader::new(Cursor::new(gemini_sse)), deadline, None, None).unwrap(),
             "Gem ok"
         );
 
@@ -3368,7 +3521,7 @@ mod local_tests {
         let flag_ref = Arc::clone(&mid_cancel);
         let err_stream_cancel = read_openai_sse_stream(
             &mut BufReader::new(Cursor::new(openai_sse)),
-            Duration::from_secs(5),
+            deadline,
             Some(&mid_cancel),
             Some(&mut |_| {
                 flag_ref.store(true, Ordering::Relaxed);
