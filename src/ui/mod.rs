@@ -56,7 +56,7 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation command mode microphone destination preview floating card sound cues clipboard quiet whisper mode",
+            Self::General => "general hotkey dictation command mode microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck",
             Self::VoiceAi => "voice ai speech engine parakeet whisper download model install ollama formatting style benchmark app tone casual polished technical rules",
             Self::Snippets => "snippets voice triggers expansion templates email signature",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom",
@@ -328,6 +328,8 @@ pub enum UiAction {
     SetSounds(bool),
     SetRestoreClipboard(bool),
     SetQuietMode(bool),
+    SetAutoPauseMedia(bool),
+    SetAutoResumeMedia(bool),
     SetSpeechEngine(SpeechChoice),
     SetCleanup(bool),
     SetStyle(Style),

@@ -13,6 +13,10 @@ fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
 
+fn default_true() -> bool {
+    true
+}
+
 pub fn validate_claude_model(model: &str) -> Result<String, String> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -191,6 +195,10 @@ pub struct Settings {
     pub live_preview: bool,
     pub restore_clipboard: bool,
     pub quiet_mode: bool,
+    #[serde(default)]
+    pub auto_pause_media: bool,
+    #[serde(default = "default_true")]
+    pub auto_resume_media: bool,
 
     pub speech_engine: SpeechChoice,
     pub transcribe_dir: String,
@@ -316,6 +324,8 @@ impl Default for Settings {
             live_preview: true,
             restore_clipboard: true,
             quiet_mode: false,
+            auto_pause_media: false,
+            auto_resume_media: true,
             speech_engine: SpeechChoice::Auto,
             transcribe_dir: default_transcribe_dir(),
             speech_model: default_speech_model(),
@@ -482,10 +492,24 @@ fn checked_settings_replace_the_old_file_and_report_failure() {
     // Backward compatibility: legacy JSON missing all new fields deserializes with safe defaults.
     let legacy: Settings = serde_json::from_str(r#"{"hotkey":"RightCtrl","cleanup":true}"#).unwrap();
     assert!(!legacy.quiet_mode);
+    assert!(!legacy.auto_pause_media);
+    assert!(legacy.auto_resume_media);
     assert_eq!(legacy.command_hotkey, None);
     assert!(legacy.snippets.is_empty());
     assert!(legacy.auto_app_tone);
     assert!(legacy.app_tone_rules.is_empty());
+
+    let defaults = Settings::default();
+    assert!(!defaults.auto_pause_media);
+    assert!(defaults.auto_resume_media);
+
+    // Explicit false for auto_resume_media overrides default_true.
+    let explicit: Settings = serde_json::from_str(
+        r#"{"auto_pause_media":true,"auto_resume_media":false}"#,
+    )
+    .unwrap();
+    assert!(explicit.auto_pause_media);
+    assert!(!explicit.auto_resume_media);
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

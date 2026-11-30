@@ -618,6 +618,8 @@ fn render_general_behavior_card(
         let mut sounds = view.settings.sounds;
         let mut restore_clipboard = view.settings.restore_clipboard;
         let mut quiet_mode = view.settings.quiet_mode;
+        let mut auto_pause_media = view.settings.auto_pause_media;
+        let mut auto_resume_media = view.settings.auto_resume_media;
 
         setting_row(
             ui,
@@ -690,6 +692,45 @@ fn render_general_behavior_card(
                 }
             },
         );
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
+
+        setting_row(
+            ui,
+            p,
+            "Pause playing media while dictating",
+            Some("Pauses active background audio or video during push-to-talk."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut auto_pause_media).changed() {
+                    actions.push(UiAction::SetAutoPauseMedia(auto_pause_media));
+                }
+            },
+        );
+        ui.add_space(6.0);
+
+        Frame::default()
+            .inner_margin(Margin {
+                left: 16,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.add_enabled_ui(auto_pause_media, |ui| {
+                    setting_row(
+                        ui,
+                        p,
+                        "Auto-resume when recording stops",
+                        Some("Resumes media paused by Listen once recording ends."),
+                        |ui| {
+                            if widgets::pill_toggle(ui, p, &mut auto_resume_media).changed() {
+                                actions.push(UiAction::SetAutoResumeMedia(auto_resume_media));
+                            }
+                        },
+                    );
+                });
+            });
     });
 }
 

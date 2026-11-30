@@ -18,6 +18,7 @@ mod history_icon;
 mod lantern;
 mod mark;
 mod mechanics;
+mod media_duck;
 mod meeting;
 mod models;
 mod settings_bridge;

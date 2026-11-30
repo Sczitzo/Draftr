@@ -245,6 +245,7 @@ pub struct Core {
     pub draft_delivery_pending: AtomicBool,
     pub benchmark_active: AtomicBool,
     pub(crate) engine_loading: AtomicBool,
+    pub media_duck: crate::media_duck::MediaDuck,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
@@ -315,6 +316,11 @@ impl Core {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
+            media_duck: if preview {
+                crate::media_duck::MediaDuck::disabled()
+            } else {
+                crate::media_duck::MediaDuck::spawn()
+            },
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -328,6 +334,10 @@ impl Core {
             std::thread::Builder::new().name("controller".into()).spawn(move || controller(c, rx)).expect("controller");
         }
         (core, ui_rx)
+    }
+
+    pub fn shutdown_media_duck(&self) {
+        self.media_duck.shutdown();
     }
 
     pub fn meeting_active(&self) -> bool {
@@ -960,6 +970,12 @@ impl Core {
         sh.live_note.clear();
         drop(sh);
         self.repaint();
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.media_duck.shutdown();
     }
 }
 
@@ -2331,6 +2347,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.set_phase(Phase::Recording);
                         core.set_status(format!("Listening on {label}."));
                         core.cue(Cue::Start);
+                        if s.auto_pause_media {
+                            core.media_duck.pause(gen);
+                        }
                         if !core.preview {
                             let (c, tap) = (core.clone(), recorder.tap());
                             let quiet = s.quiet_mode;
@@ -2444,6 +2463,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.set_phase(Phase::Recording);
                         core.set_status(start_status);
                         core.cue(Cue::Start);
+                        if s.auto_pause_media {
+                            core.media_duck.pause(gen);
+                        }
                         if !core.preview {
                             let (c, tap) = (core.clone(), recorder.tap());
                             let quiet = s.quiet_mode;
@@ -2475,17 +2497,20 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if core.phase() != Phase::Recording {
                     continue;
                 }
-                let (held, target) = {
+                let (held, target, gen) = {
                     let mut state = core.shared.lock().unwrap();
                     let held = state.started.map(|started| started.elapsed()).unwrap_or_default();
                     let target = state.last_target;
+                    let gen = state.rec_gen;
                     // Transition to Working BEFORE stopping the mic so live_preview won't start
                     // another transcription pass while audio is flushing.
                     state.phase = Phase::Working;
-                    (held, target)
+                    (held, target, gen)
                 };
                 core.repaint();
                 let samples = recorder.stop();
+                let auto_resume = core.settings.lock().unwrap().auto_resume_media;
+                core.media_duck.resume(gen, auto_resume);
                 core.cue(Cue::Stop);
                 if let Some(cmd_ctx) = active_command.take() {
                     process_command(&core, samples, held, target, recording_clipboard.take(), cmd_ctx);
@@ -2496,16 +2521,19 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 core.set_phase(Phase::Idle);
             }
             action @ (Cmd::Cancel | Cmd::CancelLantern { .. }) => {
-                let may_cancel = {
+                let (may_cancel, gen) = {
                     let state = core.shared.lock().unwrap();
-                    state.phase == Phase::Recording && match action {
+                    let ok = state.phase == Phase::Recording && match action {
                         Cmd::CancelLantern { generation } => generation == state.rec_gen,
                         _ => true,
-                    }
+                    };
+                    (ok, state.rec_gen)
                 };
                 if may_cancel {
                     active_command = None;
                     recorder.cancel();
+                    let auto_resume = core.settings.lock().unwrap().auto_resume_media;
+                    core.media_duck.resume(gen, auto_resume);
                     {
                         let (lock, cvar) = &core.live_cache;
                         let mut cache = lock.lock().unwrap();
@@ -2977,6 +3005,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             }
         }
     }
+    core.media_duck.shutdown();
 }
 
 /// Conservative fast-skip for already-clean short dictations under `Style::Clean`.
@@ -5374,6 +5403,7 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
+            media_duck: crate::media_duck::MediaDuck::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -5657,6 +5687,7 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             engine_loading: AtomicBool::new(true),
             benchmark_active: AtomicBool::new(false),
+            media_duck: crate::media_duck::MediaDuck::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,

@@ -93,6 +93,8 @@ fn settings_view(settings: &Settings) -> Value {
         "sounds": settings.sounds,
         "restore_clipboard": settings.restore_clipboard,
         "quiet_mode": settings.quiet_mode,
+        "auto_pause_media": settings.auto_pause_media,
+        "auto_resume_media": settings.auto_resume_media,
         "speech_model": speech_id(settings),
         "cleanup": settings.cleanup,
         "style": if settings.style == Style::Clean { "clean" } else { "tighten" },
@@ -290,6 +292,8 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("sounds", _, Some(on)) => s.sounds = on,
             ("restore_clipboard", _, Some(on)) => s.restore_clipboard = on,
             ("quiet_mode", _, Some(on)) => s.quiet_mode = on,
+            ("auto_pause_media", _, Some(on)) => s.auto_pause_media = on,
+            ("auto_resume_media", _, Some(on)) => s.auto_resume_media = on,
             ("auto_app_tone", _, Some(on)) => s.auto_app_tone = on,
             ("command_hotkey", Some(id), _) => {
                 let dict_hk = s
@@ -860,15 +864,21 @@ mod tests {
         let (core, _) = Core::new(Settings::default(), true);
         let get = || call(&core, "get_settings", &[]).unwrap();
         assert_eq!(get()["quiet_mode"], false);
+        assert_eq!(get()["auto_pause_media"], false);
+        assert_eq!(get()["auto_resume_media"], true);
         assert_eq!(get()["auto_app_tone"], true);
         assert_eq!(get()["command_hotkey"], "");
         assert_eq!(get()["snippets"], json!([]));
         assert_eq!(get()["app_tone_rules"], json!([]));
 
-        // Toggle quiet_mode and auto_app_tone.
+        // Toggle quiet_mode, auto_pause_media, auto_resume_media, and auto_app_tone.
         assert_eq!(call(&core, "set_setting", &[json!("quiet_mode"), json!(true)]), Some(json!(true)));
+        assert_eq!(call(&core, "set_setting", &[json!("auto_pause_media"), json!(true)]), Some(json!(true)));
+        assert_eq!(call(&core, "set_setting", &[json!("auto_resume_media"), json!(false)]), Some(json!(true)));
         assert_eq!(call(&core, "set_setting", &[json!("auto_app_tone"), json!(false)]), Some(json!(true)));
         assert_eq!(get()["quiet_mode"], true);
+        assert_eq!(get()["auto_pause_media"], true);
+        assert_eq!(get()["auto_resume_media"], false);
         assert_eq!(get()["auto_app_tone"], false);
 
         // command_hotkey rejects primary hotkey conflict and invalid ids, accepts distinct hotkeys and "".

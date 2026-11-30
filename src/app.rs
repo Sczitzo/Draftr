@@ -1945,6 +1945,8 @@ impl ListenApp {
                 UiAction::SetSounds(v) => self.settings.sounds = v,
                 UiAction::SetRestoreClipboard(v) => self.settings.restore_clipboard = v,
                 UiAction::SetQuietMode(v) => self.settings.quiet_mode = v,
+                UiAction::SetAutoPauseMedia(v) => self.settings.auto_pause_media = v,
+                UiAction::SetAutoResumeMedia(v) => self.settings.auto_resume_media = v,
                 UiAction::SetSpeechEngine(e) => {
                     if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
                         self.toast("Wait for the speech model to finish loading before switching the speech engine.");
@@ -2876,6 +2878,7 @@ impl ListenApp {
         self.updater.cancel_or_postpone();
         storage::flush_history_updates();
         winput::shutdown_clipboard();
+        self.core.shutdown_media_duck();
         ctx.send_viewport_cmd(ViewportCommand::Close);
         Ok(())
     }
@@ -4210,6 +4213,7 @@ impl eframe::App for ListenApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         winput::shutdown_clipboard();
+        self.core.shutdown_media_duck();
     }
 }
 
@@ -6470,6 +6474,153 @@ mod close_policy_tests {
             .toast
             .as_ref()
             .is_some_and(|(m, _)| m.contains("audio import")));
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn settings_media_pause_renders_compact_480x760_and_toggles_persist() {
+        fn collect_texts(shape: &eframe::egui::Shape, out: &mut Vec<(eframe::egui::Pos2, String)>) {
+            match shape {
+                eframe::egui::Shape::Text(t) => out.push((t.pos, t.galley.text().to_owned())),
+                eframe::egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect_texts(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("media-pause-ui");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        // Verify defaults in app + core.settings.
+        assert!(!app.settings.auto_pause_media);
+        assert!(app.settings.auto_resume_media);
+
+        // Render Settings -> General at 920x960 Desk first (filter by "media" switches section).
+        app.settings.layout = crate::theme::LayoutId::Desk;
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::Appearance;
+        app.settings_ui.filter = "media".into();
+
+        let p = app.settings.theme.palette();
+        let mut desk_out = eframe::egui::FullOutput::default();
+        for _ in 0..2 {
+            desk_out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(920.0, 960.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
+        assert_eq!(
+            app.settings_ui.section,
+            crate::ui::SettingsSection::General,
+            "filter 'media' must switch to SettingsSection::General"
+        );
+        let mut desk_texts = Vec::new();
+        for clipped in &desk_out.shapes {
+            collect_texts(&clipped.shape, &mut desk_texts);
+        }
+        assert!(
+            desk_texts
+                .iter()
+                .any(|(_, txt)| txt == "Pause playing media while dictating"),
+            "Desk General Settings must render 'Pause playing media while dictating'"
+        );
+        assert!(
+            desk_texts
+                .iter()
+                .any(|(_, txt)| txt == "Auto-resume when recording stops"),
+            "Desk General Settings must render 'Auto-resume when recording stops'"
+        );
+
+        // Render Settings -> General at 480x760 Compact and scroll down to Behavior card.
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        let mut out = eframe::egui::FullOutput::default();
+        for frame_idx in 0..8 {
+            let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(240.0, 400.0))];
+            if frame_idx >= 1 && frame_idx <= 4 {
+                events.push(eframe::egui::Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: eframe::egui::vec2(0.0, -300.0),
+                    modifiers: eframe::egui::Modifiers::NONE,
+                });
+            }
+            out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(480.0, 760.0),
+                    )),
+                    time: Some(frame_idx as f64 * 0.1),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        for (_, txt) in &texts {
+            assert!(
+                !txt.contains('\u{2713}') && !txt.contains('\u{25be}'),
+                "found missing-glyph unicode in {txt:?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|(pos, txt)| txt == "Pause playing media while dictating" && pos.x < 460.0 && pos.y < 700.0),
+            "Compact 480x760 General Settings must render 'Pause playing media while dictating' cleanly"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(pos, txt)| txt == "Auto-resume when recording stops" && pos.x < 460.0 && pos.y < 700.0),
+            "Compact 480x760 General Settings must render 'Auto-resume when recording stops' cleanly"
+        );
+
+        // Verify UI actions update both app.settings and core.settings via persist().
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::SetAutoPauseMedia(true),
+                crate::ui::UiAction::SetAutoResumeMedia(false),
+            ],
+        );
+        app.persist();
+        assert!(app.settings.auto_pause_media);
+        assert!(!app.settings.auto_resume_media);
+        let core_s = app.core.settings.lock().unwrap().clone();
+        assert!(core_s.auto_pause_media);
+        assert!(!core_s.auto_resume_media);
 
         remove_test_profile(&path);
     }
