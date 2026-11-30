@@ -1,4 +1,4 @@
-//! Pure-Rust native egui Settings page (Direction A filterable split-pane)
+//! Pure-Rust native egui Settings page (Power Workbench with border-inline titled panels)
 //! and interactive Hotkey Picker modal.
 
 use crate::app_tone::TonePreset;
@@ -8,18 +8,17 @@ use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use crate::ui::widgets;
 use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, Event, FontId, Frame, Id,
-    Key, Layout, Margin, Modifiers, Order, ProgressBar, Rect, RichText, Sense, Slider,
+    self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, Event, FontFamily, FontId,
+    Frame, Id, Key, Layout, Margin, Modifiers, Order, ProgressBar, RichText, Sense, Slider,
     Stroke, StrokeKind, TextEdit, Ui,
 };
 
-const RAIL_WIDTH: f32 = 185.0;
-const SPLIT_MIN_WIDTH: f32 = 680.0;
+const WORKBENCH_TWO_COL_MIN_W: f32 = 680.0;
 const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
 pub const SNIPPET_TRIGGER_ID: &str = "settings_snippet_trigger";
 pub const SNIPPET_EXPANSION_ID: &str = "settings_snippet_expansion";
 
-/// Render the Direction A filterable split-pane Settings screen.
+/// Render the Power Workbench Settings screen with border-inline titled cards.
 pub fn render_settings(
     ui: &mut Ui,
     p: &Palette,
@@ -37,70 +36,99 @@ pub fn render_settings(
         state.section = matching[0];
     }
 
-    let use_split =
-        ui.available_width() >= SPLIT_MIN_WIDTH && view.settings.layout == LayoutId::Desk;
+    let avail_w = ui.available_width().max(220.0);
 
-    if use_split {
-        ui.horizontal_top(|ui| {
-            let total_w = ui.available_width();
-            let rail_w = RAIL_WIDTH;
-            let content_w = (total_w - rail_w - 24.0).max(260.0);
+    // Row 1: Settings title + search filter (skip duplicate heading in Compact top bar)
+    if avail_w >= 520.0 {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Settings")
+                    .font(FontId::new(20.0, FontFamily::Name("humanist".into())))
+                    .color(p.fg),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                render_filter_box(ui, p, &mut state.filter, 236.0);
+            });
+        });
+    } else {
+        if view.settings.layout != crate::theme::LayoutId::Compact {
+            ui.label(
+                RichText::new("Settings")
+                    .font(FontId::new(19.0, FontFamily::Name("humanist".into())))
+                    .color(p.fg),
+            );
+            ui.add_space(6.0);
+        }
+        render_filter_box(ui, p, &mut state.filter, avail_w);
+    }
 
-            // Left 185px navigation rail
-            ui.allocate_ui_with_layout(
-                vec2(rail_w, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(rail_w);
-                    render_filter_box(ui, p, &mut state.filter, rail_w);
-                    ui.add_space(10.0);
+    ui.add_space(10.0);
+
+    // Row 2: 6-tab switcher (horizontal hardware rocker on Desk, balanced 3x2 grid on Compact)
+    if avail_w >= 560.0 {
+        Frame::default()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_soft()))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                ui.set_width((avail_w - 10.0).max(200.0));
+                let gap = 4.0_f32;
+                let n = SettingsSection::ALL.len() as f32;
+                let tab_w = ((ui.available_width() - gap * (n - 1.0)) / n).floor().max(64.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     for sec in SettingsSection::ALL {
                         let is_match = query.is_empty() || matching.contains(&sec);
                         let is_active = state.section == sec && !matching.is_empty();
-                        if render_rail_button(ui, p, sec, is_active, is_match, !query.is_empty()) {
+                        if render_workbench_tab(
+                            ui,
+                            p,
+                            sec,
+                            tab_w,
+                            is_active,
+                            is_match,
+                            !query.is_empty(),
+                        ) {
                             state.section = sec;
                         }
-                        ui.add_space(3.0);
                     }
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // Full-height right content pane (scrolled smoothly by the outer CentralPanel ScrollArea)
-            ui.allocate_ui_with_layout(
-                vec2(content_w, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(content_w);
-                    render_section_content(ui, p, view, state, &query, &matching, actions);
-                    ui.add_space(16.0);
-                },
-            );
-        });
+                });
+            });
     } else {
-        // Narrow / Sidebar / Compact layout: filter box + wrapped section pills above content
-        let avail_w = ui.available_width().max(220.0);
-        render_filter_box(ui, p, &mut state.filter, avail_w);
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for sec in SettingsSection::ALL {
-                let is_match = query.is_empty() || matching.contains(&sec);
-                let is_active = state.section == sec && !matching.is_empty();
-                if render_section_pill(ui, p, sec, is_active, is_match, !query.is_empty()) {
-                    state.section = sec;
+        let gap = 6.0_f32;
+        let col_w = ((avail_w - gap * 2.0) / 3.0).floor().max(64.0);
+        for row in SettingsSection::ALL.chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &sec in row {
+                    let is_match = query.is_empty() || matching.contains(&sec);
+                    let is_active = state.section == sec && !matching.is_empty();
+                    if render_workbench_tab(
+                        ui,
+                        p,
+                        sec,
+                        col_w,
+                        is_active,
+                        is_match,
+                        !query.is_empty(),
+                    ) {
+                        state.section = sec;
+                    }
                 }
-            }
-        });
-        ui.add_space(6.0);
-        widgets::hline(ui, p);
-        ui.add_space(8.0);
-
-        ui.set_width(avail_w);
-        render_section_content(ui, p, view, state, &query, &matching, actions);
-        ui.add_space(16.0);
+            });
+            ui.add_space(gap);
+        }
     }
+
+    ui.add_space(10.0);
+
+    // Row 3: Clickable 4-chip Active Setup Strip
+    render_setup_strip(ui, p, view, state, avail_w);
+
+    ui.add_space(10.0);
+    render_section_content(ui, p, view, state, &query, &matching, actions);
+    ui.add_space(16.0);
 }
 
 fn section_matches(section: SettingsSection, query_lower: &str) -> bool {
@@ -118,11 +146,11 @@ fn render_filter_box(ui: &mut Ui, p: &Palette, filter: &mut String, width: f32) 
     let has_text = !filter.is_empty();
     Frame::default()
         .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(8, 5))
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
-            ui.set_width((width - 18.0).max(100.0));
+            ui.set_width((width - 22.0).max(100.0));
             ui.horizontal(|ui| {
                 let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                 widgets::draw_icon(ui.painter(), icon_r, widgets::Icon::Search, p.muted);
@@ -130,7 +158,7 @@ fn render_filter_box(ui: &mut Ui, p: &Palette, filter: &mut String, width: f32) 
                 ui.add(
                     TextEdit::singleline(filter)
                         .frame(false)
-                        .hint_text(RichText::new("Filter settings...").color(p.faint))
+                        .hint_text(RichText::new("Filter settings…").color(p.faint))
                         .desired_width(input_w),
                 );
                 if has_text {
@@ -151,43 +179,46 @@ fn render_filter_box(ui: &mut Ui, p: &Palette, filter: &mut String, width: f32) 
         });
 }
 
-fn render_rail_button(
+fn render_workbench_tab(
     ui: &mut Ui,
     p: &Palette,
     section: SettingsSection,
+    width: f32,
     active: bool,
     matches_filter: bool,
     filtering: bool,
 ) -> bool {
-    let desired = vec2(RAIL_WIDTH, 34.0);
+    let desired = vec2(width, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let painter = ui.painter();
 
     let fill = if active {
-        blend(p.surface, p.accent, 0.16)
+        p.surface
     } else if resp.hovered() {
         p.surface2
+    } else if filtering && matches_filter {
+        blend(p.bg, p.accent, 0.10)
     } else {
         Color32::TRANSPARENT
     };
     let stroke = if active {
-        Stroke::new(1.0_f32, blend(p.line, p.accent, 0.6))
+        Stroke::new(1.0_f32, p.line_soft())
     } else if filtering && matches_filter {
-        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45))
+        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5))
     } else {
         Stroke::NONE
     };
 
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
     if stroke != Stroke::NONE {
-        painter.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+        painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
     }
     if active {
-        let bar = Rect::from_min_size(
-            pos2(rect.left() + 3.0, rect.top() + 7.0),
-            vec2(3.0, rect.height() - 14.0),
+        let top_col = Color32::from_white_alpha(if p.dark { 22 } else { 170 });
+        painter.line_segment(
+            [pos2(rect.left() + 7.0, rect.top() + 0.75), pos2(rect.right() - 7.0, rect.top() + 0.75)],
+            Stroke::new(1.0_f32, top_col),
         );
-        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
     }
 
     let text_col = if active {
@@ -201,57 +232,125 @@ fn render_rail_button(
     };
 
     painter.text(
-        pos2(rect.left() + 14.0, rect.center().y),
-        Align2::LEFT_CENTER,
+        rect.center(),
+        Align2::CENTER_CENTER,
         section.label(),
-        FontId::proportional(13.5),
+        FontId::proportional(13.0),
         text_col,
     );
 
-    if filtering && matches_filter {
-        painter.circle_filled(pos2(rect.right() - 12.0, rect.center().y), 3.0, p.accent);
+    if filtering && matches_filter && !active {
+        painter.circle_filled(pos2(rect.right() - 9.0, rect.center().y), 2.5, p.accent);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn render_section_pill(
+fn render_setup_strip(
     ui: &mut Ui,
     p: &Palette,
-    section: SettingsSection,
-    active: bool,
-    matches_filter: bool,
-    filtering: bool,
-) -> bool {
-    let fill = if active {
-        p.accent
-    } else if filtering && matches_filter {
-        blend(p.surface, p.accent, 0.15)
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    avail_w: f32,
+) {
+    let hotkey_val = if view.hotkey_display.is_empty() {
+        "Right Ctrl"
     } else {
-        p.surface
+        view.hotkey_display
     };
-    let fg = if active {
-        p.accent_fg
-    } else if !matches_filter {
-        p.faint.gamma_multiply(0.65)
+    let speech_val = models::find_speech_entry(&view.model_status.active_speech_id)
+        .map_or("Parakeet 0.6B", |e| {
+            if e.id == PARAKEET_ID {
+                "Parakeet 0.6B"
+            } else {
+                e.name
+            }
+        });
+    let cleanup_val = if !view.settings.cleanup {
+        "Off"
+    } else if view.settings.local_model.trim().is_empty() {
+        "Ollama default"
     } else {
-        p.fg
+        view.settings.local_model.as_str()
     };
-    let stroke = if active {
-        Stroke::new(1.0_f32, p.accent)
-    } else if filtering && matches_filter {
-        Stroke::new(1.0_f32, blend(p.line, p.accent, 0.6))
-    } else {
-        Stroke::new(1.0_f32, p.line)
-    };
-    let btn = egui::Button::new(RichText::new(section.label()).size(12.5).color(fg))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(99))
-        .min_size(vec2(0.0, 28.0));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    let theme_val = view.settings.theme.label();
+
+    let chips: [(&str, &str, SettingsSection); 4] = [
+        ("Hotkey", hotkey_val, SettingsSection::General),
+        ("Speech", speech_val, SettingsSection::VoiceAi),
+        ("Cleanup", cleanup_val, SettingsSection::VoiceAi),
+        ("Theme", theme_val, SettingsSection::Appearance),
+    ];
+
+    let cols = if avail_w >= 560.0 { 4 } else { 2 };
+    let gap = 8.0_f32;
+    let chip_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(100.0);
+
+    for (r_idx, row) in chips.chunks(cols).enumerate() {
+        if r_idx > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &(k, v, target) in row {
+                let is_cur_sec = state.section == target;
+                let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, 46.0), Sense::click());
+                let painter = ui.painter();
+                let fill = if resp.hovered() {
+                    p.surface2
+                } else {
+                    p.surface
+                };
+                let border = if resp.hovered() {
+                    p.accent.gamma_multiply(0.7)
+                } else if is_cur_sec {
+                    p.line_soft()
+                } else {
+                    p.line_faint()
+                };
+                painter.rect_filled(rect, CornerRadius::same(8), fill);
+                painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+                let text_w = (chip_w - 20.0).max(40.0);
+                let k_gal = widgets::layout_clipped_legend(
+                    painter,
+                    k,
+                    FontId::proportional(11.0),
+                    p.muted,
+                    text_w,
+                );
+                let v_gal = widgets::layout_clipped_legend(
+                    painter,
+                    v,
+                    FontId::new(12.5, FontFamily::Name("semibold".into())),
+                    p.fg,
+                    text_w,
+                );
+                painter.galley(pos2(rect.left() + 10.0, rect.top() + 7.0), k_gal, p.muted);
+                painter.galley(pos2(rect.left() + 10.0, rect.top() + 23.0), v_gal, p.fg);
+                if resp.has_focus() {
+                    painter.rect_stroke(
+                        rect.expand(1.5),
+                        CornerRadius::same(9),
+                        Stroke::new(2.0_f32, p.accent),
+                        StrokeKind::Outside,
+                    );
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    state.filter.clear();
+                    state.section = target;
+                }
+            }
+        });
+    }
 }
 
 fn render_section_content(
@@ -341,8 +440,35 @@ fn render_general(
     view: &UiView<'_>,
     actions: &mut Vec<UiAction>,
 ) {
+    let avail_w = ui.available_width();
+    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+        let gap = 14.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_general_dictation_card(ui, p, view, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_general_behavior_card(ui, p, view, actions);
+            });
+        });
+    } else {
+        render_general_dictation_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_general_behavior_card(ui, p, view, actions);
+    }
+}
+
+fn render_general_dictation_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Dictation", None, false, |ui| {
-        // Dictation hotkey
         setting_row(
             ui,
             p,
@@ -364,10 +490,9 @@ fn render_general(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        // Command Mode hotkey
         setting_row(
             ui,
             p,
@@ -378,7 +503,7 @@ fn render_general(
                 let selected_text = cmd_hk.map_or("Off (not set)", Hotkey::label);
                 let mut changed = false;
                 ComboBox::from_id_salt("settings_command_hotkey")
-                    .width(190.0)
+                    .width(175.0)
                     .selected_text(selected_text)
                     .show_ui(ui, |ui| {
                         if ui.selectable_value(&mut cmd_hk, None, "Off (not set)").changed() {
@@ -409,10 +534,9 @@ fn render_general(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        // Microphone
         setting_row(
             ui,
             p,
@@ -427,7 +551,7 @@ fn render_general(
                 };
                 let mut changed = false;
                 ComboBox::from_id_salt("settings_microphone")
-                    .width(220.0)
+                    .width(185.0)
                     .selected_text(current_label)
                     .show_ui(ui, |ui| {
                         if ui
@@ -452,10 +576,9 @@ fn render_general(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        // After dictation
         setting_row(
             ui,
             p,
@@ -473,7 +596,7 @@ fn render_general(
                     "settings_destination",
                     &mut dest,
                     _sel_lbl,
-                    220.0,
+                    185.0,
                     &opts,
                 ) {
                     actions.push(UiAction::SetDestination(dest));
@@ -481,68 +604,81 @@ fn render_general(
             },
         );
     });
+}
 
-    ui.add_space(12.0);
+fn render_general_behavior_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Behavior", None, false, |ui| {
-        let two_col = ui.available_width() >= 440.0;
-
         let mut live_preview = view.settings.live_preview;
         let mut floating_card = view.settings.floating_card;
         let mut sounds = view.settings.sounds;
         let mut restore_clipboard = view.settings.restore_clipboard;
         let mut quiet_mode = view.settings.quiet_mode;
 
-        if two_col {
-            let gap = 20.0;
-            let col_w = ((ui.available_width() - gap) * 0.5).max(160.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                render_toggle_cell(ui, p, col_w, "Live preview", &mut live_preview);
-                render_toggle_cell(ui, p, col_w, "Floating card", &mut floating_card);
-            });
-            ui.add_space(8.0);
-            widgets::hline(ui, p);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                render_toggle_cell(ui, p, col_w, "Sound cues", &mut sounds);
-                render_toggle_cell(ui, p, col_w, "Restore clipboard", &mut restore_clipboard);
-            });
-        } else {
-            let w = ui.available_width();
-            render_toggle_cell(ui, p, w, "Live preview", &mut live_preview);
-            ui.add_space(6.0);
-            widgets::hline(ui, p);
-            ui.add_space(6.0);
-            render_toggle_cell(ui, p, w, "Floating card", &mut floating_card);
-            ui.add_space(6.0);
-            widgets::hline(ui, p);
-            ui.add_space(6.0);
-            render_toggle_cell(ui, p, w, "Sound cues", &mut sounds);
-            ui.add_space(6.0);
-            widgets::hline(ui, p);
-            ui.add_space(6.0);
-            render_toggle_cell(ui, p, w, "Restore clipboard", &mut restore_clipboard);
-        }
+        setting_row(
+            ui,
+            p,
+            "Live preview",
+            Some("Show partial words on the indicator while speaking."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut live_preview).changed() {
+                    actions.push(UiAction::SetLivePreview(live_preview));
+                }
+            },
+        );
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
 
-        if live_preview != view.settings.live_preview {
-            actions.push(UiAction::SetLivePreview(live_preview));
-        }
-        if floating_card != view.settings.floating_card {
-            actions.push(UiAction::SetFloatingCard(floating_card));
-        }
-        if sounds != view.settings.sounds {
-            actions.push(UiAction::SetSounds(sounds));
-        }
-        if restore_clipboard != view.settings.restore_clipboard {
-            actions.push(UiAction::SetRestoreClipboard(restore_clipboard));
-        }
+        setting_row(
+            ui,
+            p,
+            "Floating card",
+            Some("Display the Lantern status card near the cursor."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut floating_card).changed() {
+                    actions.push(UiAction::SetFloatingCard(floating_card));
+                }
+            },
+        );
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
 
-        ui.add_space(8.0);
-        widgets::hline(ui, p);
-        ui.add_space(8.0);
+        setting_row(
+            ui,
+            p,
+            "Sound cues",
+            Some("Play subtle chimes when recording starts and stops."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut sounds).changed() {
+                    actions.push(UiAction::SetSounds(sounds));
+                }
+            },
+        );
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
 
-        // Full-width Quiet / whisper mode row
+        setting_row(
+            ui,
+            p,
+            "Restore clipboard",
+            Some("Put your previous clipboard contents back after pasting."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut restore_clipboard).changed() {
+                    actions.push(UiAction::SetRestoreClipboard(restore_clipboard));
+                }
+            },
+        );
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
+
         setting_row(
             ui,
             p,
@@ -557,15 +693,6 @@ fn render_general(
     });
 }
 
-fn render_toggle_cell(ui: &mut Ui, p: &Palette, width: f32, label: &str, val: &mut bool) {
-    ui.allocate_ui_with_layout(vec2(width, 30.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new(label).size(13.5).color(p.fg));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            widgets::pill_toggle(ui, p, val);
-        });
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Section 2: Voice & AI
 // ---------------------------------------------------------------------------
@@ -577,7 +704,38 @@ fn render_voice_ai(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Card 1: Speech recognition + Speech Models catalog
+    let avail_w = ui.available_width();
+    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+        let gap = 14.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_voice_speech_card(ui, p, view, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_voice_formatting_card(ui, p, view, actions);
+                ui.add_space(12.0);
+                render_voice_tone_card(ui, p, view, state, actions);
+            });
+        });
+    } else {
+        render_voice_speech_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_voice_formatting_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_voice_tone_card(ui, p, view, state, actions);
+    }
+}
+
+fn render_voice_speech_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Speech recognition", None, false, |ui| {
         setting_row(
             ui,
@@ -597,7 +755,7 @@ fn render_voice_ai(
                     "settings_speech_engine",
                     &mut choice,
                     _sel_lbl,
-                    220.0,
+                    175.0,
                     &opts,
                 ) {
                     actions.push(UiAction::SetSpeechEngine(choice));
@@ -606,17 +764,16 @@ fn render_voice_ai(
         );
 
         ui.add_space(10.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(10.0);
 
-        section_overline(ui, p, "SPEECH MODELS");
+        section_overline(ui, p, "Speech models");
         ui.add_space(6.0);
 
         let ms = view.model_status;
         if ms.install_active {
             Frame::default()
                 .fill(blend(p.surface, p.accent, 0.08))
-                .stroke(Stroke::new(1.0_f32, blend(p.line, p.accent, 0.55)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -658,7 +815,7 @@ fn render_voice_ai(
         for (idx, entry) in SPEECH_CATALOG.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(6.0);
-                widgets::hline(ui, p);
+                widgets::hline_soft(ui, p);
                 ui.add_space(6.0);
             }
             let installed = if entry.id == PARAKEET_ID {
@@ -670,7 +827,7 @@ fn render_voice_ai(
             let installing_this = ms.install_active && ms.install_target_id == entry.id;
 
             ui.horizontal(|ui| {
-                let info_w = (ui.available_width() - 150.0).max(160.0);
+                let info_w = (ui.available_width() - 125.0).max(150.0);
                 ui.allocate_ui_with_layout(
                     vec2(info_w, 0.0),
                     Layout::top_down(Align::Min),
@@ -680,7 +837,7 @@ fn render_voice_ai(
                             widgets::badge(ui, p, entry.tag, None);
                         });
                         ui.label(
-                            RichText::new(format!("{} MB · {}", entry.size_mb, entry.ram_note))
+                            RichText::new(format!("{} MB, {}", entry.size_mb, entry.ram_note))
                                 .size(11.5)
                                 .color(p.faint),
                         );
@@ -706,10 +863,14 @@ fn render_voice_ai(
             });
         }
     });
+}
 
-    ui.add_space(12.0);
-
-    // Card 2: AI formatting & Model Benchmarker
+fn render_voice_formatting_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     let (ollama_lbl, ollama_tint) = if view.ollama_available {
         ("Ollama ready", Some(p.green))
     } else {
@@ -730,7 +891,7 @@ fn render_voice_ai(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
         setting_row(
@@ -750,7 +911,7 @@ fn render_voice_ai(
                     "settings_formatting_style",
                     &mut style,
                     _sel_lbl,
-                    190.0,
+                    165.0,
                     &opts,
                 ) {
                     actions.push(UiAction::SetStyle(style));
@@ -759,7 +920,7 @@ fn render_voice_ai(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
         setting_row(
@@ -779,7 +940,7 @@ fn render_voice_ai(
                 };
                 let mut changed = false;
                 ComboBox::from_id_salt("settings_local_model")
-                    .width(190.0)
+                    .width(155.0)
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         if view.models.is_empty() {
@@ -802,11 +963,10 @@ fn render_voice_ai(
             },
         );
 
-        ui.add_space(10.0);
-        widgets::hline(ui, p);
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
 
-        // Model Benchmarker
         let ms = view.model_status;
         setting_row(
             ui,
@@ -849,7 +1009,6 @@ fn render_voice_ai(
             ui.add_space(8.0);
             Frame::default()
                 .fill(p.bg)
-                .stroke(Stroke::new(1.0_f32, p.line.gamma_multiply(0.6)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -902,17 +1061,22 @@ fn render_voice_ai(
                 });
         }
     });
+}
 
-    ui.add_space(12.0);
-
-    // Card 3: App-Aware Tone & Style
+fn render_voice_tone_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "App-Aware Tone & Style", None, false, |ui| {
         let mut auto_tone = view.settings.auto_app_tone;
         setting_row(
             ui,
             p,
             "Auto-detect tone by app",
-            Some("Casual for chat · Polished for email/docs · Technical for code"),
+            Some("Casual for chat, polished for email or docs, technical for code"),
             |ui| {
                 if widgets::pill_toggle(ui, p, &mut auto_tone).changed() {
                     actions.push(UiAction::SetAutoAppTone(auto_tone));
@@ -921,15 +1085,15 @@ fn render_voice_ai(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        section_overline(ui, p, "CUSTOM APP RULES");
+        section_overline(ui, p, "Custom app rules");
         ui.add_space(6.0);
 
         let mut submit_rule = false;
         ui.horizontal_wrapped(|ui| {
-            let input_w = (ui.available_width() - 230.0).clamp(140.0, 280.0);
+            let input_w = (ui.available_width() - 210.0).clamp(120.0, 220.0);
             let resp = ui.add(
                 TextEdit::singleline(&mut state.tone_app_input)
                     .hint_text("App name (e.g. Slack, VS Code)")
@@ -947,7 +1111,7 @@ fn render_voice_ai(
                 "settings_tone_preset_add",
                 &mut state.tone_preset_input,
                 _sel_lbl,
-                115.0,
+                110.0,
                 &tone_opts,
             );
 
@@ -978,7 +1142,7 @@ fn render_voice_ai(
         } else {
             for (idx, rule) in view.settings.app_tone_rules.iter().enumerate() {
                 if idx > 0 {
-                    widgets::hline(ui, p);
+                    widgets::hline_soft(ui, p);
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1007,29 +1171,38 @@ fn render_snippets(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Intro note
-    Frame::default()
-        .fill(blend(p.surface, p.accent, 0.07))
-        .stroke(Stroke::new(1.0_f32, p.line.gamma_multiply(0.75)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    "Spoken triggers expand automatically with whole-word safety — so short phrases never accidentally expand inside longer words.",
-                )
-                .size(13.0)
-                .color(p.muted),
-            );
-        });
-
-    ui.add_space(12.0);
-
-    // Add or edit snippet card
     if state.editing_snippet_idx.is_some_and(|i| i >= view.settings.snippets.len()) {
         state.editing_snippet_idx = None;
     }
+
+    let avail_w = ui.available_width();
+    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+        let gap = 14.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_snippets_form_card(ui, p, state, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_snippets_list_card(ui, p, view, state, actions);
+            });
+        });
+    } else {
+        render_snippets_form_card(ui, p, state, actions);
+        ui.add_space(12.0);
+        render_snippets_list_card(ui, p, view, state, actions);
+    }
+}
+
+fn render_snippets_form_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
     let card_title = if state.editing_snippet_idx.is_some() {
         "Edit voice snippet"
     } else {
@@ -1044,11 +1217,22 @@ fn render_snippets(
                     || i.consume_key(Modifiers::CTRL, Key::Enter)
             });
 
+        ui.add(
+            egui::Label::new(
+                RichText::new("Spoken triggers expand with whole-word safety so short phrases never fire inside longer words.")
+                    .size(12.0)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+
         ui.label(RichText::new("Spoken trigger").size(12.5).color(p.muted));
         ui.add_space(3.0);
         ui.add(
             TextEdit::singleline(&mut state.snippet_trigger)
                 .id(trigger_id)
+                .margin(Margin::symmetric(10, 7))
                 .hint_text("e.g. my email")
                 .desired_width(ui.available_width()),
         );
@@ -1060,6 +1244,7 @@ fn render_snippets(
             TextEdit::multiline(&mut state.snippet_expansion)
                 .id(expansion_id)
                 .desired_rows(3)
+                .margin(Margin::symmetric(10, 7))
                 .hint_text("e.g. alex@example.com")
                 .desired_width(ui.available_width()),
         );
@@ -1098,8 +1283,15 @@ fn render_snippets(
             }
         });
     });
+}
 
-    ui.add_space(12.0);
+fn render_snippets_list_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
     let n = view.settings.snippets.len();
     let suffix = if n == 1 { "snippet" } else { "snippets" };
     let count_badge = format!("{n} {suffix}");
@@ -1108,7 +1300,7 @@ fn render_snippets(
         widgets::frame_titled(ui, p, "Saved snippets", Some(&count_badge), false, |ui| {
             ui.label(
                 RichText::new(
-                    "No snippets saved yet. Add a trigger phrase above for email addresses, links, or standard sign-offs.",
+                    "No snippets saved yet. Add a trigger phrase for email addresses, links, or standard sign-offs.",
                 )
                 .size(13.0)
                 .color(p.muted),
@@ -1119,25 +1311,24 @@ fn render_snippets(
             for (idx, snippet) in view.settings.snippets.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(6.0);
-                    widgets::hline(ui, p);
+                    widgets::hline_soft(ui, p);
                     ui.add_space(6.0);
                 }
                 ui.horizontal(|ui| {
-                    let preview_w = (ui.available_width() - 135.0).max(140.0);
+                    let preview_w = (ui.available_width() - 125.0).max(120.0);
                     ui.allocate_ui_with_layout(
                         vec2(preview_w, 0.0),
-                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                        Layout::top_down(Align::Min),
                         |ui| {
                             ui.label(
                                 RichText::new(&snippet.trigger).size(13.5).strong().color(p.fg),
                             );
-                            ui.label(RichText::new("→").size(13.0).color(p.faint));
                             let preview = truncate_preview(&snippet.expansion, 140);
-                            ui.label(RichText::new(preview).size(13.0).color(p.muted));
+                            ui.label(RichText::new(preview).size(12.5).color(p.muted));
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         if widgets::ghost_btn(ui, p, "Delete", true).clicked() {
                             actions.push(UiAction::DeleteSnippet(idx));
                         }
@@ -1196,9 +1387,9 @@ fn render_appearance(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let next_btn = egui::Button::new(RichText::new("›").size(15.0).color(p.fg))
                     .fill(p.surface2)
-                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
                     .corner_radius(CornerRadius::same(6))
-                    .min_size(vec2(26.0, 24.0));
+                    .min_size(vec2(30.0, 30.0));
                 if ui
                     .add(next_btn)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1210,9 +1401,9 @@ fn render_appearance(
 
                 let prev_btn = egui::Button::new(RichText::new("‹").size(15.0).color(p.fg))
                     .fill(p.surface2)
-                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
                     .corner_radius(CornerRadius::same(6))
-                    .min_size(vec2(26.0, 24.0));
+                    .min_size(vec2(30.0, 30.0));
                 if ui
                     .add(prev_btn)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1225,7 +1416,7 @@ fn render_appearance(
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Pick any WCAG AA palette — previews instantly across Listen.")
+                            RichText::new("Pick any WCAG AA palette. Previews update instantly across Listen.")
                                 .size(12.5)
                                 .color(p.muted),
                         )
@@ -1269,13 +1460,7 @@ fn render_appearance(
         Some(view.settings.layout.label()),
         false,
         |ui| {
-            ui.label(
-                RichText::new(view.settings.layout.blurb())
-                    .size(12.5)
-                    .color(p.muted),
-            );
-            ui.add_space(10.0);
-
+        ui.add_space(4.0);
         let avail = ui.available_width();
         if avail >= 480.0 {
             let gap = 10.0;
@@ -1338,7 +1523,34 @@ fn render_prompt_lab(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Card 1: Target & Providers
+    let avail_w = ui.available_width();
+    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+        let gap = 14.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_prompt_lab_targets_card(ui, p, view, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_prompt_lab_cloud_card(ui, p, view, state, actions);
+            });
+        });
+    } else {
+        render_prompt_lab_targets_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_prompt_lab_cloud_card(ui, p, view, state, actions);
+    }
+}
+
+fn render_prompt_lab_targets_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Target & AI providers", None, false, |ui| {
         setting_row(
             ui,
@@ -1358,7 +1570,7 @@ fn render_prompt_lab(
                     "settings_prompt_target",
                     &mut target,
                     _sel_lbl,
-                    210.0,
+                    185.0,
                     &opts,
                 ) {
                     actions.push(UiAction::SetPromptTarget(target));
@@ -1367,7 +1579,7 @@ fn render_prompt_lab(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
         let provider_opts: Vec<(PromptProvider, &str)> = PromptProvider::ALL
@@ -1375,7 +1587,6 @@ fn render_prompt_lab(
             .map(|&prov| (prov, prov.label()))
             .collect();
 
-        // Writing AI
         setting_row(
             ui,
             p,
@@ -1389,7 +1600,7 @@ fn render_prompt_lab(
                     "settings_prompt_engine",
                     &mut prov,
                     _sel_lbl,
-                    190.0,
+                    175.0,
                     &provider_opts,
                 ) {
                     actions.push(UiAction::SetPromptEngine(prov));
@@ -1423,10 +1634,9 @@ fn render_prompt_lab(
         }
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        // Checking AI
         setting_row(
             ui,
             p,
@@ -1440,7 +1650,7 @@ fn render_prompt_lab(
                     "settings_prompt_judge",
                     &mut prov,
                     _sel_lbl,
-                    190.0,
+                    175.0,
                     &provider_opts,
                 ) {
                     actions.push(UiAction::SetPromptJudge(prov));
@@ -1473,10 +1683,15 @@ fn render_prompt_lab(
             );
         }
     });
+}
 
-    ui.add_space(12.0);
-
-    // Card 2: Paid cloud APIs
+fn render_prompt_lab_cloud_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Paid cloud APIs", None, false, |ui| {
         let mut cloud = view.settings.cloud_enabled;
         setting_row(
@@ -1500,7 +1715,7 @@ fn render_prompt_lab(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
         setting_row(
@@ -1528,8 +1743,9 @@ fn render_prompt_lab(
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.claude_model_input)
                         .id(claude_id)
+                        .margin(Margin::symmetric(10, 7))
                         .hint_text("claude-haiku-5-5")
-                        .desired_width(210.0),
+                        .desired_width(185.0),
                 );
                 if resp.changed() {
                     actions.push(UiAction::SetClaudeModel(state.claude_model_input.clone()));
@@ -1548,10 +1764,10 @@ fn render_prompt_lab(
         }
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        section_overline(ui, p, "ENVIRONMENT API KEYS");
+        section_overline(ui, p, "Environment API keys");
         ui.add_space(6.0);
         let (has_anthropic, has_openai, has_gemini) = view.api_keys_present;
         ui.horizontal_wrapped(|ui| {
@@ -1604,9 +1820,9 @@ fn render_provider_local_model_row(
 
 fn render_env_key_badge(ui: &mut Ui, p: &Palette, name: &str, present: bool) {
     let text = if present {
-        format!("{name} · Set")
+        format!("{name}: Set")
     } else {
-        format!("{name} · Not set")
+        format!("{name}: Not set")
     };
     let tint = if present { Some(p.green) } else { None };
     widgets::badge(ui, p, &text, tint);
@@ -1623,7 +1839,42 @@ fn render_system(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Card 0: App updates
+    let avail_w = ui.available_width();
+    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+        let gap = 14.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_system_updates_card(ui, p, view, actions);
+                ui.add_space(12.0);
+                render_system_maintenance_card(ui, p, state, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_system_shortcuts_card(ui, p, view);
+                ui.add_space(12.0);
+                render_system_diagnostics_card(ui, p, state, actions);
+            });
+        });
+    } else {
+        render_system_updates_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_system_shortcuts_card(ui, p, view);
+        ui.add_space(12.0);
+        render_system_maintenance_card(ui, p, state, actions);
+        ui.add_space(12.0);
+        render_system_diagnostics_card(ui, p, state, actions);
+    }
+}
+
+fn render_system_updates_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     let ver_badge = format!("v{}", crate::updater::CURRENT_VERSION);
     widgets::frame_titled(ui, p, "App updates", Some(&ver_badge), false, |ui| {
         use crate::updater::{UpdatePhase, CURRENT_VERSION};
@@ -1650,7 +1901,7 @@ fn render_system(
                 let sub = if u.notes.is_empty() {
                     format!("Signed Listen.exe ({mb:.1} MB) ready to download and install.")
                 } else {
-                    format!("{mb:.1} MB — {}", u.notes)
+                    format!("{mb:.1} MB: {}", u.notes)
                 };
                 (format!("Listen v{} is available", u.version), sub, false)
             }
@@ -1678,40 +1929,12 @@ fn render_system(
             UpdatePhase::Error(err) => ("Update failed".to_owned(), err.clone(), true),
         };
 
-        ui.label(RichText::new(&status_title).size(13.5).strong().color(p.fg));
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(&status_sub)
-                    .size(12.0)
-                    .color(if is_err { p.rec } else { p.muted }),
-            )
-            .wrap(),
-        );
-        if is_err {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Your current Listen.exe was not modified.")
-                    .size(11.5)
-                    .color(p.muted),
-            );
-        }
-        if let UpdatePhase::Downloading { downloaded, total, .. } = &view.update_status.phase {
-            let frac = if *total > 0 {
-                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            ui.add_space(6.0);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_height(6.0)
-                    .fill(p.accent),
-            );
-        }
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            match &view.update_status.phase {
+        setting_row(
+            ui,
+            p,
+            &status_title,
+            Some(&status_sub),
+            |ui| match &view.update_status.phase {
                 UpdatePhase::Checking => {
                     widgets::secondary_btn(ui, p, "Checking…", false);
                 }
@@ -1739,11 +1962,32 @@ fn render_system(
                         actions.push(UiAction::CheckAppUpdates);
                     }
                 }
-            }
-        });
+            },
+        );
+        if is_err {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Your current Listen.exe was not modified.")
+                    .size(11.5)
+                    .color(p.rec),
+            );
+        }
+        if let UpdatePhase::Downloading { downloaded, total, .. } = &view.update_status.phase {
+            let frac = if *total > 0 {
+                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add_space(6.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(6.0)
+                    .fill(p.accent),
+            );
+        }
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
         let mut auto_check = view.settings.auto_check_updates;
@@ -1751,7 +1995,7 @@ fn render_system(
             ui,
             p,
             "Check for updates on launch",
-            Some("Quietly checks GitHub Releases on startup and shows a banner when a signed update is ready."),
+            Some("Quietly checks GitHub Releases on startup and shows a banner when ready."),
             |ui| {
                 if widgets::pill_toggle(ui, p, &mut auto_check).changed() {
                     actions.push(UiAction::SetAutoCheckUpdates(auto_check));
@@ -1759,10 +2003,9 @@ fn render_system(
             },
         );
     });
+}
 
-    ui.add_space(12.0);
-
-    // Card 1: Keyboard shortcuts
+fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
     widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
         let dictation_key = if view.hotkey_display.is_empty() {
             "Right Ctrl"
@@ -1778,7 +2021,7 @@ fn render_system(
             (dictation_key, "Start or finish dictation"),
             (cmd_key, "Command Mode (edit highlighted text)"),
             ("Esc", "Cancel active recording"),
-            ("Ctrl+1 .. Ctrl+5", "Switch between pages"),
+            ("Ctrl+1 to Ctrl+5", "Switch between pages"),
             ("Ctrl+K", "Open command palette"),
             ("Ctrl+Enter", "Paste active Prompt Lab draft"),
         ];
@@ -1786,7 +2029,7 @@ fn render_system(
         for (idx, (key_lbl, desc)) in rows.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(5.0);
-                widgets::hline(ui, p);
+                widgets::hline_soft(ui, p);
                 ui.add_space(5.0);
             }
             ui.horizontal(|ui| {
@@ -1794,7 +2037,7 @@ fn render_system(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     Frame::default()
                         .fill(p.bg)
-                        .stroke(Stroke::new(1.0_f32, p.line))
+                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
@@ -1810,12 +2053,15 @@ fn render_system(
             });
         }
     });
+}
 
-    ui.add_space(12.0);
-
-    // Card 2: Saved files & maintenance
+fn render_system_maintenance_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Saved files & maintenance", None, false, |ui| {
-        // Clear drafts & recovery (2-step confirm)
         setting_row(
             ui,
             p,
@@ -1837,10 +2083,9 @@ fn render_system(
         );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        // Clear app logs (2-step confirm)
         setting_row(
             ui,
             p,
@@ -1861,10 +2106,14 @@ fn render_system(
             },
         );
     });
+}
 
-    ui.add_space(12.0);
-
-    // Card 3: Diagnostics
+fn render_system_diagnostics_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled(ui, p, "Diagnostics", None, false, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -1891,7 +2140,6 @@ fn render_system(
         };
         Frame::default()
             .fill(p.bg)
-            .stroke(Stroke::new(1.0_f32, p.line.gamma_multiply(0.55)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -2062,7 +2310,7 @@ pub fn render_hotkey_modal(
             }
 
             ui.add_space(12.0);
-            section_overline(ui, p, "QUICK PRESETS");
+            section_overline(ui, p, "Quick presets");
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {

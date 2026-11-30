@@ -139,6 +139,214 @@ pub fn hline(ui: &mut Ui, p: &Palette) {
     ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, p.line));
 }
 
+pub fn hline_soft(ui: &mut Ui, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    let col = if p.dark { p.line_faint() } else { p.line_soft() };
+    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, col));
+}
+
+/// Editorial serif display font (`Georgia` / `Cambria`), falling back cleanly to `humanist` in headless tests.
+pub fn serif_font(ui: &Ui, size: f32) -> FontId {
+    let has_serif = ui.fonts(|f| f.families().contains(&FontFamily::Name("serif".into())));
+    let family = if has_serif { "serif" } else { "humanist" };
+    FontId::new(size, FontFamily::Name(family.into()))
+}
+
+fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: [0, offset_y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 72 } else { 22 }),
+    }
+}
+
+fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
+    let bounds = rect.shrink(3.0);
+    if !bounds.is_positive() {
+        return Vec::new();
+    }
+    let step = 20.0_f32;
+    let col = p.accent.gamma_multiply(if p.dark { 0.055 } else { 0.065 });
+    let st = Stroke::new(1.0_f32, col);
+    let mut shapes = Vec::new();
+    let mut x = bounds.left() + step;
+    while x < bounds.right() {
+        shapes.push(Shape::line_segment([pos2(x, bounds.top()), pos2(x, bounds.bottom())], st));
+        x += step;
+    }
+    let mut y = bounds.top() + step;
+    while y < bounds.bottom() {
+        shapes.push(Shape::line_segment([pos2(bounds.left(), y), pos2(bounds.right(), y)], st));
+        y += step;
+    }
+    shapes
+}
+
+/// Tactile double-bezel chassis housing inspired by machined audio hardware:
+/// outer 4px recessed collar (`16px` radius) + soft elevation shadow + matte inner deck (`12px` radius)
+/// + subtle rounded inner specular rim highlight + optional drafting grid.
+pub fn machined_bezel_frame(
+    ui: &mut Ui,
+    p: &Palette,
+    focused: bool,
+    grid_bg: bool,
+    margin: Margin,
+    add: impl FnOnce(&mut Ui),
+) -> Rect {
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let outer_w = ui.available_width();
+    let pad = 4_i8;
+    let total_margin = Margin {
+        left: margin.left.saturating_add(pad),
+        right: margin.right.saturating_add(pad),
+        top: margin.top.saturating_add(pad),
+        bottom: margin.bottom.saturating_add(pad),
+    };
+    let content_w = (outer_w - (total_margin.left + total_margin.right) as f32).max(80.0);
+    let inner = Frame::default()
+        .inner_margin(total_margin)
+        .show(ui, |ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+            add(ui);
+        });
+    let outer_rect = inner.response.rect;
+    let inner_rect = outer_rect.shrink(pad as f32);
+    let bezel_fill = blend(p.bg, p.surface, if p.dark { 0.35 } else { 0.45 });
+    let inner_stroke = if focused { p.accent } else { p.line_soft() };
+    let shadow_shape = card_shadow(p, 14, 5).as_shape(inner_rect, CornerRadius::same(12));
+
+    let mut shapes = vec![
+        Shape::rect_filled(outer_rect, CornerRadius::same(16), bezel_fill),
+        Shape::rect_stroke(
+            outer_rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, p.line_faint()),
+            StrokeKind::Inside,
+        ),
+        Shape::from(shadow_shape),
+        Shape::rect_filled(inner_rect, CornerRadius::same(12), p.surface),
+    ];
+    if grid_bg {
+        shapes.extend(drafting_grid_shapes(inner_rect, p));
+    }
+    shapes.push(Shape::rect_stroke(
+        inner_rect.shrink(1.0),
+        CornerRadius::same(11),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_white_alpha(if p.dark { 10 } else { 110 }),
+        ),
+        StrokeKind::Inside,
+    ));
+    shapes.push(Shape::rect_stroke(
+        inner_rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, inner_stroke),
+        StrokeKind::Inside,
+    ));
+    ui.painter().set(bg_idx, Shape::Vec(shapes));
+    outer_rect
+}
+
+/// Soft-shadow elevated matte card (`12px` radius) with subtle rounded inner specular highlight.
+pub fn elevated_card(
+    ui: &mut Ui,
+    p: &Palette,
+    focused: bool,
+    margin: Margin,
+    add: impl FnOnce(&mut Ui),
+) -> Rect {
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let outer_w = ui.available_width();
+    let content_w = (outer_w - (margin.left + margin.right) as f32).max(80.0);
+    let inner = Frame::default()
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+            add(ui);
+        });
+    let rect = inner.response.rect;
+    let border = if focused { p.accent } else { p.line_soft() };
+    let shadow_shape = card_shadow(p, 14, 5).as_shape(rect, CornerRadius::same(12));
+    ui.painter().set(
+        bg_idx,
+        Shape::Vec(vec![
+            Shape::from(shadow_shape),
+            Shape::rect_filled(rect, CornerRadius::same(12), p.surface),
+            Shape::rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(11),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_white_alpha(if p.dark { 9 } else { 100 }),
+                ),
+                StrokeKind::Inside,
+            ),
+            Shape::rect_stroke(
+                rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            ),
+        ]),
+    );
+    rect
+}
+
+/// Circular machined hardware record puck (`54×54`) with recessed outer ring, solid core disc,
+/// centered mic/stop glyph, and instant keyboard focus ring.
+pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool) -> Response {
+    let size = 54.0_f32;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let painter = ui.painter();
+    let c = rect.center();
+    let outer_r = size * 0.5 - 1.0;
+    let ring_col = if !enabled {
+        p.line_faint()
+    } else if resp.hovered() || recording {
+        p.accent
+    } else {
+        p.line
+    };
+    painter.circle(c, outer_r, p.bg, Stroke::new(2.0_f32, ring_col));
+
+    let core_fill = if !enabled {
+        p.surface2
+    } else if recording {
+        p.rec
+    } else {
+        p.accent
+    };
+    let core_fg = if !enabled {
+        p.faint
+    } else if recording {
+        Color32::WHITE
+    } else {
+        p.accent_fg
+    };
+    let core_r = if resp.is_pointer_button_down_on() && enabled { 18.0 } else { 19.0 };
+    painter.circle_filled(c, core_r, core_fill);
+
+    if recording {
+        let stop_sq = Rect::from_center_size(c, vec2(12.0, 12.0));
+        painter.rect_filled(stop_sq, CornerRadius::same(2), core_fg);
+    } else {
+        let icon_rect = Rect::from_center_size(c, vec2(18.0, 18.0));
+        draw_icon(painter, icon_rect, Icon::Mic, core_fg);
+    }
+
+    if resp.has_focus() {
+        painter.circle_stroke(c, outer_r + 3.0, Stroke::new(2.0_f32, p.accent));
+    }
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 pub fn primary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
     let fill = if enabled { p.accent } else { p.surface2 };
     let fg = if enabled { p.accent_fg } else { p.faint };
@@ -274,6 +482,14 @@ pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
         pos2(rect.right() - 16.0, rect.center().y)
     };
     painter.text(lbl_pos, Align2::CENTER_CENTER, lbl, FontId::proportional(11.5), lbl_color);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.5),
+            CornerRadius::same(10),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -358,7 +574,7 @@ fn frame_titled_ext_with_badges(
     hovered_badges: &[bool],
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, Rect, Vec<Rect>) {
-    let border = if cfg.focused { p.accent } else { p.line };
+    let border = if cfg.focused { p.accent } else { p.line_soft() };
     let margin = cfg.margin.unwrap_or_else(|| {
         if cfg.compact {
             Margin { left: 14, right: 14, top: 14, bottom: 12 }
@@ -383,10 +599,12 @@ fn frame_titled_ext_with_badges(
     // `top_outer` so the border-inline legend sits cleanly inside reserved headroom.
     let mut rect = inner.response.rect;
     rect.min.y += top_outer as f32;
+    let shadow_shape = card_shadow(p, 10, 4).as_shape(rect, CornerRadius::same(12));
     let painter = ui.painter();
     painter.set(
         bg_idx,
         Shape::Vec(vec![
+            Shape::from(shadow_shape),
             Shape::rect_filled(rect, CornerRadius::same(12), p.surface),
             Shape::rect_stroke(
                 rect,
@@ -666,6 +884,7 @@ pub fn frame_titled_disclosure(
 
 /// Interactive Dictation Hotkey card with **"Hotkey" centered inline with the top border**
 /// and individual rounded keycap pills inside (e.g. `[Ctrl] + [→]` or `[Right Ctrl]`).
+#[allow(dead_code)]
 pub fn hotkey_card(ui: &mut Ui, p: &Palette, parts: &[String], active: bool) -> Response {
     let display_parts: Vec<&str> = if parts.is_empty() {
         vec!["Right Ctrl"]
@@ -785,14 +1004,14 @@ pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bo
     } else if resp.hovered() {
         cur.surface2
     } else {
-        cur.surface
+        cur.bg
     };
     let border = if selected {
         Stroke::new(1.8_f32, cur.accent)
     } else if resp.hovered() {
         Stroke::new(1.0_f32, cur.accent.gamma_multiply(0.7))
     } else {
-        Stroke::new(1.0_f32, cur.line)
+        Stroke::new(1.0_f32, cur.line_soft())
     };
     painter.rect_filled(rect, CornerRadius::same(10), fill);
     painter.rect_stroke(rect, CornerRadius::same(10), border, StrokeKind::Inside);
@@ -806,7 +1025,7 @@ pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bo
         let sx = rect.left() + pad + i as f32 * (sw_w + gap);
         let sr = Rect::from_min_size(pos2(sx, rect.top() + pad), vec2(sw_w, sw_h));
         painter.rect_filled(sr, CornerRadius::same(5), *col);
-        painter.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.0_f32, cur.line.gamma_multiply(0.65)), StrokeKind::Inside);
+        painter.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.0_f32, cur.line_soft()), StrokeKind::Inside);
     }
 
     let lbl_col = if selected { cur.fg } else { cur.muted };
@@ -817,6 +1036,14 @@ pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bo
         FontId::proportional(12.0),
         lbl_col,
     );
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.5),
+            CornerRadius::same(12),
+            Stroke::new(2.0_f32, cur.accent),
+            StrokeKind::Outside,
+        );
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -825,15 +1052,15 @@ pub fn layout_tile(ui: &mut Ui, p: &Palette, layout: LayoutId, selected: bool, w
     let h = 112.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
     let painter = ui.painter();
-    let fill = if selected { blend(p.surface, p.accent, 0.12) } else if resp.hovered() { p.surface2 } else { p.surface };
-    let border = if selected { Stroke::new(1.8_f32, p.accent) } else { Stroke::new(1.0_f32, p.line) };
+    let fill = if selected { blend(p.surface, p.accent, 0.12) } else if resp.hovered() { p.surface2 } else { p.bg };
+    let border = if selected { Stroke::new(1.8_f32, p.accent) } else { Stroke::new(1.0_f32, p.line_soft()) };
     painter.rect_filled(rect, CornerRadius::same(10), fill);
     painter.rect_stroke(rect, CornerRadius::same(10), border, StrokeKind::Inside);
 
     // Miniature window schematic
     let preview = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 10.0), vec2(width - 24.0, 52.0));
     painter.rect_filled(preview, CornerRadius::same(6), p.bg);
-    painter.rect_stroke(preview, CornerRadius::same(6), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+    painter.rect_stroke(preview, CornerRadius::same(6), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
 
     match layout {
         LayoutId::Desk => {
@@ -875,36 +1102,93 @@ pub fn layout_tile(ui: &mut Ui, p: &Palette, layout: LayoutId, selected: bool, w
         FontId::proportional(11.0),
         p.muted,
     );
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.5),
+            CornerRadius::same(12),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Miniature trend sparkline rendered natively via `egui::Painter` with hover tooltip.
+/// Miniature histogram + trend sparkline rendered natively via `egui::Painter` with hover tooltip.
 pub fn sparkline(ui: &mut Ui, p: &Palette, values: &[Option<f64>], size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    let baseline_y = rect.bottom() - 2.0;
+    painter.line_segment(
+        [pos2(rect.left() + 2.0, baseline_y), pos2(rect.right() - 2.0, baseline_y)],
+        Stroke::new(1.0_f32, p.line_faint()),
+    );
+
     let nums: Vec<(usize, f64)> = values.iter().enumerate().filter_map(|(i, v)| v.map(|x| (i, x))).collect();
-    if nums.len() < 2 {
+    if nums.is_empty() {
         return;
     }
+
     let min_v = nums.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
     let max_v = nums.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max);
-    let span = (max_v - min_v).max(1.0);
+    let flat = (max_v - min_v).abs() < 1e-6;
+    let span = (max_v - min_v).max(1e-6);
+    let bar_w = if values.len() > 5 { 5.0_f32 } else { 8.0_f32 };
+    let x_pad = (bar_w * 0.5 + 3.0).max(5.0);
+    let avail_x = (rect.width() - x_pad * 2.0).max(1.0);
+    let chart_h = (baseline_y - (rect.top() + 3.0)).max(8.0);
     let n = (values.len().saturating_sub(1)).max(1) as f32;
+
     let pts: Vec<Pos2> = nums
         .iter()
         .map(|(i, v)| {
-            let x = rect.left() + 3.0 + (*i as f32 / n) * (rect.width() - 6.0);
-            let norm = ((*v - min_v) / span) as f32;
-            let y = rect.bottom() - 3.0 - norm * (rect.height() - 6.0);
+            let x = if values.len() <= 1 {
+                rect.center().x
+            } else {
+                rect.left() + x_pad + (*i as f32 / n) * avail_x
+            };
+            let norm = if flat {
+                if *v > 0.0 { 0.55 } else { 0.08 }
+            } else {
+                (0.12 + 0.88 * ((*v - min_v) / span)) as f32
+            };
+            let y = baseline_y - norm * chart_h;
             pos2(x, y)
         })
         .collect();
-    ui.painter().add(Shape::line(pts.clone(), Stroke::new(1.6_f32, p.accent)));
+
     for (idx, &pt) in pts.iter().enumerate() {
         let is_last = idx + 1 == pts.len();
-        ui.painter().circle_filled(pt, if is_last { 2.8 } else { 1.8 }, p.accent.gamma_multiply(if is_last { 1.0 } else { 0.65 }));
+        let bar_rect = Rect::from_min_max(
+            pos2(pt.x - bar_w * 0.5, pt.y),
+            pos2(pt.x + bar_w * 0.5, baseline_y),
+        );
+        if bar_rect.height() >= 1.0 {
+            painter.rect_filled(
+                bar_rect,
+                CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
+                p.accent.gamma_multiply(if is_last { 0.28 } else { 0.14 }),
+            );
+        }
     }
+
+    if pts.len() >= 2 {
+        painter.add(Shape::line(pts.clone(), Stroke::new(1.6_f32, p.accent)));
+    }
+    for (idx, &pt) in pts.iter().enumerate() {
+        let is_last = idx + 1 == pts.len();
+        painter.circle_filled(
+            pt,
+            if is_last { 2.6 } else { 1.8 },
+            p.accent.gamma_multiply(if is_last { 1.0 } else { 0.72 }),
+        );
+    }
+
     if resp.hovered() {
-        let labels = ["3 wks ago", "2 wks ago", "Last wk", "This wk"];
+        let labels: &[&str] = if values.len() == 7 {
+            &["6d ago", "5d ago", "4d ago", "3d ago", "2d ago", "Yesterday", "Today"]
+        } else {
+            &["3 wks ago", "2 wks ago", "Last wk", "This wk"]
+        };
         let summary: Vec<String> = nums
             .iter()
             .map(|(i, v)| {

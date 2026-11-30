@@ -2755,7 +2755,7 @@ impl ListenApp {
                         let pad = f32::from(nav.pad_x);
                         ui.painter().line_segment(
                             [pos2(rect.left() - pad, rect.bottom()), pos2(rect.right() + pad, rect.bottom())],
-                            Stroke::new(1.0_f32, p.line),
+                            Stroke::new(1.0_f32, p.line_soft()),
                         );
                         // Claim Quit on the right FIRST so nav pills can never overlap it at any width or zoom.
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2768,6 +2768,9 @@ impl ListenApp {
                             if self.meeting_ui.active || self.meeting_ui.summarizing {
                                 ui.add_space(6.0);
                                 self.render_live_meeting_pill_rtl(ui, p, nav.show_wordmark, &mut actions);
+                            } else if win_w >= 820.0 {
+                                ui.add_space(6.0);
+                                ui::widgets::badge(ui, p, "Ready", Some(p.green));
                             }
                             ui.add_space(8.0);
                             let left_w = ui.available_width().max(120.0);
@@ -2796,26 +2799,36 @@ impl ListenApp {
                                                     );
                                                 }
                                                 ui.add_space(nav.brand_gap);
-                                                for pg in Page::ALL {
-                                                    let lbl = if nav.short_lab && pg == Page::Lab {
-                                                        "Lab"
-                                                    } else {
-                                                        pg.label()
-                                                    };
-                                                    if nav_pill_sized(
-                                                        ui,
-                                                        p,
-                                                        lbl,
-                                                        self.page == pg,
-                                                        false,
-                                                        nav.font_size,
-                                                        nav.btn_pad_x,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        actions.push(UiAction::GoPage(pg));
-                                                    }
-                                                }
+                                                Frame::default()
+                                                    .fill(p.bg)
+                                                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .inner_margin(Margin::same(3))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                                            for pg in Page::ALL {
+                                                                let lbl = if nav.short_lab && pg == Page::Lab {
+                                                                    "Lab"
+                                                                } else {
+                                                                    pg.label()
+                                                                };
+                                                                if nav_pill_sized(
+                                                                    ui,
+                                                                    p,
+                                                                    lbl,
+                                                                    self.page == pg,
+                                                                    false,
+                                                                    nav.font_size,
+                                                                    nav.btn_pad_x,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    actions.push(UiAction::GoPage(pg));
+                                                                }
+                                                            }
+                                                        });
+                                                    });
                                             });
                                         });
                                 },
@@ -2834,7 +2847,7 @@ impl ListenApp {
                         let rect = ui.max_rect();
                         ui.painter().line_segment(
                             [pos2(rect.right() + 14.0, rect.top() - 18.0), pos2(rect.right() + 14.0, rect.bottom() + 18.0)],
-                            Stroke::new(1.0_f32, p.line),
+                            Stroke::new(1.0_f32, p.line_soft()),
                         );
                         ui.horizontal(|ui| {
                             ui::widgets::brand_mark(ui, p, 28.0);
@@ -2862,62 +2875,127 @@ impl ListenApp {
             }
             LayoutId::Compact => {
                 egui::TopBottomPanel::top("compact-rail")
-                    .exact_height(54.0)
+                    .exact_height(48.0)
                     .show_separator_line(false)
-                    .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(10, 0)))
+                    .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(12, 0)))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
                         ui.painter().line_segment(
-                            [pos2(rect.left() - 10.0, rect.bottom()), pos2(rect.right() + 10.0, rect.bottom())],
-                            Stroke::new(1.0_f32, p.line),
+                            [pos2(rect.left() - 12.0, rect.bottom()), pos2(rect.right() + 12.0, rect.bottom())],
+                            Stroke::new(1.0_f32, p.line_soft()),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if nav_pill_sized(ui, p, "Quit", false, false, 12.5, 6.0)
-                                .on_hover_text("Quit Listen completely")
-                                .clicked()
-                            {
-                                actions.push(UiAction::RequestQuit);
-                            }
-                            if self.meeting_ui.active || self.meeting_ui.summarizing {
-                                ui.add_space(4.0);
-                                self.render_live_meeting_pill_rtl(ui, p, false, &mut actions);
-                            }
-                            ui.add_space(6.0);
-                            let left_w = ui.available_width().max(120.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(left_w, 54.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_w);
-                                    egui::ScrollArea::horizontal()
-                                        .id_salt("compact_nav_scroll")
-                                        .auto_shrink([false, false])
-                                        .scroll_bar_visibility(
-                                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                                        )
-                                        .show(ui, |ui| {
-                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                                ui.spacing_mut().item_spacing.x = 3.0;
-                                                ui::widgets::brand_mark(ui, p, 24.0);
-                                                ui.add_space(4.0);
-                                                for pg in Page::ALL {
-                                                    let short = match pg {
-                                                        Page::Lab => "Lab",
-                                                        _ => pg.label(),
-                                                    };
-                                                    if nav_pill_sized(ui, p, short, self.page == pg, false, 12.5, 6.0)
-                                                        .clicked()
-                                                    {
-                                                        actions.push(UiAction::GoPage(pg));
-                                                    }
-                                                }
-                                            });
-                                        });
-                                },
+                        ui.horizontal(|ui| {
+                            ui.set_height(48.0);
+                            ui::widgets::brand_mark(ui, p, 24.0);
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(self.page.label())
+                                    .font(FontId::new(15.5, FontFamily::Name("humanist".into())))
+                                    .strong()
+                                    .color(p.fg),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if nav_pill_sized(ui, p, "Quit", false, false, 12.5, 8.0)
+                                    .on_hover_text("Quit Listen completely")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::RequestQuit);
+                                }
+                                if self.meeting_ui.active || self.meeting_ui.summarizing {
+                                    ui.add_space(6.0);
+                                    self.render_live_meeting_pill_rtl(ui, p, false, &mut actions);
+                                } else {
+                                    ui.add_space(6.0);
+                                    ui::widgets::badge(ui, p, "Ready", Some(p.green));
+                                }
+                            });
                         });
                     });
-                self.render_central(ctx, p, 480.0, Margin::symmetric(16, 16), &mut actions);
+
+                egui::TopBottomPanel::bottom("compact-dock")
+                    .exact_height(56.0)
+                    .show_separator_line(false)
+                    .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(6, 5)))
+                    .show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        ui.painter().line_segment(
+                            [pos2(rect.left() - 6.0, rect.top() - 5.0), pos2(rect.right() + 6.0, rect.top() - 5.0)],
+                            Stroke::new(1.0_f32, p.line_soft()),
+                        );
+                        let avail_w = ui.available_width();
+                        let col_w = (avail_w / Page::ALL.len() as f32).floor().max(52.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for pg in Page::ALL {
+                                let short = match pg {
+                                    Page::Lab => "Lab",
+                                    Page::Meetings => "Meet",
+                                    _ => pg.label(),
+                                };
+                                let active = self.page == pg;
+                                let (btn_rect, resp) = ui.allocate_exact_size(vec2(col_w, 46.0), Sense::click());
+                                let tile_rect = btn_rect.shrink2(vec2(2.0, 2.0));
+                                let painter = ui.painter();
+                                let active_fill = if p.dark { p.surface2 } else { p.surface };
+                                let hover_fill = if p.dark { p.surface } else { p.surface2 };
+                                let fill = if active {
+                                    active_fill
+                                } else if resp.hovered() {
+                                    hover_fill
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if fill != Color32::TRANSPARENT {
+                                    painter.rect_filled(tile_rect, CornerRadius::same(8), fill);
+                                }
+                                if active {
+                                    painter.rect_stroke(
+                                        tile_rect,
+                                        CornerRadius::same(8),
+                                        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    painter.line_segment(
+                                        [
+                                            pos2(tile_rect.center().x - 9.0, tile_rect.top() + 2.0),
+                                            pos2(tile_rect.center().x + 9.0, tile_rect.top() + 2.0),
+                                        ],
+                                        Stroke::new(2.0_f32, p.accent),
+                                    );
+                                }
+                                let col = if active || resp.hovered() {
+                                    p.fg
+                                } else {
+                                    p.muted
+                                };
+                                let icon_rect = egui::Rect::from_center_size(
+                                    pos2(btn_rect.center().x, btn_rect.top() + 14.0),
+                                    vec2(16.0, 16.0),
+                                );
+                                ui::widgets::draw_icon(painter, icon_rect, ui::widgets::page_icon(pg), col);
+                                painter.text(
+                                    pos2(btn_rect.center().x, btn_rect.bottom() - 10.0),
+                                    Align2::CENTER_CENTER,
+                                    short,
+                                    FontId::proportional(11.0),
+                                    col,
+                                );
+                                if resp.has_focus() {
+                                    painter.rect_stroke(
+                                        btn_rect.shrink2(vec2(2.0, 1.0)),
+                                        CornerRadius::same(8),
+                                        Stroke::new(2.0_f32, p.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    actions.push(UiAction::GoPage(pg));
+                                }
+                            }
+                        });
+                    });
+
+                self.render_central(ctx, p, 480.0, Margin::symmetric(14, 14), &mut actions);
             }
         }
         actions
@@ -4290,19 +4368,26 @@ fn nav_pill_sized(
     font_size: f32,
     pad_x: f32,
 ) -> egui::Response {
-    let fill = if active { blend(p.surface, p.accent, 0.14) } else { Color32::TRANSPARENT };
-    let stroke = if active { Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75)) } else { Stroke::NONE };
+    let fill = if active { p.surface } else { Color32::TRANSPARENT };
+    let stroke = if active { Stroke::new(1.0_f32, p.line_soft()) } else { Stroke::NONE };
     let fg = if active { p.fg } else { p.muted };
     let min_w = if full_width { ui.available_width() } else { 0.0 };
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = vec2(pad_x, 6.0);
+    ui.spacing_mut().button_padding = vec2(pad_x, 5.0);
     let b = egui::Button::new(RichText::new(label).size(font_size).color(fg))
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(min_w, 32.0));
+        .corner_radius(CornerRadius::same(7))
+        .min_size(vec2(min_w, 30.0));
     let resp = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.spacing_mut().button_padding = prev_pad;
+    if active {
+        let top_col = Color32::from_white_alpha(if p.dark { 22 } else { 170 });
+        ui.painter().line_segment(
+            [pos2(resp.rect.left() + 7.0, resp.rect.top() + 0.75), pos2(resp.rect.right() - 7.0, resp.rect.top() + 0.75)],
+            Stroke::new(1.0_f32, top_col),
+        );
+    }
     resp
 }
 
@@ -4447,6 +4532,11 @@ fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("humanist".into(), Arc::new(FontData::from_owned(b)));
         humanist.insert(0, "humanist".into());
     }
+    let mut serif = prop.clone();
+    if let Some(b) = read(&["georgia.ttf", "cambria.ttc", "times.ttf"]) {
+        fonts.font_data.insert("serif".into(), Arc::new(FontData::from_owned(b)));
+        serif.insert(0, "serif".into());
+    }
     let mut transcript = prop.clone();
     if let Some(b) = read(&["segoeui.ttf", "Candara.ttf"]) {
         fonts.font_data.insert("lantern-transcript".into(), Arc::new(FontData::from_owned(b)));
@@ -4456,6 +4546,7 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
     fonts.families.insert(FontFamily::Name("humanist".into()), humanist);
+    fonts.families.insert(FontFamily::Name("serif".into()), serif);
     ctx.set_fonts(fonts);
 }
 
@@ -5298,6 +5389,9 @@ mod close_policy_tests {
         fonts
             .families
             .insert(eframe::egui::FontFamily::Name("humanist".into()), prop.clone());
+        fonts
+            .families
+            .insert(eframe::egui::FontFamily::Name("serif".into()), prop.clone());
         fonts.families.insert(
             eframe::egui::FontFamily::Name("lantern-transcript".into()),
             prop,
@@ -5408,7 +5502,7 @@ mod close_policy_tests {
             .get(&eframe::egui::FontFamily::Proportional)
             .cloned()
             .unwrap_or_default();
-        for fam in ["semibold", "humanist", "lantern-transcript"] {
+        for fam in ["semibold", "humanist", "serif", "lantern-transcript"] {
             fonts
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
@@ -5835,5 +5929,213 @@ mod close_policy_tests {
         // Rejects collision with index 1.
         assert!(super::update_snippet_at(&mut snippets, 0, "Sign Off", "dup").is_err());
         assert_eq!(snippets[0].trigger, "work email");
+    }
+
+    #[test]
+    fn tactile_atelier_shell_and_pages_render_without_glitches() {
+        fn collect_texts(shape: &eframe::egui::Shape, out: &mut Vec<(eframe::egui::Pos2, String)>) {
+            match shape {
+                eframe::egui::Shape::Text(t) => out.push((t.pos, t.galley.text().to_owned())),
+                eframe::egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect_texts(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("tactile-atelier-shell");
+        let mut app = make_test_app(&path);
+        app.history.push(crate::storage::HistoryEntry {
+            when: "2026-11-30 09:21".into(),
+            unix: 1_796_059_260,
+            raw: "test dictation".into(),
+            cleaned: "Ship the native Rust UI across dark and light themes.".into(),
+            seconds: 3.0,
+            processing_secs: 0.4,
+            engine: "parakeet".into(),
+            outcome: "paste confirmed".into(),
+            app_name: "Discord".into(),
+            app_icon: None,
+            kind: String::new(),
+        });
+        app.meeting_ui.notes.push(crate::meeting::MeetingNote {
+            id: 1,
+            ts: "2026-11-25 10:00".into(),
+            title: "Weekly Product Sync".into(),
+            duration_secs: 185,
+            loopback_used: true,
+            transcript: "Checked layout and contrast.".into(),
+            summary: "Verified layout across Desk and Compact.".into(),
+            action_items: vec!["Check dark and light contrast".into()],
+        });
+
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        for (layout, size) in [
+            (crate::theme::LayoutId::Compact, eframe::egui::vec2(480.0, 760.0)),
+            (crate::theme::LayoutId::Desk, eframe::egui::vec2(920.0, 760.0)),
+        ] {
+            app.settings.layout = layout;
+            for theme in [crate::theme::ThemeId::WarmCharcoal, crate::theme::ThemeId::Paper] {
+                app.settings.theme = theme;
+                let p = theme.palette();
+                for page in super::Page::ALL {
+                    app.page = page;
+                    let sections: &[crate::ui::SettingsSection] = if page == super::Page::Settings {
+                        &crate::ui::SettingsSection::ALL
+                    } else {
+                        &[crate::ui::SettingsSection::General]
+                    };
+                    for &sec in sections {
+                        app.settings_ui.section = sec;
+                        let out = ctx.run(
+                            eframe::egui::RawInput {
+                                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                                    eframe::egui::Pos2::ZERO,
+                                    size,
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                let _ = app.render_shell(ctx, &p);
+                            },
+                        );
+                        let mut texts = Vec::new();
+                        for clipped in &out.shapes {
+                            collect_texts(&clipped.shape, &mut texts);
+                        }
+                        for (_, txt) in &texts {
+                            assert!(
+                                !txt.contains('\u{2713}') && !txt.contains('\u{25be}'),
+                                "{layout:?}/{theme:?}/{page:?}/{sec:?}: found missing-glyph unicode in {txt:?}"
+                            );
+                        }
+                        if layout == crate::theme::LayoutId::Compact {
+                            for expected in ["Dictate", "Lab", "Meet", "History", "Settings"] {
+                                assert!(
+                                    texts.iter().any(|(pos, txt)| txt == expected && pos.y >= 700.0),
+                                    "{theme:?}/{page:?}: Compact bottom dock missing '{expected}'"
+                                );
+                            }
+                            if page == super::Page::Settings {
+                                assert!(
+                                    !texts.iter().any(|(pos, txt)| txt == "Settings" && pos.y > 55.0 && pos.y < 140.0),
+                                    "{theme:?}: Compact Settings duplicated 'Settings' heading in body"
+                                );
+                            }
+                        } else if sec == crate::ui::SettingsSection::General {
+                            if page == super::Page::Meetings {
+                                assert!(texts.iter().any(|(_, txt)| txt == "Meeting archive"));
+                            }
+                            if page == super::Page::History {
+                                for kpi in ["Today", "This week", "Pace", "Avg speed"] {
+                                    assert!(texts.iter().any(|(_, txt)| txt == kpi), "Missing KPI '{kpi}'");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Regression: Compact Prompt Lab open drawer + floating annotation clear compact dock + footer.
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.settings.theme = crate::theme::ThemeId::WarmCharcoal;
+        app.page = super::Page::Lab;
+        app.lab_ui.draft = "Test prompt draft for compact drawer spacing".into();
+        app.lab_ui.prev_draft = Some("Earlier revision".into());
+        app.lab_ui.revisions = vec![(0, "v1".into()), (1, "v2 · Engineered".into())];
+        app.lab_ui.current_rev = 1;
+        app.lab_ui.show_more_menu = true;
+        app.lab_ui.floating_annotation = Some(crate::ui::FloatingAnnotationState {
+            quote: "compact drawer".into(),
+            note: "Must stay above footer".into(),
+            anchor_pos: [300.0, 720.0],
+            opened_frame: 0,
+            needs_focus: false,
+        });
+        let p_warm = app.settings.theme.palette();
+        let mut lab_out = eframe::egui::FullOutput::default();
+        for _ in 0..2 {
+            lab_out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(480.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p_warm);
+                },
+            );
+        }
+        let mut lab_texts = Vec::new();
+        for clipped in &lab_out.shapes {
+            collect_texts(&clipped.shape, &mut lab_texts);
+        }
+        let drawer_item_y = lab_texts
+            .iter()
+            .find(|(_, txt)| txt == "Save favorite")
+            .map(|(pos, _)| pos.y)
+            .expect("Compact Lab More menu drawer item must render");
+        assert!(
+            drawer_item_y < 630.0,
+            "Compact Lab drawer item y={drawer_item_y} overlaps lab-compact-footer / compact-dock"
+        );
+        let float_btn_y = lab_texts
+            .iter()
+            .find(|(_, txt)| txt == "Pin note")
+            .map(|(pos, _)| pos.y)
+            .expect("Floating annotation Pin note button must render");
+        assert!(
+            float_btn_y < 635.0,
+            "Floating annotation Pin note y={float_btn_y} overlaps lab-compact-footer / compact-dock"
+        );
+        assert!(
+            lab_texts.iter().any(|(_, txt)| txt == "Changes"),
+            "Narrow Prompt Lab header must still show Changes toggle"
+        );
+
+        // Regression: Medium-width Meetings header renders audio source pill once (no duplication).
+        app.settings.layout = crate::theme::LayoutId::Desk;
+        app.page = super::Page::Meetings;
+        let meet_out = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(510.0, 760.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p_warm);
+            },
+        );
+        let mut meet_texts = Vec::new();
+        for clipped in &meet_out.shapes {
+            collect_texts(&clipped.shape, &mut meet_texts);
+        }
+        let pill_count = meet_texts
+            .iter()
+            .filter(|(_, txt)| txt == "Mic + System audio" || txt == "Mic only")
+            .count();
+        assert_eq!(pill_count, 1, "Expected 1 audio source pill at medium width, got {pill_count}");
+
+        remove_test_profile(&path);
     }
 }

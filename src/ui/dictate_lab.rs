@@ -59,36 +59,13 @@ pub fn render_dictate(
     let loading = !recording && !working && matches!(view.snap.engine, EngineState::Loading);
     let unavailable = !recording && !working && matches!(view.snap.engine, EngineState::Unavailable(_));
 
-    // Hero section: horizontal on wide (>= 560px), stacked cleanly on compact (< 560px).
-    let wide = ui.available_width() >= 560.0;
-    if wide {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 22.0;
-            if widgets::hotkey_card(ui, p, view.hotkey_parts, recording).clicked() {
-                actions.push(UiAction::OpenHotkeyPicker);
-            }
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                render_hero_details(
-                    ui, p, view, recording, working, loading, unavailable, show_how, actions,
-                );
-            });
-        });
-    } else {
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            if widgets::hotkey_card(ui, p, view.hotkey_parts, recording).clicked() {
-                actions.push(UiAction::OpenHotkeyPicker);
-            }
-            ui.add_space(12.0);
-            render_hero_details(
-                ui, p, view, recording, working, loading, unavailable, show_how, actions,
-            );
-        });
-    }
-
-    ui.add_space(16.0);
-    widgets::hline(ui, p);
+    // Top tactile voice instrument deck (double-bezel housing + drafting grid, no border-inline legend)
+    widgets::machined_bezel_frame(ui, p, recording, true, Margin::symmetric(16, 14), |ui| {
+        let can_start = !working && !loading && !unavailable;
+        render_hero_details(
+            ui, p, view, recording, working, loading, unavailable, can_start, show_how, actions,
+        );
+    });
 
     // Live provisional transcript box (shown while recording or in demo mode).
     if recording {
@@ -96,17 +73,31 @@ pub fn render_dictate(
         render_live_transcript(ui, p, view);
     }
 
-    // In-app sandbox card ("Try voice here").
+    // Below the top portion: keep border-inline titles starting with Voice test monitor.
     ui.add_space(14.0);
     render_dictate_sandbox_card(ui, p, dictate_ui, actions);
 
-    // Vocabulary section.
     ui.add_space(14.0);
-    render_vocabulary_card(ui, p, view, dictate_ui, vocab_buf, actions);
-
-    // Recent collapsible card.
-    ui.add_space(14.0);
-    render_recent_card(ui, p, view, recent_open, actions);
+    let avail_w = ui.available_width();
+    if avail_w >= 620.0 {
+        let gap = 12.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_vocabulary_card(ui, p, view, dictate_ui, vocab_buf, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_recent_card(ui, p, view, recent_open, actions);
+            });
+        });
+    } else {
+        render_vocabulary_card(ui, p, view, dictate_ui, vocab_buf, actions);
+        ui.add_space(14.0);
+        render_recent_card(ui, p, view, recent_open, actions);
+    }
 }
 
 fn render_clipboard_recovery_banner(
@@ -196,6 +187,7 @@ fn render_hero_details(
     working: bool,
     loading: bool,
     unavailable: bool,
+    can_start: bool,
     show_how: &mut bool,
     actions: &mut Vec<UiAction>,
 ) {
@@ -220,48 +212,15 @@ fn render_hero_details(
         ("speech offline", p.rec, false, None)
     } else if view.settings.cleanup && !view.ollama_available {
         (
-            "ready · local (AI off)",
+            "ready, AI off",
             p.muted,
             false,
             Some("Ollama is not running. Local speech and basic formatting still work; start Ollama or adjust Settings → Voice & AI for AI cleanup."),
         )
     } else {
-        ("ready · local speech", p.green, false, None)
+        ("ready, local speech", p.green, false, None)
     };
 
-    // Top row: waveform instrument + big headline + right-aligned status dot & text.
-    ui.horizontal(|ui| {
-        widgets::quiet_instrument(ui, p, recording, view.time_secs);
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(headline)
-                .font(FontId::new(26.0, humanist))
-                .color(p.fg),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            let status_lbl = ui.label(RichText::new(status_text).size(12.0).color(p.muted));
-            if let Some(tip) = status_hint {
-                status_lbl.on_hover_text(tip);
-            }
-            draw_status_dot(ui, status_color, pulse, view.time_secs);
-            if recording {
-                if let Some(started) = view.snap.started {
-                    let secs = started.elapsed().as_secs();
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("{}:{:02}", secs / 60, secs % 60))
-                            .font(FontId::monospace(13.0))
-                            .color(p.rec),
-                    );
-                }
-            }
-        });
-    });
-
-    ui.add_space(6.0);
-
-    // Subtitle instruction.
     let subtitle = if recording {
         "Release the hotkey to finish. Esc cancels.".to_owned()
     } else if working {
@@ -279,61 +238,175 @@ fn render_hero_details(
             format!("Speech engine unavailable ({reason}). Check Settings → Voice & AI.")
         }
     } else {
-        format!(
-            "Press {} to start. Press it again to finish.",
-            view.hotkey_display
-        )
+        "Hold or tap your hotkey anywhere, or press the mic puck to test here.".to_owned()
     };
-    ui.label(
-        RichText::new(subtitle)
-            .size(14.0)
-            .line_height(Some(21.0))
-            .color(p.muted),
-    );
 
-    ui.add_space(12.0);
+    let hotkey_text = if view.hotkey_display.is_empty() {
+        "Right Ctrl"
+    } else {
+        view.hotkey_display
+    };
 
-    // Action row: Try voice here / Finish recording, Cancel recording, How it works disclosure, and live meter bars.
-    let mut bars_drawn = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if recording {
-            if widgets::primary_btn(ui, p, "Finish recording", true).clicked() {
-                actions.push(UiAction::FinishDictation);
+    let wide_stage = ui.available_width() >= 560.0;
+    if wide_stage {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let puck_tip = if recording {
+                "Finish recording test"
+            } else {
+                "Start a quick mic test in Voice test monitor below"
+            };
+            let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start)
+                .on_hover_text(puck_tip);
+            if puck.clicked() {
+                if recording {
+                    actions.push(UiAction::FinishDictation);
+                } else if can_start {
+                    actions.push(UiAction::StartDictation);
+                }
             }
-            if widgets::ghost_btn(ui, p, "Cancel recording", true).clicked() {
-                actions.push(UiAction::CancelDictation);
+
+            let right_reserve = if recording { 222.0 } else { 172.0 };
+            let center_w = (ui.available_width() - right_reserve).max(180.0);
+            ui.allocate_ui_with_layout(vec2(center_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(center_w);
+                ui.label(
+                    RichText::new(headline)
+                        .font(FontId::new(22.0, humanist.clone()))
+                        .color(p.fg),
+                );
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&subtitle).size(13.0).color(p.muted)).wrap(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    let hk_btn = egui::Button::new(
+                        RichText::new(hotkey_text)
+                            .font(FontId::monospace(12.0))
+                            .strong()
+                            .color(p.fg),
+                    )
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(0.0, 28.0));
+                    if ui
+                        .add(hk_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to change dictation hotkey")
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenHotkeyPicker);
+                    }
+                    if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                        actions.push(UiAction::CancelDictation);
+                    }
+                    if widgets::disclosure_btn(ui, p, "How it works", *show_how, 12.5, false, p.accent).clicked() {
+                        *show_how = !*show_how;
+                    }
+                });
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let status_lbl = ui.label(RichText::new(status_text).size(12.0).color(p.muted));
+                if let Some(tip) = status_hint {
+                    status_lbl.on_hover_text(tip);
+                }
+                draw_status_dot(ui, status_color, pulse, view.time_secs);
+                if recording {
+                    if let Some(started) = view.snap.started {
+                        let secs = started.elapsed().as_secs();
+                        ui.label(
+                            RichText::new(format!("{}:{:02}", secs / 60, secs % 60))
+                                .font(FontId::monospace(12.5))
+                                .color(p.rec),
+                        );
+                    }
+                    widgets::hero_bars(ui, p, view.levels, true, view.time_secs);
+                } else {
+                    widgets::quiet_instrument(ui, p, false, view.time_secs);
+                }
+            });
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start);
+            if puck.clicked() {
+                if recording {
+                    actions.push(UiAction::FinishDictation);
+                } else if can_start {
+                    actions.push(UiAction::StartDictation);
+                }
             }
-        } else {
-            let can_start = !working && !loading && !unavailable;
-            if widgets::primary_btn(ui, p, "Try voice here", can_start)
-                .on_hover_text("Start a quick mic test in the sandbox below")
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(headline)
+                        .font(FontId::new(20.0, humanist))
+                        .color(p.fg),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    draw_status_dot(ui, status_color, pulse, view.time_secs);
+                    let status_lbl = ui.label(RichText::new(status_text).size(12.0).color(p.muted));
+                    if let Some(tip) = status_hint {
+                        status_lbl.on_hover_text(tip);
+                    }
+                    if recording {
+                        if let Some(started) = view.snap.started {
+                            let secs = started.elapsed().as_secs();
+                            ui.label(
+                                RichText::new(format!("{}:{:02}", secs / 60, secs % 60))
+                                    .font(FontId::monospace(12.0))
+                                    .color(p.rec),
+                            );
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(&subtitle).size(12.5).color(p.muted)).wrap());
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let hk_btn = egui::Button::new(
+                RichText::new(hotkey_text)
+                    .font(FontId::monospace(12.0))
+                    .strong()
+                    .color(p.fg),
+            )
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_soft()))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(vec2(0.0, 28.0));
+            if ui
+                .add(hk_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                actions.push(UiAction::StartDictation);
+                actions.push(UiAction::OpenHotkeyPicker);
             }
-        }
-        if widgets::disclosure_btn(ui, p, "How it works", *show_how, 13.0, false, p.accent).clicked() {
-            *show_how = !*show_how;
-        }
-
-        if recording && ui.available_width() >= 90.0 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                actions.push(UiAction::CancelDictation);
+            }
+            if widgets::disclosure_btn(ui, p, "How it works", *show_how, 12.5, false, p.accent).clicked() {
+                *show_how = !*show_how;
+            }
+            if recording {
                 widgets::hero_bars(ui, p, view.levels, true, view.time_secs);
-            });
-            bars_drawn = true;
-        }
-    });
-    if recording && !bars_drawn {
-        ui.add_space(6.0);
-        widgets::hero_bars(ui, p, view.levels, true, view.time_secs);
+            }
+        });
     }
 
     if *show_how {
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         Frame::default()
-            .fill(p.surface2)
-            .stroke(Stroke::new(1.0_f32, p.line_soft()))
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_faint()))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -428,14 +501,14 @@ fn render_dictate_sandbox_card(
 ) {
     let sandbox_id = egui::Id::new(DICTATE_SANDBOX_ID);
     let focused = ui.ctx().memory(|m| m.has_focus(sandbox_id));
-    widgets::frame_titled(ui, p, "Try voice here", None, focused, |ui| {
+    widgets::frame_titled(ui, p, "Voice test monitor", None, focused, |ui| {
         let resp = ui.add(
             TextEdit::multiline(&mut dictate_ui.sandbox_text)
                 .id(sandbox_id)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(10, 8))
-                .hint_text("Speak here to test your mic — your words stay right here."),
+                .hint_text("Speak here to test your mic. Your words stay right here."),
         );
         let has_text = !dictate_ui.sandbox_text.trim().is_empty();
         if has_text || resp.has_focus() {
@@ -959,7 +1032,7 @@ pub fn render_lab_compact_footer(
         || (state.show_recovery && !view.retained.is_empty());
 
     if has_open_drawer {
-        let footer_h = compact_footer_min_height(state, view);
+        let total_bottom_h = compact_dock_height(view) + compact_footer_min_height(state, view);
         let sheet_id = egui::Id::new("lab_compact_bottom_sheet");
         let screen = ui.ctx().screen_rect();
         let sheet_w = (screen.width() - 24.0).clamp(240.0, 448.0);
@@ -969,8 +1042,8 @@ pub fn render_lab_compact_footer(
             .unwrap_or(190.0);
         let x = screen.left() + (screen.width() - sheet_w) * 0.5;
         let min_y = screen.top() + 58.0;
-        let max_y = (screen.bottom() - footer_h - 90.0).max(min_y);
-        let y = (screen.bottom() - footer_h - 6.0 - est_h).clamp(min_y, max_y);
+        let max_y = (screen.bottom() - total_bottom_h - 90.0).max(min_y);
+        let y = (screen.bottom() - total_bottom_h - 6.0 - est_h).clamp(min_y, max_y);
         egui::Area::new(sheet_id)
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(x, y))
@@ -1614,164 +1687,254 @@ fn render_draft_card(
         state.show_diff = false;
     }
 
-    let score_resp = widgets::frame_titled_interactive_badge(
-        ui,
-        p,
-        "lab_draft_score",
-        "Draft",
-        &readiness_label,
-        readiness_tint,
-        focused,
-        |ui| {
-        ui.horizontal(|ui| {
-            let saved_text = if state.saved_note.trim().is_empty() {
-                "Saved locally"
-            } else {
-                state.saved_note.as_str()
-            };
-            let saved_color = if saved_text == "Saved locally" {
-                p.green
-            } else {
-                p.muted
-            };
-            ui.label(RichText::new(saved_text).size(12.0).color(saved_color));
+    let avail_w = ui.available_width();
+    let split_side_by_side = avail_w >= 640.0;
+    let mut score_resp_opt: Option<Response> = None;
 
-            let words = state.draft.split_whitespace().count();
+    if split_side_by_side {
+        let gap = 12.0_f32;
+        let margin_w = (avail_w * 0.37).clamp(235.0, 325.0);
+        let left_w = (avail_w - margin_w - gap).max(280.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // Left deck: double-bezel machined housing for Draft editor
+            ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left_w);
+                widgets::machined_bezel_frame(
+                    ui,
+                    p,
+                    focused,
+                    false,
+                    Margin::symmetric(14, 12),
+                    |ui| {
+                        score_resp_opt = Some(render_draft_deck_body(
+                            ui,
+                            p,
+                            state,
+                            draft_id,
+                            12,
+                            busy,
+                            has_diff,
+                            &readiness_label,
+                            readiness_tint,
+                            actions,
+                        ));
+                    },
+                );
+            });
+
+            // Right deck: elevated matte card for Annotations
+            ui.allocate_ui_with_layout(vec2(margin_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(margin_w);
+                widgets::elevated_card(ui, p, false, Margin::symmetric(12, 12), |ui| {
+                    let inner_w = ui.available_width().max(160.0);
+                    render_annotations_margin(
+                        ui, p, state, has_draft, busy, inner_w, false, actions,
+                    );
+                });
+            });
+        });
+    } else {
+        let has_items = state.assessment.as_ref().is_some_and(|a| !a.gaps.is_empty())
+            || !state.custom_annotations.is_empty();
+        let compact_h = ui.ctx().screen_rect().height() <= 820.0;
+        let stacked_rows = if compact_h && has_items {
+            5
+        } else if compact_h {
+            6
+        } else {
+            8
+        };
+
+        widgets::machined_bezel_frame(ui, p, focused, false, Margin::symmetric(12, 10), |ui| {
+            score_resp_opt = Some(render_draft_deck_body(
+                ui,
+                p,
+                state,
+                draft_id,
+                stacked_rows,
+                busy,
+                has_diff,
+                &readiness_label,
+                readiness_tint,
+                actions,
+            ));
+        });
+        ui.add_space(10.0);
+        widgets::elevated_card(ui, p, false, Margin::symmetric(12, 10), |ui| {
+            let inner_w = ui.available_width().max(160.0);
+            render_annotations_margin(ui, p, state, has_draft, busy, inner_w, true, actions);
+        });
+    }
+
+    if let Some(score_resp) = score_resp_opt {
+        let toggled_this_frame = score_resp.clicked();
+        if toggled_this_frame {
+            state.score_breakdown_pinned = !state.score_breakdown_pinned;
+        }
+        let assess_ref = state.assessment.as_ref();
+        let stale = state.assessment_stale;
+        show_instant_score_tooltip(
+            ui,
+            &score_resp,
+            p,
+            assess_ref,
+            stale,
+            &mut state.score_breakdown_pinned,
+            toggled_this_frame,
+            force_tooltip_open,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_draft_deck_body(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    draft_id: egui::Id,
+    editor_rows: usize,
+    busy: bool,
+    has_diff: bool,
+    readiness_label: &str,
+    readiness_tint: Option<Color32>,
+    actions: &mut Vec<UiAction>,
+) -> Response {
+    let mut score_resp_out: Option<Response> = None;
+    let narrow_header = ui.available_width() < 520.0;
+    let has_version_controls =
+        state.revisions.len() > 1 || has_diff || !state.version_label.trim().is_empty();
+
+    let render_version_controls = |ui: &mut Ui, state: &mut LabUiState, actions: &mut Vec<UiAction>| {
+        if state.revisions.len() > 1 {
+            let selected_label = state
+                .revisions
+                .iter()
+                .find(|(idx, _)| *idx == state.current_rev)
+                .map(|(_, lbl)| lbl.as_str())
+                .or_else(|| {
+                    if state.version_label.is_empty() {
+                        None
+                    } else {
+                        Some(state.version_label.as_str())
+                    }
+                })
+                .unwrap_or("Current draft");
+
+            ui.add_enabled_ui(!busy, |ui| {
+                let combo_w = if narrow_header { 150.0 } else { 160.0 };
+                ComboBox::from_id_salt("lab_revisions_combo")
+                    .width(combo_w)
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for (rev_idx, rev_label) in &state.revisions {
+                            let is_cur = state.current_rev == *rev_idx;
+                            if ui.selectable_label(is_cur, rev_label).clicked() && !is_cur {
+                                actions.push(UiAction::LabSelectRevision(*rev_idx));
+                            }
+                        }
+                    });
+            });
+        } else if !state.version_label.trim().is_empty() {
             ui.label(
-                RichText::new(format!("· {words} words"))
+                RichText::new(&state.version_label)
                     .size(12.0)
                     .color(p.faint),
             );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if state.revisions.len() > 1 {
-                    let selected_label = state
-                        .revisions
-                        .iter()
-                        .find(|(idx, _)| *idx == state.current_rev)
-                        .map(|(_, lbl)| lbl.as_str())
-                        .or_else(|| {
-                            if state.version_label.is_empty() {
-                                None
-                            } else {
-                                Some(state.version_label.as_str())
-                            }
-                        })
-                        .unwrap_or("Current draft");
-
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ComboBox::from_id_salt("lab_revisions_combo")
-                            .width(190.0)
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                for (rev_idx, rev_label) in &state.revisions {
-                                    let is_cur = state.current_rev == *rev_idx;
-                                    if ui.selectable_label(is_cur, rev_label).clicked() && !is_cur {
-                                        actions.push(UiAction::LabSelectRevision(*rev_idx));
-                                    }
-                                }
-                            });
-                    });
-                } else if !state.version_label.trim().is_empty() {
-                    ui.label(
-                        RichText::new(&state.version_label)
-                            .size(12.0)
-                            .color(p.faint),
-                    );
-                }
-                if has_diff {
-                    let diff_fill = if state.show_diff {
-                        blend(p.surface, p.accent, 0.16)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let diff_stroke = if state.show_diff {
-                        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65))
-                    } else {
-                        Stroke::new(1.0_f32, p.line)
-                    };
-                    let diff_btn = egui::Button::new(
-                        RichText::new("Changes")
-                            .size(11.5)
-                            .color(if state.show_diff { p.fg } else { p.muted }),
-                    )
-                    .fill(diff_fill)
-                    .stroke(diff_stroke)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(vec2(0.0, 22.0));
-                    if ui
-                        .add(diff_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Compare current revision against previous revision")
-                        .clicked()
-                    {
-                        state.show_diff = !state.show_diff;
-                    }
-                }
-            });
-        });
-
-        if state.show_diff {
-            if let Some(prev) = state.prev_draft.as_deref() {
-                ui.add_space(6.0);
-                render_revision_diff_box(ui, p, prev, &state.draft);
+        }
+        if has_diff {
+            let diff_fill = if state.show_diff {
+                blend(p.surface, p.accent, 0.16)
+            } else {
+                Color32::TRANSPARENT
+            };
+            let diff_stroke = if state.show_diff {
+                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65))
+            } else {
+                Stroke::new(1.0_f32, p.line_soft())
+            };
+            let diff_btn = egui::Button::new(
+                RichText::new("Changes")
+                    .size(11.5)
+                    .color(if state.show_diff { p.fg } else { p.muted }),
+            )
+            .fill(diff_fill)
+            .stroke(diff_stroke)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(vec2(0.0, 22.0));
+            if ui
+                .add(diff_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Compare current revision against previous revision")
+                .clicked()
+            {
+                state.show_diff = !state.show_diff;
             }
         }
+    };
 
-        ui.add_space(8.0);
-        let avail_w = ui.available_width();
-        let split_side_by_side = avail_w >= 620.0;
-        if split_side_by_side {
-            let gap = 10.0_f32;
-            let margin_w = (avail_w * 0.36).clamp(225.0, 310.0);
-            let editor_w = (avail_w - margin_w - gap).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.vertical(|ui| {
-                    ui.set_width(editor_w);
-                    ui.set_max_width(editor_w);
-                    render_lab_draft_editor(ui, state, draft_id, 12, busy, actions);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(margin_w);
-                    ui.set_max_width(margin_w);
-                    render_annotations_margin(
-                        ui, p, state, has_draft, busy, margin_w, false, actions,
-                    );
-                });
-            });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new("Draft")
+                .font(FontId::new(15.5, FontFamily::Name("humanist".into())))
+                .color(p.fg),
+        );
+        let badge_resp = widgets::hoverable_badge(ui, p, readiness_label, readiness_tint);
+        let hit = badge_resp.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if hit.has_focus() {
+            ui.painter().rect_stroke(
+                hit.rect.expand(2.5),
+                CornerRadius::same(99),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+        }
+        score_resp_out = Some(hit);
+
+        let saved_text = if state.saved_note.trim().is_empty() {
+            "Saved locally"
         } else {
-            let has_items = state.assessment.as_ref().is_some_and(|a| !a.gaps.is_empty())
-                || !state.custom_annotations.is_empty();
-            let compact_h = ui.ctx().screen_rect().height() <= 820.0;
-            let stacked_rows = if compact_h && has_items {
-                5
-            } else if compact_h {
-                6
-            } else {
-                8
-            };
-            render_lab_draft_editor(ui, state, draft_id, stacked_rows, busy, actions);
-            ui.add_space(8.0);
-            render_annotations_margin(ui, p, state, has_draft, busy, avail_w, true, actions);
+            state.saved_note.as_str()
+        };
+        let saved_color = if saved_text == "Saved locally" {
+            p.green
+        } else {
+            p.muted
+        };
+        ui.label(RichText::new(saved_text).size(12.0).color(saved_color));
+
+        let words = state.draft.split_whitespace().count();
+        ui.label(RichText::new(format!("{words} words")).size(12.0).color(p.faint));
+
+        if !narrow_header {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                render_version_controls(ui, state, actions);
+            });
         }
     });
-    let toggled_this_frame = score_resp.clicked();
-    if toggled_this_frame {
-        state.score_breakdown_pinned = !state.score_breakdown_pinned;
+
+    if narrow_header && has_version_controls {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            render_version_controls(ui, state, actions);
+        });
     }
-    let assess_ref = state.assessment.as_ref();
-    let stale = state.assessment_stale;
-    show_instant_score_tooltip(
-        ui,
-        &score_resp,
-        p,
-        assess_ref,
-        stale,
-        &mut state.score_breakdown_pinned,
-        toggled_this_frame,
-        force_tooltip_open,
-    );
+
+    if state.show_diff {
+        if let Some(prev) = state.prev_draft.as_deref() {
+            ui.add_space(6.0);
+            render_revision_diff_box(ui, p, prev, &state.draft);
+        }
+    }
+
+    ui.add_space(8.0);
+    render_lab_draft_editor(ui, state, draft_id, editor_rows, busy, actions);
+
+    score_resp_out.expect("badge response created")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2029,6 +2192,14 @@ fn render_lab_draft_editor(
     }
 }
 
+fn compact_dock_height(view: &UiView<'_>) -> f32 {
+    if view.settings.layout == crate::theme::LayoutId::Compact {
+        56.0
+    } else {
+        0.0
+    }
+}
+
 fn render_floating_annotation_box(
     ui: &mut Ui,
     p: &Palette,
@@ -2042,10 +2213,11 @@ fn render_floating_annotation_box(
     };
     let anchor = pos2(floating.anchor_pos[0] + 8.0, floating.anchor_pos[1] + 10.0);
     let opened_frame = floating.opened_frame;
+    let dock_h = compact_dock_height(view);
     let bottom_inset = if pinned_footer {
-        compact_footer_min_height(state, view)
+        dock_h + compact_footer_min_height(state, view)
     } else {
-        12.0
+        dock_h + 12.0
     };
     let box_w = 320.0_f32.min((ui.ctx().screen_rect().width() - 16.0).max(220.0));
     let height_key = egui::Id::new("lab_floating_annotation_h");
@@ -2426,15 +2598,10 @@ fn render_annotations_margin(
     let total_count = gaps.len() + state.custom_annotations.len();
     let show_stale_tag = state.assessment_stale && state.assessment.is_some();
 
-    Frame::default()
-        .fill(p.surface2)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            let inner_w = (panel_w - 22.0).max(160.0);
-            ui.set_min_width(inner_w);
-            ui.set_max_width(inner_w);
+    let inner_w = panel_w.max(160.0);
+    ui.vertical(|ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
 
             let section_title = if is_optional_polish {
                 "Optional polish"
@@ -2576,7 +2743,7 @@ fn render_annotations_margin(
                     .size(11.5)
                     .color(p.faint),
             );
-        });
+    });
 }
 
 fn paint_card_chevron(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {

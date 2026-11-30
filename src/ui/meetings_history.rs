@@ -41,7 +41,14 @@ pub fn render_meetings(
         ui.ctx().request_repaint_after(Duration::from_millis(80));
     }
 
-    // Top hero card with border-inline title + live status dot
+    // Meeting archive header + drafting-grid double-bezel capture deck
+    ui.label(
+        RichText::new("Meeting archive")
+            .font(widgets::serif_font(ui, 24.0))
+            .color(p.fg),
+    );
+    ui.add_space(10.0);
+
     let dot_color = if state.active {
         p.rec
     } else if state.summarizing {
@@ -54,29 +61,18 @@ pub fn render_meetings(
     } else {
         None
     };
-    let hero_cfg = widgets::TitledFrame {
-        title: "Meeting notes",
-        lead: widgets::LegendLead::StatusDot {
-            color: dot_color,
-            pulse: dot_pulse,
-        },
-        badges: &[],
-        focused: state.active,
-        compact: false,
-        width: None,
-        margin: None,
-    };
-    widgets::frame_titled_ext(ui, p, &hero_cfg, |ui| {
+
+    widgets::machined_bezel_frame(ui, p, state.active, true, Margin::symmetric(16, 14), |ui| {
         let timer_text = format_timer(state.elapsed_secs);
         let timer_fill = if state.active {
             blend(p.surface, p.rec, 0.16)
         } else {
-            p.surface2
+            p.bg
         };
         let timer_stroke = if state.active {
             p.rec.gamma_multiply(0.55)
         } else {
-            p.line
+            p.line_soft()
         };
         let timer_fg = if state.active { p.rec } else { p.fg };
         let can_toggle = !state.active && !state.summarizing;
@@ -87,61 +83,57 @@ pub fn render_meetings(
         };
         let desc = "Capture your mic and system audio locally, then generate a summary and action items.";
 
-        if ui.available_width() < 520.0 {
-            ui.horizontal_wrapped(|ui| {
-                let pill_resp = audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
-                if pill_resp.clicked() && can_toggle {
-                    let next = !state.include_system_audio;
-                    state.include_system_audio = next;
-                    actions.push(UiAction::MeetingToggleSystemAudio(next));
-                }
-                Frame::default()
-                    .fill(timer_fill)
-                    .stroke(Stroke::new(1.0_f32, timer_stroke))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(&timer_text)
-                                .font(FontId::monospace(13.5))
-                                .strong()
-                                .color(timer_fg),
-                        );
-                    });
-            });
-            ui.add_space(6.0);
-            ui.add(Label::new(RichText::new(desc).size(13.5).color(p.muted)).wrap());
-        } else {
-            // Description + right-aligned audio source pill & monospace MM:SS timer badge
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    Frame::default()
-                        .fill(timer_fill)
-                        .stroke(Stroke::new(1.0_f32, timer_stroke))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&timer_text)
-                                    .font(FontId::monospace(13.5))
-                                    .strong()
-                                    .color(timer_fg),
-                            );
-                        });
-
-                    let pill_resp = audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
-                    if pill_resp.clicked() && can_toggle {
-                        let next = !state.include_system_audio;
-                        state.include_system_audio = next;
-                        actions.push(UiAction::MeetingToggleSystemAudio(next));
-                    }
-
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(desc).size(13.5).color(p.muted)).wrap());
-                    });
+        let wide_header = ui.available_width() >= 520.0;
+        let mut render_capture_meta = |ui: &mut Ui| {
+            Frame::default()
+                .fill(timer_fill)
+                .stroke(Stroke::new(1.0_f32, timer_stroke))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&timer_text)
+                            .font(FontId::monospace(13.5))
+                            .strong()
+                            .color(timer_fg),
+                    );
                 });
+
+            let pill_resp = audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
+            if pill_resp.clicked() && can_toggle {
+                let next = !state.include_system_audio;
+                state.include_system_audio = next;
+                actions.push(UiAction::MeetingToggleSystemAudio(next));
+            }
+        };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (dot_r, _) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+            let center = dot_r.center();
+            if let Some(pulse) = dot_pulse {
+                ui.painter().circle_filled(center, 4.5 + pulse * 2.0, dot_color.gamma_multiply(0.28));
+            }
+            ui.painter().circle_filled(center, 4.0, dot_color);
+            ui.label(RichText::new("Local meeting capture").size(15.0).strong().color(p.fg));
+
+            if wide_header {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    render_capture_meta(ui);
+                });
+            }
+        });
+
+        if !wide_header {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                render_capture_meta(ui);
             });
         }
+
+        ui.add_space(6.0);
+        ui.add(Label::new(RichText::new(desc).size(13.5).color(p.muted)).wrap());
 
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
@@ -178,11 +170,11 @@ pub fn render_meetings(
         format!("{count} notes")
     };
 
-    // Empty state or saved notes cards
+    // Empty state or saved notes archive
     if state.notes.is_empty() {
-        widgets::frame_titled(ui, p, "Saved notes", Some(&count_lbl), false, |ui| {
+        widgets::elevated_card(ui, p, false, Margin::symmetric(16, 16), |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
                 widgets::draw_icon(ui.painter(), icon_rect, Icon::Meetings, p.faint);
                 ui.add_space(8.0);
@@ -198,7 +190,7 @@ pub fn render_meetings(
                     )
                     .wrap(),
                 );
-                ui.add_space(12.0);
+                ui.add_space(10.0);
             });
         });
         return;
@@ -207,7 +199,7 @@ pub fn render_meetings(
     // Search bar for saved meeting notes (Ctrl+F focuses)
     Frame::default()
         .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
@@ -243,7 +235,7 @@ pub fn render_meetings(
                 }
             });
         });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     let filter = state.filter.trim().to_owned();
     let matched_indices: Vec<usize> = state
@@ -263,7 +255,7 @@ pub fn render_meetings(
     };
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("SAVED NOTES").size(11.5).strong().color(p.muted));
+        ui.label(RichText::new("Saved notes").size(13.0).strong().color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(&list_lbl).size(12.0).color(p.faint));
         });
@@ -271,7 +263,7 @@ pub fn render_meetings(
     ui.add_space(6.0);
 
     if matched_indices.is_empty() {
-        widgets::frame_titled(ui, p, "Search results", Some("0 matches"), false, |ui| {
+        widgets::elevated_card(ui, p, false, Margin::symmetric(16, 14), |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(8.0);
                 ui.label(
@@ -303,7 +295,7 @@ pub fn render_meetings(
                 actions,
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
     }
 }
 
@@ -326,148 +318,170 @@ fn render_meeting_note_card(
     } else {
         ("Mic only", None)
     };
-    let badges = [
-        widgets::LegendBadge { text: &dur_lbl, tint: None },
-        widgets::LegendBadge { text: src_lbl, tint: src_tint },
-    ];
-    let cfg = widgets::TitledFrame {
-        title,
-        lead: widgets::LegendLead::None,
-        badges: &badges,
-        focused: false,
-        compact: false,
-        width: None,
-        margin: None,
-    };
-    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
-        let formatted_ts = format_meeting_ts(&note.ts);
-        if !formatted_ts.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("SUMMARY").size(10.5).strong().color(p.faint));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(formatted_ts).size(12.0).color(p.muted));
-                });
-            });
-        } else {
-            ui.label(RichText::new("SUMMARY").size(10.5).strong().color(p.faint));
-        }
-        ui.add_space(3.0);
-        if note.summary.trim().is_empty() {
-            ui.label(RichText::new("No summary generated.").size(13.5).italics().color(p.muted));
-        } else {
-            ui.add(
-                Label::new(RichText::new(note.summary.trim()).size(13.8).color(p.fg))
-                    .wrap()
-                    .selectable(true),
-            );
-        }
+    let formatted_ts = format_meeting_ts(&note.ts);
 
-        // Action items section
-        if !note.action_items.is_empty() {
-            ui.add_space(10.0);
-            ui.label(RichText::new("ACTION ITEMS").size(10.5).strong().color(p.faint));
-            ui.add_space(4.0);
-            for item in &note.action_items {
-                let clean = item.trim();
-                if clean.is_empty() {
-                    continue;
-                }
-                ui.horizontal_top(|ui| {
-                    ui.label(RichText::new("•").size(13.5).strong().color(p.accent));
-                    ui.add(
-                        Label::new(RichText::new(clean).size(13.5).color(p.fg))
-                            .wrap()
-                            .selectable(true),
-                    );
-                });
-            }
-        }
+    widgets::hline_soft(ui, p);
+    ui.add_space(12.0);
 
-        ui.add_space(10.0);
-        widgets::hline(ui, p);
-        ui.add_space(8.0);
-
-        // Collapsible Transcript toggle
-        let key = note.id.to_string();
-        let is_open = expanded_transcripts.contains(&key);
-        let word_count = note.transcript.split_whitespace().count();
-        let toggle_lbl = if word_count > 0 {
-            format!("Transcript ({word_count} words)")
-        } else {
-            "Transcript".to_owned()
-        };
-        if widgets::disclosure_btn(ui, p, &toggle_lbl, is_open, 12.5, false, p.accent).clicked() {
-            if is_open {
-                expanded_transcripts.remove(&key);
-            } else {
-                expanded_transcripts.insert(key.clone());
-            }
-        }
-
-        if is_open {
-            ui.add_space(6.0);
-            Frame::default()
-                .fill(p.bg)
-                .stroke(Stroke::new(1.0_f32, p.line.gamma_multiply(0.5)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if note.transcript.trim().is_empty() {
-                        ui.label(
-                            RichText::new("No transcript recorded.")
-                                .size(12.8)
-                                .italics()
-                                .color(p.muted),
-                        );
-                    } else {
-                        ui.add(
-                            Label::new(
-                                RichText::new(note.transcript.trim())
-                                    .size(13.0)
-                                    .color(p.muted),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    }
-                });
-        }
-
-        // Footer actions row
-        ui.add_space(10.0);
+    let compact_header = ui.available_width() < 560.0;
+    if !compact_header {
         ui.horizontal(|ui| {
-            if widgets::secondary_btn(ui, p, "Copy summary", true).clicked() {
-                actions.push(UiAction::CopyText(
-                    format_meeting_summary_copy(note),
-                    "Copied summary",
-                ));
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(
+                RichText::new(title)
+                    .font(widgets::serif_font(ui, 18.0))
+                    .color(p.fg),
+            );
+            widgets::badge(ui, p, &dur_lbl, None);
+            widgets::badge(ui, p, src_lbl, src_tint);
+            if !formatted_ts.is_empty() && ui.available_width() >= 110.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&formatted_ts).size(12.0).color(p.faint));
+                });
             }
-            let has_transcript = !note.transcript.trim().is_empty();
-            if widgets::ghost_btn(ui, p, "Copy transcript", has_transcript).clicked() {
-                actions.push(UiAction::CopyText(
-                    note.transcript.clone(),
-                    "Copied transcript",
-                ));
-            }
-            if widgets::ghost_btn(
-                ui,
-                p,
-                resummarize_label(&note.summary),
-                can_resummarize && has_transcript,
+        });
+    } else {
+        ui.add(
+            Label::new(
+                RichText::new(title)
+                    .font(widgets::serif_font(ui, 18.0))
+                    .color(p.fg),
             )
-            .clicked()
-            {
-                actions.push(UiAction::MeetingResummarize(note.id));
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            widgets::badge(ui, p, &dur_lbl, None);
+            widgets::badge(ui, p, src_lbl, src_tint);
+            if !formatted_ts.is_empty() {
+                ui.label(RichText::new(&formatted_ts).size(12.0).color(p.faint));
             }
+        });
+    }
 
+    ui.add_space(6.0);
+    if note.summary.trim().is_empty() {
+        ui.label(RichText::new("No summary generated.").size(13.5).italics().color(p.muted));
+    } else {
+        ui.add(
+            Label::new(
+                RichText::new(note.summary.trim())
+                    .size(14.0)
+                    .line_height(Some(21.0))
+                    .color(p.fg),
+            )
+            .wrap()
+            .selectable(true),
+        );
+    }
+
+    if !note.action_items.is_empty() {
+        ui.add_space(10.0);
+        ui.label(RichText::new("Action items").size(12.5).strong().color(p.muted));
+        ui.add_space(4.0);
+        for item in &note.action_items {
+            let clean = item.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new("•").size(13.5).strong().color(p.accent));
+                ui.add(
+                    Label::new(RichText::new(clean).size(13.5).color(p.fg))
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        }
+    }
+
+    ui.add_space(8.0);
+
+    // Collapsible Transcript toggle
+    let key = note.id.to_string();
+    let is_open = expanded_transcripts.contains(&key);
+    let word_count = note.transcript.split_whitespace().count();
+    let toggle_lbl = if word_count > 0 {
+        format!("Transcript ({word_count} words)")
+    } else {
+        "Transcript".to_owned()
+    };
+    if widgets::disclosure_btn(ui, p, &toggle_lbl, is_open, 12.5, false, p.accent).clicked() {
+        if is_open {
+            expanded_transcripts.remove(&key);
+        } else {
+            expanded_transcripts.insert(key.clone());
+        }
+    }
+
+    if is_open {
+        ui.add_space(6.0);
+        Frame::default()
+            .fill(p.surface)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if note.transcript.trim().is_empty() {
+                    ui.label(
+                        RichText::new("No transcript recorded.")
+                            .size(12.8)
+                            .italics()
+                            .color(p.muted),
+                    );
+                } else {
+                    ui.add(
+                        Label::new(
+                            RichText::new(note.transcript.trim())
+                                .size(13.0)
+                                .color(p.muted),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                }
+            });
+    }
+
+    // Footer actions row
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if widgets::secondary_btn(ui, p, "Copy summary", true).clicked() {
+            actions.push(UiAction::CopyText(
+                format_meeting_summary_copy(note),
+                "Copied summary",
+            ));
+        }
+        let has_transcript = !note.transcript.trim().is_empty();
+        if widgets::ghost_btn(ui, p, "Copy transcript", has_transcript).clicked() {
+            actions.push(UiAction::CopyText(
+                note.transcript.clone(),
+                "Copied transcript",
+            ));
+        }
+        if widgets::ghost_btn(
+            ui,
+            p,
+            resummarize_label(&note.summary),
+            can_resummarize && has_transcript,
+        )
+        .clicked()
+        {
+            actions.push(UiAction::MeetingResummarize(note.id));
+        }
+
+        if ui.available_width() >= 70.0 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if danger_ghost_btn(ui, p, "Delete", true).clicked() {
                     actions.push(UiAction::MeetingDelete(key));
                 }
             });
-        });
+        } else if danger_ghost_btn(ui, p, "Delete", true).clicked() {
+            actions.push(UiAction::MeetingDelete(key));
+        }
     });
+    ui.add_space(8.0);
 }
 
 /// Render the History & 4-week stats screen with an interactive Jump-to timeline rail.
@@ -508,9 +522,9 @@ pub fn render_history(
 
     // Empty states
     if view.history.is_empty() {
-        widgets::frame_titled(ui, p, "History", Some("0 entries"), false, |ui| {
+        widgets::elevated_card(ui, p, false, Margin::symmetric(16, 16), |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
                 widgets::draw_icon(ui.painter(), icon_rect, Icon::History, p.faint);
                 ui.add_space(8.0);
@@ -526,13 +540,13 @@ pub fn render_history(
                     )
                     .wrap(),
                 );
-                ui.add_space(12.0);
+                ui.add_space(10.0);
             });
         });
     } else if matched.is_empty() {
-        widgets::frame_titled(ui, p, "Search results", Some("0 matches"), false, |ui| {
+        widgets::elevated_card(ui, p, false, Margin::symmetric(16, 14), |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!("No matches for \"{}\"", state.filter.trim()))
                         .size(14.5)
@@ -544,7 +558,7 @@ pub fn render_history(
                     state.filter.clear();
                     state.display_limit = HISTORY_PAGE_SIZE;
                 }
-                ui.add_space(10.0);
+                ui.add_space(8.0);
             });
         });
     } else {
@@ -668,19 +682,14 @@ fn render_jump_rail(
     let content_h = (groups.len() as f32) * JUMP_RAIL_ROW_STEP + 4.0;
     let scrollable = content_h > scroll_h + 1.0;
     let title = match state.grouping {
-        HistoryGrouping::Day => format!("JUMP TO DATE · {}", groups.len()),
-        HistoryGrouping::App => format!("JUMP TO APP · {}", groups.len()),
+        HistoryGrouping::Day => format!("Jump to date ({})", groups.len()),
+        HistoryGrouping::App => format!("Jump to app ({})", groups.len()),
     };
-    let cfg = widgets::TitledFrame {
-        title: &title,
-        lead: widgets::LegendLead::None,
-        badges: &[],
-        focused: false,
-        compact: true,
-        width: Some(rail_w),
-        margin: Some(Margin { left: 10, right: 10, top: 14, bottom: 10 }),
-    };
-    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
+    ui.allocate_ui_with_layout(vec2(rail_w, scroll_h + 44.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(rail_w);
+        widgets::elevated_card(ui, p, false, Margin::symmetric(10, 10), |ui| {
+            ui.label(RichText::new(&title).size(12.5).strong().color(p.muted));
+            ui.add_space(6.0);
             ScrollArea::vertical()
                 .id_salt("history_jump_rail_scroll")
                 .min_scrolled_height(scroll_h)
@@ -772,6 +781,7 @@ fn render_jump_rail(
                     }
                 });
         });
+    });
 }
 
 fn render_compact_jump_bar(
@@ -1008,11 +1018,11 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
         "dictations".to_owned()
     };
 
-    let week_value = format!("{} words", format_count(stats.words_week));
+    let week_value = format_count(stats.words_week);
     let week_sub = if stats.week_count == 1 {
-        format!("1 dictation · {:.1} min", stats.minutes_week)
+        format!("words, 1 take ({:.1} min)", stats.minutes_week)
     } else {
-        format!("{} dictations · {:.1} min", format_count(stats.week_count), stats.minutes_week)
+        format!("words, {} takes ({:.1} min)", format_count(stats.week_count), stats.minutes_week)
     };
 
     let pace_value = if stats.wpm > 0 {
@@ -1023,7 +1033,7 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
     let pace_sub = if stats.wpm > 0 {
         "speaking pace"
     } else {
-        "no recent data"
+        "no recent baseline"
     };
 
     let speed_value = if stats.latency > 0.0 {
@@ -1038,28 +1048,44 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
     };
 
     let cards: [(&str, String, &str, &[Option<f64>]); 4] = [
-        ("TODAY", today_value, &today_sub, &trend_today),
-        ("THIS WEEK", week_value, &week_sub, &trend_words),
-        ("PACE", pace_value, pace_sub, &trend_wpm),
-        ("AVG SPEED", speed_value, speed_sub, &stats.trend_latency),
+        ("Today", today_value, &today_sub, &trend_today),
+        ("This week", week_value, &week_sub, &trend_words),
+        ("Pace", pace_value, pace_sub, &trend_wpm),
+        ("Avg speed", speed_value, speed_sub, &stats.trend_latency),
     ];
 
-    let avail_w = ui.available_width();
-    let gap = 10.0;
-    let cols = if avail_w >= 640.0 { 4 } else { 2 };
-    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+    widgets::machined_bezel_frame(ui, p, false, true, Margin::symmetric(16, 14), |ui| {
+        let avail_w = ui.available_width();
+        let gap = 12.0;
+        let cols = if avail_w >= 540.0 { 4 } else { 2 };
+        let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(100.0);
 
-    for (row_idx, row) in cards.chunks(cols).enumerate() {
-        if row_idx > 0 {
-            ui.add_space(gap);
-        }
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (label, value, subtitle, trend) in row {
-                render_kpi_card(ui, p, card_w, label, value, subtitle, trend);
+        for (row_idx, row) in cards.chunks(cols).enumerate() {
+            if row_idx > 0 {
+                ui.add_space(10.0);
             }
-        });
-    }
+            let row_resp = ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (label, value, subtitle, trend) in row {
+                    render_kpi_card(ui, p, col_w, label, value, subtitle, trend);
+                }
+            });
+            if cols == 4 {
+                let row_rect = row_resp.response.rect;
+                let top = row_rect.top() + 8.0;
+                let bot = row_rect.bottom() - 8.0;
+                if bot > top {
+                    for div_idx in 1..cols {
+                        let x = row_rect.left() + (div_idx as f32) * (col_w + gap) - gap * 0.5;
+                        ui.painter().line_segment(
+                            [pos2(x, top), pos2(x, bot)],
+                            Stroke::new(1.0_f32, p.line_faint()),
+                        );
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn render_kpi_card(
@@ -1071,45 +1097,35 @@ fn render_kpi_card(
     subtitle: &str,
     trend: &[Option<f64>],
 ) {
-    let inner_w = (width - 28.0).max(80.0);
-    let cfg = widgets::TitledFrame {
-        title: label,
-        lead: widgets::LegendLead::None,
-        badges: &[],
-        focused: false,
-        compact: true,
-        width: Some(width),
-        margin: Some(Margin { left: 14, right: 14, top: 14, bottom: 12 }),
-    };
-    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
-        ui.allocate_ui_with_layout(vec2(inner_w, 76.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(inner_w);
-            ui.label(RichText::new(value).size(19.0).strong().color(p.fg));
+    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Center), |ui| {
+        ui.set_width(width);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(label).size(12.5).strong().color(p.muted));
             ui.add_space(2.0);
-            ui.label(RichText::new(subtitle).size(11.5).color(p.muted));
+            ui.label(
+                RichText::new(value)
+                    .font(widgets::serif_font(ui, 26.0))
+                    .color(p.fg),
+            );
+            ui.add_space(2.0);
+            ui.add(Label::new(RichText::new(subtitle).size(11.5).color(p.faint)).wrap());
             ui.add_space(6.0);
-            widgets::sparkline(ui, p, trend, vec2(inner_w, 20.0));
+            let spark_w = (width - 24.0).clamp(64.0, 148.0);
+            widgets::sparkline(ui, p, trend, vec2(spark_w, 22.0));
         });
     });
 }
 
 fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState) {
     let avail_w = ui.available_width().max(260.0);
-    let group_controls_w = 186.0_f32;
-    let gap = 12.0_f32;
-    let search_w = (avail_w - group_controls_w - gap).max(160.0);
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-
-        // Search box on the left
+    let mut render_search = |ui: &mut Ui, width: f32, hint: &str| {
         Frame::default()
             .fill(p.surface)
-            .stroke(Stroke::new(1.0_f32, p.line))
+            .stroke(Stroke::new(1.0_f32, p.line_soft()))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                let inner_w = (search_w - 20.0).max(100.0);
+                let inner_w = (width - 20.0).max(100.0);
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
@@ -1121,7 +1137,7 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
                     ui.add(
                         TextEdit::singleline(&mut state.filter)
                             .id(Id::new(HISTORY_SEARCH_ID))
-                            .hint_text("Find words or an app… (Ctrl+F)")
+                            .hint_text(hint)
                             .frame(false)
                             .desired_width(input_w),
                     );
@@ -1144,14 +1160,14 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
                     }
                 });
             });
-
-        // Right side: "Group by:" + segmented Day | App pill
+    };
+    let mut render_group_by = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("Group by:").size(12.5).color(p.muted));
             Frame::default()
                 .fill(p.surface2)
-                .stroke(Stroke::new(1.0_f32, p.line))
+                .stroke(Stroke::new(1.0_f32, p.line_soft()))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(2))
                 .show(ui, |ui| {
@@ -1166,7 +1182,22 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
                     });
                 });
         });
-    });
+    };
+
+    if avail_w < 520.0 {
+        render_search(ui, avail_w, "Search history… (Ctrl+F)");
+        ui.add_space(6.0);
+        render_group_by(ui);
+    } else {
+        let group_controls_w = 186.0_f32;
+        let gap = 12.0_f32;
+        let search_w = (avail_w - group_controls_w - gap).max(160.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            render_search(ui, search_w, "Find words or an app… (Ctrl+F)");
+            render_group_by(ui);
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,44 +1231,43 @@ fn render_history_entry_card(
         String::new()
     };
     let outcome = entry.outcome.trim();
-
-    let (title_text, lead, meta_badge): (&str, widgets::LegendLead<'_>, String) =
-        if show_app && !app.is_empty() {
-            let app_icon = entry.app_icon.as_deref().or_else(|| {
-                let k = app.to_ascii_lowercase();
-                icon_map.get(&k).copied()
-            });
-            let meta = match (time_str.is_empty(), dur_str.is_empty()) {
-                (false, false) => format!("{time_str} · {dur_str}"),
-                (false, true) => time_str.clone(),
-                (true, false) => dur_str.clone(),
-                (true, true) => String::new(),
-            };
-            (app, widgets::LegendLead::AppIcon { app_name: app, icon_b64: app_icon }, meta)
-        } else {
-            let fallback_title = if time_str.is_empty() { "Dictation" } else { time_str.as_str() };
-            (fallback_title, widgets::LegendLead::None, dur_str.clone())
-        };
-
-    let mut badges: Vec<widgets::LegendBadge<'_>> = Vec::with_capacity(2);
-    if !meta_badge.is_empty() {
-        badges.push(widgets::LegendBadge { text: &meta_badge, tint: None });
-    }
-    if !outcome.is_empty() {
-        badges.push(widgets::LegendBadge { text: outcome, tint: outcome_tint(p, outcome) });
-    }
-
-    let cfg = widgets::TitledFrame {
-        title: title_text,
-        lead,
-        badges: &badges,
-        focused: false,
-        compact: false,
-        width: None,
-        margin: Some(Margin { left: 14, right: 14, top: 16, bottom: 12 }),
+    let meta_str = match (time_str.is_empty(), dur_str.is_empty()) {
+        (false, false) => format!("{time_str}, {dur_str}"),
+        (false, true) => time_str.clone(),
+        (true, false) => dur_str.clone(),
+        (true, true) => String::new(),
     };
-    widgets::frame_titled_ext(ui, p, &cfg, |ui| {
-            // Main cleaned text (readable wrapped Label, expandable when long)
+
+    widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            if show_app && !app.is_empty() {
+                let app_icon = entry.app_icon.as_deref().or_else(|| {
+                    let k = app.to_ascii_lowercase();
+                    icon_map.get(&k).copied()
+                });
+                widgets::app_icon(ui, p, app, app_icon, 20.0);
+                ui.label(RichText::new(app).size(13.5).strong().color(p.fg));
+            } else {
+                let fallback_title = if time_str.is_empty() { "Dictation" } else { time_str.as_str() };
+                ui.label(RichText::new(fallback_title).size(13.5).strong().color(p.fg));
+            }
+            if !meta_str.is_empty() && (show_app && !app.is_empty() || !dur_str.is_empty()) {
+                let shown_meta = if show_app && !app.is_empty() {
+                    meta_str.as_str()
+                } else {
+                    dur_str.as_str()
+                };
+                if !shown_meta.is_empty() {
+                    ui.label(RichText::new(shown_meta).size(12.0).color(p.muted));
+                }
+            }
+            if !outcome.is_empty() {
+                widgets::badge(ui, p, outcome, outcome_tint(p, outcome));
+            }
+        });
+        ui.add_space(6.0);
+        // Main cleaned text (readable wrapped Label, expandable when long)
             let main_text = entry.text();
             let expand_id = ui.make_persistent_id(Id::new("hist_expand_text"));
             let char_count = main_text.chars().count();
