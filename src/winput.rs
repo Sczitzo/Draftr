@@ -28,6 +28,19 @@ pub(crate) fn copy_if_clipboard_unchanged(text: &str, start: Option<u32>) -> boo
 }
 
 #[cfg(windows)]
+pub(crate) fn copy_for_manual_paste(
+    text: &str,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    if restore_clipboard {
+        clipboard_paste::stage_manual_paste(text, start, true)
+    } else {
+        copy_if_clipboard_unchanged(text, start)
+    }
+}
+
+#[cfg(windows)]
 fn write_clipboard_if_unchanged(text: &str, start: Option<u32>) -> Option<u32> {
     if start.is_none() || text.is_empty() || text.contains('\0') {
         return None;
@@ -43,6 +56,15 @@ fn write_clipboard_if_unchanged(text: &str, start: Option<u32>) -> Option<u32> {
 
 #[cfg(not(windows))]
 pub(crate) fn copy_if_clipboard_unchanged(_text: &str, _start: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(crate) fn copy_for_manual_paste(
+    _text: &str,
+    _start: Option<u32>,
+    _restore_clipboard: bool,
+) -> bool {
     false
 }
 

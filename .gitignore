@@ -20,6 +20,7 @@
 /.impeccable/
 /.vscode/
 /.idea/
+/_refs/
 __pycache__/
 *.pyc
 .DS_Store

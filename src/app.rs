@@ -5,7 +5,8 @@
 //! native floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
 use crate::cleanup;
-use crate::engine::{Cmd, Core, EngineState, Phase, UiEvent};
+use crate::engine::{Cmd, Core, EngineState, FileImportSnapshot, Phase, UiEvent};
+use crate::file_import;
 use crate::meeting::MeetingNote;
 use crate::models::SavedBenchmarks;
 use crate::storage::{
@@ -246,6 +247,8 @@ pub struct ListenApp {
     cached_api_keys: (bool, bool, bool),
     was_window_focused: bool,
     cached_diagnostics_summary: Option<String>,
+    file_import: FileImportSnapshot,
+    file_picker_rx: Option<Receiver<Option<PathBuf>>>,
     meeting_ui: MeetingUiState,
     last_meeting_notes_ver: Option<u64>,
     history_ui: HistoryUiState,
@@ -505,6 +508,8 @@ impl ListenApp {
             cached_api_keys,
             was_window_focused: true,
             cached_diagnostics_summary: None,
+            file_import: FileImportSnapshot::default(),
+            file_picker_rx: None,
             meeting_ui,
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
@@ -1404,6 +1409,130 @@ impl ListenApp {
                 UiAction::ClearDictateSandbox => {
                     self.dictate_ui.sandbox_text.clear();
                 }
+                UiAction::OpenAudioFilePicker => {
+                    if self.preview() {
+                        self.toast("Audio file transcription disabled in preview mode");
+                    } else if self.file_picker_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let repaint_ctx = ctx.clone();
+                        match std::thread::Builder::new()
+                            .name("file-picker".into())
+                            .spawn(move || {
+                                let picked = file_import::pick_audio_file();
+                                let _ = tx.send(picked);
+                                repaint_ctx.request_repaint();
+                            })
+                        {
+                            Ok(_) => self.file_picker_rx = Some(rx),
+                            Err(e) => self.toast(format!("Could not open file picker: {e}")),
+                        }
+                    }
+                }
+                UiAction::ImportAudioFile(path) => {
+                    if self.preview() {
+                        self.toast("Audio file transcription disabled in preview mode");
+                    } else if let Err(msg) = self.core.start_file_import(path) {
+                        self.toast(msg);
+                    } else {
+                        self.file_import = self.core.file_import_snapshot();
+                        self.page = Page::Dictate;
+                    }
+                }
+                UiAction::CancelAudioFileImport => {
+                    self.core.cancel_file_import();
+                    self.file_import = self.core.file_import_snapshot();
+                }
+                UiAction::ClearAudioFileImport => {
+                    self.core.clear_file_import();
+                    self.file_import = self.core.file_import_snapshot();
+                }
+                UiAction::CopyAudioImport => {
+                    let text = self.file_import.transcript.trim().to_owned();
+                    if !text.is_empty() {
+                        if self.preview() {
+                            self.toast("Copied transcript");
+                        } else if winput::clipboard_recovery_pending() {
+                            self.toast("Resolve clipboard recovery before copying.");
+                        } else if arboard::Clipboard::new()
+                            .and_then(|mut c| c.set_text(text))
+                            .is_ok()
+                        {
+                            self.core.cue(audio::Cue::Copied);
+                            self.toast("Copied transcript");
+                        } else {
+                            self.toast("Could not reach the clipboard.");
+                        }
+                    }
+                }
+                UiAction::SendAudioImportToLab => {
+                    let text = self.file_import.transcript.trim().to_owned();
+                    if !text.is_empty() {
+                        if self.workspace.is_read_only() {
+                            self.workspace.retain_text(
+                                &text,
+                                "Prompt Lab is read-only. Copy your transcript from recovery.",
+                            );
+                            self.lab_ui.show_recovery = true;
+                            self.sync_lab_ui();
+                            self.switch_page(Page::Lab);
+                            self.toast("Prompt Lab is read-only · saved to Recovery");
+                        } else {
+                            self.cancel_active_lab_job();
+                            self.flush_lab_edits();
+                            if self.lab_draft_save_error.is_some() {
+                                self.workspace.retain_text(
+                                    &text,
+                                    "Could not save your current Prompt Lab draft; copy the imported transcript from recovery.",
+                                );
+                                self.lab_ui.show_recovery = true;
+                                self.sync_lab_ui();
+                                self.switch_page(Page::Lab);
+                                self.toast("Could not save current draft · transcript saved to Recovery");
+                            } else if !self.lab_ui.draft.trim().is_empty()
+                                && self.workspace.call("new_draft", &[]) != Some(json!(true))
+                            {
+                                self.workspace.retain_text(
+                                    &text,
+                                    "Could not archive your current Prompt Lab draft; copy the imported transcript from recovery.",
+                                );
+                                self.lab_ui.show_recovery = true;
+                                self.sync_lab_ui();
+                                self.switch_page(Page::Lab);
+                                self.toast("Could not archive current draft · transcript saved to Recovery");
+                            } else {
+                                self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                                self.lab_app_context = None;
+                                self.clear_lab_unsaved_guards();
+                                self.lab_ui.draft = text.clone();
+                                self.lab_ui.gaps_signature.clear();
+                                self.lab_ui.custom_annotations.clear();
+                                self.lab_ui.annotation_draft.clear();
+                                self.lab_ui.expanded_annotations.clear();
+                                self.lab_ui.floating_annotation = None;
+                                self.lab_ui.draft_selection = None;
+                                let _ = self.save_lab_text(&text);
+                                self.sync_lab_ui();
+                                self.switch_page(Page::Lab);
+                                self.toast("Sent transcript to Prompt Lab");
+                            }
+                        }
+                    }
+                }
+                UiAction::SaveAudioImportToMeetings => {
+                    let text = self.file_import.transcript.trim().to_owned();
+                    if !text.is_empty() {
+                        let title = self.file_import.file_name.trim().to_owned();
+                        let duration = self.file_import.duration_secs;
+                        match self.core.save_transcript_as_meeting(title, text, duration) {
+                            Ok(()) => {
+                                self.sync_meetings_ui();
+                                self.switch_page(Page::Meetings);
+                                self.toast("Saved transcript to Meetings");
+                            }
+                            Err(msg) => self.toast(msg),
+                        }
+                    }
+                }
                 UiAction::UpdateVocab(v) => match crate::settings_bridge::sanitize_vocab(&v) {
                     Ok(clean) => {
                         self.vocab_buf = clean.clone();
@@ -1821,9 +1950,10 @@ impl ListenApp {
                         self.toast("Wait for the speech model to finish loading before switching the speech engine.");
                     } else if self.core.phase() != Phase::Idle
                         || self.core.meeting_active()
+                        || self.core.file_import_active()
                         || self.benchmarker.is_active()
                     {
-                        self.toast("Finish active dictation, meeting, or benchmark before switching the speech engine.");
+                        self.toast("Finish active dictation, meeting, audio import, or benchmark before switching the speech engine.");
                     } else {
                         self.settings.speech_engine = e;
                         self.persist();
@@ -1846,8 +1976,11 @@ impl ListenApp {
                     self.toast("Refreshing Ollama models…");
                 }
                 UiAction::InstallSpeechModel(id) => {
-                    if self.core.meeting_active() || self.benchmarker.is_active() {
-                        self.toast("Stop the active meeting or benchmark before installing a speech model.");
+                    if self.core.meeting_active()
+                        || self.core.file_import_active()
+                        || self.benchmarker.is_active()
+                    {
+                        self.toast("Stop the active meeting, audio import, or benchmark before installing a speech model.");
                     } else {
                         let res = self.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview());
                         self.invalidate_model_cache();
@@ -1861,9 +1994,10 @@ impl ListenApp {
                         self.toast("Wait for the speech model to finish loading before switching speech models.");
                     } else if self.core.phase() != Phase::Idle
                         || self.core.meeting_active()
+                        || self.core.file_import_active()
                         || self.benchmarker.is_active()
                     {
-                        self.toast("Finish active dictation, meeting, or benchmark before switching speech models.");
+                        self.toast("Finish active dictation, meeting, audio import, or benchmark before switching speech models.");
                     } else {
                         self.persist();
                         let ok = crate::settings_bridge::call(&self.core, "set_setting", &[json!("speech_model"), json!(id)])
@@ -1891,9 +2025,10 @@ impl ListenApp {
                     } else if self.core.phase() != Phase::Idle
                         || self.workspace.busy()
                         || self.core.meeting_active()
+                        || self.core.file_import_active()
                         || self.installer.is_active()
                     {
-                        self.toast("Finish active dictation, meeting, model install, or Prompt Lab work first.");
+                        self.toast("Finish active dictation, meeting, audio import, model install, or Prompt Lab work first.");
                     } else {
                         let res = self.benchmarker.start(self.settings.clone(), "", self.preview());
                         self.invalidate_model_cache();
@@ -2137,6 +2272,7 @@ impl ListenApp {
             outcome,
         };
         drop(sh);
+        self.file_import = self.core.file_import_snapshot();
         if let Some(job) = &self.active_lab_job {
             if !job.json_output {
                 self.lab_ui.stream_chars = job.stream_chars.load(Ordering::Relaxed);
@@ -2620,6 +2756,9 @@ impl ListenApp {
         if self.core.meeting_active() {
             return Err("Stop or cancel the active meeting recording first.");
         }
+        if self.core.file_import_active() {
+            return Err("Wait for or cancel the active audio file transcription first.");
+        }
         if self.core.engine_loading() {
             return Err("Wait for the speech engine to finish loading first.");
         }
@@ -2709,6 +2848,9 @@ impl ListenApp {
         }
         if self.core.meeting_active() {
             return reject(&self.core, "Stop or cancel the active meeting recording, then close Listen.");
+        }
+        if self.core.file_import_active() {
+            return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Listen.");
         }
         if phase == Phase::Working
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
@@ -3053,6 +3195,8 @@ impl ListenApp {
             demo_score_tooltip: self.demo_score_tooltip,
             retained: &combined_retained,
             clipboard_recovery: !self.preview() && winput::clipboard_recovery_pending(),
+            meeting_active: self.meeting_ui.active || self.meeting_ui.summarizing,
+            file_import: &self.file_import,
             toast: toast_str,
             time_secs,
         };
@@ -3506,6 +3650,11 @@ impl ListenApp {
 
         if let Some(cmd) = picked {
             self.palette_open = false;
+            self.run_palette_cmd(ctx, cmd);
+        }
+    }
+
+    fn run_palette_cmd(&mut self, ctx: &egui::Context, cmd: PCmd) {
             match cmd {
                 PCmd::Go(pg) => self.switch_page(pg),
                 PCmd::SettingsSection(sec) => {
@@ -3542,9 +3691,10 @@ impl ListenApp {
                         self.toast("The speech model is already loading.");
                     } else if self.core.phase() != Phase::Idle
                         || self.core.meeting_active()
+                        || self.core.file_import_active()
                         || self.benchmarker.is_active()
                     {
-                        self.toast("Finish active dictation, meeting, or benchmark before reloading the speech engine.");
+                        self.toast("Finish active dictation, meeting, audio import, or benchmark before reloading the speech engine.");
                     } else {
                         self.core.send(Cmd::ReloadEngine);
                     }
@@ -3571,7 +3721,6 @@ impl ListenApp {
                     self.handle_actions(ctx, vec![UiAction::LabLoadFavorite(idx)]);
                 }
             }
-        }
     }
 
     fn render_live_meeting_pill_rtl(
@@ -3997,7 +4146,26 @@ impl eframe::App for ListenApp {
         self.tray_step(ctx);
 
         let p = self.settings.theme.palette();
-        let actions = self.render_shell(ctx, &p);
+        let mut actions = self.render_shell(ctx, &p);
+        if let Some(rx) = &self.file_picker_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.file_picker_rx = None;
+                    actions.push(UiAction::ImportAudioFile(path));
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.file_picker_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+            if file_import::is_supported_audio_path(&path) {
+                actions.push(UiAction::ImportAudioFile(path));
+            } else {
+                self.toast("Drop a supported audio file (.wav, .mp3, .m4a, .mp4, .flac, .wma, .aac).");
+            }
+        }
         self.update_focused_listen_field(ctx);
         self.handle_actions(ctx, actions);
 
@@ -4012,6 +4180,8 @@ impl eframe::App for ListenApp {
             || self.workspace.busy()
             || self.meeting_ui.active
             || self.meeting_ui.summarizing
+            || self.file_import.active
+            || self.file_picker_rx.is_some()
             || self.installer.is_active()
             || self.benchmarker.is_active()
             || self.updater.is_busy()
@@ -4036,6 +4206,10 @@ impl eframe::App for ListenApp {
         } else {
             self.settings.theme.palette().bg.to_normalized_gamma_f32()
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        winput::shutdown_clipboard();
     }
 }
 
@@ -4948,6 +5122,8 @@ mod close_policy_tests {
             cached_api_keys: (false, false, false),
             was_window_focused: true,
             cached_diagnostics_summary: None,
+            file_import: crate::engine::FileImportSnapshot::default(),
+            file_picker_rx: None,
             meeting_ui: MeetingUiState::default(),
             last_meeting_notes_ver: None,
             history_ui: crate::ui::HistoryUiState::default(),
@@ -5411,6 +5587,7 @@ mod close_policy_tests {
         let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = crate::ui::ModelStatusSnapshot::default();
         let update_status = app.updater.snapshot();
+        let file_import = crate::engine::FileImportSnapshot::default();
         let view = crate::ui::UiView {
             page: super::Page::Settings,
             settings: &app.settings,
@@ -5432,6 +5609,8 @@ mod close_policy_tests {
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &file_import,
             toast: None,
             time_secs: 0.0,
         };
@@ -5529,6 +5708,7 @@ mod close_policy_tests {
                 let history_stats = crate::ui::HistoryStatsView::default();
                 let model_status = crate::ui::ModelStatusSnapshot::default();
                 let update_status = app.updater.snapshot();
+                let file_import = crate::engine::FileImportSnapshot::default();
                 let view = crate::ui::UiView {
                     page: super::Page::Lab,
                     settings: &app.settings,
@@ -5550,6 +5730,8 @@ mod close_policy_tests {
                     demo_score_tooltip: false,
                     retained: &[],
                     clipboard_recovery: false,
+                    meeting_active: false,
+                    file_import: &file_import,
                     toast: None,
                     time_secs: 0.0,
                 };
@@ -5583,6 +5765,7 @@ mod close_policy_tests {
                 let history_stats = crate::ui::HistoryStatsView::default();
                 let model_status = crate::ui::ModelStatusSnapshot::default();
                 let update_status = app.updater.snapshot();
+                let file_import = crate::engine::FileImportSnapshot::default();
                 let view = crate::ui::UiView {
                     page: super::Page::Lab,
                     settings: &app.settings,
@@ -5604,6 +5787,8 @@ mod close_policy_tests {
                     demo_score_tooltip: false,
                     retained: &[],
                     clipboard_recovery: false,
+                    meeting_active: false,
+                    file_import: &file_import,
                     toast: None,
                     time_secs: 0.0,
                 };
@@ -6135,6 +6320,156 @@ mod close_policy_tests {
             .filter(|(_, txt)| txt == "Mic + System audio" || txt == "Mic only")
             .count();
         assert_eq!(pill_count, 1, "Expected 1 audio source pill at medium width, got {pill_count}");
+
+        // Regression: Dictate renders "Transcribe audio file" in Compact 480x760 both idle and with result.
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.page = super::Page::Dictate;
+        app.file_import = crate::engine::FileImportSnapshot {
+            active: false,
+            file_name: "standup.m4a".into(),
+            progress: 1.0,
+            status: "Done (42 s).".into(),
+            transcript: "Reviewed the roadmap and agreed to test WAV and M4A import.".into(),
+            error: None,
+            partial: false,
+            duration_secs: 42,
+        };
+        let dict_out = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(480.0, 760.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p_warm);
+            },
+        );
+        let mut dict_texts = Vec::new();
+        for clipped in &dict_out.shapes {
+            collect_texts(&clipped.shape, &mut dict_texts);
+        }
+        assert!(
+            dict_texts.iter().any(|(_, txt)| txt == "Transcribe audio file"),
+            "Compact Dictate must render Transcribe audio file card"
+        );
+        assert!(
+            dict_texts.iter().any(|(_, txt)| txt == "Send to Lab"),
+            "Compact Dictate must render Send to Lab button for file transcript"
+        );
+
+        // SendAudioImportToLab archives existing Prompt Lab draft rather than overwriting it.
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Existing unsent draft".into()),
+                crate::ui::UiAction::LabDraftBlurred,
+                crate::ui::UiAction::SendAudioImportToLab,
+            ],
+        );
+        assert_eq!(app.page, super::Page::Lab);
+        assert_eq!(
+            app.lab_ui.draft,
+            "Reviewed the roadmap and agreed to test WAV and M4A import."
+        );
+        assert!(
+            !app.lab_ui.archived.is_empty(),
+            "Previous Lab draft must be archived before loading file transcript"
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn audio_import_lab_guards_and_settings_file_import_mutual_exclusion() {
+        let path = test_profile("audio-import-guards");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. CopyAudioImport works cleanly in preview without touching OS clipboard.
+        app.file_import = crate::engine::FileImportSnapshot {
+            transcript: "Preview imported transcript".into(),
+            ..Default::default()
+        };
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::CopyAudioImport]);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg == "Copied transcript")
+        );
+
+        // 2. SendAudioImportToLab preserves draft when lab_draft_save_error is set.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabDraftChanged("Keep this draft".into())],
+        );
+        app.flush_lab_edits();
+        app.lab_draft_save_error = Some("Disk full".into());
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAudioImportToLab]);
+        assert_eq!(app.lab_ui.draft, "Keep this draft");
+        assert!(app.lab_ui.show_recovery);
+        let retained = app
+            .workspace
+            .call("get_retained", &[])
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        assert!(retained
+            .iter()
+            .any(|item| item.get("text").and_then(|v| v.as_str()) == Some("Preview imported transcript")));
+        app.lab_draft_save_error = None;
+        app.lab_ui.show_recovery = false;
+
+        // 3. SendAudioImportToLab preserves draft and retains imported text if new_draft fails.
+        let ws_file = path.join("workspace.json");
+        let _ = std::fs::remove_file(&ws_file);
+        std::fs::create_dir_all(&ws_file).unwrap();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAudioImportToLab]);
+        assert_eq!(app.lab_ui.draft, "Keep this draft");
+        assert!(app.lab_ui.show_recovery);
+        let _ = std::fs::remove_dir_all(&ws_file);
+
+        // 4. Active file import blocks engine/model/benchmark/install actions in UI & omnibox.
+        app.core.file_import.lock().unwrap().active = true;
+        app.toast = None;
+        let prev_engine = app.settings.speech_engine;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetSpeechEngine(
+                crate::storage::SpeechChoice::WhisperCli,
+            )],
+        );
+        assert_eq!(app.settings.speech_engine, prev_engine);
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("audio import")));
+
+        app.toast = None;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::StartBenchmark]);
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("audio import")));
+
+        app.toast = None;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::InstallSpeechModel(
+                "whisper-tiny".into(),
+            )],
+        );
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("audio import")));
+
+        app.toast = None;
+        app.run_palette_cmd(&ctx, super::PCmd::ReloadEngine);
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("audio import")));
 
         remove_test_profile(&path);
     }

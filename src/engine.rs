@@ -186,12 +186,55 @@ fn sample_meeting_notes() -> Vec<crate::meeting::MeetingNote> {
     }]
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileImportSnapshot {
+    pub active: bool,
+    pub file_name: String,
+    pub progress: f32,
+    pub status: String,
+    pub transcript: String,
+    pub error: Option<String>,
+    pub partial: bool,
+    pub duration_secs: u64,
+}
+
+pub struct FileImportState {
+    pub active: bool,
+    pub file_name: String,
+    pub progress: f32,
+    pub status: String,
+    pub transcript: String,
+    pub error: Option<String>,
+    pub partial: bool,
+    pub duration_secs: u64,
+    pub cancel: Arc<AtomicBool>,
+    gen: u64,
+}
+
+impl Default for FileImportState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            file_name: String::new(),
+            progress: 0.0,
+            status: String::new(),
+            transcript: String::new(),
+            error: None,
+            partial: false,
+            duration_secs: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            gen: 0,
+        }
+    }
+}
+
 pub struct Core {
     pub shared: Mutex<Shared>,
     pub settings: Mutex<Settings>,
     pub level: Arc<AtomicU32>,
     pub engine: Mutex<Option<Speech>>,
     pub meeting: Mutex<MeetingState>,
+    pub file_import: Mutex<FileImportState>,
     /// Serializes all `meetings.json` disk writes. Lock ordering: ALWAYS acquire OUTSIDE `meeting`.
     pub(crate) meetings_io: Mutex<()>,
     /// Serializes all `meeting-draft.json` disk reads/writes/clears. Lock ordering: ALWAYS acquire OUTSIDE `meeting`.
@@ -265,6 +308,7 @@ impl Core {
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
+            file_import: Mutex::new(FileImportState::default()),
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview,
             capture_paused: std::sync::atomic::AtomicBool::new(false),
@@ -291,6 +335,24 @@ impl Core {
         m.active || m.transcribing
     }
 
+    pub fn file_import_active(&self) -> bool {
+        self.file_import.lock().unwrap().active
+    }
+
+    pub fn file_import_snapshot(&self) -> FileImportSnapshot {
+        let fi = self.file_import.lock().unwrap();
+        FileImportSnapshot {
+            active: fi.active,
+            file_name: fi.file_name.clone(),
+            progress: fi.progress,
+            status: fi.status.clone(),
+            transcript: fi.transcript.clone(),
+            error: fi.error.clone(),
+            partial: fi.partial,
+            duration_secs: fi.duration_secs,
+        }
+    }
+
     pub fn engine_loading(&self) -> bool {
         self.engine_loading.load(Ordering::Acquire)
     }
@@ -299,19 +361,22 @@ impl Core {
         !self.engine_loading.load(Ordering::Acquire)
             && self.phase() == Phase::Idle
             && !self.meeting_active()
+            && !self.file_import_active()
             && !self.benchmark_active.load(Ordering::Acquire)
     }
 
     pub(crate) fn begin_engine_reload(self: &Arc<Self>) -> Option<EngineLoadClaim> {
         if self
             .engine_loading
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
             .is_err()
         {
             return None;
         }
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.phase() != Phase::Idle
             || self.meeting_active()
+            || self.file_import_active()
             || self.benchmark_active.load(Ordering::Acquire)
         {
             self.engine_loading.store(false, Ordering::Release);
@@ -397,6 +462,9 @@ impl Core {
         if self.meeting_active() {
             return Err("A meeting recording is already in progress.".into());
         }
+        if self.file_import_active() {
+            return Err("Wait for or cancel the active audio file transcription before starting a meeting.".into());
+        }
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(Cmd::StartMeeting { include_system_audio, reply })
@@ -435,6 +503,9 @@ impl Core {
         if self.meeting_active() {
             return Err("A meeting recording or summarization is already in progress.".into());
         }
+        if self.file_import_active() {
+            return Err("Wait for or cancel the active audio file transcription before re-summarizing a meeting.".into());
+        }
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(Cmd::ResummarizeMeeting { id, reply })
@@ -442,6 +513,222 @@ impl Core {
         self.repaint();
         rx.recv_timeout(Duration::from_secs(6))
             .unwrap_or_else(|_| Err("Timed out starting meeting re-summarization.".into()))
+    }
+
+    pub fn start_file_import(self: &Arc<Self>, path: std::path::PathBuf) -> Result<(), String> {
+        if self.preview {
+            return Err("Audio file transcription is unavailable in sample mode.".into());
+        }
+        if self.engine_loading() || matches!(self.shared.lock().unwrap().engine, EngineState::Loading) {
+            return Err("The speech model is still loading — try again in a moment.".into());
+        }
+        if matches!(self.shared.lock().unwrap().engine, EngineState::Unavailable(_)) {
+            return Err("No speech engine is available. Check Settings → Voice & AI.".into());
+        }
+        if self.benchmark_active.load(Ordering::Acquire) {
+            return Err("Finish the speech benchmark before transcribing an audio file.".into());
+        }
+        if self.phase() != Phase::Idle {
+            return Err("Finish the current dictation before transcribing an audio file.".into());
+        }
+        if self.meeting_active() {
+            return Err("Finish the active meeting before transcribing an audio file.".into());
+        }
+        if !path.is_file() {
+            return Err("The selected audio file could not be found.".into());
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "audio file".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (my_gen, prev_snapshot, prev_cancel) = {
+            let mut fi = self.file_import.lock().unwrap();
+            if fi.active {
+                return Err("An audio file transcription is already running.".into());
+            }
+            let prev_snapshot = FileImportSnapshot {
+                active: false,
+                file_name: fi.file_name.clone(),
+                progress: fi.progress,
+                status: fi.status.clone(),
+                transcript: fi.transcript.clone(),
+                error: fi.error.clone(),
+                partial: fi.partial,
+                duration_secs: fi.duration_secs,
+            };
+            let prev_cancel = Arc::clone(&fi.cancel);
+            fi.gen = fi.gen.wrapping_add(1).max(1);
+            fi.active = true;
+            fi.file_name = file_name.clone();
+            fi.progress = 0.0;
+            fi.status = format!("Transcribing {file_name} locally…");
+            fi.transcript.clear();
+            fi.error = None;
+            fi.partial = false;
+            fi.duration_secs = 0;
+            fi.cancel = Arc::clone(&cancel);
+            (fi.gen, prev_snapshot, prev_cancel)
+        };
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.engine_loading() || matches!(self.shared.lock().unwrap().engine, EngineState::Loading) {
+            let mut fi = self.file_import.lock().unwrap();
+            if fi.gen == my_gen {
+                fi.active = false;
+                fi.file_name = prev_snapshot.file_name;
+                fi.progress = prev_snapshot.progress;
+                fi.status = prev_snapshot.status;
+                fi.transcript = prev_snapshot.transcript;
+                fi.error = prev_snapshot.error;
+                fi.partial = prev_snapshot.partial;
+                fi.duration_secs = prev_snapshot.duration_secs;
+                fi.cancel = prev_cancel;
+            }
+            return Err("The speech model is still loading — try again in a moment.".into());
+        }
+        self.repaint();
+
+        let core = Arc::clone(self);
+        let vocab = self.settings().vocab;
+        let spawn_res = std::thread::Builder::new()
+            .name("file-import".into())
+            .spawn(move || {
+                let res = crate::file_import::transcribe_file_streaming(
+                    &path,
+                    &cancel,
+                    |chunk| {
+                        let mut eng_guard = core.engine.lock().unwrap();
+                        match eng_guard.as_mut() {
+                            Some(eng) => eng.transcribe(chunk, &vocab),
+                            None => Err("Speech engine isn't loaded.".into()),
+                        }
+                    },
+                    |prog| {
+                        let mut fi = core.file_import.lock().unwrap();
+                        if fi.gen == my_gen && fi.active {
+                            fi.progress = prog.progress;
+                            fi.duration_secs = prog.duration_secs;
+                            if !prog.partial_text.is_empty() {
+                                fi.transcript = prog.partial_text;
+                            }
+                        }
+                        drop(fi);
+                        core.repaint();
+                    },
+                );
+                let mut fi = core.file_import.lock().unwrap();
+                if fi.gen == my_gen {
+                    fi.active = false;
+                    match res {
+                        Ok(outcome) => {
+                            fi.transcript = outcome.text;
+                            fi.duration_secs = outcome.duration_secs;
+                            fi.partial = outcome.partial;
+                            if !outcome.cancelled {
+                                fi.progress = 1.0;
+                            }
+                            fi.status = if outcome.cancelled {
+                                if outcome.partial {
+                                    "Canceled — partial transcript kept.".into()
+                                } else {
+                                    "Audio transcription canceled.".into()
+                                }
+                            } else if outcome.partial {
+                                "Finished partway — partial transcript kept.".into()
+                            } else if fi.transcript.trim().is_empty() {
+                                "No speech heard in this audio file.".into()
+                            } else if outcome.duration_secs > 0 {
+                                format!("Done ({} s).", outcome.duration_secs)
+                            } else {
+                                "Done.".into()
+                            };
+                        }
+                        Err(err) => {
+                            fi.error = Some(err);
+                            fi.status = "Couldn't transcribe audio file.".into();
+                        }
+                    }
+                }
+                drop(fi);
+                core.repaint();
+            });
+        if let Err(err) = spawn_res {
+            let mut fi = self.file_import.lock().unwrap();
+            if fi.gen == my_gen {
+                fi.active = false;
+                fi.error = Some(format!("Could not start transcription thread: {err}"));
+                fi.status = "Couldn't start audio transcription.".into();
+            }
+            return Err(format!("Could not start transcription thread: {err}"));
+        }
+        Ok(())
+    }
+
+    pub fn cancel_file_import(&self) {
+        let mut fi = self.file_import.lock().unwrap();
+        if fi.active {
+            fi.cancel.store(true, Ordering::Release);
+            fi.status = "Canceling…".into();
+            drop(fi);
+            self.repaint();
+        }
+    }
+
+    pub fn clear_file_import(&self) {
+        let mut fi = self.file_import.lock().unwrap();
+        if !fi.active {
+            fi.file_name.clear();
+            fi.progress = 0.0;
+            fi.status.clear();
+            fi.transcript.clear();
+            fi.error = None;
+            fi.partial = false;
+            fi.duration_secs = 0;
+        }
+    }
+
+    pub fn save_transcript_as_meeting(
+        &self,
+        title: String,
+        transcript: String,
+        duration_secs: u64,
+    ) -> Result<(), String> {
+        if self.preview {
+            return Err("Saving to Meetings is unavailable in sample mode.".into());
+        }
+        let cleaned_transcript = transcript.trim().to_owned();
+        if cleaned_transcript.is_empty() {
+            return Err("Transcript is empty.".into());
+        }
+        let (ts, unix) = storage::now_stamp();
+        let note_title = if title.trim().is_empty() {
+            format!("Audio file — {ts}")
+        } else {
+            title.trim().to_owned()
+        };
+        persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
+                let id = unix.max(max_existing.saturating_add(1));
+                notes.insert(
+                    0,
+                    crate::meeting::MeetingNote {
+                        id,
+                        ts: ts.clone(),
+                        title: note_title.clone(),
+                        duration_secs,
+                        loopback_used: false,
+                        transcript: cleaned_transcript.clone(),
+                        summary: String::new(),
+                        action_items: Vec::new(),
+                    },
+                );
+                true
+            },
+            crate::meeting::save_meetings,
+        )
+        .map(|_| ())
     }
 
     fn apply_cancel_meeting_state(&self) -> (bool, bool, u64) {
@@ -1026,8 +1313,10 @@ where
     let core = claim.core.clone();
     let s = core.settings();
     before_recheck();
+    std::sync::atomic::fence(Ordering::SeqCst);
     let still_idle = core.phase() == Phase::Idle
         && !core.meeting_active()
+        && !core.file_import_active()
         && !core.benchmark_active.load(Ordering::Acquire);
     if !still_idle {
         let mut sh = core.shared.lock().unwrap();
@@ -1984,6 +2273,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
+                if core.file_import_active() {
+                    core.set_status("Wait for or cancel the active audio file transcription before dictating.");
+                    core.set_outcome("Audio file transcription active", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
                 core.shared.lock().unwrap().recording_error.clear();
                 let engine = core.shared.lock().unwrap().engine.clone();
                 match engine {
@@ -2075,6 +2370,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if core.meeting_active() {
                     core.set_status("Stop the active meeting recording before using Command Mode.");
                     core.set_outcome("Meeting recording active", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
+                if core.file_import_active() {
+                    core.set_status("Wait for or cancel the active audio file transcription before using Command Mode.");
+                    core.set_outcome("Audio file transcription active", 2.5);
                     core.cue(Cue::Error);
                     continue;
                 }
@@ -2232,6 +2533,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
                 if core.meeting_active() {
                     let _ = reply.send(Err("A meeting recording is already in progress.".into()));
+                    continue;
+                }
+                if core.file_import_active() {
+                    let _ = reply.send(Err("Wait for or cancel the active audio file transcription before starting a meeting.".into()));
                     continue;
                 }
                 let engine = core.shared.lock().unwrap().engine.clone();
@@ -2942,8 +3247,13 @@ fn apply_dictation_outcome(
     let delivered = save_and_deliver_using(
         core, raw, cleaned, secs, total_secs, target, deliver, copy_fallback,
     )?;
+    let restore_note = if delivered == "copied to clipboard" && core.settings.lock().unwrap().restore_clipboard {
+        " Previous clipboard will restore after you paste."
+    } else {
+        ""
+    };
     core.set_status(format!(
-        "Done — {delivered}. {secs:.1} s of speech recognised in {speech_secs:.1} s, total {total_secs:.1} s.{note}"
+        "Done — {delivered}. {secs:.1} s of speech recognised in {speech_secs:.1} s, total {total_secs:.1} s.{note}{restore_note}"
     ));
     Some(delivered)
 }
@@ -3215,13 +3525,13 @@ fn process_command(
         }
     };
 
+    let restore_clipboard = s.restore_clipboard;
     let copy = |text: &str| {
         !core.preview
             && !crate::winput::clipboard_recovery_pending()
-            && crate::winput::copy_if_clipboard_unchanged(text, clipboard)
+            && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
-    let restore_clipboard = s.restore_clipboard;
     if let Some(outcome) = save_and_deliver_command(
         core,
         voice_command,
@@ -3236,8 +3546,13 @@ fn process_command(
             Some(warn) => format!(" {warn}"),
             None => String::new(),
         };
+        let restore_note = if restore_clipboard && outcome == "copied to clipboard" {
+            " Previous clipboard will restore after you paste."
+        } else {
+            ""
+        };
         core.set_status(format!(
-            "Command Mode — {outcome}. {secs:.1} s recognised in {speech_secs:.1} s, total {:.1} s.{warn_suffix}",
+            "Command Mode — {outcome}. {secs:.1} s recognised in {speech_secs:.1} s, total {:.1} s.{restore_note}{warn_suffix}",
             t0.elapsed().as_secs_f32()
         ));
     }
@@ -3420,13 +3735,13 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
             })
         }
     };
+    let restore_clipboard = s.restore_clipboard;
     let copy = |text: &str| {
         !core.preview
             && !crate::winput::clipboard_recovery_pending()
-            && crate::winput::copy_if_clipboard_unchanged(text, clipboard)
+            && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
-    let restore_clipboard = s.restore_clipboard;
     // Deliver to whichever text box has focus when processing finishes (unless Destination is Workspace).
     let final_target = if matches!(outcome, TranscriptResult::Discarded)
         || core.preview
@@ -5052,6 +5367,7 @@ mod tests {
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
+            file_import: Mutex::new(FileImportState::default()),
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
             capture_paused: AtomicBool::new(false),
@@ -5244,5 +5560,112 @@ mod tests {
         );
         assert_eq!(disk_state[0].title, "Original Title");
         assert_eq!(core.meeting.lock().unwrap().notes_ver, 1);
+    }
+
+    #[test]
+    fn file_import_active_blocks_engine_reload_and_cancels_cleanly() {
+        let (core, _) = Core::new(Settings::default(), true);
+        assert!(core.can_reload_engine());
+        {
+            let mut fi = core.file_import.lock().unwrap();
+            fi.active = true;
+            fi.file_name = "demo.mp3".into();
+        }
+        assert!(!core.can_reload_engine());
+        assert!(core.start_meeting_with_loopback(false).is_err());
+        assert!(core.resummarize_meeting(1).is_err());
+        core.cancel_file_import();
+        assert!(core.file_import.lock().unwrap().cancel.load(Ordering::Acquire));
+        assert_eq!(core.file_import_snapshot().status, "Canceling…");
+        assert!(core
+            .save_transcript_as_meeting("clip.mp3".into(), "Hello".into(), 5)
+            .is_err());
+    }
+
+    #[test]
+    fn engine_reload_aborts_if_file_import_starts_before_recheck_and_import_rejects_loading() {
+        let (core, _) = Core::new(Settings::default(), true);
+        {
+            let mut sh = core.shared.lock().unwrap();
+            sh.engine = EngineState::Ready("Parakeet".into());
+            sh.status = "Ready.".into();
+        }
+        let reloaded = load_engine_with(
+            &core,
+            || {
+                assert!(matches!(
+                    core.shared.lock().unwrap().engine,
+                    EngineState::Loading
+                ));
+                core.file_import.lock().unwrap().active = true;
+            },
+            |_| panic!("aborted reload must not load speech engine"),
+        );
+        assert!(!reloaded);
+        assert!(
+            matches!(&core.shared.lock().unwrap().engine, EngineState::Ready(l) if l == "Parakeet")
+        );
+        assert!(!core.engine_loading());
+
+        // While engine_loading is true, start_file_import rejects without leaving fi.active stuck.
+        core.file_import.lock().unwrap().active = false;
+        let tmp = std::env::temp_dir().join(format!("listen_rs_race_{}.wav", std::process::id()));
+        std::fs::write(&tmp, b"RIFF").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let core_live = Arc::new(Core {
+            shared: Mutex::new(Shared {
+                phase: Phase::Idle,
+                started: None,
+                engine: EngineState::Ready("Parakeet".into()),
+                status: String::new(),
+                last_target: None,
+                live_text: String::new(),
+                live_note: String::new(),
+                outcome: None,
+                rec_gen: 0,
+                hands_free: false,
+                recording_error: String::new(),
+                shortcut_error: String::new(),
+                paste_waiting: false,
+                active_draft: None,
+                captured_draft: None,
+            }),
+            settings: Mutex::new(Settings::default()),
+            level: Arc::new(AtomicU32::new(0)),
+            engine: Mutex::new(None),
+            meeting: Mutex::new(MeetingState {
+                active: false,
+                transcribing: false,
+                started: None,
+                elapsed_secs: 0,
+                loopback_active: false,
+                loopback_warning: None,
+                status: String::new(),
+                notes: Vec::new(),
+                notes_ver: 0,
+                gen: 0,
+                draft_id: 0,
+                draft_ts: String::new(),
+            }),
+            meetings_io: Mutex::new(()),
+            draft_io: Mutex::new(()),
+            file_import: Mutex::new(FileImportState::default()),
+            live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
+            preview: false,
+            capture_paused: AtomicBool::new(false),
+            draft_delivery_pending: AtomicBool::new(false),
+            engine_loading: AtomicBool::new(true),
+            benchmark_active: AtomicBool::new(false),
+            #[cfg(windows)]
+            controller_capture: Mutex::new(None),
+            tx,
+            ui_tx,
+            ctx: Mutex::new(None),
+        });
+        let res = core_live.start_file_import(tmp.clone());
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err());
+        assert!(!core_live.file_import_active());
     }
 }

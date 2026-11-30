@@ -17,3 +17,10 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
   3. *Windows UI & Shortcuts:* Guard pre-render shortcuts (`Ctrl+Enter`) against focused multiline `TextEdit` boxes; draw checkmarks/chevrons with `egui::Painter` instead of missing-glyph Unicode (`✓`, `▾`); keep primary CTAs pinned above the fold at `480×760`; preserve Lantern DWM transparency (`CreateRectRgn(0, 0, -1, -1)`) and no-focus-steal behavior.
   4. *Privacy, Storage & Packaging:* Keep API keys in env vars only and out of logs/diagnostics; keep `history.1.jsonl` + `history.jsonl` and legacy workspace files readable; package atomically (`move` before delete) with SHA-256 and Ed25519 verification.
 - **Manual Verification Checklist (beyond `cargo test`):** Real mic capture/release and Quiet mode, global hotkeys and Command Mode, cross-app focus and single/multiline paste in a live editor, Lantern click-through/dodge/transparency on Windows, tray quick actions + hide/Quit, and `package.bat` / updater swap when packaging changes.
+
+## Porting & Dependency Guardrails
+
+- **100% Pure-Rust UI & Runtime:** Keep `listen-rs` pure Rust with zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies (preserving the existing bundled native speech runtime and Windows APIs).
+- **Permissive Licenses & Attribution:** Only add dependencies or adapt logic under permissive licenses (`MIT`, `Apache-2.0`, `BSD` only — never `GPL`/`AGPL`/`MPL-2.0`). Record exact upstream repo URL, commit/version, and license in `NOTICE.md`, and never reuse third-party branding.
+- **Untracked Reference Repos:** Keep `/_refs/` listed in `.gitignore` and never commit cloned reference trees.
+- **UI Smoke & Contrast Verification:** When UI changes, run `.\target\release\listen-rs.exe --ui-check "$env:TEMP\listen-ui-check"` (remove the temp folder afterward) AND verify new controls across all 12 themes (extending `theme::tests::all_themes_meet_wcag_aa_contrast` for any new badge/status color), keyboard navigation, and the `480×760` Compact layout.

@@ -11,6 +11,7 @@ mod controller;
 mod dashboard_state;
 mod diagnostics;
 mod engine;
+mod file_import;
 mod formatting;
 #[cfg(windows)]
 mod history_icon;

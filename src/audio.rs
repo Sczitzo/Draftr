@@ -372,7 +372,7 @@ pub fn mix_streams(mic: &[f32], loopback: &[f32]) -> Vec<f32> {
     out
 }
 
-struct StreamResampler {
+pub(crate) struct StreamResampler {
     from_rate: u32,
     to_rate: u32,
     carry: Vec<f32>,
@@ -380,7 +380,7 @@ struct StreamResampler {
 }
 
 impl StreamResampler {
-    fn new(from_rate: u32, to_rate: u32) -> Self {
+    pub(crate) fn new(from_rate: u32, to_rate: u32) -> Self {
         Self {
             from_rate,
             to_rate,
@@ -389,7 +389,7 @@ impl StreamResampler {
         }
     }
 
-    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+    pub(crate) fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if input.is_empty() {
             return;
         }

@@ -78,6 +78,9 @@ pub fn render_dictate(
     render_dictate_sandbox_card(ui, p, dictate_ui, actions);
 
     ui.add_space(14.0);
+    render_file_import_card(ui, p, view, actions);
+
+    ui.add_space(14.0);
     let avail_w = ui.available_width();
     if avail_w >= 620.0 {
         let gap = 12.0_f32;
@@ -534,6 +537,148 @@ fn render_dictate_sandbox_card(
                     });
                 }
             });
+        }
+    });
+}
+
+fn render_file_import_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let fi = view.file_import;
+    widgets::frame_titled(ui, p, "Transcribe audio file", None, fi.active, |ui| {
+        if fi.active {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                let status = if fi.status.trim().is_empty() {
+                    format!("Transcribing {}…", fi.file_name)
+                } else {
+                    fi.status.clone()
+                };
+                ui.add(egui::Label::new(RichText::new(status).size(13.0).color(p.fg)).wrap());
+            });
+            ui.add_space(6.0);
+            let frac = fi.progress.clamp(0.0, 1.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(60.0), 6.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, CornerRadius::same(3), p.surface2);
+            if frac > 0.0 {
+                let fill = Rect::from_min_size(
+                    bar_rect.min,
+                    vec2((bar_rect.width() * frac).max(6.0), bar_rect.height()),
+                );
+                painter.rect_filled(fill, CornerRadius::same(3), p.accent);
+            }
+            ui.add_space(8.0);
+            if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
+                actions.push(UiAction::CancelAudioFileImport);
+            }
+            if !fi.transcript.trim().is_empty() {
+                ui.add_space(8.0);
+                Frame::default()
+                    .fill(p.surface2)
+                    .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical()
+                            .id_salt("dictate_file_import_live")
+                            .max_height(110.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&fi.transcript).size(13.0).color(p.fg),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+            }
+            return;
+        }
+
+        let busy = view.snap.phase != Phase::Idle
+            || view.meeting_active
+            || matches!(
+                view.snap.engine,
+                EngineState::Loading | EngineState::Unavailable(_)
+            )
+            || view.model_status.benchmark_active;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if widgets::secondary_btn(ui, p, "Open audio file…", !busy).clicked() {
+                actions.push(UiAction::OpenAudioFilePicker);
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new("or drop .wav, .mp3, .m4a, .mp4, .flac, .wma, .aac here")
+                        .size(12.0)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+        });
+
+        if let Some(err) = &fi.error {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(err).size(12.5).color(p.rec)).wrap());
+        } else if !fi.status.trim().is_empty() {
+            ui.add_space(6.0);
+            let meta = if fi.file_name.trim().is_empty() {
+                fi.status.clone()
+            } else {
+                format!("{} — {}", fi.file_name, fi.status)
+            };
+            ui.add(egui::Label::new(RichText::new(meta).size(12.5).color(p.muted)).wrap());
+        }
+
+        if !fi.transcript.trim().is_empty() {
+            ui.add_space(8.0);
+            Frame::default()
+                .fill(p.surface2)
+                .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ScrollArea::vertical()
+                        .id_salt("dictate_file_import_result")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&fi.transcript).size(13.5).color(p.fg),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                if widgets::primary_btn(ui, p, "Copy", true).clicked() {
+                    actions.push(UiAction::CopyAudioImport);
+                }
+                if widgets::secondary_btn(ui, p, "Send to Lab", true).clicked() {
+                    actions.push(UiAction::SendAudioImportToLab);
+                }
+                if widgets::secondary_btn(ui, p, "Save to Meetings", true).clicked() {
+                    actions.push(UiAction::SaveAudioImportToMeetings);
+                }
+                if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                    actions.push(UiAction::ClearAudioFileImport);
+                }
+            });
+        } else if fi.error.is_some() || !fi.status.trim().is_empty() {
+            ui.add_space(6.0);
+            if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                actions.push(UiAction::ClearAudioFileImport);
+            }
         }
     });
 }
@@ -4542,6 +4687,8 @@ mod tests {
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
         };
@@ -4650,6 +4797,8 @@ mod tests {
             demo_score_tooltip: false,
             retained: &retained_items,
             clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
         };
@@ -4852,6 +5001,8 @@ mod tests {
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
         };
