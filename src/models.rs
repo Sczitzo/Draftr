@@ -295,6 +295,7 @@ impl InstallManager {
         false
     }
 
+    #[allow(dead_code)]
     pub fn set_latest_whisper_tag(&self, tag: String) {
         *lock_unpoisoned(&self.latest_whisper_tag) = Some(tag);
     }
@@ -1088,11 +1089,106 @@ fn eval_benchmark_case(
     true
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromptLabBenchKind {
+    Assess,
+    Engineer,
+}
+
+#[allow(dead_code)]
+pub struct PromptLabBenchCase {
+    pub kind: PromptLabBenchKind,
+    pub draft: &'static str,
+    pub must_contain: &'static [&'static str],
+}
+
+#[allow(dead_code)]
+pub const PROMPT_LAB_BENCHMARK_CASES: &[PromptLabBenchCase] = &[
+    PromptLabBenchCase {
+        kind: PromptLabBenchKind::Assess,
+        draft: "Fix the panic in src/cleanup.rs when parsing SSE chunks and run cargo test.",
+        must_contain: &[],
+    },
+    PromptLabBenchCase {
+        kind: PromptLabBenchKind::Assess,
+        draft: "Write a concise status update email to stakeholders about Friday's release.",
+        must_contain: &[],
+    },
+    PromptLabBenchCase {
+        kind: PromptLabBenchKind::Engineer,
+        draft: "refactor src/models.rs so unload_ollama_model clears cache and run cargo test --bin listen-rs models",
+        must_contain: &["src/models.rs", "cargo test"],
+    },
+    PromptLabBenchCase {
+        kind: PromptLabBenchKind::Engineer,
+        draft: "draft a 3-bullet summary for customers explaining scheduled maintenance on Tuesday at 09:00 UTC",
+        must_contain: &["Tuesday", "09:00 UTC"],
+    },
+];
+
+#[allow(dead_code)]
+pub fn eval_prompt_lab_case(case: &PromptLabBenchCase, out: &str) -> bool {
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match case.kind {
+        PromptLabBenchKind::Assess => {
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                return false;
+            };
+            let Some(score) = v["score"].as_f64() else {
+                return false;
+            };
+            if !(1.0..=10.0).contains(&score) {
+                return false;
+            }
+            let Some(criteria) = v["criteria"].as_object() else {
+                return false;
+            };
+            let required = ["clarity", "context", "task", "constraints", "success_criteria", "format"];
+            if !required.iter().all(|key| {
+                criteria
+                    .get(*key)
+                    .and_then(Value::as_f64)
+                    .is_some_and(|val| (1.0..=5.0).contains(&val))
+            }) {
+                return false;
+            }
+            if !v["gaps"].is_array() {
+                return false;
+            }
+            let Some(improved) = v["improved"].as_str() else {
+                return false;
+            };
+            !improved.contains("<draft>")
+                && !improved.contains("</draft>")
+                && !has_ai_preamble(improved)
+        }
+        PromptLabBenchKind::Engineer => {
+            let lower = trimmed.to_ascii_lowercase();
+            if has_ai_preamble(trimmed)
+                || lower.contains("<draft>")
+                || lower.contains("</draft>")
+                || lower.contains("<feedback>")
+                || lower.contains("<edit_request>")
+            {
+                return false;
+            }
+            case.must_contain
+                .iter()
+                .all(|needle| lower.contains(&needle.to_ascii_lowercase()))
+        }
+    }
+}
+
 fn unload_ollama_model(ollama_url: &str, model: &str) {
     let base = match ollama_url.trim().trim_end_matches('/') {
         "http://127.0.0.1:11434" | "http://localhost:11434" => "http://127.0.0.1:11434",
         _ => return,
     };
+    cleanup::invalidate_model_cache(base, model);
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .try_proxy_from_env(false)
@@ -1157,15 +1253,52 @@ impl BenchmarkState {
 
 pub struct BenchmarkManager {
     state: Mutex<BenchmarkState>,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
 }
 
 impl BenchmarkManager {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(BenchmarkState::default()),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn run_prompt_lab_cases_for_model(
+        &self,
+        settings: &Settings,
+        model: &str,
+    ) -> Result<(u32, u32), String> {
+        cleanup::ollama_warm_models(&settings.ollama_url, &[model]);
+        let mut passed = 0u32;
+        let total = PROMPT_LAB_BENCHMARK_CASES.len() as u32;
+        for case in PROMPT_LAB_BENCHMARK_CASES {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("Benchmark canceled.".into());
+            }
+            let target = cleanup::resolve_prompt_target(settings.prompt_target, case.draft);
+            let (system, json_output) = match case.kind {
+                PromptLabBenchKind::Assess => (cleanup::assess_system(target), true),
+                PromptLabBenchKind::Engineer => (cleanup::engineer_system(target), false),
+            };
+            let user_prompt = cleanup::wrap_untrusted_xml("draft", case.draft);
+            let out = cleanup::run_prompt_stage_cancelable(
+                storage::PromptProvider::Local,
+                model,
+                settings,
+                system,
+                &user_prompt,
+                json_output,
+                || false,
+                Some(&self.cancel),
+                None,
+            )?;
+            if eval_prompt_lab_case(case, &out) {
+                passed += 1;
+            }
+        }
+        Ok((passed, total))
     }
 
     pub fn status(&self) -> Value {
@@ -1526,6 +1659,7 @@ pub fn catalog_snapshot(
     })
 }
 
+#[allow(dead_code)]
 pub fn check_updates(
     settings: &Settings,
     preview: bool,
@@ -1844,5 +1978,69 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "whisper:ggml-small.en-q5_1.bin");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_lab_benchmark_cases_validate_json_rubric_and_rewrites() {
+        let assess_case = &PROMPT_LAB_BENCHMARK_CASES[0];
+        assert_eq!(assess_case.kind, PromptLabBenchKind::Assess);
+        let good_assess = json!({
+            "score": 8,
+            "criteria": {
+                "clarity": 4,
+                "context": 4,
+                "task": 4,
+                "constraints": 4,
+                "success_criteria": 4,
+                "format": 4
+            },
+            "gaps": ["Specify sample SSE payload"],
+            "improved": "Goal: Fix SSE panic in src/cleanup.rs."
+        })
+        .to_string();
+        assert!(eval_prompt_lab_case(assess_case, &good_assess));
+
+        let missing_criterion = json!({
+            "score": 8,
+            "criteria": {"clarity": 4, "context": 4, "task": 4, "constraints": 4, "format": 4},
+            "gaps": [],
+            "improved": ""
+        })
+        .to_string();
+        assert!(!eval_prompt_lab_case(assess_case, &missing_criterion));
+
+        let leaked_tag_assess = json!({
+            "score": 7,
+            "criteria": {"clarity": 4, "context": 4, "task": 4, "constraints": 3, "success_criteria": 3, "format": 4},
+            "gaps": [],
+            "improved": "<draft>Goal: Fix</draft>"
+        })
+        .to_string();
+        assert!(!eval_prompt_lab_case(assess_case, &leaked_tag_assess));
+
+        let eng_case = &PROMPT_LAB_BENCHMARK_CASES[2];
+        assert_eq!(eng_case.kind, PromptLabBenchKind::Engineer);
+        assert!(eval_prompt_lab_case(
+            eng_case,
+            "Goal: Update src/models.rs.\nVerification: Run cargo test --bin listen-rs models."
+        ));
+        assert!(!eval_prompt_lab_case(
+            eng_case,
+            "Sure! Here is the prompt:\nUpdate src/models.rs and run cargo test."
+        ));
+        assert!(!eval_prompt_lab_case(
+            eng_case,
+            "<draft>Update src/models.rs and run cargo test.</draft>"
+        ));
+    }
+
+    #[test]
+    fn benchmark_manager_prompt_lab_respects_cancel_flag() {
+        let bm = BenchmarkManager::new();
+        bm.cancel();
+        let err = bm
+            .run_prompt_lab_cases_for_model(&Settings::default(), "qwen3.5:2b")
+            .unwrap_err();
+        assert_eq!(err, "Benchmark canceled.");
     }
 }
