@@ -110,6 +110,7 @@ pub struct LabUiState {
     pub prev_draft: Option<String>,
     pub show_diff: bool,
     pub draft_selection: Option<(usize, usize, String)>,
+    pub right_drag_selection: Option<(usize, usize, bool)>,
     pub floating_annotation: Option<FloatingAnnotationState>,
     pub busy_label: String,
     pub stream_chars: usize,

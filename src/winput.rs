@@ -177,6 +177,12 @@ impl Target {
         Self { window: 11, pid, focus_pid: pid, thread: 12, focus: 42 }
     }
 
+    #[cfg(test)]
+    pub(crate) fn our_fixture() -> Self {
+        let pid = std::process::id();
+        Self { window: 13, pid, focus_pid: pid, thread: 14, focus: 44 }
+    }
+
     pub fn window(self) -> isize {
         self.window
     }

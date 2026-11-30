@@ -2340,6 +2340,41 @@ impl ListenApp {
                     if target_is_ours && self.route_focused_in_app_dictation(&t) {
                         continue;
                     }
+                    if target_is_ours
+                        && self.settings.destination != Destination::Workspace
+                        && self.focused_listen_field != FocusedListenField::LabDraft
+                    {
+                        let copied = !self.core.preview
+                            && !crate::winput::clipboard_recovery_pending()
+                            && crate::winput::copy_for_manual_paste(
+                                &t,
+                                None,
+                                self.settings.restore_clipboard,
+                            );
+                        let outcome = if copied {
+                            self.toast("Copied · Press Ctrl+V");
+                            "copied to clipboard"
+                        } else {
+                            self.retained.push((
+                                t,
+                                "The original destination lost focus. Copy your text here.".into(),
+                            ));
+                            "kept in Listen"
+                        };
+                        if let Some(last) = self.history.last_mut() {
+                            if last.outcome == "added to Prompt Lab" {
+                                last.outcome = outcome.to_owned();
+                                if !self.core.preview {
+                                    crate::storage::update_latest_history_outcome_async(
+                                        last.clone(),
+                                        outcome.to_owned(),
+                                    );
+                                }
+                                self.invalidate_history_cache();
+                            }
+                        }
+                        continue;
+                    }
                     self.flush_lab_edits();
                     if self.workspace.is_read_only() {
                         self.workspace.retain_text(
@@ -2570,6 +2605,7 @@ impl ListenApp {
             } else if has_lab_overlay {
                 if self.lab_ui.floating_annotation.is_some() {
                     self.lab_ui.floating_annotation = None;
+                    self.lab_ui.draft_selection = None;
                 } else {
                     self.lab_ui.save_fav_open = false;
                     self.lab_ui.show_library = false;
@@ -3352,16 +3388,23 @@ impl ListenApp {
     }
 
     fn update_focused_listen_field(&mut self, ctx: &egui::Context) {
-        if self.snap.phase != Phase::Idle
-            || self.palette_open
+        if self.snap.phase != Phase::Idle {
+            return;
+        }
+        if self.palette_open
             || self.hotkey_modal.open
             || !ctx.input(|i| i.focused)
         {
+            self.focused_listen_field = FocusedListenField::None;
+            self.core.set_in_app_dictation_target(false);
             return;
         }
         let focused = ctx.memory(|m| m.focused());
         let Some(fid) = focused else {
             self.focused_listen_field = FocusedListenField::None;
+            let has_in_app_target = self.page == Page::Dictate
+                || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
+            self.core.set_in_app_dictation_target(has_in_app_target);
             return;
         };
         let next = if fid == egui::Id::new(ui::dictate_lab::DICTATE_SANDBOX_ID) {
@@ -3386,6 +3429,10 @@ impl ListenApp {
             FocusedListenField::None
         };
         self.focused_listen_field = next;
+        let has_in_app_target = self.focused_listen_field != FocusedListenField::None
+            || self.page == Page::Dictate
+            || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
+        self.core.set_in_app_dictation_target(has_in_app_target);
     }
 
     fn route_focused_in_app_dictation(&mut self, text: &str) -> bool {
@@ -3397,8 +3444,13 @@ impl ListenApp {
             FocusedListenField::LabFloatingAnnotation => {
                 if let Some(ref mut floating) = self.lab_ui.floating_annotation {
                     append_inline_text(&mut floating.note, trimmed);
-                    return true;
+                } else {
+                    self.retained.push((
+                        trimmed.to_owned(),
+                        "The annotation box closed before dictation finished. Copy your note here.".into(),
+                    ));
                 }
+                return true;
             }
             FocusedListenField::LabAnnotationNote => {
                 append_inline_text(&mut self.lab_ui.annotation_draft, trimmed);

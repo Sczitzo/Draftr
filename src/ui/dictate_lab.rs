@@ -1876,7 +1876,7 @@ fn render_draft_card(
                 widgets::elevated_card(ui, p, false, Margin::symmetric(12, 12), |ui| {
                     let inner_w = ui.available_width().max(160.0);
                     render_annotations_margin(
-                        ui, p, state, has_draft, busy, inner_w, false, actions,
+                        ui, p, state, has_draft, busy, inner_w, actions,
                     );
                 });
             });
@@ -1910,7 +1910,7 @@ fn render_draft_card(
         ui.add_space(10.0);
         widgets::elevated_card(ui, p, false, Margin::symmetric(12, 10), |ui| {
             let inner_w = ui.available_width().max(160.0);
-            render_annotations_margin(ui, p, state, has_draft, busy, inner_w, true, actions);
+            render_annotations_margin(ui, p, state, has_draft, busy, inner_w, actions);
         });
     }
 
@@ -2077,7 +2077,7 @@ fn render_draft_deck_body(
     }
 
     ui.add_space(8.0);
-    render_lab_draft_editor(ui, state, draft_id, editor_rows, busy, actions);
+    render_lab_draft_editor(ui, p, state, draft_id, editor_rows, busy, actions);
 
     score_resp_out.expect("badge response created")
 }
@@ -2228,8 +2228,51 @@ pub(crate) fn clamp_floating_box_pos(
     pos2(anchor.x.clamp(min_x, max_x), anchor.y.clamp(min_y, max_y))
 }
 
+fn paint_draft_selection_highlight(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    galley_pos: Pos2,
+    clip_rect: Rect,
+    lo: usize,
+    hi: usize,
+    fill: Color32,
+) {
+    if lo >= hi || galley.rows.is_empty() {
+        return;
+    }
+    let start_c = galley.from_ccursor(egui::text::CCursor::new(lo));
+    let end_c = galley.from_ccursor(egui::text::CCursor::new(hi));
+    let start_row = start_c.rcursor.row.min(galley.rows.len() - 1);
+    let end_row = end_c.rcursor.row.min(galley.rows.len() - 1);
+    let start_rect = galley.pos_from_cursor(&start_c);
+    let end_rect = galley.pos_from_cursor(&end_c);
+    let row_painter = painter.with_clip_rect(clip_rect);
+    for row_idx in start_row..=end_row {
+        let placed = &galley.rows[row_idx];
+        let row_rect = placed.rect;
+        let left_local = if row_idx == start_row {
+            start_rect.left()
+        } else {
+            row_rect.left()
+        };
+        let right_local = if row_idx == end_row {
+            end_rect.right().max(end_rect.left())
+        } else {
+            row_rect.right().max(row_rect.left() + 6.0)
+        };
+        if right_local > left_local {
+            let highlight = Rect::from_min_max(
+                pos2(galley_pos.x + left_local, galley_pos.y + row_rect.top()),
+                pos2(galley_pos.x + right_local, galley_pos.y + row_rect.bottom()),
+            );
+            row_painter.rect_filled(highlight, CornerRadius::same(2), fill);
+        }
+    }
+}
+
 fn render_lab_draft_editor(
     ui: &mut Ui,
+    p: &Palette,
     state: &mut LabUiState,
     draft_id: egui::Id,
     rows: usize,
@@ -2244,23 +2287,165 @@ fn render_lab_draft_editor(
         .hint_text("Write a prompt or describe what you want it to do.")
         .show(ui);
 
-    let secondary_held = ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_pressed());
+    let (secondary_pressed, secondary_down, secondary_released, pointer_pos) = ui.input(|i| {
+        (
+            i.pointer.secondary_pressed(),
+            i.pointer.secondary_down(),
+            i.pointer.secondary_released(),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        )
+    });
+    let secondary_held = secondary_down || secondary_pressed || secondary_released;
     let menu_open = output.response.context_menu_opened();
+    let floating_box_rect = state.floating_annotation.as_ref().and_then(|_| {
+        ui.ctx()
+            .data(|d| d.get_temp::<Rect>(egui::Id::new("lab_floating_annotation_box_rect")))
+    });
+
+    // Right-click drag-to-highlight: press starts an anchor, dragging highlights live, release pops Annotate.
+    let mut right_drag_opened_annotation = false;
+    if !state.draft.is_empty() {
+        if secondary_pressed {
+            let over_floating = pointer_pos
+                .zip(floating_box_rect)
+                .is_some_and(|(p_pos, r)| r.contains(p_pos));
+            if !over_floating && output.response.hovered() {
+                if let Some(pos) = pointer_pos.filter(|p_pos| output.response.rect.contains(*p_pos)) {
+                    let idx = output
+                        .galley
+                        .cursor_from_pos(pos - output.galley_pos)
+                        .ccursor
+                        .index;
+                    state.right_drag_selection = Some((idx, idx, false));
+                } else {
+                    state.right_drag_selection = None;
+                }
+            } else {
+                state.right_drag_selection = None;
+            }
+        } else if secondary_down {
+            if let (Some((anchor, ref mut cur, ref mut did_drag)), Some(pos)) =
+                (state.right_drag_selection, pointer_pos)
+            {
+                let idx = output
+                    .galley
+                    .cursor_from_pos(pos - output.galley_pos)
+                    .ccursor
+                    .index;
+                *cur = idx;
+                if idx != anchor {
+                    *did_drag = true;
+                }
+                if *did_drag {
+                    let (lo, hi) = if anchor <= idx {
+                        (anchor, idx)
+                    } else {
+                        (idx, anchor)
+                    };
+                    let slice = extract_char_slice(&state.draft, lo, hi);
+                    if !slice.trim().is_empty() {
+                        state.draft_selection = Some((lo, hi, slice));
+                    } else {
+                        state.draft_selection = None;
+                    }
+                }
+            }
+        } else if secondary_released {
+            if let Some((anchor, mut cur, mut did_drag)) = state.right_drag_selection.take() {
+                if let Some(pos) = pointer_pos {
+                    cur = output
+                        .galley
+                        .cursor_from_pos(pos - output.galley_pos)
+                        .ccursor
+                        .index;
+                }
+                if cur != anchor {
+                    did_drag = true;
+                }
+                if anchor != cur {
+                    let (lo, hi) = if anchor <= cur {
+                        (anchor, cur)
+                    } else {
+                        (cur, anchor)
+                    };
+                    let slice = extract_char_slice(&state.draft, lo, hi);
+                    if !slice.trim().is_empty() {
+                        state.draft_selection = Some((lo, hi, slice.clone()));
+                        if !busy {
+                            let anchor_pos = pointer_pos.unwrap_or_else(|| {
+                                let cur_cursor =
+                                    output.galley.from_ccursor(egui::text::CCursor::new(hi));
+                                let off = output.galley.pos_from_cursor(&cur_cursor).left_bottom();
+                                pos2(output.galley_pos.x + off.x, output.galley_pos.y + off.y)
+                            });
+                            state.floating_annotation = Some(FloatingAnnotationState {
+                                quote: sanitize_annotation_quote(&slice),
+                                note: String::new(),
+                                anchor_pos: [anchor_pos.x, anchor_pos.y],
+                                opened_frame: ui.ctx().cumulative_pass_nr(),
+                                needs_focus: true,
+                            });
+                            right_drag_opened_annotation = true;
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    } else {
+                        state.draft_selection = None;
+                    }
+                } else if did_drag {
+                    state.draft_selection = None;
+                }
+            }
+        } else {
+            state.right_drag_selection = None;
+        }
+    } else {
+        state.right_drag_selection = None;
+    }
+
     if let Some(range) = output.cursor_range {
         let [a, b] = range.sorted_cursors();
-        if a.ccursor.index < b.ccursor.index {
+        if a.ccursor.index < b.ccursor.index && state.right_drag_selection.is_none() {
             let slice = extract_char_slice(&state.draft, a.ccursor.index, b.ccursor.index);
             if !slice.trim().is_empty() {
                 state.draft_selection = Some((a.ccursor.index, b.ccursor.index, slice));
-            } else if !menu_open && !secondary_held && state.floating_annotation.is_none() {
+            } else if !menu_open
+                && !secondary_held
+                && state.right_drag_selection.is_none()
+                && state.floating_annotation.is_none()
+            {
                 state.draft_selection = None;
             }
-        } else if output.response.has_focus()
-            && !menu_open
+        } else if !menu_open
             && !secondary_held
+            && state.right_drag_selection.is_none()
             && state.floating_annotation.is_none()
         {
             state.draft_selection = None;
+        }
+    } else if !menu_open
+        && !secondary_held
+        && state.right_drag_selection.is_none()
+        && state.floating_annotation.is_none()
+    {
+        state.draft_selection = None;
+    }
+
+    // Draw accent highlight whenever our preserved selection is active and TextEdit isn't drawing its own range.
+    let cursor_has_range = output
+        .cursor_range
+        .is_some_and(|r| r.primary.ccursor.index != r.secondary.ccursor.index);
+    if let Some((lo, hi, _)) = state.draft_selection {
+        if !cursor_has_range {
+            let fill = p.accent.gamma_multiply(if p.dark { 0.30 } else { 0.24 });
+            paint_draft_selection_highlight(
+                ui.painter(),
+                &output.galley,
+                output.galley_pos,
+                output.response.rect.shrink(4.0),
+                lo,
+                hi,
+                fill,
+            );
         }
     }
 
@@ -2290,46 +2475,49 @@ fn render_lab_draft_editor(
         }
     }
 
-    output.response.context_menu(|ui| {
-        let click_pos = ui
-            .input(|i| i.pointer.interact_pos())
-            .unwrap_or_else(|| output.response.rect.center());
-        if let Some((_, _, ref sel)) = state.draft_selection {
-            let annotate_btn = egui::Button::new("Annotate selection…");
-            if ui.add_enabled(!busy, annotate_btn).clicked() {
-                state.floating_annotation = Some(FloatingAnnotationState {
-                    quote: sanitize_annotation_quote(sel),
-                    note: String::new(),
-                    anchor_pos: [click_pos.x, click_pos.y],
-                    opened_frame: ui.ctx().cumulative_pass_nr(),
-                    needs_focus: true,
-                });
-                ui.close_menu();
+    if !right_drag_opened_annotation {
+        output.response.context_menu(|ui| {
+            let click_pos = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or_else(|| output.response.rect.center());
+            if let Some((_, _, ref sel)) = state.draft_selection {
+                let annotate_btn = egui::Button::new("Annotate selection…");
+                if ui.add_enabled(!busy, annotate_btn).clicked() {
+                    state.floating_annotation = Some(FloatingAnnotationState {
+                        quote: sanitize_annotation_quote(sel),
+                        note: String::new(),
+                        anchor_pos: [click_pos.x, click_pos.y],
+                        opened_frame: ui.ctx().cumulative_pass_nr(),
+                        needs_focus: true,
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Copy selection").clicked() {
+                    actions.push(UiAction::CopyText(sel.clone(), "Copied selection"));
+                    ui.close_menu();
+                }
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new("Annotate selection… (highlight text first)"),
+                );
+                if !busy && ui.button("Add quick note…").clicked() {
+                    state.floating_annotation = Some(FloatingAnnotationState {
+                        quote: String::new(),
+                        note: String::new(),
+                        anchor_pos: [click_pos.x, click_pos.y],
+                        opened_frame: ui.ctx().cumulative_pass_nr(),
+                        needs_focus: true,
+                    });
+                    ui.close_menu();
+                }
             }
-            if ui.button("Copy selection").clicked() {
-                actions.push(UiAction::CopyText(sel.clone(), "Copied selection"));
-                ui.close_menu();
-            }
-        } else {
-            ui.add_enabled(
-                false,
-                egui::Button::new("Annotate selection… (highlight text first)"),
-            );
-            if !busy && ui.button("Add quick note…").clicked() {
-                state.floating_annotation = Some(FloatingAnnotationState {
-                    quote: String::new(),
-                    note: String::new(),
-                    anchor_pos: [click_pos.x, click_pos.y],
-                    opened_frame: ui.ctx().cumulative_pass_nr(),
-                    needs_focus: true,
-                });
-                ui.close_menu();
-            }
-        }
-    });
+        });
+    }
 
     if output.response.changed() {
         state.draft_selection = None;
+        state.right_drag_selection = None;
         actions.push(UiAction::LabDraftChanged(state.draft.clone()));
     }
     if output.response.lost_focus() {
@@ -2477,8 +2665,10 @@ fn render_floating_annotation_box(
                     });
             });
         area_rect = area_resp.response.rect;
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(height_key, area_rect.height()));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(height_key, area_rect.height());
+            d.insert_temp(egui::Id::new("lab_floating_annotation_box_rect"), area_rect);
+        });
     }
 
     if pin_box {
@@ -2500,6 +2690,7 @@ fn render_floating_annotation_box(
             }))
     {
         state.floating_annotation = None;
+        state.draft_selection = None;
     }
 }
 
@@ -2720,7 +2911,6 @@ fn render_resting_gap_summary(
     ui.label(RichText::new(gap_txt).size(12.5).color(p.muted));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_annotations_margin(
     ui: &mut Ui,
     p: &Palette,
@@ -2728,7 +2918,6 @@ fn render_annotations_margin(
     has_draft: bool,
     busy: bool,
     panel_w: f32,
-    stacked: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let has_fresh_grade =
@@ -2818,9 +3007,8 @@ fn render_annotations_margin(
                             .wrap(),
                         );
                     });
-            } else if stacked {
-                // On compact stacked viewports, let annotation cards flow naturally inside
-                // CentralPanel's single outer ScrollArea instead of clamping a nested scroll region.
+            } else {
+                // Let annotation/optional-polish cards expand vertically with content inside the page's outer ScrollArea.
                 render_annotation_cards_list(
                     ui,
                     p,
@@ -2830,22 +3018,6 @@ fn render_annotations_margin(
                     is_optional_polish,
                     &mut remove_custom,
                 );
-            } else {
-                ScrollArea::vertical()
-                    .id_salt("lab_annotations_scroll")
-                    .max_height(240.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        render_annotation_cards_list(
-                            ui,
-                            p,
-                            state,
-                            &gaps,
-                            inner_w,
-                            is_optional_polish,
-                            &mut remove_custom,
-                        );
-                    });
             }
 
             if let Some(idx) = remove_custom {
@@ -5100,6 +5272,367 @@ mod tests {
             refined.as_deref(),
             Some("On \"concise documentation\": Keep under 4 bullets"),
             "Clicking Refine in Desk mode must include open unpinned floating annotation before outside-click dismissal"
+        );
+    }
+
+    #[test]
+    fn right_click_preserves_selection_and_right_drag_opens_floating_annotation() {
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let view = UiView {
+            page: Page::Lab,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &crate::engine::FileImportSnapshot::default(),
+            toast: None,
+            time_secs: 0.0,
+        };
+
+        // 1. Right-click drag across the draft text highlights and opens floating_annotation on release.
+        let mut state = LabUiState {
+            draft: "Write concise documentation for this API endpoint.".into(),
+            ..Default::default()
+        };
+        let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let mut actions = Vec::new();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            let pass = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                ..Default::default()
+            };
+            out = ctx.run(pass, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p, &view, &mut state, false, &mut actions);
+                });
+            });
+        }
+        fn find_draft_line(shape: &egui::epaint::Shape) -> Option<Rect> {
+            match shape {
+                egui::epaint::Shape::Text(t)
+                    if t.galley.job.text.contains("Write concise documentation") =>
+                {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(find_draft_line),
+                _ => None,
+            }
+        }
+        let text_rect = out
+            .shapes
+            .iter()
+            .find_map(|c| find_draft_line(&c.shape))
+            .expect("Draft text galley must render");
+        let drag_start = pos2(text_rect.left() + 8.0, text_rect.center().y);
+        let drag_end = pos2((text_rect.left() + 140.0).min(text_rect.right() - 4.0), text_rect.center().y);
+
+        for events in [
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(drag_end)],
+            vec![
+                egui::Event::PointerMoved(drag_end),
+                egui::Event::PointerButton {
+                    pos: drag_end,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let pass = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(pass, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p, &view, &mut state, false, &mut actions);
+                });
+            });
+        }
+
+        let floating = state
+            .floating_annotation
+            .as_ref()
+            .expect("Right-click drag + release must open floating annotation box");
+        assert!(!floating.quote.is_empty());
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new(LAB_FLOATING_ANNOTATION_ID))),
+            "Floating annotation note input must receive keyboard focus on right-drag release"
+        );
+        assert!(state.draft_selection.is_some());
+
+        // 2. Classic left-drag selection + plain right-click preserves draft_selection and opens enabled "Annotate selection…" menu item.
+        let (ctx2, p2) = test_egui_ctx(ThemeId::Paper);
+        let mut state2 = LabUiState {
+            draft: "Write concise documentation for this API endpoint.".into(),
+            ..Default::default()
+        };
+        let mut out2 = egui::FullOutput::default();
+        for _ in 0..2 {
+            let pass = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                ..Default::default()
+            };
+            out2 = ctx2.run(pass, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p2, &view, &mut state2, false, &mut actions);
+                });
+            });
+        }
+        let text_rect2 = out2
+            .shapes
+            .iter()
+            .find_map(|c| find_draft_line(&c.shape))
+            .expect("Draft text galley must render in pass 2");
+        let left_start = pos2(text_rect2.left() + 8.0, text_rect2.center().y);
+        let left_end = pos2((text_rect2.left() + 140.0).min(text_rect2.right() - 4.0), text_rect2.center().y);
+        // Perform real left-drag highlight first.
+        for events in [
+            vec![
+                egui::Event::PointerMoved(left_start),
+                egui::Event::PointerButton {
+                    pos: left_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(left_end)],
+            vec![
+                egui::Event::PointerMoved(left_end),
+                egui::Event::PointerButton {
+                    pos: left_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let pass = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx2.run(pass, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p2, &view, &mut state2, false, &mut actions);
+                });
+            });
+        }
+        let selected_before = state2
+            .draft_selection
+            .as_ref()
+            .map(|(_, _, s)| s.clone())
+            .expect("Left-drag across draft must populate draft_selection");
+        assert!(!selected_before.trim().is_empty());
+
+        // Plain right-click (press + release at same point) inside selection/editor.
+        for events in [
+            vec![
+                egui::Event::PointerMoved(left_end),
+                egui::Event::PointerButton {
+                    pos: left_end,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(left_end),
+                egui::Event::PointerButton {
+                    pos: left_end,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![],
+        ] {
+            let pass = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            out2 = ctx2.run(pass, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p2, &view, &mut state2, false, &mut actions);
+                });
+            });
+        }
+        assert_eq!(
+            state2.draft_selection.as_ref().map(|(_, _, s)| s.as_str()),
+            Some(selected_before.as_str()),
+            "Plain right-click must keep previously highlighted draft_selection intact"
+        );
+        fn has_text(shape: &egui::epaint::Shape, needle: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) => t.galley.job.text == needle,
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+        assert!(
+            out2.shapes.iter().any(|c| has_text(&c.shape, "Annotate selection…")),
+            "Right-click menu must offer enabled Annotate selection… with preserved highlight"
+        );
+    }
+
+    #[test]
+    fn optional_polish_panel_expands_vertically_to_show_all_items_without_clipping() {
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let view = UiView {
+            page: Page::Lab,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &crate::engine::FileImportSnapshot::default(),
+            toast: None,
+            time_secs: 0.0,
+        };
+        let mut assessment = sample_assessment(Some(8.5));
+        assessment.gaps = vec![
+            "First polish item unique alpha".into(),
+            "Second polish item unique beta".into(),
+            "Third polish item unique gamma".into(),
+        ];
+        let mut state = LabUiState {
+            draft: "Test prompt draft".into(),
+            assessment: Some(assessment),
+            ..Default::default()
+        };
+
+        let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let mut actions = Vec::new();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            let pass = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0))),
+                ..Default::default()
+            };
+            out = ctx.run(pass, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_lab_with_footer_mode(ui, &p, &view, &mut state, false, &mut actions);
+                    });
+                });
+            });
+        }
+
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            collect(&c.shape, &mut texts);
+        }
+
+        let r1 = texts
+            .iter()
+            .find(|(t, _)| t.contains("First polish item unique alpha"))
+            .map(|(_, r)| *r)
+            .expect("First optional polish item must be visible");
+        let r2 = texts
+            .iter()
+            .find(|(t, _)| t.contains("Second polish item unique beta"))
+            .map(|(_, r)| *r)
+            .expect("Second optional polish item must be visible");
+        let r3 = texts
+            .iter()
+            .find(|(t, _)| t.contains("Third polish item unique gamma"))
+            .map(|(_, r)| *r)
+            .expect("Third optional polish item must be visible");
+        assert!(r3.bottom() > r2.bottom() && r2.bottom() > r1.bottom());
+        assert!(
+            r3.bottom() - r1.top() > 90.0,
+            "Three optional polish cards must expand vertically instead of clipping to a single row"
         );
     }
 }

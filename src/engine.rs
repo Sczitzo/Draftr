@@ -246,6 +246,7 @@ pub struct Core {
     pub draft_delivery_pending: AtomicBool,
     pub benchmark_active: AtomicBool,
     pub(crate) engine_loading: AtomicBool,
+    in_app_dictation_target: AtomicBool,
     pub media_duck: crate::media_duck::MediaDuck,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
@@ -317,6 +318,7 @@ impl Core {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
+            in_app_dictation_target: AtomicBool::new(false),
             media_duck: if preview {
                 crate::media_duck::MediaDuck::disabled()
             } else {
@@ -339,6 +341,14 @@ impl Core {
 
     pub fn shutdown_media_duck(&self) {
         self.media_duck.shutdown();
+    }
+
+    pub fn set_in_app_dictation_target(&self, active: bool) {
+        self.in_app_dictation_target.store(active, Ordering::Release);
+    }
+
+    pub fn has_in_app_dictation_target(&self) -> bool {
+        self.in_app_dictation_target.load(Ordering::Acquire)
     }
 
     pub fn meeting_active(&self) -> bool {
@@ -4029,15 +4039,16 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
             && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
-    // Deliver to whichever text box has focus when processing finishes (unless Destination is Workspace).
+    // Deliver to whichever external text box has focus when processing finishes (unless Destination is Workspace).
+    // If the user clicked Listen's own window after starting in an external app, preserve the external start target
+    // so delivery detects focus loss and falls back to clipboard instead of hijacking into Prompt Lab.
     let final_target = if matches!(outcome, TranscriptResult::Discarded)
         || core.preview
         || s.destination == Destination::Workspace
     {
         target
     } else {
-        let live = crate::winput::capture_target();
-        if live.is_some() { live } else { target }
+        resolve_delivery_target(target, crate::winput::capture_target())
     };
     apply_dictation_outcome(
         core,
@@ -4073,6 +4084,14 @@ fn save_and_deliver_command(
     copy_fallback: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     save_and_deliver_inner(core, voice_command, replacement, secs, processing_secs, target, true, deliver, copy_fallback)
+}
+
+pub(crate) fn resolve_delivery_target(start: Option<Target>, live: Option<Target>) -> Option<Target> {
+    if live.is_some_and(|l| !l.is_ours() || start.is_none_or(Target::is_ours)) {
+        live
+    } else {
+        start
+    }
 }
 
 pub(crate) fn save_and_deliver_using(
@@ -4126,7 +4145,7 @@ fn save_and_deliver_with_store(
     use crate::winput::Delivery;
     let to_workspace = !is_command
         && (core.settings.lock().unwrap().destination == Destination::Workspace
-            || target.is_some_and(Target::is_ours));
+            || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target()));
     let (app_name, app_icon) = if to_workspace { Default::default() }
         else { target.and_then(Target::history_app).unwrap_or_default() };
     let (when, unix) = storage::now_stamp();
@@ -4339,6 +4358,107 @@ mod offline_flow {
         let failed_copy = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
             None, |_, _| Err("No destination.".into()), |_| false);
         assert_eq!(failed_copy.as_deref(), Some("kept in Listen"));
+    }
+
+    #[test]
+    fn failed_external_paste_never_routes_to_prompt_lab_and_copies_to_clipboard() {
+        use std::cell::Cell;
+
+        let external = Target::fixture();
+        let external_other = Target::fixture();
+        let ours = Target::our_fixture();
+        assert!(!external.is_ours());
+        assert!(ours.is_ours());
+
+        // Clicking Listen's own window mid-recording/processing must preserve the external start target
+        // so delivery sees focus loss and copies to clipboard instead of routing to Prompt Lab.
+        assert_eq!(resolve_delivery_target(Some(external), Some(ours)), Some(external));
+        assert_eq!(resolve_delivery_target(Some(external), None), Some(external));
+        assert_eq!(resolve_delivery_target(Some(external), Some(external_other)), Some(external_other));
+        assert_eq!(resolve_delivery_target(Some(ours), Some(ours)), Some(ours));
+
+        // Destination::LastApp + our window focused with NO active in-app dictation target
+        // must copy to clipboard and NOT emit UiEvent::ToWorkspace.
+        let (core, rx) = Core::new(
+            Settings {
+                destination: Destination::LastApp,
+                sounds: false,
+                ..Settings::default()
+            },
+            true,
+        );
+        core.set_in_app_dictation_target(false);
+        let copies = Cell::new(0);
+        let outcome = save_and_deliver_with_store(
+            &core,
+            "hello world".into(),
+            String::new(),
+            1.0,
+            0.2,
+            Some(ours),
+            false,
+            |_, _| Err(crate::winput::DeliveryError::NotSent("The original destination lost focus.".into())),
+            |text| {
+                assert_eq!(text, "hello world");
+                copies.set(copies.get() + 1);
+                true
+            },
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("copied to clipboard"));
+        assert_eq!(copies.get(), 1);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !events.iter().any(|e| matches!(e, UiEvent::ToWorkspace { .. })),
+            "failed paste onto unfocused Listen window must never route to Prompt Lab"
+        );
+
+        // When an actual editable Listen field IS active (e.g., Prompt Lab Draft / Annotation),
+        // our window still routes via UiEvent::ToWorkspace.
+        core.set_in_app_dictation_target(true);
+        let outcome_in_app = save_and_deliver_with_store(
+            &core,
+            "into draft".into(),
+            String::new(),
+            1.0,
+            0.2,
+            Some(ours),
+            false,
+            |_, _| panic!("active in-app dictation must route via ToWorkspace"),
+            |_| panic!("active in-app dictation must not trigger clipboard fallback"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome_in_app.as_deref(), Some("added to Prompt Lab"));
+        let events_in_app: Vec<_> = rx.try_iter().collect();
+        assert!(events_in_app.iter().any(|e| matches!(e, UiEvent::ToWorkspace { target_is_ours: true, .. })));
+
+        // Explicit Destination::Workspace still routes to Prompt Lab even without focused Listen field.
+        let (ws_core, ws_rx) = Core::new(
+            Settings {
+                destination: Destination::Workspace,
+                sounds: false,
+                ..Settings::default()
+            },
+            true,
+        );
+        ws_core.set_in_app_dictation_target(false);
+        let outcome_ws = save_and_deliver_with_store(
+            &ws_core,
+            "explicit lab".into(),
+            String::new(),
+            1.0,
+            0.2,
+            Some(external),
+            false,
+            |_, _| panic!("Destination::Workspace must route to Prompt Lab"),
+            |_| panic!("Destination::Workspace must not copy_fallback"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome_ws.as_deref(), Some("added to Prompt Lab"));
+        assert!(ws_rx.try_iter().any(|e| matches!(e, UiEvent::ToWorkspace { target_is_ours: false, .. })));
     }
 
     #[test]
@@ -5663,6 +5783,7 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
+            in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
@@ -5945,6 +6066,7 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             engine_loading: AtomicBool::new(true),
             benchmark_active: AtomicBool::new(false),
+            in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
@@ -6053,6 +6175,7 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
+            in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
