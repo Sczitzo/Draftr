@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use theme::{LayoutId, ThemeId};
 
 fn icon(size: u32) -> egui::IconData {
-    egui::IconData { rgba: mark::rgba(size, mark::IDLE), width: size, height: size }
+    egui::IconData { rgba: mark::icon_rgba(size), width: size, height: size }
 }
 
 fn main() -> eframe::Result<()> {
@@ -153,8 +153,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if opts.hardware_trial.is_some() { "Listen Rust Trial" } else { "Listen" })
-        .with_app_id("listen-rs")
+        .with_title(if opts.hardware_trial.is_some() { "Keywick Trial" } else { "Keywick" })
+        .with_app_id("keywick")
         .with_inner_size(size)
         .with_min_inner_size([480.0, 520.0])
         .with_icon(std::sync::Arc::new(icon(256)));
@@ -174,12 +174,12 @@ fn main() -> eframe::Result<()> {
     }
     let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let result = eframe::run_native(
-        "Listen",
+        "Keywick",
         native,
         Box::new(move |cc| Ok(Box::new(ListenApp::new(cc, settings, opts)))),
     );
     if result.is_err() {
-        diagnostics::error_at(&report_profile, "Listen could not start or run the desktop window.");
+        diagnostics::error_at(&report_profile, "Keywick could not start or run the desktop window.");
     }
     result
 }

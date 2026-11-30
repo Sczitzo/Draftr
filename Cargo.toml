@@ -3,11 +3,11 @@ name = "listen-rs"
 version = "1.3.0"
 edition = "2021"
 authors = ["Sczitzo"]
-description = "Fast, private, 100% pure-Rust local push-to-talk voice dictation, command mode, and meeting notetaker for Windows."
+description = "Keywick — fast, private, 100% pure-Rust local voice dictation, Command Mode, Prompt Lab, and meeting notetaker for Windows."
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/Sczitzo/listen-rs"
-homepage = "https://github.com/Sczitzo/listen-rs"
+repository = "https://github.com/Sczitzo/keywick"
+homepage = "https://github.com/Sczitzo/keywick"
 keywords = ["dictation", "speech-to-text", "whisper", "parakeet", "windows"]
 categories = ["multimedia::audio", "accessibility", "text-processing"]
 

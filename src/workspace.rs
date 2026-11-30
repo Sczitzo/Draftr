@@ -1424,7 +1424,7 @@ impl Workspace {
             .and_then(|bytes| storage::atomic_write(&self.path, &bytes));
         self.version += 1;
         if saved.is_err() {
-            self.save_error = "Draft recovery could not be saved. Try again before closing Listen.";
+            self.save_error = "Draft recovery could not be saved. Try again before closing Keywick.";
             return false;
         }
         self.saved_sequence = next.sequence;
@@ -1811,7 +1811,7 @@ impl Workspace {
                 let mut rows = self.state.retained.clone();
                 for row in &mut rows {
                     if row.id > self.saved_sequence {
-                        row.message.push_str(" This copy is open in Listen and could not be saved. Copy it before closing.");
+                        row.message.push_str(" This copy is open in Keywick and could not be saved. Copy it before closing.");
                     }
                 }
                 json!(rows)

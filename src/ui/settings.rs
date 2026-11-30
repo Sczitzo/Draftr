@@ -722,7 +722,7 @@ fn render_general_behavior_card(
                         ui,
                         p,
                         "Auto-resume when recording stops",
-                        Some("Resumes media paused by Listen once recording ends."),
+                        Some("Resumes media paused by Keywick once recording ends."),
                         |ui| {
                             if widgets::pill_toggle(ui, p, &mut auto_resume_media).changed() {
                                 actions.push(UiAction::SetAutoResumeMedia(auto_resume_media));
@@ -782,7 +782,7 @@ fn render_voice_speech_card(
             ui,
             p,
             "Speech engine",
-            Some("Choose how Listen runs speech-to-text locally."),
+            Some("Choose how Keywick runs speech-to-text locally."),
             |ui| {
                 let mut choice = view.settings.speech_engine;
                 let opts = [
@@ -939,7 +939,7 @@ fn render_voice_formatting_card(
             ui,
             p,
             "Formatting style",
-            Some("How much Listen tightens phrasing when cleaning up speech."),
+            Some("How much Keywick tightens phrasing when cleaning up speech."),
             |ui| {
                 let mut style = view.settings.style;
                 let opts = [
@@ -1457,7 +1457,7 @@ fn render_appearance(
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Pick any WCAG AA palette. Previews update instantly across Listen.")
+                            RichText::new("Pick any WCAG AA palette. Previews update instantly across Keywick.")
                                 .size(12.5)
                                 .color(p.muted),
                         )
@@ -1534,7 +1534,7 @@ fn render_appearance(
             ui,
             p,
             "Text size / Zoom",
-            Some("Scale interface text and controls across Listen."),
+            Some("Scale interface text and controls across Keywick."),
             |ui| {
                 let can_reset = (view.settings.zoom - 1.0).abs() > 0.005;
                 if widgets::secondary_btn(ui, p, "Reset (100%)", can_reset).clicked() {
@@ -1923,28 +1923,28 @@ fn render_system_updates_card(
         let (status_title, status_sub, is_err) = match &view.update_status.phase {
             UpdatePhase::Idle => (
                 "Signed updates via GitHub Releases".to_owned(),
-                "Checks verify an Ed25519 signature and SHA-256 hash before replacing Listen.exe."
+                "Checks verify an Ed25519 signature and SHA-256 hash before replacing Keywick."
                     .to_owned(),
                 false,
             ),
             UpdatePhase::Checking => (
                 "Checking for updates…".to_owned(),
-                "Contacting GitHub Releases for Sczitzo/listen-rs.".to_owned(),
+                "Contacting GitHub Releases for Keywick.".to_owned(),
                 false,
             ),
             UpdatePhase::UpToDate => (
                 "You're up to date".to_owned(),
-                format!("Listen v{CURRENT_VERSION} is the latest verified release."),
+                format!("Keywick v{CURRENT_VERSION} is the latest verified release."),
                 false,
             ),
             UpdatePhase::Available(u) => {
                 let mb = u.size as f64 / (1024.0 * 1024.0);
                 let sub = if u.notes.is_empty() {
-                    format!("Signed Listen.exe ({mb:.1} MB) ready to download and install.")
+                    format!("Signed Keywick update ({mb:.1} MB) ready to download and install.")
                 } else {
                     format!("{mb:.1} MB: {}", u.notes)
                 };
-                (format!("Listen v{} is available", u.version), sub, false)
+                (format!("Keywick v{} is available", u.version), sub, false)
             }
             UpdatePhase::Downloading {
                 update,
@@ -1957,13 +1957,13 @@ fn render_system_updates_card(
                     0.0
                 };
                 (
-                    format!("Downloading Listen v{}… ({pct:.0}%)", update.version),
+                    format!("Downloading Keywick v{}… ({pct:.0}%)", update.version),
                     "Verifying signature and SHA-256 before restarting.".to_owned(),
                     false,
                 )
             }
             UpdatePhase::ReadyToApply { update, .. } => (
-                format!("Ready to install Listen v{}", update.version),
+                format!("Ready to install Keywick v{}", update.version),
                 "Verified and staged. Waiting for active work to finish before restarting.".to_owned(),
                 false,
             ),
@@ -2008,7 +2008,7 @@ fn render_system_updates_card(
         if is_err {
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Your current Listen.exe was not modified.")
+                RichText::new("Your current Keywick binary was not modified.")
                     .size(11.5)
                     .color(p.rec),
             );
@@ -2131,7 +2131,7 @@ fn render_system_maintenance_card(
             ui,
             p,
             "Clear app logs",
-            Some("Clears local diagnostic log files written by Listen."),
+            Some("Clears local diagnostic log files written by Keywick."),
             |ui| {
                 if state.confirm_clear_logs {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
@@ -2324,7 +2324,7 @@ pub fn render_hotkey_modal(
                         } else if state.listening {
                             "Listening for Ctrl / Alt / Shift + key, or F1–F24"
                         } else {
-                            "Click Listen to record a custom shortcut"
+                            "Click Capture keyboard combo to record a custom shortcut"
                         };
                         ui.label(RichText::new(sub).size(11.5).color(p.muted));
                     });

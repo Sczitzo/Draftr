@@ -747,12 +747,12 @@ fn check_local_model(
     }
     let metadata: Value = agent.post(&format!("{url}/api/show")).timeout(timeout.min(Duration::from_secs(2)))
         .send_json(json!({"model": model}))
-        .map_err(|e| format!("Listen could not verify the selected local Ollama model: {}", friendly(e)))?
+        .map_err(|e| format!("Keywick could not verify the selected local Ollama model: {}", friendly(e)))?
         .into_json()
-        .map_err(|e| format!("Listen could not read the selected local Ollama model JSON: {e}"))?;
+        .map_err(|e| format!("Keywick could not read the selected local Ollama model JSON: {e}"))?;
     if !metadata.is_object() || ollama_is_remote(model, &metadata) {
         invalidate_verified(url, Some(model));
-        return Err("Listen could not verify that this Ollama model runs on this computer.".into());
+        return Err("Keywick could not verify that this Ollama model runs on this computer.".into());
     }
     mark_verified(url, model, Instant::now());
     Ok(())
@@ -2960,13 +2960,13 @@ mod local_tests {
         assert!(runner_http.contains("overloaded"), "got: {runner_http}");
 
         let verify_404 = format_meeting_summary_error(
-            "Listen could not verify the selected local Ollama model: the model service answered 404: model not found",
+            "Keywick could not verify the selected local Ollama model: the model service answered 404: model not found",
         );
         assert!(verify_404.contains("404"), "got: {verify_404}");
         assert!(verify_404.to_ascii_lowercase().contains("installed"), "got: {verify_404}");
 
         let verify_conn = format_meeting_summary_error(
-            "Listen could not verify the selected local Ollama model: Ollama isn't running",
+            "Keywick could not verify the selected local Ollama model: Ollama isn't running",
         );
         assert!(verify_conn.to_ascii_lowercase().contains("connect"), "got: {verify_conn}");
     }

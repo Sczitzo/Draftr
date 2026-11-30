@@ -1,39 +1,42 @@
-#[path = "src/mark.rs"]
-mod mark;
-
-use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+use image::imageops::FilterType;
+use image::{codecs::png::PngEncoder, ImageEncoder};
 use std::{env, fs::File, path::PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/mark.rs");
+    println!("cargo:rerun-if-changed=assets/keywick-icon.png");
+    let src = image::open("assets/keywick-icon.png")
+        .expect("open assets/keywick-icon.png")
+        .to_rgba8();
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let logo_rgba = image::imageops::resize(&src, 128, 128, FilterType::Triangle);
     let logo = File::create(output.join("listen-rust.png")).expect("create dashboard logo");
     PngEncoder::new(logo)
         .write_image(
-            &mark::rgba(128, mark::IDLE),
+            logo_rgba.as_raw(),
             128,
             128,
-            ExtendedColorType::Rgba8,
+            image::ExtendedColorType::Rgba8,
         )
         .expect("encode dashboard logo");
 
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_windows_icon(&output);
+        embed_windows_icon(&src, &output);
     }
 }
 
 #[cfg(windows)]
-fn embed_windows_icon(output: &std::path::Path) {
+fn embed_windows_icon(src: &image::RgbaImage, output: &std::path::Path) {
     use image::codecs::ico::{IcoEncoder, IcoFrame};
     use std::{fs, process::Command};
 
     let frames = [16, 24, 32, 48, 64, 128, 256].map(|size| {
+        let resized = image::imageops::resize(src, size, size, FilterType::Triangle);
         IcoFrame::as_png(
-            &mark::rgba(size, mark::IDLE),
+            resized.as_raw(),
             size,
             size,
-            ExtendedColorType::Rgba8,
+            image::ExtendedColorType::Rgba8,
         )
         .expect("encode Windows icon frame")
     });

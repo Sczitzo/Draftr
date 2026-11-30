@@ -74,7 +74,7 @@ fn build_menu(
     quiet_mode: bool,
 ) -> Menu {
     let menu = Menu::new();
-    let _ = menu.append(&MenuItem::with_id("open", "Open Listen", true, None));
+    let _ = menu.append(&MenuItem::with_id("open", "Open Keywick", true, None));
     let _ = menu.append(&MenuItem::with_id("lab", "Prompt Lab", true, None));
     let _ = menu.append(&MenuItem::with_id(
         "copy_last",
@@ -160,14 +160,14 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(build_menu(favs, false, false, false, false)))
             .with_menu_on_left_click(false)
-            .with_tooltip("Listen: loading")
+            .with_tooltip("Keywick: loading")
             .with_icon(make_icon(TrayState::Loading).ok_or("icon")?)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Tray {
             icon,
             state: Some(TrayState::Loading),
-            tooltip: "Listen: loading".into(),
+            tooltip: "Keywick: loading".into(),
             fav_key: favs.iter().map(|f| (f.name.clone(), f.uses)).collect(),
             has_last_dictation: false,
             meeting_active: false,
@@ -197,7 +197,7 @@ impl Tray {
             self.state = Some(state);
         }
         // Windows limits tooltips to 127 characters.
-        let tip: String = format!("Listen: {status}").chars().take(120).collect();
+        let tip: String = format!("Keywick: {status}").chars().take(120).collect();
         if tip != self.tooltip {
             let _ = self.icon.set_tooltip(Some(&tip));
             self.tooltip = tip;

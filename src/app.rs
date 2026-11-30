@@ -166,7 +166,9 @@ enum RetainedSource {
 pub(crate) fn is_missed_delivery_outcome(outcome: &str) -> bool {
     matches!(
         outcome.trim(),
-        "Open Listen to recover text" | "Check the original app first"
+        "Open Keywick to recover text"
+            | "Open Listen to recover text"
+            | "Check the original app first"
     )
 }
 
@@ -1258,7 +1260,7 @@ impl ListenApp {
             if let Some(job) = self.active_lab_job.take() {
                 self.record_lab_metric(&job, "error", "spawn_failed");
             }
-            self.workspace.finish_local(id, Err("Listen could not start the request. Try again.".into()), "");
+            self.workspace.finish_local(id, Err("Keywick could not start the request. Try again.".into()), "");
             self.lab_ui.busy_label.clear();
             self.lab_ui.stream_chars = 0;
             self.lab_ui.error = Some("Could not start Prompt Lab worker.".into());
@@ -2373,7 +2375,7 @@ impl ListenApp {
                                 t,
                                 "The original destination lost focus. Copy your text here.".into(),
                             ));
-                            "kept in Listen"
+                            "kept in Keywick"
                         };
                         if let Some(last) = self.history.last_mut() {
                             if last.outcome == "added to Prompt Lab" {
@@ -2644,7 +2646,7 @@ impl ListenApp {
         }
         if self.preview() || winput::clipboard_recovery_pending() {
             if !self.preview() {
-                self.toast("Resolve clipboard recovery in Listen before pasting.");
+                self.toast("Resolve clipboard recovery in Keywick before pasting.");
             }
             return;
         }
@@ -2674,7 +2676,7 @@ impl ListenApp {
                 TrayAction::Settings => self.switch_page(Page::Settings),
                 TrayAction::CopyLastDictation => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
-                        self.toast("Resolve clipboard recovery in Listen first");
+                        self.toast("Resolve clipboard recovery in Keywick first");
                     } else if let Some(entry) = self.history.last() {
                         let text = entry.text().to_owned();
                         if !text.is_empty()
@@ -2705,7 +2707,7 @@ impl ListenApp {
                 }
                 TrayAction::CopyFavorite(i) => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
-                        self.toast("Resolve clipboard recovery in Listen first");
+                        self.toast("Resolve clipboard recovery in Keywick first");
                     } else if let Some(f) = self.favorites.get_mut(i) {
                         let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(f.text.clone())).is_ok();
                         if ok {
@@ -2822,7 +2824,7 @@ impl ListenApp {
             || self.workspace.busy()
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
-            return Err("Listen is still working. Wait for it to finish first.");
+            return Err("Keywick is still working. Wait for it to finish first.");
         }
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
@@ -2859,7 +2861,7 @@ impl ListenApp {
             Ok(p) => p,
             Err(e) => {
                 self.core.capture_paused.store(was_paused, Ordering::Release);
-                self.updater.set_error(format!("Could not locate Listen.exe: {e}"));
+                self.updater.set_error(format!("Could not locate Keywick executable: {e}"));
                 return;
             }
         };
@@ -2897,28 +2899,28 @@ impl ListenApp {
         };
         let phase = self.core.shared.lock().unwrap().phase;
         if phase == Phase::Recording {
-            return reject(&self.core, "Finish or cancel the recording, then close Listen.");
+            return reject(&self.core, "Finish or cancel the recording, then close Keywick.");
         }
         if self.core.meeting_active() {
-            return reject(&self.core, "Stop or cancel the active meeting recording, then close Listen.");
+            return reject(&self.core, "Stop or cancel the active meeting recording, then close Keywick.");
         }
         if self.core.file_import_active() {
-            return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Listen.");
+            return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Keywick.");
         }
         if phase == Phase::Working
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
-            return reject(&self.core, "Listen is still working. Wait for it to finish, then close Listen.");
+            return reject(&self.core, "Keywick is still working. Wait for it to finish, then close Keywick.");
         }
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
-            return reject(&self.core, "Copy or save your recovered text before closing Listen.");
+            return reject(&self.core, "Copy or save your recovered text before closing Keywick.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
-            return reject(&self.core, "Clipboard recovery is pending. Open Listen and resolve it before quitting.");
+            return reject(&self.core, "Clipboard recovery is pending. Open Keywick and resolve it before quitting.");
         }
         self.quitting = true;
         self.benchmarker.cancel();
@@ -2956,7 +2958,7 @@ impl ListenApp {
                         // Claim Quit on the right FIRST so nav pills can never overlap it at any width or zoom.
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if nav_pill_sized(ui, p, "Quit", false, false, nav.font_size, nav.btn_pad_x)
-                                .on_hover_text("Quit Listen completely")
+                                .on_hover_text("Quit Keywick completely")
                                 .clicked()
                             {
                                 actions.push(UiAction::RequestQuit);
@@ -2988,7 +2990,7 @@ impl ListenApp {
                                                 if nav.show_wordmark {
                                                     ui.add_space(4.0);
                                                     ui.label(
-                                                        RichText::new("Listen")
+                                                        RichText::new("Keywick")
                                                             .font(FontId::new(19.0, FontFamily::Name("humanist".into())))
                                                             .strong()
                                                             .color(p.fg),
@@ -3048,7 +3050,7 @@ impl ListenApp {
                         ui.horizontal(|ui| {
                             ui::widgets::brand_mark(ui, p, 28.0);
                             ui.add_space(4.0);
-                            ui.label(RichText::new("Listen").font(FontId::new(19.0, FontFamily::Name("humanist".into()))).strong().color(p.fg));
+                            ui.label(RichText::new("Keywick").font(FontId::new(19.0, FontFamily::Name("humanist".into()))).strong().color(p.fg));
                         });
                         ui.add_space(18.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -3092,7 +3094,7 @@ impl ListenApp {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if nav_pill_sized(ui, p, "Quit", false, false, 12.5, 8.0)
-                                    .on_hover_text("Quit Listen completely")
+                                    .on_hover_text("Quit Keywick completely")
                                     .clicked()
                                 {
                                     actions.push(UiAction::RequestQuit);
@@ -4027,7 +4029,7 @@ impl ListenApp {
             lantern::Action::Copy => {
                 if winput::clipboard_recovery_pending() {
                     winput::show_window(self.hwnd);
-                    self.toast("Resolve clipboard recovery in Listen first.");
+                    self.toast("Resolve clipboard recovery in Keywick first.");
                 } else if let Some((src, text)) = retained_src {
                     if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
                         match src {
@@ -4467,9 +4469,9 @@ fn render_update_banner(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let summary = if u.notes.is_empty() {
-                        format!("Listen v{} is available.", u.version)
+                        format!("Keywick v{} is available.", u.version)
                     } else {
-                        format!("Listen v{} is available — {}", u.version, u.notes)
+                        format!("Keywick v{} is available — {}", u.version, u.notes)
                     };
                     if narrow {
                         ui.add(egui::Label::new(RichText::new(summary).size(12.5).strong().color(p.fg)).wrap());
@@ -4521,7 +4523,7 @@ fn render_update_banner(
             } else {
                 0.0
             };
-            let title = format!("Downloading Listen v{}… ({:.0}%)", update.version, frac * 100.0);
+            let title = format!("Downloading Keywick v{}… ({:.0}%)", update.version, frac * 100.0);
             Frame::default()
                 .fill(blend(p.surface, p.accent, 0.08))
                 .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)))
@@ -4554,7 +4556,7 @@ fn render_update_banner(
         }
         UpdatePhase::ReadyToApply { update, .. } => {
             let msg = format!(
-                "Listen v{} is verified and ready — waiting for current work to finish before restarting.",
+                "Keywick v{} is verified and ready — waiting for current work to finish before restarting.",
                 update.version
             );
             Frame::default()
@@ -6159,10 +6161,11 @@ mod close_policy_tests {
 
     #[test]
     fn missed_delivery_outcome_filter_and_snippet_in_place_rename() {
+        assert!(super::is_missed_delivery_outcome("Open Keywick to recover text"));
         assert!(super::is_missed_delivery_outcome("Open Listen to recover text"));
         assert!(super::is_missed_delivery_outcome("Check the original app first"));
         assert!(!super::is_missed_delivery_outcome("Copied · Press Ctrl+V"));
-        assert!(!super::is_missed_delivery_outcome("Review in Listen"));
+        assert!(!super::is_missed_delivery_outcome("Review in Keywick"));
         assert!(!super::is_missed_delivery_outcome("Paste confirmed"));
         assert!(!super::is_missed_delivery_outcome("No speech heard"));
 

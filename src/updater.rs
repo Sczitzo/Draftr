@@ -1,17 +1,18 @@
-//! Pure-Rust self-updater for distributed Listen builds via GitHub Releases.
+//! Pure-Rust self-updater for distributed Keywick / Listen builds via GitHub Releases.
 //!
 //! Trust model:
-//! - Fetches latest stable release metadata from `Sczitzo/listen-rs` over HTTPS
-//!   with manual redirect validation (HTTPS-only, strict GitHub host & repo path allowlist)
-//!   and bounded response reads.
+//! - Fetches latest stable release metadata from `Sczitzo/keywick` (with fallback to
+//!   `Sczitzo/listen-rs` during the rename transition) over HTTPS with manual redirect
+//!   validation (HTTPS-only, strict GitHub host & repo path allowlist) and bounded reads.
 //! - Downloads `update-manifest.json` (<= 64 KiB) and verifies its Ed25519 signature
 //!   (covering canonical version, asset, size, SHA-256, and sanitized notes) against the
 //!   compiled-in public key BEFORE downloading any executable.
-//! - Streams `Listen.exe` (<= 64 MiB) to `<exe>.new` (refusing symlinks/reparse points),
-//!   checking exact byte length, PE `MZ` header, and SHA-256 hash before staging.
+//! - Streams the verified `Keywick.exe` or `Listen.exe` asset (<= 64 MiB) to `<exe>.new`
+//!   (refusing symlinks/reparse points), checking exact byte length, PE `MZ` header, and
+//!   SHA-256 hash before staging.
 //! - Re-verifies signature, version upgrade (> current), PE header, and SHA-256 on disk
-//!   right before atomically swapping via Windows rename (`Listen.exe` -> `Listen.exe.old`,
-//!   `Listen.exe.new` -> `Listen.exe`), rolling back with retries on any failure.
+//!   right before atomically swapping via Windows rename (`<exe>` -> `<exe>.old`,
+//!   `<exe>.new` -> `<exe>`), rolling back with retries on any failure.
 
 use base64::Engine;
 use ring::digest::{Context, SHA256};
@@ -25,9 +26,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const REPO_SLUG: &str = "Sczitzo/listen-rs";
+pub const REPO_SLUG: &str = "Sczitzo/keywick";
+pub const LEGACY_REPO_SLUG: &str = "Sczitzo/listen-rs";
+pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG, LEGACY_REPO_SLUG];
+const REPO_ID: &str = "1472242417";
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
-pub const EXE_ASSET_NAME: &str = "Listen.exe";
+pub const EXE_ASSET_NAME: &str = "Keywick.exe";
+pub const LEGACY_EXE_ASSET_NAME: &str = "Listen.exe";
+pub const ALLOWED_EXE_ASSET_NAMES: &[&str] = &[EXE_ASSET_NAME, LEGACY_EXE_ASSET_NAME];
 
 /// Base64-encoded 32-byte Ed25519 public key used to verify signed release manifests.
 /// Private signing key lives outside the repository.
@@ -113,6 +119,7 @@ pub struct SignedManifest {
 #[derive(Clone, Debug)]
 pub struct AvailableUpdate {
     pub version: String,
+    pub asset: String,
     pub sha256: String,
     pub size: u64,
     pub signature: String,
@@ -288,7 +295,7 @@ impl UpdateManager {
 
     pub fn start_download(self: &Arc<Self>) -> Result<(), String> {
         let current_exe = std::env::current_exe()
-            .map_err(|e| format!("Could not locate the running Listen.exe: {e}"))?;
+            .map_err(|e| format!("Could not locate the running Keywick executable: {e}"))?;
         let staged_path = staged_exe_path(&current_exe);
 
         let update = {
@@ -446,6 +453,14 @@ fn parse_https_host_and_path(url: &str) -> Option<(String, &str)> {
         || authority.contains('@')
         || authority.contains('?')
         || authority.contains('#')
+        || path.contains('\\')
+    {
+        return None;
+    }
+    let clean_path = path.split(['?', '#']).next().unwrap_or("");
+    if clean_path
+        .split('/')
+        .any(|seg| seg == ".." || seg == "." || seg.eq_ignore_ascii_case("%2e%2e") || seg.eq_ignore_ascii_case("%2e"))
     {
         return None;
     }
@@ -468,23 +483,53 @@ pub fn is_allowed_download_url(url: &str) -> bool {
     is_allowed_url(url, UrlKind::ReleaseAsset)
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn matches_releases_prefix(path: &str, prefix: &str) -> bool {
+    starts_with_ignore_ascii_case(path, prefix)
+        && matches!(
+            path.as_bytes().get(prefix.len()),
+            None | Some(b'/') | Some(b'?')
+        )
+}
+
 fn is_allowed_url(url: &str, kind: UrlKind) -> bool {
     let Some((host, path)) = parse_https_host_and_path(url) else {
         return false;
     };
     match kind {
         UrlKind::GitHubApi => {
-            host == "api.github.com" && path.starts_with(&format!("/repos/{REPO_SLUG}/releases"))
+            host == "api.github.com"
+                && (ALLOWED_REPO_SLUGS.iter().any(|slug| {
+                    matches_releases_prefix(path, &format!("/repos/{slug}/releases"))
+                }) || matches_releases_prefix(path, &format!("/repositories/{REPO_ID}/releases")))
         }
         UrlKind::ReleaseAsset => match host.as_str() {
-            "github.com" => {
-                let prefix = format!("/{REPO_SLUG}/releases/download/");
-                path.len() > prefix.len()
-                    && path[..prefix.len()].eq_ignore_ascii_case(&prefix)
-            }
+            "github.com" => ALLOWED_REPO_SLUGS.iter().any(|slug| {
+                let prefix = format!("/{slug}/releases/download/");
+                path.len() > prefix.len() && starts_with_ignore_ascii_case(path, &prefix)
+            }),
             "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
             _ => false,
         },
+    }
+}
+
+enum HttpGetError {
+    NotFound,
+    Other(String),
+}
+
+impl HttpGetError {
+    fn into_message(self) -> String {
+        match self {
+            HttpGetError::NotFound => "HTTP status 404 (not found)".into(),
+            HttpGetError::Other(msg) => msg,
+        }
     }
 }
 
@@ -494,33 +539,45 @@ fn https_get_verified(
     kind: UrlKind,
     user_agent: &str,
     accept: Option<&str>,
-) -> Result<ureq::Response, String> {
+) -> Result<ureq::Response, HttpGetError> {
     let mut url = initial_url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
         if !is_allowed_url(&url, kind) {
-            return Err("Refused update request to an untrusted URL or host.".into());
+            return Err(HttpGetError::Other(
+                "Refused update request to an untrusted URL or host.".into(),
+            ));
         }
         let mut req = agent.get(&url).set("User-Agent", user_agent);
         if let Some(acc) = accept {
             req = req.set("Accept", acc);
         }
-        let resp = req
-            .call()
-            .map_err(|e| format!("Network request failed: {e}"))?;
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Err(HttpGetError::NotFound),
+            Err(e) => {
+                return Err(HttpGetError::Other(format!(
+                    "Network request failed: {e}"
+                )));
+            }
+        };
         let status = resp.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let loc = resp
-                .header("Location")
-                .ok_or_else(|| "Redirect missing Location header.".to_owned())?;
+            let loc = resp.header("Location").ok_or_else(|| {
+                HttpGetError::Other("Redirect missing Location header.".to_owned())
+            })?;
             if !is_allowed_url(loc, kind) {
-                return Err("Refused redirect to an untrusted host or non-HTTPS URL.".into());
+                return Err(HttpGetError::Other(
+                    "Refused redirect to an untrusted host or non-HTTPS URL.".into(),
+                ));
             }
             url = loc.to_owned();
             continue;
         }
         return Ok(resp);
     }
-    Err("Too many redirects while fetching update.".into())
+    Err(HttpGetError::Other(
+        "Too many redirects while fetching update.".into(),
+    ))
 }
 
 pub fn verify_manifest_signature(
@@ -529,7 +586,7 @@ pub fn verify_manifest_signature(
 ) -> Result<SemVer, String> {
     let ver = SemVer::parse_canonical(&manifest.version)
         .ok_or_else(|| format!("Invalid canonical update version '{}'.", manifest.version))?;
-    if manifest.asset != EXE_ASSET_NAME {
+    if !ALLOWED_EXE_ASSET_NAMES.contains(&manifest.asset.as_str()) {
         return Err(format!("Unexpected update asset '{}'.", manifest.asset));
     }
     if !(MIN_EXE_BYTES..=MAX_EXE_BYTES).contains(&manifest.size) {
@@ -581,17 +638,31 @@ fn check_latest_github_release(
         .timeout_connect(Duration::from_secs(4))
         .timeout_read(Duration::from_secs(6))
         .build();
-    let ua = format!("listen-rs/{current_version}");
+    let ua = format!("keywick/{current_version}");
 
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = https_get_verified(
+    let resp = match https_get_verified(
         &agent,
         &api_url,
         UrlKind::GitHubApi,
         &ua,
         Some("application/vnd.github+json"),
-    )
-    .map_err(|e| format!("Could not check GitHub Releases: {e}"))?;
+    ) {
+        Ok(r) => r,
+        Err(HttpGetError::NotFound) if repo != LEGACY_REPO_SLUG => {
+            let legacy_url =
+                format!("https://api.github.com/repos/{LEGACY_REPO_SLUG}/releases/latest");
+            https_get_verified(
+                &agent,
+                &legacy_url,
+                UrlKind::GitHubApi,
+                &ua,
+                Some("application/vnd.github+json"),
+            )
+            .map_err(|e| format!("Could not check GitHub Releases: {}", e.into_message()))?
+        }
+        Err(e) => return Err(format!("Could not check GitHub Releases: {}", e.into_message())),
+    };
 
     let mut api_raw = Vec::new();
     resp.into_reader()
@@ -627,19 +698,14 @@ fn check_latest_github_release(
         .ok_or_else(|| {
             format!("Release {tag} does not include a signed {MANIFEST_ASSET_NAME} yet.")
         })?;
-    let exe_url = assets
-        .iter()
-        .find(|a| a["name"].as_str() == Some(EXE_ASSET_NAME))
-        .and_then(|a| a["browser_download_url"].as_str())
-        .ok_or_else(|| format!("Release {tag} does not include {EXE_ASSET_NAME}."))?;
 
-    if !is_allowed_download_url(manifest_url) || !is_allowed_download_url(exe_url) {
+    if !is_allowed_download_url(manifest_url) {
         return Err("Refused update asset from an untrusted download host.".into());
     }
 
     let manifest_resp =
         https_get_verified(&agent, manifest_url, UrlKind::ReleaseAsset, &ua, None)
-            .map_err(|e| format!("Could not download update manifest: {e}"))?;
+            .map_err(|e| format!("Could not download update manifest: {}", e.into_message()))?;
 
     let mut raw = Vec::new();
     manifest_resp
@@ -664,8 +730,18 @@ fn check_latest_github_release(
         return Ok(None);
     }
 
+    let exe_url = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some(manifest.asset.as_str()))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or_else(|| format!("Release {tag} does not include {}.", manifest.asset))?;
+    if !is_allowed_download_url(exe_url) {
+        return Err("Refused update asset from an untrusted download host.".into());
+    }
+
     Ok(Some(AvailableUpdate {
         version: manifest.version,
+        asset: manifest.asset,
         sha256: manifest.sha256,
         size: manifest.size,
         signature: manifest.signature,
@@ -726,7 +802,7 @@ fn download_and_verify_update(
     }
     let manifest = SignedManifest {
         version: update.version.clone(),
-        asset: EXE_ASSET_NAME.to_owned(),
+        asset: update.asset.clone(),
         sha256: update.sha256.clone(),
         size: update.size,
         signature: update.signature.clone(),
@@ -745,7 +821,7 @@ fn download_and_verify_update(
         .open(staged_path)
         .map_err(|e| {
             format!(
-                "Listen cannot write to its app folder ({e}). Download the latest release manually from GitHub."
+                "Keywick cannot write to its app folder ({e}). Download the latest release manually from GitHub."
             )
         })?;
 
@@ -755,10 +831,10 @@ fn download_and_verify_update(
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .build();
-    let ua = format!("listen-rs/{current_version}");
+    let ua = format!("keywick/{current_version}");
 
     let resp = https_get_verified(&agent, &update.download_url, UrlKind::ReleaseAsset, &ua, None)
-        .map_err(|e| format!("Could not download Listen.exe: {e}"))?;
+        .map_err(|e| format!("Could not download {}: {}", update.asset, e.into_message()))?;
 
     let mut reader = resp.into_reader();
     let mut hasher = Context::new(&SHA256);
@@ -838,7 +914,7 @@ pub fn verify_staged_file(
         .ok_or_else(|| format!("Invalid local version '{current_version}'."))?;
     let manifest = SignedManifest {
         version: update.version.clone(),
-        asset: EXE_ASSET_NAME.to_owned(),
+        asset: update.asset.clone(),
         sha256: update.sha256.clone(),
         size: update.size,
         signature: update.signature.clone(),
@@ -923,13 +999,13 @@ pub fn swap_and_relaunch(
     remove_file_if_regular(&backup)?;
 
     fs::rename(current_exe, &backup)
-        .map_err(|e| format!("Could not move current Listen.exe aside for update: {e}"))?;
+        .map_err(|e| format!("Could not move current Keywick executable aside for update: {e}"))?;
 
     if let Err(err) = fs::rename(staged_path, current_exe) {
         return match retry_rename(&backup, current_exe) {
-            Ok(()) => Err(format!("Could not install new Listen.exe (rolled back): {err}")),
+            Ok(()) => Err(format!("Could not install new Keywick update (rolled back): {err}")),
             Err(rb) => Err(format!(
-                "Could not install new Listen.exe ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
+                "Could not install new Keywick update ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
                 backup.display()
             )),
         };
@@ -944,10 +1020,10 @@ pub fn swap_and_relaunch(
             let _ = retry_rename(current_exe, staged_path);
             return match retry_rename(&backup, current_exe) {
                 Ok(()) => Err(format!(
-                    "New Listen.exe failed to launch (rolled back to previous version): {err}"
+                    "New Keywick update failed to launch (rolled back to previous version): {err}"
                 )),
                 Err(rb) => Err(format!(
-                    "New Listen.exe failed to launch ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
+                    "New Keywick update failed to launch ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
                     backup.display()
                 )),
             };
@@ -1037,9 +1113,10 @@ mod tests {
         (pair, pub_b64)
     }
 
-    fn sign_bytes(
+    fn sign_bytes_for_asset(
         pair: &Ed25519KeyPair,
         version: &str,
+        asset: &str,
         bytes: &[u8],
         notes: &str,
     ) -> (SignedManifest, AvailableUpdate) {
@@ -1053,12 +1130,12 @@ mod tests {
             .collect();
         let size = bytes.len() as u64;
         let clean_notes = sanitize_notes(notes);
-        let payload = canonical_payload(version, EXE_ASSET_NAME, size, &sha256, &clean_notes);
+        let payload = canonical_payload(version, asset, size, &sha256, &clean_notes);
         let sig = pair.sign(payload.as_bytes());
         let signature = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
         let manifest = SignedManifest {
             version: version.to_owned(),
-            asset: EXE_ASSET_NAME.to_owned(),
+            asset: asset.to_owned(),
             sha256: sha256.clone(),
             size,
             signature: signature.clone(),
@@ -1066,14 +1143,25 @@ mod tests {
         };
         let update = AvailableUpdate {
             version: version.to_owned(),
+            asset: asset.to_owned(),
             sha256,
             size,
             signature,
             notes: clean_notes,
-            download_url: "https://github.com/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"
-                .into(),
+            download_url: format!(
+                "https://github.com/Sczitzo/keywick/releases/download/v{version}/{asset}"
+            ),
         };
         (manifest, update)
+    }
+
+    fn sign_bytes(
+        pair: &Ed25519KeyPair,
+        version: &str,
+        bytes: &[u8],
+        notes: &str,
+    ) -> (SignedManifest, AvailableUpdate) {
+        sign_bytes_for_asset(pair, version, EXE_ASSET_NAME, bytes, notes)
     }
 
     #[test]
@@ -1101,7 +1189,37 @@ mod tests {
     #[test]
     fn download_url_allowlist_enforces_https_host_port_and_repo_path() {
         assert!(is_allowed_download_url(
+            "https://github.com/Sczitzo/keywick/releases/download/v1.3.0/Keywick.exe"
+        ));
+        assert!(is_allowed_download_url(
             "https://github.com/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"
+        ));
+        assert!(is_allowed_url(
+            "https://api.github.com/repos/Sczitzo/keywick/releases/latest",
+            UrlKind::GitHubApi
+        ));
+        assert!(is_allowed_url(
+            "https://api.github.com/repos/Sczitzo/listen-rs/releases/latest",
+            UrlKind::GitHubApi
+        ));
+        assert!(is_allowed_url(
+            "https://api.github.com/repositories/1472242417/releases/latest",
+            UrlKind::GitHubApi
+        ));
+        assert!(!is_allowed_url(
+            "https://api.github.com/repositories/999999999/releases/latest",
+            UrlKind::GitHubApi
+        ));
+        assert!(!is_allowed_url(
+            "https://api.github.com/repositories/1472242417/releases_other",
+            UrlKind::GitHubApi
+        ));
+        assert!(!is_allowed_url(
+            "https://api.github.com/repos/Sczitzo/keywick/releases/../other",
+            UrlKind::GitHubApi
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/Sczitzo/keywick/releases/download/v1.3.0\\Keywick.exe"
         ));
         assert!(is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
@@ -1117,6 +1235,28 @@ mod tests {
         assert!(!is_allowed_download_url("https://evil.example.com/Listen.exe"));
         assert!(!is_allowed_download_url("https://github.com.evil.com/Listen.exe"));
         assert!(!is_allowed_download_url("https://user@github.com/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"));
+    }
+
+    #[test]
+    fn verify_manifest_accepts_both_keywick_and_legacy_listen_assets() {
+        let (pair, pub_b64) = test_keypair();
+        let mut fake_exe = vec![0_u8; 2048];
+        fake_exe[0] = b'M';
+        fake_exe[1] = b'Z';
+        let (legacy_manifest, legacy_update) =
+            sign_bytes_for_asset(&pair, "1.3.0", LEGACY_EXE_ASSET_NAME, &fake_exe, "Bridge");
+        assert!(verify_manifest_signature(&legacy_manifest, &pub_b64).is_ok());
+
+        let (keywick_manifest, _) =
+            sign_bytes_for_asset(&pair, "1.3.1", EXE_ASSET_NAME, &fake_exe, "Renamed");
+        assert!(verify_manifest_signature(&keywick_manifest, &pub_b64).is_ok());
+
+        let dir = std::env::temp_dir().join(format!("keywick_bridge_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let staged = dir.join("Listen.exe.new");
+        fs::write(&staged, &fake_exe).unwrap();
+        verify_staged_file(&staged, &legacy_update, "1.2.9", &pub_b64).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

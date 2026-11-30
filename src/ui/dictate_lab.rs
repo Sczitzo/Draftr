@@ -125,7 +125,7 @@ fn render_clipboard_recovery_banner(
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Listen saved your earlier clipboard before pasting a dictation.")
+                    RichText::new("Keywick saved your earlier clipboard before pasting a dictation.")
                         .size(12.5)
                         .color(p.muted),
                 );

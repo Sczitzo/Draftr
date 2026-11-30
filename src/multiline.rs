@@ -19,7 +19,7 @@ const TM_PLAINTEXT: usize = 1;
 const TM_MULTICODEPAGE: usize = 32;
 const MAX_FIELD_UNITS: usize = 65_534;
 const READ_TIMEOUT_MS: u32 = 200;
-const UNSUPPORTED: &str = "Listen could not verify this text field. Your text is saved for manual paste.";
+const UNSUPPORTED: &str = "Keywick could not verify this text field. Your text is saved for manual paste.";
 const CHANGED: &str = "The original field changed before delivery. Your text is saved for manual paste.";
 const UNKNOWN: &str = "The edit could not be confirmed. Wait for the original app to finish and check it before copying again.";
 
@@ -293,7 +293,7 @@ pub fn check_native(directory: &std::path::Path) -> std::io::Result<()> {
         );
         match outcome.as_deref() {
             Some("paste confirmed") => "verified",
-            Some("kept in Listen") => "not_sent",
+            Some("kept in Keywick") | Some("kept in Listen") => "not_sent",
             _ => "uncertain",
         }
     })();

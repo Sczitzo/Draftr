@@ -155,14 +155,17 @@ fn parse_canonical_semver(s: &str) -> Result<String, String> {
 fn sign(
     key_path: Option<&str>,
     version: &str,
+    asset: &str,
     exe_path: &Path,
     out_path: &Path,
     notes: &str,
 ) -> Result<(), String> {
+    if !matches!(asset, "Listen.exe" | "Keywick.exe") {
+        return Err(format!("unsupported --asset '{asset}' (expected Listen.exe or Keywick.exe)"));
+    }
     let version = parse_canonical_semver(version)?;
     let pair = load_keypair(key_path)?;
     let (sha256, size) = sha256_size_and_pe_check(exe_path)?;
-    let asset = "Listen.exe";
     let clean_notes = sanitize_notes(notes);
     let payload = canonical_payload(&version, asset, size, &sha256, &clean_notes);
     let sig = pair.sign(payload.as_bytes());
@@ -232,6 +235,7 @@ fn main() {
         "sign" => {
             let mut key: Option<String> = None;
             let mut version: String = env!("CARGO_PKG_VERSION").to_owned();
+            let mut asset = String::from("Listen.exe");
             let mut exe: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
             let mut notes = String::new();
@@ -245,6 +249,13 @@ fn main() {
                         };
                         version = v;
                     }
+                    "--asset" => {
+                        let Some(v) = args.next() else {
+                            eprintln!("--asset requires a value");
+                            std::process::exit(2);
+                        };
+                        asset = v;
+                    }
                     "--exe" => exe = args.next().map(PathBuf::from),
                     "--out" => out = args.next().map(PathBuf::from),
                     "--notes" => notes = args.next().unwrap_or_default(),
@@ -255,9 +266,9 @@ fn main() {
                 }
             }
             match (exe, out) {
-                (Some(e), Some(o)) => sign(key.as_deref(), &version, &e, &o, &notes),
+                (Some(e), Some(o)) => sign(key.as_deref(), &version, &asset, &e, &o, &notes),
                 _ => Err(
-                    "Usage: listen-sign sign [--key <path>] [--version <X.Y.Z>] --exe <Listen.exe> --out <update-manifest.json> [--notes \"...\"]"
+                    "Usage: listen-sign sign [--key <path>] [--version <X.Y.Z>] [--asset <Listen.exe|Keywick.exe>] --exe <path> --out <update-manifest.json> [--notes \"...\"]"
                         .into(),
                 ),
             }
@@ -293,20 +304,26 @@ mod tests {
 
         let bad_exe = dir.join("not_pe.exe");
         std::fs::write(&bad_exe, vec![0_u8; 2048]).unwrap();
-        assert!(sign(key_file.to_str(), "1.2.0", &bad_exe, &manifest_file, "Notes").is_err());
+        assert!(sign(key_file.to_str(), "1.2.0", "Listen.exe", &bad_exe, &manifest_file, "Notes").is_err());
 
         let mut good_exe = vec![0x55_u8; 2048];
         good_exe[0] = b'M';
         good_exe[1] = b'Z';
         let exe_file = dir.join("Listen.exe");
         std::fs::write(&exe_file, &good_exe).unwrap();
-        sign(key_file.to_str(), "1.2.0", &exe_file, &manifest_file, "Notes\nLine 2").unwrap();
+        sign(key_file.to_str(), "1.2.0", "Listen.exe", &exe_file, &manifest_file, "Notes\nLine 2").unwrap();
 
         let raw = std::fs::read_to_string(&manifest_file).unwrap();
         let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(val["version"], "1.2.0");
         assert_eq!(val["asset"], "Listen.exe");
         assert_eq!(val["notes"], "Notes Line 2");
+
+        sign(key_file.to_str(), "1.3.0", "Keywick.exe", &exe_file, &manifest_file, "Keywick").unwrap();
+        let raw_kw = std::fs::read_to_string(&manifest_file).unwrap();
+        let val_kw: serde_json::Value = serde_json::from_str(&raw_kw).unwrap();
+        assert_eq!(val_kw["asset"], "Keywick.exe");
+        assert!(sign(key_file.to_str(), "1.3.0", "Evil.exe", &exe_file, &manifest_file, "Bad").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

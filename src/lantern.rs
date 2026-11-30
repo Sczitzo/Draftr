@@ -55,7 +55,7 @@ impl State {
     }
 
     pub fn window_title(&self) -> String {
-        format!("Listen - Lantern ({}-{})", std::process::id(), self.window_seq)
+        format!("Keywick - Lantern ({}-{})", std::process::id(), self.window_seq)
     }
 
     pub fn repaint_delay(&self, recording: bool) -> Duration {
@@ -174,7 +174,7 @@ impl State {
 
             let footer_y = rect.bottom() - 24.0;
             if card.recording {
-                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Listen", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Keywick", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
                 let button_rect = cancel_button_rect(rect);
                 let button = ui.put(button_rect, egui::Button::new(egui::RichText::new("Cancel").size(13.0).color(TEXT)).frame(false));
                 if !demo {
@@ -236,7 +236,7 @@ impl State {
                     action = Action::Dismiss;
                 }
             } else {
-                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Listen", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Keywick", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
                 painter.text(pos2(rect.right() - 14.0, footer_y), Align2::RIGHT_CENTER, card.status, FontId::proportional(13.0), MUTED);
             }
         });

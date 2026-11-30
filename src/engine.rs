@@ -177,7 +177,7 @@ fn sample_meeting_notes() -> Vec<crate::meeting::MeetingNote> {
         title: "Weekly Product Sync (Sample)".into(),
         duration_secs: 185,
         loopback_used: true,
-        transcript: "We reviewed the release checklist for Listen, confirmed local speech latency is under half a second, and agreed to test the new Meetings view across all themes.".into(),
+        transcript: "We reviewed the release checklist for Keywick, confirmed local speech latency is under half a second, and agreed to test the new Meetings view across all themes.".into(),
         segments: Vec::new(),
         summary: "Reviewed the upcoming release checklist and verified local speech performance across themes.".into(),
         action_items: vec![
@@ -489,7 +489,7 @@ impl Core {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(Cmd::StartMeeting { include_system_audio, reply })
-            .map_err(|_| "Listen background controller is unavailable.".to_owned())?;
+            .map_err(|_| "Keywick background controller is unavailable.".to_owned())?;
         self.repaint();
         rx.recv_timeout(Duration::from_secs(6))
             .unwrap_or_else(|_| Err("Timed out starting meeting recording.".into()))
@@ -502,7 +502,7 @@ impl Core {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(Cmd::StopMeeting { reply })
-            .map_err(|_| "Listen background controller is unavailable.".to_owned())?;
+            .map_err(|_| "Keywick background controller is unavailable.".to_owned())?;
         self.repaint();
         rx.recv_timeout(Duration::from_secs(6))
             .unwrap_or_else(|_| Err("Timed out stopping meeting recording.".into()))
@@ -530,7 +530,7 @@ impl Core {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(Cmd::ResummarizeMeeting { id, reply })
-            .map_err(|_| "Listen background controller is unavailable.".to_owned())?;
+            .map_err(|_| "Keywick background controller is unavailable.".to_owned())?;
         self.repaint();
         rx.recv_timeout(Duration::from_secs(6))
             .unwrap_or_else(|_| Err("Timed out starting meeting re-summarization.".into()))
@@ -1530,7 +1530,7 @@ fn capture_command_selection(
 ) -> Result<SelectionCapture, SelectionCaptureErr> {
     if crate::winput::clipboard_recovery_pending() {
         return Err(SelectionCaptureErr::Other(
-            "Resolve clipboard recovery in Listen before using Command Mode.".into(),
+            "Resolve clipboard recovery in Keywick before using Command Mode.".into(),
         ));
     }
     let snap = crate::winput::snapshot_clipboard_for_command(restore_clipboard)
@@ -1549,7 +1549,7 @@ fn capture_command_selection(
     if seq_after != seq_before {
         if let Err(err) = crate::winput::restore_clipboard_after_command_checked(snap, seq_after) {
             restore_warning = Some(format!(
-                "Warning: couldn't restore your clipboard automatically ({err}). Open Listen to recover it."
+                "Warning: couldn't restore your clipboard automatically ({err}). Open Keywick to recover it."
             ));
         }
     }
@@ -3259,15 +3259,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if target.is_some_and(Target::is_ours) {
                     core.emit(UiEvent::Retained {
                         text,
-                        reason: "Listen was the active window. Copy and paste where you want the draft.".into(),
+                        reason: "Keywick was the active window. Copy and paste where you want the draft.".into(),
                     });
-                    core.set_status("Open Listen to copy the saved draft.");
+                    core.set_status("Open Keywick to copy the saved draft.");
                     core.cue(Cue::DeliveryMissed);
                     core.draft_delivery_pending.store(false, Ordering::Release);
                     continue;
                 }
                 core.set_phase(Phase::Working);
-                // Allow Windows to finish minimizing Listen and returning focus to the previous app.
+                // Allow Windows to finish minimizing Keywick and returning focus to the previous app.
                 std::thread::sleep(Duration::from_millis(120));
                 if let Some(expected) = target {
                     let wait_until = Instant::now() + Duration::from_millis(480);
@@ -3286,7 +3286,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         | crate::winput::DeliveryError::NotSentKeepClipboard(reason),
                     ) => {
                         core.emit(UiEvent::Retained { text, reason });
-                        core.set_status("Open Listen to recover the saved draft.");
+                        core.set_status("Open Keywick to recover the saved draft.");
                         core.cue(Cue::DeliveryMissed);
                     }
                 }
@@ -4221,8 +4221,8 @@ fn save_and_deliver_with_store(
     };
     let text = entry.text().to_owned();
     if let Err(error) = append_history(&entry) {
-        core.emit(UiEvent::Retained { text, reason: "History could not be saved. Copy your text before closing Listen.".into() });
-        core.set_outcome("Open Listen to recover text", 3.0);
+        core.emit(UiEvent::Retained { text, reason: "History could not be saved. Copy your text before closing Keywick.".into() });
+        core.set_outcome("Open Keywick to recover text", 3.0);
         core.set_status(format!("Couldn't save dictation. No text was sent ({:?}).", error.kind()));
         core.cue(Cue::Error);
         return None;
@@ -4237,7 +4237,7 @@ fn save_and_deliver_with_store(
             app_label,
             target_is_ours,
         });
-        core.set_outcome("Review in Listen", 3.0);
+        core.set_outcome("Review in Keywick", 3.0);
         "added to Prompt Lab".to_string()
     } else {
         core.shared.lock().unwrap().paste_waiting = true;
@@ -4280,14 +4280,14 @@ fn save_and_deliver_with_store(
             }
             Err(crate::winput::DeliveryError::NotSent(reason) | crate::winput::DeliveryError::NotSentKeepClipboard(reason)) => {
                 core.emit(UiEvent::Retained { text: text.clone(), reason });
-                core.set_outcome("Open Listen to recover text", 3.0);
+                core.set_outcome("Open Keywick to recover text", 3.0);
                 core.cue(Cue::DeliveryMissed);
-                "kept in Listen".to_string()
+                "kept in Keywick".to_string()
             }
         }
     };
 
-    if matches!(outcome.as_str(), "paste confirmed" | "text sent" | "copied to clipboard" | "kept in Listen") {
+    if matches!(outcome.as_str(), "paste confirmed" | "text sent" | "copied to clipboard" | "kept in Keywick") {
         update_history_outcome(&entry, &outcome);
     }
     entry.outcome = outcome.clone();
@@ -4411,10 +4411,10 @@ mod offline_flow {
         let preserved_clipboard = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
             Some(original), |_, _| Err(crate::winput::DeliveryError::NotSentKeepClipboard("Clipboard recovery pending.".into())),
             |_| panic!("NotSentKeepClipboard must never overwrite the clipboard via copy_fallback."));
-        assert_eq!(preserved_clipboard.as_deref(), Some("kept in Listen"));
+        assert_eq!(preserved_clipboard.as_deref(), Some("kept in Keywick"));
         let failed_copy = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
             None, |_, _| Err("No destination.".into()), |_| false);
-        assert_eq!(failed_copy.as_deref(), Some("kept in Listen"));
+        assert_eq!(failed_copy.as_deref(), Some("kept in Keywick"));
     }
 
     #[test]

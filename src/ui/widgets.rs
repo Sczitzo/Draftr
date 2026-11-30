@@ -6,7 +6,6 @@
 //! - Crisp pill toggles, unified dropdown combos, stat cards with Painter sparklines,
 //!   compact 6×2 bold 3-band theme tiles, and miniature layout thumbnails.
 
-use crate::mark;
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use base64::Engine as _;
 use eframe::egui::{
@@ -110,28 +109,18 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
     }
 }
 
-/// Draw the Listen 2B Voice-Bars-to-I-Beam brand mark directly on GPU using `mark.rs` geometry.
-pub fn brand_mark(ui: &mut Ui, p: &Palette, size: f32) {
+/// Paint the embedded Keywick Combo 2 brand icon (cached on GPU) in header / dock slots.
+pub fn brand_mark(ui: &mut Ui, _p: &Palette, size: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let painter = ui.painter();
-    let rad = (size * 0.22).round() as u8;
-    let badge_bg = Color32::from_rgb(0x23, 0x1E, 0x1A);
-    let gold = Color32::from_rgb(mark::IDLE[0], mark::IDLE[1], mark::IDLE[2]);
-    painter.rect_filled(r, CornerRadius::same(rad), badge_bg);
-    painter.rect_stroke(r, CornerRadius::same(rad), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-
-    let u = |v: f32| v * (size / 64.0);
-    let bar = |x: f32, y: f32, w: f32, h: f32, alpha: f32| {
-        let rr = Rect::from_min_size(pos2(r.left() + u(x), r.top() + u(y)), vec2(u(w), u(h)));
-        painter.rect_filled(rr, CornerRadius::same((u(w) * 0.5).max(1.0) as u8), gold.gamma_multiply(alpha));
-    };
-    bar(11.0, 26.0, 4.5, 12.0, 0.55);
-    bar(19.0, 19.0, 4.5, 26.0, 0.85);
-    bar(27.0, 23.0, 4.5, 18.0, 0.65);
-    // Crisp I-beam cursor on right
-    bar(42.5, 15.0, 4.5, 34.0, 1.0);
-    bar(36.0, 15.0, 17.5, 4.0, 1.0);
-    bar(36.0, 45.0, 17.5, 4.0, 1.0);
+    let cache_id = Id::new("keywick_brand_mark_tex");
+    let tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(cache_id)).unwrap_or_else(|| {
+        let rgba = crate::mark::icon_rgba(128);
+        let ci = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
+        let handle = ui.ctx().load_texture("keywick_brand_mark", ci, TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+        handle
+    });
+    egui::Image::from_texture((tex.id(), r.size())).paint_at(ui, r);
 }
 
 pub fn hline(ui: &mut Ui, p: &Palette) {
