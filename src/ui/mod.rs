@@ -95,6 +95,8 @@ pub struct LabUiState {
     pub busy_label: String,
     pub stream_chars: usize,
     pub status_note: String,
+    pub status_kind: String,
+    pub status_retained: bool,
     pub error: Option<String>,
     pub saved_note: String,
     pub version_label: String,
@@ -102,14 +104,17 @@ pub struct LabUiState {
     pub current_rev: usize,
     pub assessment: Option<LabAssessmentView>,
     pub assessment_stale: bool,
+    pub score_breakdown_pinned: bool,
     pub show_models_popover: bool,
     pub show_more_menu: bool,
     pub show_library: bool,
     pub save_fav_open: bool,
     pub save_fav_name: String,
+    pub last_removed_favorite: Option<(usize, Favorite)>,
     pub archived: Vec<ArchivedDraftItem>,
     pub selected_archived: String,
     pub show_archived: bool,
+    pub show_recovery: bool,
     pub selected_gaps: HashSet<usize>,
     pub expanded_annotations: HashSet<usize>,
     pub gaps_signature: String,
@@ -202,6 +207,7 @@ pub struct ModelStatusSnapshot {
 }
 
 /// Read-only view of app data passed to every UI screen.
+#[allow(dead_code)]
 pub struct UiView<'a> {
     pub page: Page,
     pub settings: &'a Settings,
@@ -228,10 +234,12 @@ pub struct UiView<'a> {
 }
 
 /// Actions emitted by UI screens and handled by `ListenApp`.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum UiAction {
     // Navigation & lifecycle
     GoPage(Page),
+    OpenSettingsSection(SettingsSection),
     RequestQuit,
     CopyText(String, &'static str), // (text, toast label)
     RestoreClipboard,
@@ -265,6 +273,7 @@ pub enum UiAction {
     LabSaveFavorite(String),
     LabLoadFavorite(usize),
     LabDeleteFavorite(usize),
+    LabUndoDeleteFavorite,
     LabRestoreArchived(String),
     LabDeleteArchived(String),
 

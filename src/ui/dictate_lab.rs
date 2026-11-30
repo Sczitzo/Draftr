@@ -4,11 +4,11 @@ use crate::app::Page;
 use crate::engine::{EngineState, Phase};
 use crate::storage::PromptProvider;
 use crate::theme::{blend, Palette};
-use crate::ui::{widgets, LabAssessmentView, LabUiState, UiAction, UiView};
+use crate::ui::{widgets, LabAssessmentView, LabUiState, SettingsSection, UiAction, UiView};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame,
-    Key, Layout, Margin, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, Vec2,
+    Key, Layout, Margin, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke,
+    StrokeKind, TextEdit, Ui, Vec2,
 };
 
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
@@ -77,7 +77,7 @@ pub fn render_dictate(
     render_recent_card(ui, p, view, recent_open, actions);
 }
 
-fn render_recovery_banners(
+fn render_clipboard_recovery_banner(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -115,6 +115,15 @@ fn render_recovery_banners(
             });
         ui.add_space(12.0);
     }
+}
+
+fn render_recovery_banners(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    render_clipboard_recovery_banner(ui, p, view, actions);
 
     for (idx, (text, reason)) in view.retained.iter().enumerate() {
         Frame::default()
@@ -667,23 +676,40 @@ fn render_recent_card(
     }
 }
 
-fn collect_lab_engineer_action(state: &LabUiState) -> UiAction {
-    let selected_gaps = if !state.assessment_stale {
-        state
-            .assessment
-            .as_ref()
-            .map(|a| {
-                a.gaps
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| state.selected_gaps.contains(idx))
-                    .map(|(_, gap)| gap.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+pub(crate) fn is_paste_ready_assessment(assess: Option<&LabAssessmentView>) -> bool {
+    let Some(a) = assess else {
+        return false;
     };
+    let Some(score) = a.score else {
+        return false;
+    };
+    let min_crit = a
+        .criteria
+        .iter()
+        .map(|(_, v)| (*v).clamp(0.0, 5.0))
+        .fold(5.0_f32, f32::min);
+    score >= 8.5 && min_crit >= 3.5
+}
+
+pub(crate) fn has_actionable_refine_input(state: &LabUiState) -> bool {
+    !state.selected_gaps.is_empty()
+        || !state.custom_annotations.is_empty()
+        || !state.annotation_draft.trim().is_empty()
+}
+
+pub(crate) fn collect_lab_engineer_action(state: &LabUiState) -> UiAction {
+    let selected_gaps = state
+        .assessment
+        .as_ref()
+        .map(|a| {
+            a.gaps
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| state.selected_gaps.contains(idx))
+                .map(|(_, gap)| gap.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut notes = state.custom_annotations.clone();
     let draft_note = state.annotation_draft.trim();
     if !draft_note.is_empty() {
@@ -695,7 +721,24 @@ fn collect_lab_engineer_action(state: &LabUiState) -> UiAction {
     }
 }
 
+pub fn use_pinned_lab_footer(layout: crate::theme::LayoutId, screen_w: f32) -> bool {
+    layout == crate::theme::LayoutId::Compact || screen_w < 680.0
+}
+
+pub fn compact_footer_min_height(state: &LabUiState, view: &UiView<'_>) -> f32 {
+    let has_active_callout = !state.busy_label.is_empty()
+        || state.error.as_deref().is_some_and(|e| !e.trim().is_empty())
+        || !state.status_note.trim().is_empty()
+        || !view.retained.is_empty();
+    if has_active_callout {
+        112.0
+    } else {
+        56.0
+    }
+}
+
 /// Render the Prompt Lab screen with a unified Engineer -> Copy + Refine workflow.
+#[cfg(test)]
 pub fn render_lab(
     ui: &mut Ui,
     p: &Palette,
@@ -703,56 +746,226 @@ pub fn render_lab(
     state: &mut LabUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    render_recovery_banners(ui, p, view, actions);
+    render_lab_with_footer_mode(ui, p, view, state, false, actions);
+}
+
+pub fn render_lab_with_footer_mode(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    pinned_footer: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    render_clipboard_recovery_banner(ui, p, view, actions);
+    if view.retained.is_empty() {
+        state.show_recovery = false;
+    }
 
     let busy = !state.busy_label.is_empty();
     let has_draft = !state.draft.trim().is_empty();
     let has_fresh_grade =
         state.assessment.as_ref().and_then(|a| a.score).is_some() && !state.assessment_stale;
+    let is_paste_ready = has_fresh_grade && is_paste_ready_assessment(state.assessment.as_ref());
+    let has_actionable_input = has_actionable_refine_input(state);
 
-    // Top bar: quiet right-aligned "Models ▾" toggle + "New draft"
+    // Top bar: quiet right-aligned "Models · {writing}" dropdown toggle + "New draft"
     render_lab_header(ui, p, view, state, busy, actions);
 
     // Inline Models popover card when opened
     if state.show_models_popover {
         ui.add_space(8.0);
-        render_models_popover(ui, p, view, state);
-    }
-
-    // Inline Favorites Library panel when toggled open from ··· menu
-    if state.show_library {
-        ui.add_space(10.0);
-        render_favorites_panel(ui, p, view, state, actions);
-    }
-
-    // Inline Archived Drafts panel when toggled open from ··· menu
-    if state.show_archived && !state.archived.is_empty() {
-        ui.add_space(10.0);
-        render_archived_panel(ui, p, state, busy, actions);
+        render_models_popover(ui, p, view, state, actions);
     }
 
     // Option B split Draft card (readiness pill on border, editor left + inline annotations margin right)
     ui.add_space(10.0);
     render_draft_card(ui, p, state, busy, view.demo_score_tooltip, actions);
 
-    // Primary action row:
-    // - Before scoring: [ Engineer ]  ...  [ ··· ]
-    // - Once scored:    [ Copy ] [ Refine ]  ...  [ ··· ]
+    if pinned_footer {
+        // On Compact / narrow viewports, the primary CTA row and active status callouts live in
+        // `TopBottomPanel::bottom` so `[Copy] [Refine] [···]` never scroll below the fold,
+        // while open drawers render in an anchored bottom sheet right above the footer bar.
+        ui.add_space(4.0);
+        return;
+    }
+
+    // Inline Desk / Sidebar / Focus CTA row + drawers + status bar:
     ui.add_space(10.0);
+    render_lab_cta_row(
+        ui,
+        p,
+        state,
+        has_draft,
+        busy,
+        has_fresh_grade,
+        is_paste_ready,
+        has_actionable_input,
+        actions,
+    );
+
+    render_lab_drawers(ui, p, view, state, has_draft, busy, true, actions);
+
+    // Semantic pass outcome callout / active progress + Cancel / recovery bar
+    render_lab_status_bars(
+        ui,
+        p,
+        view,
+        state,
+        busy,
+        has_fresh_grade,
+        is_paste_ready,
+        true,
+        actions,
+    );
+}
+
+pub fn render_lab_compact_footer(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    if view.retained.is_empty() {
+        state.show_recovery = false;
+    }
+    let busy = !state.busy_label.is_empty();
+    let has_draft = !state.draft.trim().is_empty();
+    let has_fresh_grade =
+        state.assessment.as_ref().and_then(|a| a.score).is_some() && !state.assessment_stale;
+    let is_paste_ready = has_fresh_grade && is_paste_ready_assessment(state.assessment.as_ref());
+    let has_actionable_input = has_actionable_refine_input(state);
+
+    let has_open_drawer = state.show_more_menu
+        || state.save_fav_open
+        || state.show_library
+        || (state.show_archived && !state.archived.is_empty())
+        || (state.show_recovery && !view.retained.is_empty());
+
+    if has_open_drawer {
+        let footer_h = compact_footer_min_height(state, view);
+        let sheet_id = egui::Id::new("lab_compact_bottom_sheet");
+        let screen = ui.ctx().screen_rect();
+        let sheet_w = (screen.width() - 24.0).clamp(240.0, 448.0);
+        let est_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(sheet_id.with("last_h")))
+            .unwrap_or(190.0);
+        let x = screen.left() + (screen.width() - sheet_w) * 0.5;
+        let min_y = screen.top() + 58.0;
+        let max_y = (screen.bottom() - footer_h - 90.0).max(min_y);
+        let y = (screen.bottom() - footer_h - 6.0 - est_h).clamp(min_y, max_y);
+        egui::Area::new(sheet_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(x, y))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                let inner = Frame::default()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0_f32, blend(p.line, p.accent, 0.35)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(sheet_w);
+                        ui.set_max_width(sheet_w);
+                        ScrollArea::vertical()
+                            .id_salt("lab_compact_sheet_scroll")
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                render_lab_drawers(
+                                    ui, p, view, state, has_draft, busy, false, actions,
+                                );
+                            });
+                    });
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(sheet_id.with("last_h"), inner.response.rect.height()));
+            });
+    }
+
+    let has_active_callout = busy
+        || state.error.as_deref().is_some_and(|e| !e.trim().is_empty())
+        || !state.status_note.trim().is_empty()
+        || !view.retained.is_empty();
+    if has_active_callout {
+        render_lab_status_bars(
+            ui,
+            p,
+            view,
+            state,
+            busy,
+            has_fresh_grade,
+            is_paste_ready,
+            false,
+            actions,
+        );
+        ui.add_space(6.0);
+    }
+
+    render_lab_cta_row(
+        ui,
+        p,
+        state,
+        has_draft,
+        busy,
+        has_fresh_grade,
+        is_paste_ready,
+        has_actionable_input,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_lab_cta_row(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    has_draft: bool,
+    busy: bool,
+    has_fresh_grade: bool,
+    is_paste_ready: bool,
+    has_actionable_input: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    // Primary action row:
+    // - Before scoring (or edited/stale): [ Engineer ]  ...  [ ··· ]
+    // - Once scored:
+    //   - Needs detail / Keep refining with actionable items: [ Copy ] [ Refine (primary) ] ... [ ··· ]
+    //   - Paste ready or 0 items selected: [ Copy (primary) ] [ Refine ] ... [ ··· ]
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if has_fresh_grade {
-            if widgets::primary_btn(ui, p, "Copy", has_draft && !busy).clicked() {
+            let refine_is_primary = !is_paste_ready && has_actionable_input;
+            let copy_enabled = has_draft && !busy;
+            let refine_enabled = has_draft && !busy && has_actionable_input;
+
+            let copy_resp = if refine_is_primary {
+                widgets::secondary_btn(ui, p, "Copy", copy_enabled)
+            } else {
+                widgets::primary_btn(ui, p, "Copy", copy_enabled)
+            };
+            if copy_resp.on_hover_text("Copy prompt to clipboard").clicked() {
                 actions.push(UiAction::CopyText(state.draft.clone(), "Copied draft"));
             }
-            if widgets::secondary_btn(ui, p, "Refine", has_draft && !busy)
-                .on_hover_text("Refine draft using checked annotations and notes")
-                .clicked()
-            {
+
+            let refine_resp = if refine_is_primary {
+                widgets::primary_btn(ui, p, "Refine", refine_enabled)
+            } else {
+                widgets::secondary_btn(ui, p, "Refine", refine_enabled)
+            };
+            let refine_resp = refine_resp
+                .on_hover_text("Ctrl+Enter · Refine draft using checked annotations and notes")
+                .on_disabled_hover_text(if !has_actionable_input {
+                    "Check an annotation or add a note to refine"
+                } else {
+                    "Refine draft using checked annotations and notes"
+                });
+            if refine_resp.clicked() {
                 actions.push(collect_lab_engineer_action(state));
             }
         } else if widgets::primary_btn(ui, p, "Engineer", has_draft && !busy)
-            .on_hover_text("Engineer prompt and score readiness")
+            .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness")
             .clicked()
         {
             actions.push(collect_lab_engineer_action(state));
@@ -784,21 +997,47 @@ pub fn render_lab(
             }
         });
     });
+}
 
-    // Overflow "More draft actions" panel (Rewrite from scratch, Paste, Save favorite, Library, Archived)
+#[allow(clippy::too_many_arguments)]
+fn render_lab_drawers(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    has_draft: bool,
+    busy: bool,
+    leading_space: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let mut first = !leading_space;
+    let mut gap = |ui: &mut Ui, px: f32| {
+        if first {
+            first = false;
+        } else {
+            ui.add_space(px);
+        }
+    };
     if state.show_more_menu {
-        ui.add_space(8.0);
+        gap(ui, 8.0);
         render_more_actions_bar(ui, p, view, state, has_draft, busy, actions);
     }
-
-    // Inline Save Favorite prompt when toggled open
     if state.save_fav_open {
-        ui.add_space(10.0);
+        gap(ui, 10.0);
         render_save_favorite_prompt(ui, p, state, has_draft, actions);
     }
-
-    // Quiet status line + active Cancel control
-    render_lab_status_bars(ui, p, state, busy, has_fresh_grade, actions);
+    if state.show_library {
+        gap(ui, 10.0);
+        render_favorites_panel(ui, p, view, state, actions);
+    }
+    if state.show_archived && !state.archived.is_empty() {
+        gap(ui, 10.0);
+        render_archived_panel(ui, p, state, busy, actions);
+    }
+    if state.show_recovery && !view.retained.is_empty() {
+        gap(ui, 10.0);
+        render_lab_recovery_panel(ui, p, view, state, actions);
+    }
 }
 
 fn render_lab_header(
@@ -827,13 +1066,11 @@ fn render_lab_header(
             if widgets::secondary_btn(ui, p, "New draft", !busy).clicked() {
                 state.show_more_menu = false;
                 state.show_models_popover = false;
+                state.score_breakdown_pinned = false;
+                state.show_recovery = false;
                 actions.push(UiAction::LabNewDraft);
             }
-            let toggle = if state.show_models_popover {
-                widgets::secondary_btn(ui, p, &models_btn_label, true)
-            } else {
-                widgets::ghost_btn(ui, p, &models_btn_label, true)
-            };
+            let toggle = models_dropdown_btn(ui, p, &models_btn_label, state.show_models_popover);
             if toggle.on_hover_text("View active Prompt Lab target and models").clicked() {
                 state.show_models_popover = !state.show_models_popover;
             }
@@ -841,11 +1078,64 @@ fn render_lab_header(
     });
 }
 
+fn models_dropdown_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    expanded: bool,
+) -> egui::Response {
+    let font_id = FontId::proportional(13.0);
+    let text_col = if expanded { p.fg } else { p.muted };
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id, text_col));
+    let pad_l = 12.0_f32;
+    let gap_chev = 7.0_f32;
+    let chev_w = 8.0_f32;
+    let pad_r = 10.0_f32;
+    let btn_w = pad_l + galley.size().x + gap_chev + chev_w + pad_r;
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hovered = resp.hovered();
+    let fill = if expanded {
+        p.surface2
+    } else if hovered {
+        blend(p.surface, p.accent, if p.dark { 0.08 } else { 0.05 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if expanded {
+        Stroke::new(1.0_f32, blend(p.line, p.accent, 0.45))
+    } else if hovered {
+        Stroke::new(1.0_f32, p.line_soft())
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+    let draw_col = if expanded || hovered { p.fg } else { p.muted };
+    let text_pos = pos2(
+        rect.left() + pad_l,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, draw_col);
+    let chev_center = pos2(rect.right() - pad_r - chev_w * 0.5, rect.center().y);
+    paint_card_chevron(ui.painter(), chev_center, expanded, draw_col);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn render_models_popover(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     state: &mut LabUiState,
+    actions: &mut Vec<UiAction>,
 ) {
     let engine_local = if view.settings.engine_local_model.trim().is_empty() {
         view.settings.local_model.as_str()
@@ -904,8 +1194,13 @@ fn render_models_popover(
                 widgets::badge(ui, p, "Ollama offline", Some(p.amber));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if widgets::ghost_btn(ui, p, "Close", true).clicked() {
                     state.show_models_popover = false;
+                }
+                if widgets::secondary_btn(ui, p, "Configure in Settings →", true).clicked() {
+                    state.show_models_popover = false;
+                    actions.push(UiAction::OpenSettingsSection(SettingsSection::PromptLab));
                 }
             });
         });
@@ -942,7 +1237,7 @@ fn render_more_actions_bar(
                     actions.push(UiAction::LabRewriteScratch);
                 }
                 if widgets::secondary_btn(ui, p, "Paste", has_draft && !busy)
-                    .on_hover_text("Ctrl+Enter · pastes into the window you came from")
+                    .on_hover_text("Ctrl+Shift+Enter · pastes into the window you came from")
                     .clicked()
                 {
                     state.show_more_menu = false;
@@ -963,6 +1258,13 @@ fn render_more_actions_bar(
                         state.show_archived = !state.show_archived;
                     }
                 }
+                if !view.retained.is_empty() {
+                    let rec_label = format!("Recovery ({})", view.retained.len());
+                    if widgets::secondary_btn(ui, p, &rec_label, true).clicked() {
+                        state.show_more_menu = false;
+                        state.show_recovery = !state.show_recovery;
+                    }
+                }
             });
         });
 }
@@ -976,6 +1278,38 @@ fn render_favorites_panel(
 ) {
     let count_badge = format!("{} saved", view.favorites.len());
     widgets::frame_titled(ui, p, "Library", Some(&count_badge), false, |ui| {
+        let mut clear_undo = false;
+        if let Some((_, ref removed)) = state.last_removed_favorite {
+            Frame::default()
+                .fill(blend(p.surface, p.amber, if p.dark { 0.12 } else { 0.08 }))
+                .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(format!("Removed “{}”", removed.name))
+                                .size(12.5)
+                                .color(p.amber),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                                clear_undo = true;
+                            }
+                            if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                                actions.push(UiAction::LabUndoDeleteFavorite);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        if clear_undo {
+            state.last_removed_favorite = None;
+        }
+
         if view.favorites.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(
@@ -993,6 +1327,22 @@ fn render_favorites_panel(
             });
             return;
         }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Reusable prompts saved on this machine")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                    state.show_library = false;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        widgets::hline(ui, p);
+        ui.add_space(6.0);
 
         ScrollArea::vertical()
             .id_salt("lab_favorites_scroll")
@@ -1058,7 +1408,7 @@ fn render_draft_card(
         p,
         "lab_draft_score",
         "Draft",
-        readiness_label,
+        &readiness_label,
         readiness_tint,
         focused,
         |ui| {
@@ -1153,14 +1503,26 @@ fn render_draft_card(
                 ui.vertical(|ui| {
                     ui.set_width(margin_w);
                     ui.set_max_width(margin_w);
-                    render_annotations_margin(ui, p, state, has_draft, busy, margin_w, actions);
+                    render_annotations_margin(
+                        ui, p, state, has_draft, busy, margin_w, false, actions,
+                    );
                 });
             });
         } else {
+            let has_items = state.assessment.as_ref().is_some_and(|a| !a.gaps.is_empty())
+                || !state.custom_annotations.is_empty();
+            let compact_h = ui.ctx().screen_rect().height() <= 820.0;
+            let stacked_rows = if compact_h && has_items {
+                5
+            } else if compact_h {
+                6
+            } else {
+                8
+            };
             let resp = ui.add(
                 TextEdit::multiline(&mut state.draft)
                     .id(draft_id)
-                    .desired_rows(8)
+                    .desired_rows(stacked_rows)
                     .desired_width(f32::INFINITY)
                     .margin(Margin::same(12))
                     .hint_text("Write a prompt or describe what you want it to do."),
@@ -1172,12 +1534,25 @@ fn render_draft_card(
                 actions.push(UiAction::LabDraftBlurred);
             }
             ui.add_space(8.0);
-            render_annotations_margin(ui, p, state, has_draft, busy, avail_w, actions);
+            render_annotations_margin(ui, p, state, has_draft, busy, avail_w, true, actions);
         }
     });
+    let toggled_this_frame = score_resp.clicked();
+    if toggled_this_frame {
+        state.score_breakdown_pinned = !state.score_breakdown_pinned;
+    }
     let assess_ref = state.assessment.as_ref();
     let stale = state.assessment_stale;
-    show_instant_score_tooltip(ui, &score_resp, p, assess_ref, stale, force_tooltip_open);
+    show_instant_score_tooltip(
+        ui,
+        &score_resp,
+        p,
+        assess_ref,
+        stale,
+        &mut state.score_breakdown_pinned,
+        toggled_this_frame,
+        force_tooltip_open,
+    );
 }
 
 fn render_save_favorite_prompt(
@@ -1210,15 +1585,19 @@ fn render_save_favorite_prompt(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_lab_status_bars(
     ui: &mut Ui,
     p: &Palette,
-    state: &LabUiState,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
     busy: bool,
     has_fresh_grade: bool,
+    is_paste_ready: bool,
+    top_space: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let status_msg: Option<(String, Color32)> = if busy {
+    if busy {
         let base = if state.busy_label.trim().is_empty() {
             "Working on your draft…".to_owned()
         } else {
@@ -1229,52 +1608,171 @@ fn render_lab_status_bars(
         } else {
             base
         };
-        Some((msg, p.fg))
-    } else if let Some(err) = state.error.as_deref().filter(|e| !e.trim().is_empty()) {
-        Some((err.to_owned(), p.rec))
-    } else if !state.status_note.trim().is_empty() {
-        Some((state.status_note.clone(), p.muted))
-    } else if has_fresh_grade {
-        let gap_n = state.assessment.as_ref().map_or(0, |a| a.gaps.len());
-        let gap_txt = if gap_n == 0 {
-            "Feedback ready · no gaps found".to_owned()
-        } else if gap_n == 1 {
-            "Feedback ready · 1 gap".to_owned()
-        } else {
-            format!("Feedback ready · {gap_n} gaps")
-        };
-        Some((gap_txt, p.muted))
-    } else {
-        None
-    };
-
-    if let Some((msg, col)) = status_msg {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if busy {
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-            }
-            let max_w = if busy {
-                (ui.available_width() - 80.0).max(120.0)
-            } else {
-                ui.available_width().max(120.0)
-            };
-            ui.allocate_ui_with_layout(vec2(max_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_max_width(max_w);
-                ui.add(egui::Label::new(RichText::new(msg).size(12.5).color(col)).wrap());
+        if top_space {
+            ui.add_space(8.0);
+        }
+        Frame::default()
+            .fill(blend(p.surface, p.accent, if p.dark { 0.10 } else { 0.06 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.50)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    let max_w = (ui.available_width() - 80.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(max_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(max_w);
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).size(12.5).color(p.fg)).wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            actions.push(UiAction::LabCancel);
+                        }
+                    });
+                });
             });
-            if busy {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                        actions.push(UiAction::LabCancel);
+        return;
+    }
+
+    if let Some(err) = state.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        if top_space {
+            ui.add_space(8.0);
+        }
+        Frame::default()
+            .fill(blend(p.surface, p.rec, if p.dark { 0.12 } else { 0.08 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.surface, p.rec, 0.55)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(err).size(12.5).color(p.rec)).wrap());
+            });
+        return;
+    }
+
+    if !state.status_note.trim().is_empty() {
+        let kind = if state.status_kind.trim().is_empty() {
+            "applied"
+        } else {
+            state.status_kind.trim()
+        };
+        let is_applied = kind == "applied";
+        let tone = if is_applied { p.green } else { p.amber };
+        let show_view_recovery =
+            !view.retained.is_empty() && (state.status_retained || !is_applied);
+        if top_space {
+            ui.add_space(8.0);
+        }
+        Frame::default()
+            .fill(blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new(&state.status_note)
+                            .size(12.5)
+                            .strong()
+                            .color(tone),
+                    );
+                    if show_view_recovery {
+                        let toggle_lbl = if state.show_recovery {
+                            "Hide recovery"
+                        } else {
+                            "View recovery"
+                        };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::secondary_btn(ui, p, toggle_lbl, true).clicked() {
+                                state.show_recovery = !state.show_recovery;
+                            }
+                        });
                     }
                 });
-            }
-        });
+            });
+        return;
+    }
+
+    if !view.retained.is_empty() {
+        let n = view.retained.len();
+        let rec_msg = if n == 1 {
+            "1 saved rewrite or recovery item available.".to_owned()
+        } else {
+            format!("{n} saved rewrites and recovery items available.")
+        };
+        let toggle_lbl = if state.show_recovery {
+            "Hide recovery"
+        } else {
+            "View recovery"
+        };
+        if top_space {
+            ui.add_space(8.0);
+        }
+        Frame::default()
+            .fill(blend(p.surface, p.amber, if p.dark { 0.12 } else { 0.08 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new(rec_msg)
+                            .size(12.5)
+                            .strong()
+                            .color(p.amber),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::secondary_btn(ui, p, toggle_lbl, true).clicked() {
+                            state.show_recovery = !state.show_recovery;
+                        }
+                    });
+                });
+            });
+        return;
+    }
+
+    if top_space && has_fresh_grade {
+        render_resting_gap_summary(ui, p, state, is_paste_ready);
     }
 }
 
+fn render_resting_gap_summary(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &LabUiState,
+    is_paste_ready: bool,
+) {
+    let gap_n = state.assessment.as_ref().map_or(0, |a| a.gaps.len());
+    let gap_txt = if is_paste_ready {
+        match gap_n {
+            0 => "Ready to copy · no gaps found".to_owned(),
+            1 => "Ready to copy · 1 optional polish suggestion".to_owned(),
+            n => format!("Ready to copy · {n} optional polish suggestions"),
+        }
+    } else {
+        match gap_n {
+            0 => "Feedback ready · no gaps found".to_owned(),
+            1 => "Feedback ready · 1 gap".to_owned(),
+            n => format!("Feedback ready · {n} gaps"),
+        }
+    };
+    ui.add_space(8.0);
+    ui.label(RichText::new(gap_txt).size(12.5).color(p.muted));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_annotations_margin(
     ui: &mut Ui,
     p: &Palette,
@@ -1282,20 +1780,20 @@ fn render_annotations_margin(
     has_draft: bool,
     busy: bool,
     panel_w: f32,
+    stacked: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let has_fresh_grade =
         state.assessment.as_ref().and_then(|a| a.score).is_some() && !state.assessment_stale;
-    let fresh_gaps: Vec<String> = if !state.assessment_stale {
-        state
-            .assessment
-            .as_ref()
-            .map(|a| a.gaps.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let total_count = fresh_gaps.len() + state.custom_annotations.len();
+    let is_paste_ready = is_paste_ready_assessment(state.assessment.as_ref());
+    let is_optional_polish = is_paste_ready && !state.assessment_stale;
+    let gaps: Vec<String> = state
+        .assessment
+        .as_ref()
+        .map(|a| a.gaps.clone())
+        .unwrap_or_default();
+    let total_count = gaps.len() + state.custom_annotations.len();
+    let show_stale_tag = state.assessment_stale && state.assessment.is_some();
 
     Frame::default()
         .fill(p.surface2)
@@ -1307,15 +1805,31 @@ fn render_annotations_margin(
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
 
-            // Header: "Annotations" + count + compact "Check" trigger
+            let section_title = if is_optional_polish {
+                "Optional polish"
+            } else {
+                "Annotations"
+            };
+            let count_tint = if is_optional_polish && state.selected_gaps.is_empty() && state.custom_annotations.is_empty() {
+                None
+            } else {
+                Some(p.accent)
+            };
+
+            // Header: "Annotations" / "Optional polish" + count + stale tag + "Check" / "Re-check"
+            let inline_stale_tag = show_stale_tag && inner_w >= 275.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Annotations").size(12.5).strong().color(p.fg));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(section_title).size(12.5).strong().color(p.fg));
                 if total_count > 0 {
-                    widgets::hoverable_badge(ui, p, &total_count.to_string(), Some(p.accent))
+                    widgets::hoverable_badge(ui, p, &total_count.to_string(), count_tint)
                         .on_hover_text("Review annotations and pinned notes");
                 }
+                if inline_stale_tag {
+                    widgets::badge(ui, p, "Outdated · edited", Some(p.amber));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let check_label = if state.assessment.is_some() && !state.assessment_stale {
+                    let check_label = if state.assessment.is_some() {
                         "Re-check"
                     } else {
                         "Check"
@@ -1328,19 +1842,25 @@ fn render_annotations_margin(
                     }
                 });
             });
+            if show_stale_tag && !inline_stale_tag {
+                ui.add_space(3.0);
+                widgets::badge(ui, p, "Outdated · edited", Some(p.amber));
+            }
 
             ui.add_space(6.0);
             let mut remove_custom: Option<usize> = None;
 
             if total_count == 0 {
-                let empty_msg = if state.assessment.is_some() && !state.assessment_stale {
+                let empty_msg = if !has_draft {
+                    "Write or dictate a draft to engineer or check readiness."
+                } else if state.assessment.is_some() && !state.assessment_stale {
                     "No gaps flagged — ready to copy, or add a note below for Refine."
                 } else {
-                    "Click Check for review annotations, or add a note below for Engineer / Refine."
+                    "Click Check for review annotations, or add a note below for Engineer."
                 };
                 Frame::default()
                     .fill(p.bg)
-                    .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 9))
                     .show(ui, |ui| {
@@ -1355,219 +1875,33 @@ fn render_annotations_margin(
                             .wrap(),
                         );
                     });
+            } else if stacked {
+                // On compact stacked viewports, let annotation cards flow naturally inside
+                // CentralPanel's single outer ScrollArea instead of clamping a nested scroll region.
+                render_annotation_cards_list(
+                    ui,
+                    p,
+                    state,
+                    &gaps,
+                    inner_w,
+                    is_optional_polish,
+                    &mut remove_custom,
+                );
             } else {
                 ScrollArea::vertical()
                     .id_salt("lab_annotations_scroll")
-                    .max_height(180.0)
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        for (idx, gap) in fresh_gaps.iter().enumerate() {
-                            let included = state.selected_gaps.contains(&idx);
-                            let expanded = state.expanded_annotations.contains(&idx);
-                            let card_tint = if included {
-                                blend(p.surface, p.amber, if p.dark { 0.10 } else { 0.06 })
-                            } else {
-                                p.bg
-                            };
-                            let border_col = if included {
-                                blend(p.line_soft(), p.amber, 0.55)
-                            } else {
-                                p.line_faint()
-                            };
-                            let card = Frame::default()
-                                .fill(card_tint)
-                                .stroke(Stroke::new(1.0_f32, border_col))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    let cw = (inner_w - 18.0).max(120.0);
-                                    ui.set_min_width(cw);
-                                    ui.set_max_width(cw);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (tog_rect, tog_resp) = ui.allocate_exact_size(
-                                            vec2(15.0, 15.0),
-                                            Sense::click(),
-                                        );
-                                        let tog_fill = if included { p.amber } else { p.surface2 };
-                                        let tog_stroke = if included { p.amber } else { p.line };
-                                        ui.painter().rect_filled(
-                                            tog_rect,
-                                            CornerRadius::same(4),
-                                            tog_fill,
-                                        );
-                                        ui.painter().rect_stroke(
-                                            tog_rect,
-                                            CornerRadius::same(4),
-                                            Stroke::new(1.0_f32, tog_stroke),
-                                            StrokeKind::Inside,
-                                        );
-                                        if included {
-                                            ui.painter().line_segment(
-                                                [
-                                                    pos2(tog_rect.left() + 3.5, tog_rect.center().y + 0.5),
-                                                    pos2(tog_rect.center().x - 0.5, tog_rect.bottom() - 3.5),
-                                                ],
-                                                Stroke::new(1.7_f32, p.accent_fg),
-                                            );
-                                            ui.painter().line_segment(
-                                                [
-                                                    pos2(tog_rect.center().x - 0.5, tog_rect.bottom() - 3.5),
-                                                    pos2(tog_rect.right() - 3.0, tog_rect.top() + 3.5),
-                                                ],
-                                                Stroke::new(1.7_f32, p.accent_fg),
-                                            );
-                                        }
-                                        if tog_resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(if included {
-                                                "Included in Engineer / Refine (click to exclude)"
-                                            } else {
-                                                "Excluded from Engineer / Refine (click to include)"
-                                            })
-                                            .clicked()
-                                        {
-                                            if included {
-                                                state.selected_gaps.remove(&idx);
-                                            } else {
-                                                state.selected_gaps.insert(idx);
-                                            }
-                                        }
-
-                                        let preview = clip_text(gap, 30);
-                                        let hdr_btn = egui::Button::new(
-                                            RichText::new(preview)
-                                                .size(12.0)
-                                                .color(if included { p.fg } else { p.muted }),
-                                        )
-                                        .frame(false);
-                                        let resp = ui
-                                            .add(hdr_btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        resp.clone().on_hover_ui(|ui| {
-                                            ui.set_max_width(300.0);
-                                            ui.label(
-                                                RichText::new("Review annotation (click to expand)")
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(p.amber),
-                                            );
-                                            ui.add_space(3.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(gap)
-                                                        .size(12.5)
-                                                        .line_height(Some(17.5))
-                                                        .color(p.fg),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                        if resp.clicked() {
-                                            if expanded {
-                                                state.expanded_annotations.remove(&idx);
-                                            } else {
-                                                state.expanded_annotations.insert(idx);
-                                            }
-                                        }
-                                    });
-                                    if expanded {
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(gap)
-                                                    .size(12.0)
-                                                    .line_height(Some(17.0))
-                                                    .color(p.fg),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                });
-                            let _ = card;
-                        }
-
-                        for (c_idx, note) in state.custom_annotations.iter().enumerate() {
-                            let key = 10_000 + c_idx;
-                            let expanded = state.expanded_annotations.contains(&key);
-                            Frame::default()
-                                .fill(blend(p.surface, p.accent, if p.dark { 0.12 } else { 0.08 }))
-                                .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.55)))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    let cw = (inner_w - 18.0).max(120.0);
-                                    ui.set_min_width(cw);
-                                    ui.set_max_width(cw);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let preview = clip_text(note, 26);
-                                        let resp = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(format!("Note: {preview}"))
-                                                        .size(12.0)
-                                                        .color(p.fg),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        resp.clone().on_hover_ui(|ui| {
-                                            ui.set_max_width(300.0);
-                                            ui.label(
-                                                RichText::new("Your note (click to expand)")
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(p.accent),
-                                            );
-                                            ui.add_space(3.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(note)
-                                                        .size(12.5)
-                                                        .line_height(Some(17.5))
-                                                        .color(p.fg),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                        if resp.clicked() {
-                                            if expanded {
-                                                state.expanded_annotations.remove(&key);
-                                            } else {
-                                                state.expanded_annotations.insert(key);
-                                            }
-                                        }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×").size(12.5).color(p.muted),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text("Remove note")
-                                                .clicked()
-                                            {
-                                                remove_custom = Some(c_idx);
-                                            }
-                                        });
-                                    });
-                                    if expanded {
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(note)
-                                                    .size(12.0)
-                                                    .line_height(Some(17.0))
-                                                    .color(p.fg),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                });
-                        }
+                        render_annotation_cards_list(
+                            ui,
+                            p,
+                            state,
+                            &gaps,
+                            inner_w,
+                            is_optional_polish,
+                            &mut remove_custom,
+                        );
                     });
             }
 
@@ -1607,11 +1941,407 @@ fn render_annotations_margin(
             ui.add_space(4.0);
             let target_btn = if has_fresh_grade { "Refine" } else { "Engineer" };
             ui.label(
-                RichText::new(format!("Checked items & notes apply on {target_btn}"))
+                RichText::new(format!("Checked items & typed notes apply on {target_btn}"))
                     .size(11.5)
                     .color(p.faint),
             );
         });
+}
+
+fn paint_card_chevron(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {
+    let pts = if expanded {
+        vec![
+            pos2(center.x - 4.0, center.y - 2.0),
+            pos2(center.x + 4.0, center.y - 2.0),
+            pos2(center.x, center.y + 3.0),
+        ]
+    } else {
+        vec![
+            pos2(center.x - 2.5, center.y - 4.0),
+            pos2(center.x + 3.0, center.y),
+            pos2(center.x - 2.5, center.y + 4.0),
+        ]
+    };
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+pub(crate) fn unchecked_checkbox_border_color(p: &Palette) -> Color32 {
+    blend(p.line, p.fg, 0.38)
+}
+
+fn render_annotation_cards_list(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    gaps: &[String],
+    inner_w: f32,
+    is_optional_polish: bool,
+    remove_custom: &mut Option<usize>,
+) {
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let active_col = if is_optional_polish { p.accent } else { p.amber };
+    let unchecked_cb_stroke = unchecked_checkbox_border_color(p);
+
+    for (idx, gap) in gaps.iter().enumerate() {
+        let included = state.selected_gaps.contains(&idx);
+        let expanded = state.expanded_annotations.contains(&idx);
+        let card_tint = if included {
+            blend(p.surface, active_col, if p.dark { 0.10 } else { 0.06 })
+        } else {
+            p.bg
+        };
+        let border_col = if included {
+            blend(p.line_soft(), active_col, 0.55)
+        } else {
+            p.line_soft()
+        };
+
+        let mut toggle_expand = false;
+        let mut cb_hit_out = Rect::NOTHING;
+        let mut body_hit_out = Rect::NOTHING;
+
+        let card = Frame::default()
+            .fill(card_tint)
+            .stroke(Stroke::new(1.0_f32, border_col))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                let cw = (inner_w - 18.0).max(120.0);
+                ui.set_min_width(cw);
+                ui.set_max_width(cw);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // >= 28x28px interactive checkbox hit target with 16x16px visual box centered inside
+                    let (cb_hit_rect, cb_resp) =
+                        ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    cb_hit_out = cb_hit_rect;
+                    cb_resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, included, gap)
+                    });
+                    let box_rect = Rect::from_center_size(cb_hit_rect.center(), vec2(16.0, 16.0));
+                    let cb_fill = if included {
+                        active_col
+                    } else if cb_resp.hovered() {
+                        blend(p.surface2, p.accent, 0.14)
+                    } else {
+                        p.surface2
+                    };
+                    let cb_stroke = if included {
+                        active_col
+                    } else if cb_resp.hovered() {
+                        p.accent
+                    } else {
+                        unchecked_cb_stroke
+                    };
+                    ui.painter()
+                        .rect_filled(box_rect, CornerRadius::same(4), cb_fill);
+                    ui.painter().rect_stroke(
+                        box_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.25_f32, cb_stroke),
+                        StrokeKind::Inside,
+                    );
+                    if cb_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            box_rect.expand(3.0),
+                            CornerRadius::same(6),
+                            Stroke::new(2.0_f32, p.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    if included {
+                        ui.painter().line_segment(
+                            [
+                                pos2(box_rect.left() + 3.8, box_rect.center().y + 0.4),
+                                pos2(box_rect.center().x - 0.5, box_rect.bottom() - 3.8),
+                            ],
+                            Stroke::new(1.8_f32, p.accent_fg),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                pos2(box_rect.center().x - 0.5, box_rect.bottom() - 3.8),
+                                pos2(box_rect.right() - 3.2, box_rect.top() + 3.8),
+                            ],
+                            Stroke::new(1.8_f32, p.accent_fg),
+                        );
+                    }
+                    if cb_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if included {
+                            "Included in Engineer / Refine (click to exclude)"
+                        } else {
+                            "Excluded from Engineer / Refine (click to include)"
+                        })
+                        .clicked()
+                    {
+                        if included {
+                            state.selected_gaps.remove(&idx);
+                        } else {
+                            state.selected_gaps.insert(idx);
+                        }
+                    }
+
+                    // Full-width 2-line wrapped body + right-aligned chevron when expandable
+                    let body_total_w = (cw - 28.0 - 6.0).max(72.0);
+                    let clean_gap = gap.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let text_col = if included { p.fg } else { p.muted };
+                    let text_fmt = egui::TextFormat {
+                        font_id: FontId::proportional(12.0),
+                        line_height: Some(17.0),
+                        color: text_col,
+                        ..Default::default()
+                    };
+
+                    let probe_w = (body_total_w - 14.0).max(56.0);
+                    let is_expandable = ui.fonts(|f| {
+                        let mut probe_job =
+                            egui::text::LayoutJob::single_section(clean_gap.clone(), text_fmt.clone());
+                        probe_job.wrap = egui::text::TextWrapping {
+                            max_width: probe_w,
+                            max_rows: usize::MAX,
+                            break_anywhere: false,
+                            overflow_character: None,
+                        };
+                        f.layout_job(probe_job).rows.len() > 2
+                    });
+
+                    let text_w = if is_expandable { probe_w } else { body_total_w };
+                    let galley = ui.fonts(|f| {
+                        let mut job = egui::text::LayoutJob::single_section(clean_gap.clone(), text_fmt);
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: text_w,
+                            max_rows: if expanded { usize::MAX } else { 2 },
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        f.layout_job(job)
+                    });
+
+                    let body_h = (galley.size().y + 4.0).max(28.0);
+                    let (body_rect, body_resp) =
+                        ui.allocate_exact_size(vec2(body_total_w, body_h), Sense::click());
+                    body_hit_out = body_rect;
+                    body_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &clean_gap)
+                    });
+                    let text_y = if galley.rows.len() <= 1 {
+                        body_rect.center().y - galley.size().y * 0.5
+                    } else {
+                        body_rect.top() + 2.0
+                    };
+                    ui.painter()
+                        .galley(pos2(body_rect.left(), text_y), galley, text_col);
+
+                    if is_expandable {
+                        let chev_col = if body_resp.hovered() || body_resp.has_focus() {
+                            p.accent
+                        } else {
+                            p.muted
+                        };
+                        paint_card_chevron(
+                            ui.painter(),
+                            pos2(body_rect.right() - 5.0, body_rect.top() + 14.0),
+                            expanded,
+                            chev_col,
+                        );
+                    }
+                    if body_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            body_rect.expand(2.0),
+                            CornerRadius::same(5),
+                            Stroke::new(2.0_f32, p.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+
+                    let body_resp = if is_expandable || expanded {
+                        body_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        body_resp
+                    };
+                    if is_expandable && !expanded {
+                        body_resp.clone().on_hover_ui(|ui| {
+                            ui.set_max_width(320.0);
+                            ui.label(
+                                RichText::new(if is_optional_polish {
+                                    "Optional polish (click card to expand)"
+                                } else {
+                                    "Review annotation (click card to expand)"
+                                })
+                                .size(11.0)
+                                .strong()
+                                .color(active_col),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(gap)
+                                        .size(12.5)
+                                        .line_height(Some(17.5))
+                                        .color(p.fg),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    if body_resp.clicked() && (is_expandable || expanded) {
+                        toggle_expand = true;
+                    }
+                });
+            });
+
+        // Clicking anywhere on the outer card padding (outside the checkbox) also toggles expand.
+        let card_rect = card.response.rect;
+        let pad_clicked = ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|pos| {
+                    card_rect.contains(pos)
+                        && !cb_hit_out.contains(pos)
+                        && !body_hit_out.contains(pos)
+                })
+        });
+        if toggle_expand || pad_clicked {
+            if expanded {
+                state.expanded_annotations.remove(&idx);
+            } else {
+                state.expanded_annotations.insert(idx);
+            }
+        }
+    }
+
+    for (c_idx, note) in state.custom_annotations.iter().enumerate() {
+        let key = 10_000 + c_idx;
+        let expanded = state.expanded_annotations.contains(&key);
+        let mut toggle_expand = false;
+        let mut del_hit_out = Rect::NOTHING;
+        let mut body_hit_out = Rect::NOTHING;
+
+        let card = Frame::default()
+            .fill(blend(p.surface, p.accent, if p.dark { 0.12 } else { 0.08 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.55)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                let cw = (inner_w - 18.0).max(120.0);
+                ui.set_min_width(cw);
+                ui.set_max_width(cw);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let body_total_w = (cw - 26.0 - 6.0).max(72.0);
+                    let clean_note = format!(
+                        "Note: {}",
+                        note.split_whitespace().collect::<Vec<_>>().join(" ")
+                    );
+                    let text_fmt = egui::TextFormat {
+                        font_id: FontId::proportional(12.0),
+                        line_height: Some(17.0),
+                        color: p.fg,
+                        ..Default::default()
+                    };
+                    let probe_w = (body_total_w - 14.0).max(56.0);
+                    let is_expandable = ui.fonts(|f| {
+                        let mut probe_job = egui::text::LayoutJob::single_section(
+                            clean_note.clone(),
+                            text_fmt.clone(),
+                        );
+                        probe_job.wrap = egui::text::TextWrapping {
+                            max_width: probe_w,
+                            max_rows: usize::MAX,
+                            break_anywhere: false,
+                            overflow_character: None,
+                        };
+                        f.layout_job(probe_job).rows.len() > 2
+                    });
+                    let text_w = if is_expandable { probe_w } else { body_total_w };
+                    let galley = ui.fonts(|f| {
+                        let mut job =
+                            egui::text::LayoutJob::single_section(clean_note.clone(), text_fmt);
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: text_w,
+                            max_rows: if expanded { usize::MAX } else { 2 },
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        f.layout_job(job)
+                    });
+
+                    let body_h = (galley.size().y + 4.0).max(26.0);
+                    let (body_rect, body_resp) =
+                        ui.allocate_exact_size(vec2(body_total_w, body_h), Sense::click());
+                    body_hit_out = body_rect;
+                    body_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &clean_note)
+                    });
+                    let text_y = if galley.rows.len() <= 1 {
+                        body_rect.center().y - galley.size().y * 0.5
+                    } else {
+                        body_rect.top() + 2.0
+                    };
+                    ui.painter()
+                        .galley(pos2(body_rect.left(), text_y), galley, p.fg);
+                    if is_expandable {
+                        let chev_col = if body_resp.hovered() || body_resp.has_focus() {
+                            p.accent
+                        } else {
+                            p.muted
+                        };
+                        paint_card_chevron(
+                            ui.painter(),
+                            pos2(body_rect.right() - 5.0, body_rect.top() + 13.0),
+                            expanded,
+                            chev_col,
+                        );
+                    }
+                    if body_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            body_rect.expand(2.0),
+                            CornerRadius::same(5),
+                            Stroke::new(2.0_f32, p.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    if body_resp.clicked() && (is_expandable || expanded) {
+                        toggle_expand = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let del_btn = egui::Button::new(
+                            RichText::new("×").size(14.0).color(p.muted),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(26.0, 26.0));
+                        let del_resp = ui
+                            .add(del_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Remove note");
+                        del_hit_out = del_resp.rect;
+                        if del_resp.clicked() {
+                            *remove_custom = Some(c_idx);
+                        }
+                    });
+                });
+            });
+
+        let card_rect = card.response.rect;
+        let pad_clicked = ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|pos| {
+                    card_rect.contains(pos)
+                        && !del_hit_out.contains(pos)
+                        && !body_hit_out.contains(pos)
+                })
+        });
+        if toggle_expand || pad_clicked {
+            if expanded {
+                state.expanded_annotations.remove(&key);
+            } else {
+                state.expanded_annotations.insert(key);
+            }
+        }
+    }
 }
 
 fn render_archived_panel(
@@ -1676,7 +2406,71 @@ fn render_archived_panel(
     });
 }
 
-fn fmt_half(v: f32) -> String {
+fn render_lab_recovery_panel(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let count_badge = format!("{} saved", view.retained.len());
+    widgets::frame_titled(ui, p, "Recovery", Some(&count_badge), false, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Saved rewrites and unapplied text you can copy or dismiss.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                    state.show_recovery = false;
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for (idx, (text, reason)) in view.retained.iter().enumerate() {
+            Frame::default()
+                .fill(blend(p.surface, p.amber, if p.dark { 0.09 } else { 0.06 }))
+                .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.amber, 0.50)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let heading = if reason.trim().is_empty() {
+                        "Saved recovery text".to_owned()
+                    } else {
+                        reason.trim().to_owned()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(heading).size(12.5).strong().color(p.amber),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(13.0).color(p.fg)).wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
+                            actions.push(UiAction::CopyText(
+                                text.clone(),
+                                "Copied recovery draft",
+                            ));
+                        }
+                        if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                            actions.push(UiAction::DismissRetained(idx));
+                        }
+                    });
+                });
+        }
+    });
+}
+
+pub(crate) fn fmt_half(v: f32) -> String {
     let snapped = (v * 2.0).round() / 2.0;
     if (snapped - snapped.round()).abs() < 0.05 {
         format!("{:.0}", snapped.round())
@@ -1689,27 +2483,29 @@ fn readiness_badge(
     p: &Palette,
     assess: Option<&LabAssessmentView>,
     stale: bool,
-) -> (&'static str, Option<Color32>) {
+) -> (String, Option<Color32>) {
     if stale {
-        return ("Not checked", None);
+        if let Some(last) = assess
+            .and_then(|a| a.score)
+            .or_else(|| assess.and_then(|a| a.prev_score))
+        {
+            return (format!("Edited · last {}/10", fmt_half(last)), None);
+        }
+        return ("Not checked".to_owned(), None);
     }
     let Some(a) = assess else {
-        return ("Not checked", None);
+        return ("Not checked".to_owned(), None);
     };
     let Some(score) = a.score else {
-        return ("Not checked", None);
+        return ("Not checked".to_owned(), None);
     };
-    let min_crit = a
-        .criteria
-        .iter()
-        .map(|(_, v)| (*v).clamp(0.0, 5.0))
-        .fold(5.0_f32, f32::min);
-    if score >= 8.5 && min_crit >= 3.5 {
-        ("Paste ready", Some(p.green))
+    let s = fmt_half(score);
+    if is_paste_ready_assessment(Some(a)) {
+        (format!("Paste ready · {s}/10"), Some(p.green))
     } else if score >= 6.0 {
-        ("Keep refining", Some(p.amber))
+        (format!("Keep refining · {s}/10"), Some(p.amber))
     } else {
-        ("Needs detail", Some(p.rec))
+        (format!("Needs detail · {s}/10"), Some(p.rec))
     }
 }
 
@@ -1801,15 +2597,19 @@ fn compute_tooltip_pos(anchor: Rect, est_size: Vec2, bounds: Rect) -> Pos2 {
     pos
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_instant_score_tooltip(
     ui: &Ui,
     resp: &Response,
     p: &Palette,
     assess: Option<&LabAssessmentView>,
     stale: bool,
+    pinned: &mut bool,
+    toggled_this_frame: bool,
     force_open: bool,
 ) {
-    if !(resp.hovered() || force_open) || resp.rect.width() <= 0.0 || resp.rect.height() <= 0.0 {
+    let visible = resp.hovered() || resp.has_focus() || *pinned || force_open;
+    if !visible || resp.rect.width() <= 0.0 || resp.rect.height() <= 0.0 {
         return;
     }
     let ctx = ui.ctx();
@@ -1825,7 +2625,7 @@ fn show_instant_score_tooltip(
 
     let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Tooltip)
-        .interactable(false)
+        .interactable(*pinned)
         .fixed_pos(pos)
         .constrain_to(bounds)
         .show(ctx, |ui| {
@@ -1851,6 +2651,19 @@ fn show_instant_score_tooltip(
         if prev.is_none_or(|p_sz| (p_sz - actual_size).length_sq() > 1.0) {
             ctx.data_mut(|d| d.insert_temp(size_id, actual_size));
             ctx.request_repaint();
+        }
+    }
+
+    if *pinned && !toggled_this_frame {
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|click_pos| {
+                    !area_resp.response.rect.contains(click_pos)
+                        && !resp.rect.expand(4.0).contains(click_pos)
+                })
+        });
+        if clicked_outside {
+            *pinned = false;
         }
     }
 }
@@ -2393,7 +3206,7 @@ fn render_score_breakdown_tooltip_inner(
         tooltip_w,
         None,
         callout_msg,
-        if stale { "↻" } else { "•" },
+        "•",
     ));
 
     let divider_rect = render_tooltip_divider(ui, p, tooltip_w);
@@ -2569,16 +3382,35 @@ mod tests {
         assert_eq!(fmt_half(8.5), "8.5");
 
         let mut a = sample_assessment(None);
-        assert_eq!(readiness_badge(&p, Some(&a), false), ("Paste ready", Some(p.green)));
-        assert_eq!(readiness_badge(&p, Some(&a), true), ("Not checked", None));
+        assert_eq!(
+            readiness_badge(&p, Some(&a), false),
+            ("Paste ready · 8.5/10".to_owned(), Some(p.green))
+        );
+        assert_eq!(
+            readiness_badge(&p, Some(&a), true),
+            ("Edited · last 8.5/10".to_owned(), None)
+        );
 
         // Even at 8.5 overall, a weak criterion (< 3.5) keeps the user refining.
         a.criteria[1].1 = 3.0;
-        assert_eq!(readiness_badge(&p, Some(&a), false), ("Keep refining", Some(p.amber)));
+        assert_eq!(
+            readiness_badge(&p, Some(&a), false),
+            ("Keep refining · 8.5/10".to_owned(), Some(p.amber))
+        );
 
         a.score = Some(5.5);
-        assert_eq!(readiness_badge(&p, Some(&a), false), ("Needs detail", Some(p.rec)));
-        assert_eq!(readiness_badge(&p, None, false), ("Not checked", None));
+        assert_eq!(
+            readiness_badge(&p, Some(&a), false),
+            ("Needs detail · 5.5/10".to_owned(), Some(p.rec))
+        );
+        assert_eq!(
+            readiness_badge(&p, None, false),
+            ("Not checked".to_owned(), None)
+        );
+        assert_eq!(
+            readiness_badge(&p, None, true),
+            ("Not checked".to_owned(), None)
+        );
     }
 
     #[test]
@@ -2771,11 +3603,21 @@ mod tests {
             ..Default::default()
         };
         let mut pill_resp_id: Option<egui::Id> = None;
+        let mut pinned = false;
         let _ = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let resp = widgets::hoverable_badge(ui, &p, "Paste ready", Some(p.green));
+                let resp = widgets::hoverable_badge(ui, &p, "Paste ready · 8.5/10", Some(p.green));
                 pill_resp_id = Some(resp.id);
-                show_instant_score_tooltip(ui, &resp, &p, Some(&assess), false, true);
+                show_instant_score_tooltip(
+                    ui,
+                    &resp,
+                    &p,
+                    Some(&assess),
+                    false,
+                    &mut pinned,
+                    false,
+                    true,
+                );
             });
         });
         let area_id = pill_resp_id.expect("pill id").with("score_tooltip_area");
@@ -2840,11 +3682,14 @@ mod tests {
             other => panic!("expected LabEngineer, got {other:?}"),
         }
 
-        // Stale assessment: omits stale review gaps while preserving user notes.
+        // Stale assessment: preserves checked review annotations alongside user notes so minor draft edits never drop selected items.
         state.assessment_stale = true;
         match collect_lab_engineer_action(&state) {
             UiAction::LabEngineer { selected_gaps, note } => {
-                assert!(selected_gaps.is_empty());
+                assert_eq!(
+                    selected_gaps,
+                    vec!["Specify fallback behavior when no files match.".to_owned()]
+                );
                 assert_eq!(
                     note,
                     "Keep examples in Rust.\nMention 429 Retry-After headers."
@@ -2853,7 +3698,8 @@ mod tests {
             other => panic!("expected LabEngineer, got {other:?}"),
         }
 
-        // Full render_lab smoke pass (both unscored Engineer mode and scored Copy + Refine mode).
+        // Full render_lab smoke pass across wide (920x760) and compact (480x760) viewports,
+        // including outer ScrollArea, semantic pass callout, Library undo/close, and Models popover.
         let settings = crate::storage::Settings::default();
         let snap = crate::app::Snap {
             phase: Phase::Idle,
@@ -2870,6 +3716,12 @@ mod tests {
         let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = crate::ui::ModelStatusSnapshot::default();
         let update_status = crate::updater::UpdateSnapshot::default();
+        let favs = vec![crate::storage::Favorite {
+            name: "Bug triage".into(),
+            text: "Investigate root cause and write regression test.".into(),
+            when: "12:00".into(),
+            uses: 2,
+        }];
         let view = UiView {
             page: Page::Lab,
             settings: &settings,
@@ -2877,7 +3729,7 @@ mod tests {
             levels: &levels,
             history: &[],
             history_stats: &history_stats,
-            favorites: &[],
+            favorites: &favs,
             vocab_suggestions: &[],
             models: &[],
             ollama_available: true,
@@ -2895,25 +3747,205 @@ mod tests {
             time_secs: 0.0,
         };
 
-        for fresh in [false, true] {
+        state.status_note = "Pass kept v2 — rewrite scored lower (7.5 vs 8/10).".into();
+        state.status_kind = "dropped".into();
+        state.status_retained = true;
+        state.show_library = true;
+        state.show_models_popover = true;
+
+        for (fresh, width) in [(false, 920.0), (true, 920.0), (true, 480.0)] {
             state.assessment_stale = !fresh;
             let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
             let mut actions = Vec::new();
             let raw_input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
                 ..Default::default()
             };
             let out = ctx.run(raw_input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_lab(ui, &p, &view, &mut state, &mut actions);
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_lab(ui, &p, &view, &mut state, &mut actions);
+                    });
                 });
             });
-            // Ensure no modal windows were spawned.
-            assert_eq!(
-                out.shapes.len() > 0,
-                true,
-                "Prompt Lab should render shapes cleanly"
+            assert!(
+                !out.shapes.is_empty(),
+                "Prompt Lab should render shapes cleanly at width {width}"
             );
         }
+    }
+
+    #[test]
+    fn wcag_non_text_border_contrast_meets_three_to_one_across_all_twelve_themes() {
+        fn rel_lum(c: Color32) -> f64 {
+            let ch = |v: u8| {
+                let s = v as f64 / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (l1, l2) = (rel_lum(a), rel_lum(b));
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let cb_border = unchecked_checkbox_border_color(&p);
+            let cr_surf2 = contrast(cb_border, p.surface2);
+            let cr_bg = contrast(cb_border, p.bg);
+            assert!(
+                cr_surf2 >= 3.0 && cr_bg >= 3.0,
+                "{theme:?}: unchecked checkbox border contrast ({cr_surf2:.2}:1 vs surface2, {cr_bg:.2}:1 vs bg) < 3.0:1"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_cta_above_fold_wires_retained_recovery_and_omits_tofu_glyphs() {
+        let mut settings = crate::storage::Settings::default();
+        settings.layout = crate::theme::LayoutId::Compact;
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let retained_items = vec![(
+            "Saved Step 1 rewrite text".to_owned(),
+            "Canceled during readiness check; completed rewrite saved in recovery.".to_owned(),
+        )];
+        let view = UiView {
+            page: Page::Lab,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &retained_items,
+            clipboard_recovery: false,
+            toast: None,
+            time_secs: 0.0,
+        };
+        let long_draft = (1..=18)
+            .map(|i| format!("Line {i}: keep this detailed coding requirement intact in the draft."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = LabUiState {
+            draft: long_draft,
+            assessment: Some(sample_assessment(Some(7.5))),
+            selected_gaps: [0usize, 1usize].into_iter().collect(),
+            show_recovery: true,
+            archived: vec![crate::ui::ArchivedDraftItem {
+                id: "99".into(),
+                label: "Old unrelated archive".into(),
+            }],
+            ..Default::default()
+        };
+
+        assert!(use_pinned_lab_footer(settings.layout, 480.0));
+        assert!(!use_pinned_lab_footer(crate::theme::LayoutId::Desk, 920.0));
+
+        let (ctx, p) = test_egui_ctx(ThemeId::Obsidian);
+        let mut actions = Vec::new();
+        let mut footer_rect = Rect::NOTHING;
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            let pass_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            };
+            out = ctx.run(pass_input, |ctx| {
+                egui::TopBottomPanel::top("compact-rail")
+                    .exact_height(54.0)
+                    .show(ctx, |_ui| {});
+                let footer_h = compact_footer_min_height(&state, &view);
+                let f_resp = egui::TopBottomPanel::bottom("lab-compact-footer")
+                    .resizable(false)
+                    .min_height(footer_h)
+                    .show(ctx, |ui| {
+                        render_lab_compact_footer(ui, &p, &view, &mut state, &mut actions);
+                    });
+                footer_rect = f_resp.response.rect;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_lab_with_footer_mode(ui, &p, &view, &mut state, true, &mut actions);
+                    });
+                });
+            });
+        }
+
+        assert!(
+            footer_rect.top() >= 400.0 && footer_rect.bottom() <= 760.0,
+            "Compact pinned footer {:?} must stay strictly within 480x760 viewport",
+            footer_rect
+        );
+
+        let mut all_texts = Vec::new();
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), t.pos));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut all_texts);
+        }
+        assert!(
+            !all_texts.iter().any(|(txt, _)| txt.contains('\u{25BE}') || txt.contains('\u{21BB}')),
+            "No missing-glyph tofu characters (▾ / ↻) may appear in rendered shapes"
+        );
+        assert!(
+            !all_texts.iter().any(|(txt, _)| txt.contains("View in Archived")),
+            "Must never wire retained recovery to View in Archived"
+        );
+        assert!(
+            all_texts.iter().any(|(txt, _)| txt.contains("Saved Step 1 rewrite text")),
+            "Recovery panel must display view.retained text"
+        );
+        let refine_pos = all_texts
+            .iter()
+            .find(|(txt, _)| txt == "Refine")
+            .map(|(_, pos)| *pos)
+            .expect("Refine button must render");
+        assert!(
+            refine_pos.y > 680.0 && refine_pos.y < 760.0,
+            "Refine CTA y={} must remain visible above the fold inside 480x760",
+            refine_pos.y
+        );
     }
 }

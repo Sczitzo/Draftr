@@ -178,6 +178,8 @@ struct Assessment {
     gaps: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     improved: String,
+    #[serde(default, deserialize_with = "null_as_default", alias = "note")]
+    summary: String,
     #[serde(default)]
     by: String,
     #[serde(default)]
@@ -270,6 +272,7 @@ impl Assessment {
             *v = ((*v * 2.0).round() / 2.0).clamp(1.0, 5.0);
         }
         result.improved = normalize_line_endings(&cleanup::sanitize_lab_output(&result.improved));
+        result.summary = result.summary.trim().to_owned();
         result.by = by;
         result.feedback_id = Some(id);
         Some(result)
@@ -314,6 +317,8 @@ struct Draft {
     favorite: Option<String>,
     #[serde(default)]
     pending: Option<Candidate>,
+    #[serde(default)]
+    auto_target: Option<ResolvedTarget>,
 }
 
 impl Draft {
@@ -325,6 +330,7 @@ impl Draft {
             composer: String::new(),
             favorite: None,
             pending: None,
+            auto_target: None,
         }
     }
 
@@ -334,13 +340,23 @@ impl Draft {
     }
 
     fn add_revision(&mut self, text: String, kind: &str) {
+        self.add_revision_with_stale_score(text, kind, None);
+    }
+
+    fn add_revision_with_stale_score(
+        &mut self,
+        text: String,
+        kind: &str,
+        stale_score: Option<Assessment>,
+    ) {
+        let stale = stale_score.is_some();
         self.selected = Some(self.revisions.len());
         self.revisions.push(Revision {
             text,
             kind: kind.into(),
             by: None,
-            score: None,
-            stale: false,
+            score: stale_score,
+            stale,
         });
         self.prune_revisions();
     }
@@ -652,12 +668,16 @@ struct LocalOperation {
     id: u64,
     kind: LocalKind,
     target: ResolvedTarget,
+    used_auto_target: Option<ResolvedTarget>,
     vocab: String,
     app_context: Option<String>,
     context: u64,
     edit: i64,
     model: String,
     proposal: Option<String>,
+    applied_items: Vec<String>,
+    selected_gap_count: usize,
+    note_item_count: usize,
 }
 
 impl LocalOperation {
@@ -671,10 +691,12 @@ struct PreparedPass {
     revision: Revision,
 }
 
-struct DraftPassResult {
+struct DraftPassNotice {
     id: u64,
     source: u64,
     context: u64,
+    kind: &'static str,
+    retained: bool,
     message: String,
 }
 
@@ -689,7 +711,7 @@ pub struct Workspace {
     local: Option<LocalOperation>,
     local_error: Option<(u64, &'static str, String)>,
     prepared_pass: Option<PreparedPass>,
-    last_pass: Option<DraftPassResult>,
+    last_pass: Option<DraftPassNotice>,
 }
 
 impl Workspace {
@@ -776,8 +798,15 @@ impl Workspace {
 
     pub fn cancel_local(&mut self, id: u64) {
         let mut changed = false;
+        let mut proposal_to_retain = None;
         if self.local.as_ref().is_some_and(|op| op.id == id) {
-            self.local = None;
+            if let Some(mut op) = self.local.take() {
+                if let Some(text) = op.proposal.take() {
+                    if text.trim() != self.state.active.text().trim() {
+                        proposal_to_retain = Some(text);
+                    }
+                }
+            }
             changed = true;
         }
         if self
@@ -785,10 +814,21 @@ impl Workspace {
             .as_ref()
             .is_some_and(|pass| pass.operation.id == id)
         {
-            self.prepared_pass = None;
+            if let Some(pass) = self.prepared_pass.take() {
+                if pass.revision.text.trim() != self.state.active.text().trim()
+                    && proposal_to_retain.is_none()
+                {
+                    proposal_to_retain = Some(pass.revision.text);
+                }
+            }
             changed = true;
         }
-        if changed {
+        if let Some(text) = proposal_to_retain {
+            self.retain(
+                &text,
+                "Canceled during readiness check; completed rewrite saved in recovery.",
+            );
+        } else if changed {
             self.version += 1;
         }
     }
@@ -836,7 +876,32 @@ impl Workspace {
             return None;
         }
         let clean_app_ctx = app_context.map(str::trim).filter(|s| !s.is_empty());
-        let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
+        let selected_rev = draft.selected.and_then(|i| draft.revisions.get(i));
+        let active_has_score = selected_rev.is_some_and(|r| r.score.is_some());
+        let reuse_auto_target = match name {
+            "draft_pass" => args.get(2).and_then(Value::as_bool) == Some(true),
+            "feedback" | "rebuild" => active_has_score,
+            _ => false,
+        };
+        let target = if prompt_target == PromptTarget::Auto {
+            if reuse_auto_target {
+                draft.auto_target.unwrap_or_else(|| {
+                    cleanup::resolve_prompt_target_with_context(
+                        PromptTarget::Auto,
+                        text,
+                        clean_app_ctx,
+                    )
+                })
+            } else {
+                cleanup::resolve_prompt_target_with_context(PromptTarget::Auto, text, clean_app_ctx)
+            }
+        } else {
+            cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx)
+        };
+        let used_auto_target = (prompt_target == PromptTarget::Auto).then_some(target);
+        let mut applied_items = Vec::new();
+        let mut selected_gap_count = 0usize;
+        let mut note_item_count = 0usize;
         let (kind, stage, system, user_prompt, json_output) = match name {
             "feedback" => (
                 LocalKind::Feedback,
@@ -873,29 +938,81 @@ impl Workspace {
                     return None;
                 }
                 let note = raw_note.trim();
-                let scored_revision = draft.selected.and_then(|i| draft.revisions.get(i));
+                selected_gap_count = selected_gaps.len();
+                note_item_count = note
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .count();
+                let note_summary = (!note.is_empty()).then(|| {
+                    let joined = note
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    let clipped: String = joined.chars().take(400).collect();
+                    format!("User edit request: {clipped}")
+                });
                 if refine {
-                    let rev_score = scored_revision
+                    let rev_score = selected_rev
                         .filter(|revision| !revision.stale)
                         .and_then(|revision| revision.score.as_ref())?;
-                    let feedback = format_refine_feedback(
-                        rev_score,
-                        explicit_gaps.then_some(selected_gaps.as_slice()),
-                    );
-                    if feedback.len().saturating_add(note.len()) > MAX_TEXT_BYTES {
+                    if explicit_gaps && selected_gaps.is_empty() && note.is_empty() {
                         return None;
                     }
                     let mut prompt_parts = vec![wrap_draft(text)];
-                    if !feedback.is_empty() {
+                    if explicit_gaps {
+                        let feedback = format!("Score: {}/10", fmt_score(rev_score.score));
+                        let annotations_body = selected_gaps
+                            .iter()
+                            .map(|g| format!("- {}", sanitize_feedback_line(g)))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if feedback
+                            .len()
+                            .saturating_add(annotations_body.len())
+                            .saturating_add(note.len())
+                            > MAX_TEXT_BYTES
+                        {
+                            return None;
+                        }
                         prompt_parts.push(cleanup::wrap_untrusted_xml("feedback", &feedback));
+                        if !annotations_body.is_empty() {
+                            prompt_parts.push(cleanup::wrap_untrusted_xml(
+                                "annotations_to_apply",
+                                &annotations_body,
+                            ));
+                        }
+                        applied_items.extend(selected_gaps.iter().cloned());
+                    } else {
+                        let feedback = format_refine_feedback(rev_score, None);
+                        if feedback.len().saturating_add(note.len()) > MAX_TEXT_BYTES {
+                            return None;
+                        }
+                        if !feedback.is_empty() {
+                            prompt_parts.push(cleanup::wrap_untrusted_xml("feedback", &feedback));
+                        }
+                        applied_items.extend(
+                            rev_score
+                                .gaps
+                                .iter()
+                                .map(|g| sanitize_feedback_line(g))
+                                .filter(|g| !g.is_empty()),
+                        );
                     }
                     if !note.is_empty() {
                         prompt_parts.push(cleanup::wrap_untrusted_xml("edit_request", note));
                     }
+                    if let Some(summary) = note_summary {
+                        applied_items.push(summary);
+                    }
+                    let allow_same_score =
+                        !note.is_empty() || (explicit_gaps && !selected_gaps.is_empty());
                     (
                         LocalKind::Pass {
                             refine: true,
-                            allow_same_score: !note.is_empty(),
+                            allow_same_score,
                             kind_label: "refine",
                         },
                         StageKind::Refine,
@@ -904,34 +1021,28 @@ impl Workspace {
                         false,
                     )
                 } else {
-                    let mut parts = Vec::new();
-                    if !selected_gaps.is_empty() {
-                        parts.push("Address these review annotations:".to_owned());
-                        for gap in &selected_gaps {
-                            parts.push(format!("- {gap}"));
-                        }
-                    }
-                    if !note.is_empty() {
-                        if !parts.is_empty() {
-                            parts.push(String::new());
-                            parts.push(format!("User note:\n{note}"));
-                        } else {
-                            parts.push(note.to_owned());
-                        }
-                    }
-                    let combined = parts.join("\n");
-                    if combined.len() > MAX_TEXT_BYTES {
+                    let annotations_body = selected_gaps
+                        .iter()
+                        .map(|g| format!("- {}", sanitize_feedback_line(g)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if annotations_body.len().saturating_add(note.len()) > MAX_TEXT_BYTES {
                         return None;
                     }
-                    let user_prompt = if combined.is_empty() {
-                        wrap_draft(text)
-                    } else {
-                        format!(
-                            "{}\n{}",
-                            wrap_draft(text),
-                            cleanup::wrap_untrusted_xml("edit_request", &combined)
-                        )
-                    };
+                    let mut prompt_parts = vec![wrap_draft(text)];
+                    if !annotations_body.is_empty() {
+                        prompt_parts.push(cleanup::wrap_untrusted_xml(
+                            "annotations_to_apply",
+                            &annotations_body,
+                        ));
+                        applied_items.extend(selected_gaps.iter().cloned());
+                    }
+                    if !note.is_empty() {
+                        prompt_parts.push(cleanup::wrap_untrusted_xml("edit_request", note));
+                    }
+                    if let Some(summary) = note_summary {
+                        applied_items.push(summary);
+                    }
                     (
                         LocalKind::Pass {
                             refine: false,
@@ -940,16 +1051,13 @@ impl Workspace {
                         },
                         StageKind::Engineer,
                         cleanup::engineer_system_with_context(target, vocab, clean_app_ctx),
-                        user_prompt,
+                        prompt_parts.join("\n"),
                         false,
                     )
                 }
             }
             "rebuild" => {
-                let has_fresh_score = draft
-                    .selected
-                    .and_then(|i| draft.revisions.get(i))
-                    .is_some_and(|r| r.score.is_some() && !r.stale);
+                let has_fresh_score = selected_rev.is_some_and(|r| r.score.is_some() && !r.stale);
                 (
                     LocalKind::Pass {
                         refine: has_fresh_score,
@@ -976,12 +1084,16 @@ impl Workspace {
             id,
             kind,
             target,
+            used_auto_target,
             vocab: vocab.to_owned(),
             app_context: clean_app_ctx.map(str::to_owned),
             context: self.context(),
             edit: self.state.edit_id,
             model: model.to_owned(),
             proposal: None,
+            applied_items,
+            selected_gap_count,
+            note_item_count,
         });
         self.prepared_pass = None;
         self.last_pass = None;
@@ -1065,18 +1177,44 @@ impl Workspace {
                         });
                         return None;
                     }
+                    let has_distinct_rewrite = text != revision.text.trim();
                     if let Some(prev) = previous {
-                        if allow_same_score && score.score < prev.score - 1e-6 {
+                        if score.score < prev.score - 1e-6 {
                             let msg = format!(
                                 "Score dropped ({} → {}/10); kept previous draft (rewrite saved in recovery).",
                                 fmt_score(prev.score),
                                 fmt_score(score.score),
                             );
-                            self.retain(&text, &msg);
-                            fail(self, &msg);
+                            if has_distinct_rewrite {
+                                self.retain(&text, &msg);
+                            }
+                            self.last_pass = Some(DraftPassNotice {
+                                id,
+                                source: context,
+                                context,
+                                kind: "dropped",
+                                retained: has_distinct_rewrite,
+                                message: msg,
+                            });
                             return None;
                         }
                     }
+                    let msg = if has_distinct_rewrite {
+                        let m = "No meaningful improvement this pass; kept previous draft (rewrite saved in recovery).".to_owned();
+                        self.retain(&text, &m);
+                        m
+                    } else {
+                        "No meaningful improvement this pass. Your draft and score are unchanged.".to_owned()
+                    };
+                    self.last_pass = Some(DraftPassNotice {
+                        id,
+                        source: context,
+                        context,
+                        kind: "unchanged",
+                        retained: has_distinct_rewrite,
+                        message: msg,
+                    });
+                    return None;
                 } else {
                     let output = match output_result {
                         Ok(text) => text,
@@ -1100,22 +1238,44 @@ impl Workspace {
                             &op.vocab,
                             op.app_context.as_deref(),
                         );
+                        let user_prompt = if op.applied_items.is_empty() {
+                            wrap_draft(&text)
+                        } else {
+                            let resolved_list = op
+                                .applied_items
+                                .iter()
+                                .map(|item| format!("- {}", sanitize_feedback_line(item)))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let candidate = format!(
+                                "{}\n{}",
+                                wrap_draft(&text),
+                                cleanup::wrap_untrusted_xml("resolved_annotations", &resolved_list)
+                            );
+                            if candidate.len() <= MAX_TEXT_BYTES {
+                                candidate
+                            } else {
+                                wrap_draft(&text)
+                            }
+                        };
                         op.proposal = Some(text.clone());
                         self.local = Some(op);
                         return Some(LocalRequest {
                             id,
                             stage: StageKind::Assess,
                             system,
-                            user_prompt: wrap_draft(&text),
+                            user_prompt,
                             text,
                             json_output: true,
                         });
                     }
                 }
-                self.last_pass = Some(DraftPassResult {
+                self.last_pass = Some(DraftPassNotice {
                     id,
                     source: context,
                     context,
+                    kind: "unchanged",
+                    retained: false,
                     message: "No meaningful improvement this pass. Your draft and score are unchanged.".into(),
                 });
             }
@@ -1137,6 +1297,9 @@ impl Workspace {
                 let Some(index) = next.active.selected else {
                     return None;
                 };
+                if let Some(auto_target) = op.used_auto_target {
+                    next.active.auto_target = Some(auto_target);
+                }
                 let revision = &mut next.active.revisions[index];
                 revision.score = Some(assessment);
                 revision.stale = false;
@@ -1164,15 +1327,28 @@ impl Workspace {
                 .filter(|r| !r.stale)
                 .and_then(|r| r.score.as_ref().map(|s| s.score));
             let new_score = pass.revision.score.as_ref().map(|s| s.score);
-            let is_rebuild = pass.revision.kind == "rebuild";
+            let rev_kind = pass.revision.kind.clone();
+            let selected_gap_count = pass.operation.selected_gap_count;
+            let note_item_count = pass.operation.note_item_count;
+            let applied_count = selected_gap_count + note_item_count;
             let saved_text = pass.revision.text.clone();
+            if let Some(auto_target) = pass.operation.used_auto_target {
+                next.active.auto_target = Some(auto_target);
+            }
             next.active.revisions.push(pass.revision);
             next.active.selected = Some(next.active.revisions.len() - 1);
             next.active.prune_revisions();
             next.change_context();
             if self.commit(next) {
-                let message = if is_rebuild {
-                    match (prev_score, new_score) {
+                let count_label = |n: usize, singular: &str, plural: &str| {
+                    if n == 1 {
+                        format!("1 {singular}")
+                    } else {
+                        format!("{n} {plural}")
+                    }
+                };
+                let message = match rev_kind.as_str() {
+                    "rebuild" => match (prev_score, new_score) {
                         (Some(prev), Some(curr)) => format!(
                             "Rewrote draft from scratch ({} → {}/10).",
                             fmt_score(prev),
@@ -1182,14 +1358,46 @@ impl Workspace {
                             format!("Rewrote draft from scratch ({}/10).", fmt_score(curr))
                         }
                         _ => "Rewrote draft from scratch.".to_owned(),
+                    },
+                    "refine" => {
+                        let score_part = match (prev_score, new_score) {
+                            (Some(prev), Some(curr)) => {
+                                format!(" ({} → {}/10)", fmt_score(prev), fmt_score(curr))
+                            }
+                            (None, Some(curr)) => format!(" ({}/10)", fmt_score(curr)),
+                            _ => String::new(),
+                        };
+                        if selected_gap_count > 0 {
+                            format!(
+                                "Applied {}{score_part}.",
+                                count_label(selected_gap_count, "annotation", "annotations")
+                            )
+                        } else if note_item_count > 0 {
+                            format!("Applied note{score_part}.")
+                        } else {
+                            format!("Refined draft{score_part}.")
+                        }
                     }
-                } else {
-                    "Draft updated.".to_owned()
+                    _ => {
+                        let score_part = new_score
+                            .map(|curr| format!(" ({}/10)", fmt_score(curr)))
+                            .unwrap_or_default();
+                        if applied_count > 0 {
+                            format!(
+                                "Engineered draft · {} applied{score_part}.",
+                                count_label(applied_count, "note", "notes")
+                            )
+                        } else {
+                            format!("Engineered draft{score_part}.")
+                        }
+                    }
                 };
-                self.last_pass = Some(DraftPassResult {
+                self.last_pass = Some(DraftPassNotice {
                     id: pass.operation.id,
                     source: pass.operation.context,
                     context: self.context(),
+                    kind: "applied",
+                    retained: false,
                     message,
                 });
             } else {
@@ -1263,7 +1471,13 @@ impl Workspace {
         };
         if combined.len() <= MAX_TEXT_BYTES {
             let prior = next.active.text().to_owned();
-            next.active.add_revision(combined, "typed");
+            let carried_score = next
+                .active
+                .selected
+                .and_then(|i| next.active.revisions.get(i))
+                .and_then(|r| r.score.clone());
+            next.active
+                .add_revision_with_stale_score(combined, "typed", carried_score);
             next.retain_and_clear_pending(
                 &prior,
                 "Dictation updated the draft. Your unapplied suggestion is kept here to copy.",
@@ -1290,7 +1504,11 @@ impl Workspace {
             state.active.revisions[..i]
                 .iter()
                 .rev()
-                .find_map(|r| r.score.as_ref().map(|score| score.score))
+                .find_map(|r| {
+                    (!r.stale)
+                        .then(|| r.score.as_ref().map(|score| score.score))
+                        .flatten()
+                })
         });
         let pending = state.active.pending.as_ref();
         let pass = self.last_pass.as_ref().filter(|pass| pass.context == state.context);
@@ -1324,6 +1542,7 @@ impl Workspace {
             "prepared_pass": self.prepared_pass().map(|pass| pass.operation.id),
             "draft_pass": pass.map(|pass| json!({
                 "id": pass.id, "draft_id": pass.context, "source_id": pass.source,
+                "kind": pass.kind, "retained": pass.retained,
                 "message": pass.message,
             })),
             "busy": self.local.as_ref().filter(|op| op.current(state)).map_or("", |op| op.kind.label()),
@@ -1370,20 +1589,30 @@ impl Workspace {
             next.composer_edit_id = edit_id;
         } else {
             let prior_text = next.active.text().to_owned();
+            let empty = text.trim().is_empty();
+            if empty {
+                next.active.auto_target = None;
+            }
             if let Some(i) = next.active.selected {
                 if next.active.revisions[i].text != text {
                     draft_changed = true;
                     if next.active.revisions[i].kind != "typed" {
-                        next.active.add_revision(text, "typed");
+                        let carried =
+                            (!empty).then(|| next.active.revisions[i].score.clone()).flatten();
+                        next.active
+                            .add_revision_with_stale_score(text, "typed", carried);
                     } else {
                         let revision = &mut next.active.revisions[i];
-                        if revision.score.is_some() {
+                        if empty {
+                            revision.score = None;
+                            revision.stale = false;
+                        } else if revision.score.is_some() {
                             revision.stale = true;
                         }
                         revision.text = text;
                     }
                 }
-            } else if !text.trim().is_empty() {
+            } else if !empty {
                 draft_changed = true;
                 next.active.add_revision(text, "typed");
             }
@@ -2035,8 +2264,11 @@ mod tests {
         assert!(w.finish_local(judge3.id, Ok(lower_score.clone()), "Checker").is_none());
         assert!(w.snapshot()["prepared_pass"].is_null());
         assert_eq!(w.snapshot()["text"], "Rebuilt v2 equal score");
+        assert_eq!(w.snapshot()["error"], "");
+        assert_eq!(w.snapshot()["draft_pass"]["kind"], "dropped");
+        assert_eq!(w.snapshot()["draft_pass"]["retained"], true);
         assert_eq!(
-            w.snapshot()["error"],
+            w.snapshot()["draft_pass"]["message"],
             "Score dropped (8 → 6.5/10); kept previous draft (rewrite saved in recovery)."
         );
         let retained = w.call("get_retained", &[]).unwrap();
@@ -2061,15 +2293,22 @@ mod tests {
             .unwrap();
         assert_eq!(note_tie.stage, StageKind::Refine);
         assert!(!note_tie.user_prompt.contains("Key gaps to resolve:"), "explicit empty gaps must omit gap list");
+        assert!(!note_tie.user_prompt.contains("Weak criteria:"), "explicit gaps must not inject unrequested criteria");
+        assert!(!note_tie.user_prompt.contains("Room to strengthen:"), "explicit gaps must not inject unrequested criteria");
+        assert!(!note_tie.user_prompt.contains("<annotations_to_apply>"));
+        assert!(note_tie.user_prompt.contains("<feedback>\nScore: 8/10\n</feedback>"));
         assert!(note_tie.user_prompt.contains("<edit_request>\nKeep it under 5 bullet points\n</edit_request>"));
         let note_judge = w
             .finish_local(note_tie.id, Ok("Concise 5-bullet prompt".into()), "Writer")
             .unwrap();
+        assert!(note_judge.user_prompt.contains("<resolved_annotations>\n- User edit request: Keep it under 5 bullet points\n</resolved_annotations>"));
         assert!(w.finish_local(note_judge.id, Ok(assessment("")), "Checker").is_none());
         let snap_note = w.finish_draft_pass(Some(ctx3), Some(note_tie.id));
         assert_eq!(snap_note["text"], "Concise 5-bullet prompt");
         assert_eq!(snap_note["revs"][3]["kind"], "refine");
-        assert_eq!(snap_note["draft_pass"]["message"], "Draft updated.");
+        assert_eq!(snap_note["draft_pass"]["kind"], "applied");
+        assert_eq!(snap_note["draft_pass"]["retained"], false);
+        assert_eq!(snap_note["draft_pass"]["message"], "Applied note (8 → 8/10).");
 
         // Note-guided Refine with score drop retains the rewrite in recovery and keeps previous draft.
         let ctx4 = w.context();
@@ -2087,15 +2326,19 @@ mod tests {
                 PromptTarget::Auto,
             )
             .unwrap();
-        assert!(note_drop.user_prompt.contains("Key gaps to resolve:\n- Add a verification step"));
+        assert!(note_drop.user_prompt.contains("<annotations_to_apply>\n- Add a verification step\n</annotations_to_apply>"));
         assert!(note_drop.user_prompt.contains("<edit_request>\nDrop constraints\n</edit_request>"));
         let drop_judge = w
             .finish_local(note_drop.id, Ok("Degraded note rewrite".into()), "Writer")
             .unwrap();
+        assert!(drop_judge.user_prompt.contains("<resolved_annotations>\n- Add a verification step\n- User edit request: Drop constraints\n</resolved_annotations>"));
         assert!(w.finish_local(drop_judge.id, Ok(lower_score), "Checker").is_none());
         assert!(w.snapshot()["prepared_pass"].is_null());
         assert_eq!(w.snapshot()["text"], "Concise 5-bullet prompt");
-        assert!(w.snapshot()["error"].as_str().unwrap().contains("8 → 6.5/10"));
+        assert_eq!(w.snapshot()["error"], "");
+        assert_eq!(w.snapshot()["draft_pass"]["kind"], "dropped");
+        assert_eq!(w.snapshot()["draft_pass"]["retained"], true);
+        assert!(w.snapshot()["draft_pass"]["message"].as_str().unwrap().contains("8 → 6.5/10"));
         let retained = w.call("get_retained", &[]).unwrap();
         assert!(retained.as_array().unwrap().iter().any(|r| r["text"] == "Degraded note rewrite"));
 
@@ -2770,7 +3013,7 @@ mod tests {
         assert_eq!(prev.criteria.get("context"), Some(&4.0));
         assert_eq!(prev.criteria.get("clarity"), Some(&4.5));
 
-        // (a) Engineer (`refine=false`) builds `<edit_request>` from `selected_gaps` + `note`.
+        // (a) Engineer (`refine=false`) separates `<annotations_to_apply>` and `<edit_request>`.
         let eng_req = w
             .begin_local_with_context(
                 "draft_pass",
@@ -2788,11 +3031,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(eng_req.stage, StageKind::Engineer);
-        assert!(eng_req.user_prompt.contains("Address these review annotations:\n- Add cargo test command\n\nUser note:\nKeep it under 6 lines"));
+        assert!(eng_req.user_prompt.contains("<annotations_to_apply>\n- Add cargo test command\n</annotations_to_apply>"));
+        assert!(eng_req.user_prompt.contains("<edit_request>\nKeep it under 6 lines\n</edit_request>"));
         assert!(eng_req.system.contains("Active application context: VS Code."));
         w.cancel_local(eng_req.id);
 
-        // Engineer with `note` alone omits the "Address these review annotations:" header.
+        // Engineer with `note` alone omits `<annotations_to_apply>`.
         let eng_note_only = w
             .begin_local_with_context(
                 "draft_pass",
@@ -2810,16 +3054,27 @@ mod tests {
             )
             .unwrap();
         assert!(eng_note_only.user_prompt.contains("<edit_request>\nKeep it under 6 lines\n</edit_request>"));
-        assert!(!eng_note_only.user_prompt.contains("User note:"));
+        assert!(!eng_note_only.user_prompt.contains("<annotations_to_apply>"));
         w.cancel_local(eng_note_only.id);
 
-        // Score the draft with 2 gaps, then run automated Refine (`note=""`, `allow_same_score=false`)
-        // with only 1 checked gap: unchecked gap must be omitted from `<feedback>` and gap-count
-        // reduction (2 -> 1) at equal score + criteria_sum must be accepted!
+        // Score the draft with 2 gaps, then verify explicit empty selection + empty note returns None,
+        // while checked `selected_gaps` passes `<annotations_to_apply>`, omits unchecked gaps & unrequested
+        // criteria, passes `<resolved_annotations>` to Step 2, and accepts tied scores (`allow_same_score=true`).
         let fb = w
             .begin_local("feedback", &[json!(ctx), json!(draft_txt)], "Checker", PromptTarget::Auto)
             .unwrap();
         w.finish_local(fb.id, Ok(half_json), "Checker");
+
+        assert!(
+            w.begin_local(
+                "draft_pass",
+                &[json!(ctx), json!(draft_txt), json!(true), json!([]), json!("   ")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .is_none(),
+            "explicit refine with 0 checked gaps and empty note must return None"
+        );
 
         let ref_filtered = w
             .begin_local_with_context(
@@ -2838,14 +3093,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ref_filtered.stage, StageKind::Refine);
-        assert!(ref_filtered.user_prompt.contains("Key gaps to resolve:\n- Add cargo test command"));
-        assert!(!ref_filtered.user_prompt.contains("Clarify edge cases"), "unchecked gap must be omitted from <feedback>");
+        assert!(ref_filtered.user_prompt.contains("<feedback>\nScore: 8.5/10\n</feedback>"));
+        assert!(!ref_filtered.user_prompt.contains("Weak criteria:"));
+        assert!(!ref_filtered.user_prompt.contains("Room to strengthen:"));
+        assert!(ref_filtered.user_prompt.contains("<annotations_to_apply>\n- Add cargo test command\n</annotations_to_apply>"));
+        assert!(!ref_filtered.user_prompt.contains("Clarify edge cases"), "unchecked gap must be omitted");
         assert!(!ref_filtered.user_prompt.contains("<edit_request>"), "empty note must omit <edit_request>");
 
         let ref_judge = w
             .finish_local(ref_filtered.id, Ok("Inspect src/workspace.rs and run cargo test".into()), "Writer")
             .unwrap();
-        let fewer_gaps = json!({
+        assert!(ref_judge.user_prompt.contains("<resolved_annotations>\n- Add cargo test command\n</resolved_annotations>"));
+        let tied_same_gaps = json!({
             "score": 8.5,
             "criteria": {
                 "clarity": 4.5,
@@ -2855,16 +3114,19 @@ mod tests {
                 "success_criteria": 3.5,
                 "format": 4.5
             },
-            "gaps": ["Clarify edge cases"],
-            "improved": ""
+            "gaps": ["Clarify edge cases", "Optional polish"]
         })
         .to_string();
-        assert!(w.finish_local(ref_judge.id, Ok(fewer_gaps.clone()), "Checker").is_none());
+        assert!(w.finish_local(ref_judge.id, Ok(tied_same_gaps.clone()), "Checker").is_none());
         let committed = w.finish_draft_pass(Some(ctx), Some(ref_filtered.id));
         assert_eq!(committed["text"], "Inspect src/workspace.rs and run cargo test");
         assert_eq!(committed["score"]["score"].as_f64(), Some(8.5));
+        assert_eq!(committed["draft_pass"]["kind"], "applied");
+        assert_eq!(committed["draft_pass"]["retained"], false);
+        assert_eq!(committed["draft_pass"]["message"], "Applied 1 annotation (8.5 → 8.5/10).");
 
-        // Automated Refine (`note=""`) on the new revision rejects a pure side-grade (8.5 -> 8.5, same criteria_sum & 1 gap).
+        // Unguided 3-arg Refine (`allow_same_score=false`) rejects a pure side-grade (8.5 -> 8.5, same criteria_sum & gap count)
+        // AND retains the generated rewrite in recovery with `kind: "unchanged", retained: true`!
         let ctx_after = w.context();
         let ref_sidegrade = w
             .begin_local(
@@ -2873,8 +3135,6 @@ mod tests {
                     json!(ctx_after),
                     json!("Inspect src/workspace.rs and run cargo test"),
                     json!(true),
-                    json!(["Clarify edge cases"]),
-                    json!(""),
                 ],
                 "Writer",
                 PromptTarget::Auto,
@@ -2883,13 +3143,213 @@ mod tests {
         let sidegrade_judge = w
             .finish_local(ref_sidegrade.id, Ok("Sidegrade wording".into()), "Writer")
             .unwrap();
-        assert!(w.finish_local(sidegrade_judge.id, Ok(fewer_gaps), "Checker").is_none());
+        assert!(w.finish_local(sidegrade_judge.id, Ok(tied_same_gaps), "Checker").is_none());
         assert!(w.snapshot()["prepared_pass"].is_null());
+        assert_eq!(w.snapshot()["draft_pass"]["kind"], "unchanged");
+        assert_eq!(w.snapshot()["draft_pass"]["retained"], true);
         assert_eq!(
             w.snapshot()["draft_pass"]["message"],
-            "No meaningful improvement this pass. Your draft and score are unchanged."
+            "No meaningful improvement this pass; kept previous draft (rewrite saved in recovery)."
         );
         assert_eq!(w.snapshot()["text"], "Inspect src/workspace.rs and run cargo test");
+        let retained = w.call("get_retained", &[]).unwrap();
+        assert!(retained.as_array().unwrap().iter().any(|r| r["text"] == "Sidegrade wording"));
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn stale_edit_carries_score_sticky_auto_target_cancel_step2_retains_and_legacy_deserializes() {
+        let path = profile("stale-carry-sticky-target");
+        let mut w = Workspace::load(&path);
+        let ctx0 = w.context();
+
+        // 1. Pure General draft ("Draft an onboarding welcome email for new hires") resolves Auto -> General,
+        //    persists `auto_target = Some(General)` on `engineer`, and emits informative "Engineered draft (8/10)."
+        let general_raw = "Draft an onboarding welcome email for new hires";
+        assert!(w.save_edit(&[json!(general_raw), json!(ctx0), json!(1)], false));
+        let eng = w
+            .begin_local_with_context(
+                "draft_pass",
+                &[json!(ctx0), json!(general_raw), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                None,
+            )
+            .unwrap();
+        assert!(eng.system.contains("general AI assistant"));
+        // Step 1 output deliberately contains coding keywords (React, TypeScript, SQL, src/app.rs)
+        // that would flip an unsticky Auto detector to CodingAgent on rev[2]!
+        let coding_looking_rewrite = "Welcome email covering React, TypeScript, SQL schemas, and src/app.rs.";
+        let eng_judge = w
+            .finish_local(eng.id, Ok(coding_looking_rewrite.into()), "Writer")
+            .unwrap();
+        assert!(eng_judge.system.contains("general AI assistant"));
+        let right_sized_json = json!({
+            "score": 8.0,
+            "criteria": {"clarity": 4.0, "context": 4.0, "task": 4.0, "constraints": 4.0, "success_criteria": 4.0, "format": 4.0},
+            "gaps": ["Specify sender role", "Add greeting tone"]
+        })
+        .to_string(); // Notice: NO `improved` field!
+        assert!(w.finish_local(eng_judge.id, Ok(right_sized_json.clone()), "Checker").is_none());
+        let snap1 = w.finish_draft_pass(Some(ctx0), Some(eng.id));
+        assert_eq!(snap1["draft_pass"]["kind"], "applied");
+        assert_eq!(snap1["draft_pass"]["retained"], false);
+        assert_eq!(snap1["draft_pass"]["message"], "Engineered draft (8/10).");
+        assert_eq!(snap1["score"]["summary"], "");
+
+        // 2. Reload from disk: sticky `auto_target` keeps `Refine` and `Re-check` (`feedback`) on General
+        //    despite `coding_looking_rewrite` containing `src/app.rs`, `TypeScript`, and `SQL`!
+        let mut w = Workspace::load(&path);
+        let ctx1 = w.context();
+        let refine_req = w
+            .begin_local_with_context(
+                "draft_pass",
+                &[
+                    json!(ctx1),
+                    json!(coding_looking_rewrite),
+                    json!(true),
+                    json!(["Specify sender role", "Add greeting tone"]),
+                    json!(""),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                Some("VS Code"),
+            )
+            .unwrap();
+        assert!(
+            refine_req.system.contains("Refine the prompt inside <draft>"),
+            "sticky auto_target must keep Refine on General instead of flipping to CodingAgent: {}",
+            refine_req.system
+        );
+        assert!(!refine_req.system.contains("coding-agent"));
+        let refine_judge = w
+            .finish_local(refine_req.id, Ok("Polished welcome email with React and SQL mention.".into()), "Writer")
+            .unwrap();
+        assert!(refine_judge.system.contains("general AI assistant"));
+        let paste_ready_json = json!({
+            "score": 8.5,
+            "criteria": {"clarity": 4.5, "context": 4.5, "task": 4.5, "constraints": 4.0, "success_criteria": 4.0, "format": 4.5},
+            "gaps": [],
+            "summary": "Crisp and ready."
+        })
+        .to_string();
+        assert!(w.finish_local(refine_judge.id, Ok(paste_ready_json), "Checker").is_none());
+        let snap2 = w.finish_draft_pass(Some(ctx1), Some(refine_req.id));
+        assert_eq!(snap2["draft_pass"]["message"], "Applied 2 annotations (8 → 8.5/10).");
+        assert_eq!(snap2["score"]["summary"], "Crisp and ready.");
+
+        // Subsequent `feedback` (`Re-check`) and `rebuild` on scored revision also reuse `General`.
+        let ctx2 = w.context();
+        let recheck = w
+            .begin_local_with_context(
+                "feedback",
+                &[json!(ctx2), json!("Polished welcome email with React and SQL mention.")],
+                "Checker",
+                PromptTarget::Auto,
+                "",
+                Some("VS Code"),
+            )
+            .unwrap();
+        assert!(recheck.system.contains("general AI assistant"));
+        w.cancel_local(recheck.id);
+
+        let rebuild_scored = w
+            .begin_local_with_context(
+                "rebuild",
+                &[json!(ctx2), json!("Polished welcome email with React and SQL mention.")],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                Some("VS Code"),
+            )
+            .unwrap();
+        assert!(rebuild_scored.system.contains("general AI assistant"));
+        w.cancel_local(rebuild_scored.id);
+
+        // 3. `save_edit` on a scored AI revision forks `"typed"` with carried-forward `score` + `stale: true` + `summary`.
+        assert!(w.save_edit(
+            &[json!("Polished welcome email with minor user edit."), json!(ctx2), json!(1)],
+            false,
+        ));
+        let stale_snap = w.snapshot();
+        assert_eq!(stale_snap["stale"], true);
+        assert_eq!(stale_snap["score"]["score"].as_f64(), Some(8.5));
+        assert_eq!(stale_snap["score"]["summary"], "Crisp and ready.");
+        assert_eq!(stale_snap["revs"][3]["kind"], "typed");
+        assert_eq!(stale_snap["revs"][3]["stale"], true);
+        assert_eq!(stale_snap["revs"][3]["score"].as_f64(), Some(8.5));
+
+        // Cancel during Step 2 `Assess` retains the completed Step 1 rewrite in recovery!
+        let step2_cancel_req = w
+            .begin_local_with_context(
+                "draft_pass",
+                &[
+                    json!(ctx2),
+                    json!("Polished welcome email with minor user edit."),
+                    json!(false),
+                    json!([]),
+                    json!("Add sign-off\nKeep friendly"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                None,
+            )
+            .unwrap();
+        let step2_assess = w
+            .finish_local(step2_cancel_req.id, Ok("Completed rewrite before cancel".into()), "Writer")
+            .unwrap();
+        assert_eq!(step2_assess.stage, StageKind::Assess);
+        w.cancel_local(step2_cancel_req.id);
+        let retained_after_cancel = w.call("get_retained", &[]).unwrap();
+        assert_eq!(retained_after_cancel[0]["text"], "Completed rewrite before cancel");
+        assert_eq!(
+            retained_after_cancel[0]["message"],
+            "Canceled during readiness check; completed rewrite saved in recovery."
+        );
+
+        // Engineer with 2 notes emits "Engineered draft · 2 notes applied (8/10)."
+        let eng_notes = w
+            .begin_local(
+                "draft_pass",
+                &[
+                    json!(ctx2),
+                    json!("Polished welcome email with minor user edit."),
+                    json!(false),
+                    json!([]),
+                    json!("Add sign-off\nKeep friendly"),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let eng_notes_judge = w
+            .finish_local(eng_notes.id, Ok("Signed-off friendly email".into()), "Writer")
+            .unwrap();
+        assert!(w.finish_local(eng_notes_judge.id, Ok(right_sized_json), "Checker").is_none());
+        let snap_eng_notes = w.finish_draft_pass(Some(ctx2), Some(eng_notes.id));
+        assert_eq!(
+            snap_eng_notes["draft_pass"]["message"],
+            "Engineered draft · 2 notes applied (8/10)."
+        );
+
+        // Emptying draft text clears `score`, `stale`, and `auto_target`, so a fresh coding draft resolves to CodingAgent.
+        let ctx3 = w.context();
+        assert!(w.save_edit(&[json!("   "), json!(ctx3), json!(1)], false));
+        assert!(w.snapshot()["score"].is_null());
+        assert_eq!(w.snapshot()["stale"], false);
+        assert!(w.save_edit(
+            &[json!("Refactor the front-end and back-end codebase"), json!(ctx3), json!(2)],
+            false,
+        ));
+        let coding_fb = w
+            .begin_local("feedback", &[json!(ctx3), json!("Refactor the front-end and back-end codebase")], "Checker", PromptTarget::Auto)
+            .unwrap();
+        assert!(coding_fb.system.contains("AI coding agent"));
+        w.cancel_local(coding_fb.id);
 
         clean_profile(&path);
     }
