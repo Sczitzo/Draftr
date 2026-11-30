@@ -264,6 +264,11 @@ impl Assessment {
         {
             result.score = (result.score * 2.0).clamp(1.0, 10.0);
         }
+        // Snap scores cleanly to 0.5 half-point steps so UI/tie checks stay deterministic.
+        result.score = ((result.score * 2.0).round() / 2.0).clamp(1.0, 10.0);
+        for v in result.criteria.values_mut() {
+            *v = ((*v * 2.0).round() / 2.0).clamp(1.0, 5.0);
+        }
         result.improved = normalize_line_endings(&cleanup::sanitize_lab_output(&result.improved));
         result.by = by;
         result.feedback_id = Some(id);
@@ -572,7 +577,8 @@ fn refine_improved(
         return true;
     }
     (candidate.score - previous.score).abs() <= 1e-6
-        && criteria_sum(candidate) > criteria_sum(previous) + 1e-6
+        && (criteria_sum(candidate) > criteria_sum(previous) + 1e-6
+            || candidate.gaps.len() < previous.gaps.len())
 }
 
 fn sanitize_feedback_line(line: &str) -> String {
@@ -848,6 +854,59 @@ impl Workspace {
                         "{}\n{}",
                         wrap_draft(text),
                         cleanup::wrap_untrusted_xml("edit_request", instruction)
+                    ),
+                    false,
+                )
+            }
+            "revise_annotations" if !has_live_pending => {
+                let selected_gaps: Vec<String> = args
+                    .first()?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let note = string(1).unwrap_or("").trim();
+                let ctx_ok = !text.trim().is_empty()
+                    && number(2) == Some(self.context())
+                    && string(3).is_some_and(|editor| matches_editor_text(text, editor));
+                if !ctx_ok || (selected_gaps.is_empty() && note.is_empty()) {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                if !selected_gaps.is_empty() {
+                    parts.push("Address these review annotations:".to_owned());
+                    for gap in &selected_gaps {
+                        parts.push(format!("- {gap}"));
+                    }
+                }
+                if !note.is_empty() {
+                    if !parts.is_empty() {
+                        parts.push(String::new());
+                    }
+                    parts.push(format!("Additional instruction:\n{note}"));
+                }
+                let combined = parts.join("\n");
+                if combined.len() > MAX_TEXT_BYTES {
+                    return None;
+                }
+                let target = cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx);
+                let scoped_ctx = (target == ResolvedTarget::CodingAgent).then_some(clean_app_ctx).flatten();
+                (
+                    LocalKind::Suggest {
+                        kind: "improve",
+                        clear_instruction: !note.is_empty(),
+                    },
+                    StageKind::Submit,
+                    target,
+                    text.to_owned(),
+                    cleanup::revise_system_with_context(vocab, scoped_ctx),
+                    format!(
+                        "{}\n{}",
+                        wrap_draft(text),
+                        cleanup::wrap_untrusted_xml("edit_request", &combined)
                     ),
                     false,
                 )
@@ -2781,6 +2840,76 @@ mod tests {
         fs::remove_file(path.join("workspace.json")).unwrap();
         fs::write(path.join("draft.txt"), "x".repeat(MAX_TEXT_BYTES + 1)).unwrap();
         assert!(migrate_legacy(&path).is_err());
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn half_point_scores_gap_reduction_and_revise_annotations() {
+        let path = profile("half-point-annotations");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        let draft_txt = "Inspect src/workspace.rs and add a test";
+        assert!(w.save_edit(&[json!(draft_txt), json!(ctx), json!(1)], false));
+
+        // Assessment::parse snaps to 0.5 steps.
+        let half_json = json!({
+            "score": 8.4,
+            "criteria": {
+                "clarity": 4.5,
+                "context": 4.2,
+                "task": 4.5,
+                "constraints": 4.0,
+                "success_criteria": 3.5,
+                "format": 4.5
+            },
+            "gaps": ["Add cargo test command", "Clarify edge cases"],
+            "improved": ""
+        })
+        .to_string();
+        let prev = Assessment::parse(&half_json, "Checker".into(), 1).unwrap();
+        assert_eq!(prev.score, 8.5);
+        assert_eq!(prev.criteria.get("context"), Some(&4.0));
+        assert_eq!(prev.criteria.get("clarity"), Some(&4.5));
+
+        // refine_improved accepts equal score + criteria_sum when open gaps shrink.
+        let fewer_gaps = json!({
+            "score": 8.5,
+            "criteria": {
+                "clarity": 4.5,
+                "context": 4.0,
+                "task": 4.5,
+                "constraints": 4.0,
+                "success_criteria": 3.5,
+                "format": 4.5
+            },
+            "gaps": ["Clarify edge cases"],
+            "improved": ""
+        })
+        .to_string();
+        let cand = Assessment::parse(&fewer_gaps, "Checker".into(), 2).unwrap();
+        assert!(refine_improved(&prev, draft_txt, &cand, "Inspect src/workspace.rs and run cargo test"));
+
+        // revise_annotations builds a single combined edit_request from checked gaps + note.
+        let req = w
+            .begin_local_with_context(
+                "revise_annotations",
+                &[
+                    json!(["Add cargo test command"]),
+                    json!("Keep it under 6 lines"),
+                    json!(ctx),
+                    json!(draft_txt),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                Some("VS Code"),
+            )
+            .unwrap();
+        assert_eq!(req.stage, StageKind::Submit);
+        assert!(req.user_prompt.contains("- Add cargo test command"));
+        assert!(req.user_prompt.contains("Keep it under 6 lines"));
+        assert!(req.system.contains("Active application context: VS Code."));
 
         clean_profile(&path);
     }

@@ -528,17 +528,17 @@ impl ListenApp {
         self.lab_ui.version_label = "v2 of 2".into();
         self.lab_ui.assessment_stale = false;
         self.lab_ui.assessment = Some(LabAssessmentView {
-            score: Some(8),
-            prev_score: Some(6),
+            score: Some(8.0),
+            prev_score: Some(6.0),
             by: "Claude (Sonnet)".into(),
             summary: "Clear, actionable prompt with scoped file boundaries; add an explicit verification check.".into(),
             criteria: vec![
-                ("clarity".into(), 4),
-                ("constraints".into(), 4),
-                ("context".into(), 4),
-                ("format".into(), 4),
-                ("success criteria".into(), 3),
-                ("task".into(), 5),
+                ("clarity".into(), 4.0),
+                ("constraints".into(), 4.0),
+                ("context".into(), 4.0),
+                ("format".into(), 4.0),
+                ("success criteria".into(), 3.0),
+                ("task".into(), 5.0),
             ],
             gaps: vec![
                 "Define a verifiable success check (e.g., exact test command or expected output)".into(),
@@ -684,7 +684,22 @@ impl ListenApp {
         // Assessment + prev_score + stale + draft_pass message + error
         let mut assessment = snap.get("score").and_then(parse_assessment_view);
         if let Some(a) = assessment.as_mut() {
-            a.prev_score = snap.get("prev_score").and_then(Value::as_f64).map(|n| n.round() as u32);
+            a.prev_score = snap
+                .get("prev_score")
+                .and_then(Value::as_f64)
+                .map(|n| ((n * 2.0).round() / 2.0) as f32);
+        }
+        let next_sig = assessment
+            .as_ref()
+            .map(|a| a.gaps.join("\n"))
+            .unwrap_or_default();
+        if next_sig != self.lab_ui.gaps_signature {
+            self.lab_ui.gaps_signature = next_sig;
+            self.lab_ui.expanded_annotations.clear();
+            self.lab_ui.selected_gaps = assessment
+                .as_ref()
+                .map(|a| (0..a.gaps.len()).collect())
+                .unwrap_or_default();
         }
         self.lab_ui.assessment = assessment;
         self.lab_ui.assessment_stale = self.lab_draft_dirty.is_some()
@@ -1478,6 +1493,9 @@ impl ListenApp {
                     let _ = self.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.instruction.clear();
+                    self.lab_ui.custom_annotations.clear();
+                    self.lab_ui.annotation_draft.clear();
+                    self.lab_ui.expanded_annotations.clear();
                     self.lab_ui.candidate = None;
                     self.lab_ui.compare_open = false;
                     self.sync_lab_ui();
@@ -1559,6 +1577,23 @@ impl ListenApp {
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("submit", &[json!(instr), json!(ctx_id), json!(text)]);
                 }
+                UiAction::LabReviseAnnotations { selected_gaps, note } => {
+                    self.flush_lab_edits();
+                    self.lab_instruction_dirty = None;
+                    let trimmed_note = note.trim();
+                    if !trimmed_note.is_empty() && !self.save_lab_composer(trimmed_note) {
+                        if let Some(err) = self.lab_stage_blocked_error(true, true) {
+                            self.lab_ui.error = Some(err);
+                        }
+                        continue;
+                    }
+                    let ctx_id = self.workspace.context();
+                    let text = self.lab_ui.draft.clone();
+                    self.trigger_lab_stage(
+                        "revise_annotations",
+                        &[json!(selected_gaps), json!(trimmed_note), json!(ctx_id), json!(text)],
+                    );
+                }
                 UiAction::LabScoreDraft => {
                     self.flush_lab_edits();
                     let ctx_id = self.workspace.context();
@@ -1575,6 +1610,9 @@ impl ListenApp {
                         if applied {
                             self.lab_draft_dirty = None;
                             self.lab_draft_save_error = None;
+                            self.lab_ui.custom_annotations.clear();
+                            self.lab_ui.annotation_draft.clear();
+                            self.lab_ui.expanded_annotations.clear();
                         }
                         self.lab_ui.compare_open = false;
                         self.sync_lab_ui();
@@ -1608,6 +1646,7 @@ impl ListenApp {
                     if self.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
                         self.lab_draft_dirty = None;
                         self.lab_draft_save_error = None;
+                        self.lab_ui.expanded_annotations.clear();
                     }
                     self.sync_lab_ui();
                 }
@@ -1974,6 +2013,9 @@ impl ListenApp {
                     let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.instruction.clear();
+                    self.lab_ui.custom_annotations.clear();
+                    self.lab_ui.annotation_draft.clear();
+                    self.lab_ui.expanded_annotations.clear();
                     self.lab_ui.candidate = None;
                     self.lab_ui.compare_open = false;
                     self.sync_lab_ui();
@@ -3554,11 +3596,12 @@ fn nav_pill_sized(
 }
 
 fn parse_assessment_view(val: &Value) -> Option<LabAssessmentView> {
+    let snap_half = |n: f64| ((n * 2.0).round() / 2.0) as f32;
     let score = val
         .get("score")
         .and_then(Value::as_f64)
         .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(|n| n.round() as u32);
+        .map(snap_half);
     let gaps: Vec<String> = val
         .get("gaps")
         .and_then(Value::as_array)
@@ -3568,7 +3611,7 @@ fn parse_assessment_view(val: &Value) -> Option<LabAssessmentView> {
     if let Some(obj) = val.get("criteria").and_then(Value::as_object) {
         for (k, v) in obj {
             if let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
-                criteria.push((k.replace('_', " "), n.round() as u32));
+                criteria.push((k.replace('_', " "), snap_half(n)));
             }
         }
     }
@@ -3773,22 +3816,22 @@ mod close_policy_tests {
     #[test]
     fn parse_assessment_view_accepts_float_scores_and_criteria() {
         let raw = json!({
-            "score": 8.0,
+            "score": 8.5,
             "criteria": {
-                "clarity": 9.0,
-                "constraints": 7.5
+                "clarity": 4.5,
+                "constraints": 3.5
             },
             "gaps": ["Add output format"],
             "note": "Strong start",
             "by": "qwen3.5:2b"
         });
         let parsed = parse_assessment_view(&raw).expect("float assessment should parse");
-        assert_eq!(parsed.score, Some(8));
+        assert_eq!(parsed.score, Some(8.5));
         assert_eq!(parsed.gaps, vec!["Add output format"]);
         assert_eq!(parsed.summary, "Strong start");
         assert_eq!(parsed.by, "qwen3.5:2b");
-        assert!(parsed.criteria.iter().any(|(k, v)| k == "clarity" && *v == 9));
-        assert!(parsed.criteria.iter().any(|(k, v)| k == "constraints" && *v == 8));
+        assert!(parsed.criteria.iter().any(|(k, v)| k == "clarity" && *v == 4.5));
+        assert!(parsed.criteria.iter().any(|(k, v)| k == "constraints" && *v == 3.5));
     }
 
     #[test]

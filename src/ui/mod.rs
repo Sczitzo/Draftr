@@ -75,11 +75,11 @@ pub enum HistoryGrouping {
 
 #[derive(Clone, Debug, Default)]
 pub struct LabAssessmentView {
-    pub score: Option<u32>,
-    pub prev_score: Option<u32>,
+    pub score: Option<f32>,
+    pub prev_score: Option<f32>,
     pub summary: String,
     pub gaps: Vec<String>,
-    pub criteria: Vec<(String, u32)>,
+    pub criteria: Vec<(String, f32)>,
     pub by: String,
 }
 
@@ -125,7 +125,12 @@ pub struct LabUiState {
     pub save_fav_name: String,
     pub archived: Vec<ArchivedDraftItem>,
     pub selected_archived: String,
-    pub show_more_tools: bool,
+    pub show_archived: bool,
+    pub selected_gaps: HashSet<usize>,
+    pub expanded_annotations: HashSet<usize>,
+    pub gaps_signature: String,
+    pub custom_annotations: Vec<String>,
+    pub annotation_draft: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -270,6 +275,10 @@ pub enum UiAction {
     LabSuggestChanges,
     LabRewriteScratch,
     LabApplyInstruction(String),
+    LabReviseAnnotations {
+        selected_gaps: Vec<String>,
+        note: String,
+    },
     LabScoreDraft,
     LabApplyCandidate,
     LabDiscardCandidate,

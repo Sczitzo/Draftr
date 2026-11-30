@@ -698,11 +698,17 @@ pub fn render_lab(
         render_favorites_panel(ui, p, view, state, actions);
     }
 
-    // Clean full-height Draft card (score badge on border, saved note + revisions dropdown, uncluttered editor)
+    // Inline Archived Drafts panel when toggled open from ··· menu
+    if state.show_archived && !state.archived.is_empty() {
+        ui.add_space(10.0);
+        render_archived_panel(ui, p, state, busy, actions);
+    }
+
+    // Option B split Draft card (readiness pill on border, editor left + inline annotations margin right)
     ui.add_space(10.0);
     render_draft_card(ui, p, state, busy, view.demo_score_tooltip, actions);
 
-    // Primary action row matching main:
+    // Primary action row:
     // - Before scoring: [ Engineer ]  ...  [ ··· ]
     // - Once scored:    [ Copy ] [ Refine ]  ...  [ ··· ]
     ui.add_space(10.0);
@@ -746,7 +752,7 @@ pub fn render_lab(
         });
     });
 
-    // Overflow "More draft actions" panel (Suggest changes, Rewrite from scratch, Paste, Save favorite, Library)
+    // Overflow "More draft actions" panel (Suggest changes, Rewrite from scratch, Paste, Save favorite, Library, Archived)
     if state.show_more_menu {
         ui.add_space(8.0);
         render_more_actions_bar(ui, p, view, state, has_draft, busy, actions);
@@ -758,12 +764,8 @@ pub fn render_lab(
         render_save_favorite_prompt(ui, p, state, has_draft, actions);
     }
 
-    // Quiet status line + "View feedback ▸" / "Compare suggestion ▸" trigger (matching main)
+    // Quiet status line + "View feedback ▸" / "Compare suggestion ▸" trigger
     render_lab_status_bars(ui, p, state, busy, has_fresh_grade, actions);
-
-    // Collapsible Earlier draft tools section (Instruction + Write suggestion + Get feedback + Archived)
-    ui.add_space(14.0);
-    render_earlier_tools(ui, p, state, has_draft, busy, actions);
 
     // Unified Feedback / Compare suggestion modal
     if state.compare_open && (has_pending || state.assessment.is_some()) {
@@ -936,6 +938,13 @@ fn render_more_actions_bar(
                     state.show_more_menu = false;
                     state.show_library = !state.show_library;
                 }
+                if !state.archived.is_empty() {
+                    let arch_label = format!("Archived ({})", state.archived.len());
+                    if widgets::secondary_btn(ui, p, &arch_label, true).clicked() {
+                        state.show_more_menu = false;
+                        state.show_archived = !state.show_archived;
+                    }
+                }
             });
         });
 }
@@ -1020,24 +1029,19 @@ fn render_draft_card(
     force_tooltip_open: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let score_badge = if state.assessment_stale {
-        "Not scored".to_owned()
-    } else {
-        match state.assessment.as_ref().and_then(|a| a.score) {
-            Some(n) => format!("Score {n}/10"),
-            None => "Not scored".to_owned(),
-        }
-    };
+    let (readiness_label, readiness_tint) =
+        readiness_badge(p, state.assessment.as_ref(), state.assessment_stale);
     let draft_id = egui::Id::new("lab_draft_editor");
     let focused = ui.ctx().memory(|m| m.has_focus(draft_id));
+    let has_draft = !state.draft.trim().is_empty();
 
     let score_resp = widgets::frame_titled_interactive_badge(
         ui,
         p,
         "lab_draft_score",
         "Draft",
-        &score_badge,
-        None,
+        readiness_label,
+        readiness_tint,
         focused,
         |ui| {
         ui.horizontal(|ui| {
@@ -1102,19 +1106,55 @@ fn render_draft_card(
         });
 
         ui.add_space(8.0);
-        let resp = ui.add(
-            TextEdit::multiline(&mut state.draft)
-                .id(draft_id)
-                .desired_rows(12)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::same(12))
-                .hint_text("Write a prompt or describe what you want it to do."),
-        );
-        if resp.changed() {
-            actions.push(UiAction::LabDraftChanged(state.draft.clone()));
-        }
-        if resp.lost_focus() {
-            actions.push(UiAction::LabDraftBlurred);
+        let avail_w = ui.available_width();
+        let split_side_by_side = avail_w >= 620.0;
+        if split_side_by_side {
+            let gap = 10.0_f32;
+            let margin_w = (avail_w * 0.36).clamp(225.0, 310.0);
+            let editor_w = (avail_w - margin_w - gap).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(editor_w);
+                    ui.set_max_width(editor_w);
+                    let resp = ui.add(
+                        TextEdit::multiline(&mut state.draft)
+                            .id(draft_id)
+                            .desired_rows(12)
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::same(12))
+                            .hint_text("Write a prompt or describe what you want it to do."),
+                    );
+                    if resp.changed() {
+                        actions.push(UiAction::LabDraftChanged(state.draft.clone()));
+                    }
+                    if resp.lost_focus() {
+                        actions.push(UiAction::LabDraftBlurred);
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(margin_w);
+                    ui.set_max_width(margin_w);
+                    render_annotations_margin(ui, p, state, has_draft, busy, margin_w, actions);
+                });
+            });
+        } else {
+            let resp = ui.add(
+                TextEdit::multiline(&mut state.draft)
+                    .id(draft_id)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::same(12))
+                    .hint_text("Write a prompt or describe what you want it to do."),
+            );
+            if resp.changed() {
+                actions.push(UiAction::LabDraftChanged(state.draft.clone()));
+            }
+            if resp.lost_focus() {
+                actions.push(UiAction::LabDraftBlurred);
+            }
+            ui.add_space(8.0);
+            render_annotations_margin(ui, p, state, has_draft, busy, avail_w, actions);
         }
     });
     let assess_ref = state.assessment.as_ref();
@@ -1233,130 +1273,427 @@ fn render_lab_status_bars(
     }
 }
 
-fn render_earlier_tools(
+fn render_annotations_margin(
     ui: &mut Ui,
     p: &Palette,
     state: &mut LabUiState,
     has_draft: bool,
     busy: bool,
+    panel_w: f32,
     actions: &mut Vec<UiAction>,
 ) {
-    let mut show_more = state.show_more_tools;
-    let mut body_toggled = false;
-    let legend_toggled = widgets::frame_titled_disclosure(
-        ui,
-        p,
-        "lab_earlier_tools",
-        "Earlier draft tools",
-        None,
-        &mut show_more,
-        |ui, open| {
-            if !open {
-                if ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new("Targeted edit instructions and archived drafts.")
-                                .size(12.5)
-                                .color(p.muted),
-                        )
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    body_toggled = true;
+    let fresh_gaps: Vec<String> = if !state.assessment_stale {
+        state
+            .assessment
+            .as_ref()
+            .map(|a| a.gaps.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let total_count = fresh_gaps.len() + state.custom_annotations.len();
+
+    Frame::default()
+        .fill(p.surface2)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            let inner_w = (panel_w - 22.0).max(160.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+
+            // Header: "Annotations" + count + compact "Check" trigger
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Annotations").size(12.5).strong().color(p.fg));
+                if total_count > 0 {
+                    widgets::badge(ui, p, &total_count.to_string(), Some(p.accent));
                 }
-                return;
-            }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let check_label = if state.assessment.is_some() && !state.assessment_stale {
+                        "Re-check"
+                    } else {
+                        "Check"
+                    };
+                    if widgets::ghost_btn(ui, p, check_label, has_draft && !busy)
+                        .on_hover_text("Check readiness and refresh review annotations")
+                        .clicked()
+                    {
+                        actions.push(UiAction::LabScoreDraft);
+                    }
+                });
+            });
 
-            ui.label(RichText::new("Instruction").size(13.0).strong().color(p.fg));
-        ui.add_space(4.0);
-        let instr_resp = ui.add(
-            TextEdit::multiline(&mut state.instruction)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(10, 8))
-                .hint_text("Describe a targeted edit — e.g. \"Tighten the constraints and add an output schema\""),
-        );
-        if instr_resp.changed() {
-            actions.push(UiAction::LabInstructionChanged(state.instruction.clone()));
-        }
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            let can_apply = has_draft && !state.instruction.trim().is_empty() && !busy;
-            let mut apply_btn = widgets::secondary_btn(ui, p, "Write suggestion", can_apply);
-            if state.candidate.is_some() {
-                apply_btn = apply_btn.on_hover_text("Apply or discard the pending suggestion first.");
-            }
-            if apply_btn.clicked() {
-                actions.push(UiAction::LabApplyInstruction(
-                    state.instruction.trim().to_owned(),
-                ));
-            }
-            if widgets::secondary_btn(ui, p, "Get feedback", has_draft && !busy).clicked() {
-                actions.push(UiAction::LabScoreDraft);
-            }
-        });
-
-        if !state.archived.is_empty() {
-            ui.add_space(12.0);
-            widgets::hline(ui, p);
-            ui.add_space(10.0);
-
-            if !state
-                .archived
-                .iter()
-                .any(|item| item.id == state.selected_archived)
-            {
-                state.selected_archived = state.archived[0].id.clone();
-            }
-
-            ui.label(
-                RichText::new("Archived drafts")
-                    .size(13.0)
-                    .strong()
-                    .color(p.fg),
-            );
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let selected_label = state
-                    .archived
-                    .iter()
-                    .find(|item| item.id == state.selected_archived)
-                    .map(|item| item.label.as_str())
-                    .unwrap_or("Select archived draft");
+            let mut remove_custom: Option<usize> = None;
 
-                ComboBox::from_id_salt("lab_archived_drafts")
-                    .width((ui.available_width() - 180.0).clamp(160.0, 340.0))
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for item in &state.archived {
-                            ui.selectable_value(
-                                &mut state.selected_archived,
-                                item.id.clone(),
-                                &item.label,
-                            );
+            if total_count == 0 {
+                let empty_msg = if state.assessment.is_some() && !state.assessment_stale {
+                    "No gaps flagged — ready to paste, or add a note below."
+                } else {
+                    "Click Check for review annotations, or add an inline note below."
+                };
+                Frame::default()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 9))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_w - 20.0).max(120.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(empty_msg)
+                                    .size(12.0)
+                                    .line_height(Some(17.0))
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("lab_annotations_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for (idx, gap) in fresh_gaps.iter().enumerate() {
+                            let included = state.selected_gaps.contains(&idx);
+                            let expanded = state.expanded_annotations.contains(&idx);
+                            let card_tint = if included {
+                                blend(p.surface, p.amber, if p.dark { 0.10 } else { 0.06 })
+                            } else {
+                                p.bg
+                            };
+                            let border_col = if included {
+                                blend(p.line_soft(), p.amber, 0.55)
+                            } else {
+                                p.line_faint()
+                            };
+                            let card = Frame::default()
+                                .fill(card_tint)
+                                .stroke(Stroke::new(1.0_f32, border_col))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 7))
+                                .show(ui, |ui| {
+                                    let cw = (inner_w - 18.0).max(120.0);
+                                    ui.set_min_width(cw);
+                                    ui.set_max_width(cw);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (tog_rect, tog_resp) = ui.allocate_exact_size(
+                                            vec2(15.0, 15.0),
+                                            Sense::click(),
+                                        );
+                                        let tog_fill = if included { p.amber } else { p.surface2 };
+                                        let tog_stroke = if included { p.amber } else { p.line };
+                                        ui.painter().rect_filled(
+                                            tog_rect,
+                                            CornerRadius::same(4),
+                                            tog_fill,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            tog_rect,
+                                            CornerRadius::same(4),
+                                            Stroke::new(1.0_f32, tog_stroke),
+                                            StrokeKind::Inside,
+                                        );
+                                        if included {
+                                            ui.painter().line_segment(
+                                                [
+                                                    pos2(tog_rect.left() + 3.5, tog_rect.center().y + 0.5),
+                                                    pos2(tog_rect.center().x - 0.5, tog_rect.bottom() - 3.5),
+                                                ],
+                                                Stroke::new(1.7_f32, p.accent_fg),
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    pos2(tog_rect.center().x - 0.5, tog_rect.bottom() - 3.5),
+                                                    pos2(tog_rect.right() - 3.0, tog_rect.top() + 3.5),
+                                                ],
+                                                Stroke::new(1.7_f32, p.accent_fg),
+                                            );
+                                        }
+                                        if tog_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(if included {
+                                                "Included in Revise (click to exclude)"
+                                            } else {
+                                                "Excluded (click to include)"
+                                            })
+                                            .clicked()
+                                        {
+                                            if included {
+                                                state.selected_gaps.remove(&idx);
+                                            } else {
+                                                state.selected_gaps.insert(idx);
+                                            }
+                                        }
+
+                                        let preview = clip_text(gap, 30);
+                                        let hdr_btn = egui::Button::new(
+                                            RichText::new(preview)
+                                                .size(12.0)
+                                                .color(if included { p.fg } else { p.muted }),
+                                        )
+                                        .frame(false);
+                                        let resp = ui
+                                            .add(hdr_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        resp.clone().on_hover_ui(|ui| {
+                                            ui.set_max_width(300.0);
+                                            ui.label(
+                                                RichText::new("Review annotation (click to expand)")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.amber),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(gap)
+                                                        .size(12.5)
+                                                        .line_height(Some(17.5))
+                                                        .color(p.fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        if resp.clicked() {
+                                            if expanded {
+                                                state.expanded_annotations.remove(&idx);
+                                            } else {
+                                                state.expanded_annotations.insert(idx);
+                                            }
+                                        }
+                                    });
+                                    if expanded {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(gap)
+                                                    .size(12.0)
+                                                    .line_height(Some(17.0))
+                                                    .color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            let _ = card;
+                        }
+
+                        for (c_idx, note) in state.custom_annotations.iter().enumerate() {
+                            let key = 10_000 + c_idx;
+                            let expanded = state.expanded_annotations.contains(&key);
+                            Frame::default()
+                                .fill(blend(p.surface, p.accent, if p.dark { 0.12 } else { 0.08 }))
+                                .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.55)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 7))
+                                .show(ui, |ui| {
+                                    let cw = (inner_w - 18.0).max(120.0);
+                                    ui.set_min_width(cw);
+                                    ui.set_max_width(cw);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let preview = clip_text(note, 26);
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(format!("Note: {preview}"))
+                                                        .size(12.0)
+                                                        .color(p.fg),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        resp.clone().on_hover_ui(|ui| {
+                                            ui.set_max_width(300.0);
+                                            ui.label(
+                                                RichText::new("Your note (click to expand)")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.accent),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(note)
+                                                        .size(12.5)
+                                                        .line_height(Some(17.5))
+                                                        .color(p.fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        if resp.clicked() {
+                                            if expanded {
+                                                state.expanded_annotations.remove(&key);
+                                            } else {
+                                                state.expanded_annotations.insert(key);
+                                            }
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×").size(12.5).color(p.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Remove note")
+                                                .clicked()
+                                            {
+                                                remove_custom = Some(c_idx);
+                                            }
+                                        });
+                                    });
+                                    if expanded {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(note)
+                                                    .size(12.0)
+                                                    .line_height(Some(17.0))
+                                                    .color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
                         }
                     });
+            }
 
-                let has_sel = !state.selected_archived.is_empty();
-                if widgets::secondary_btn(ui, p, "Restore", has_sel && !busy).clicked() {
-                    actions.push(UiAction::LabRestoreArchived(
-                        state.selected_archived.clone(),
-                    ));
+            if let Some(idx) = remove_custom {
+                if idx < state.custom_annotations.len() {
+                    state.custom_annotations.remove(idx);
+                    state.expanded_annotations.clear();
                 }
-                if widgets::danger_btn(ui, p, "Delete", has_sel && !busy).clicked() {
-                    actions.push(UiAction::LabDeleteArchived(
-                        state.selected_archived.clone(),
-                    ));
+            }
+
+            ui.add_space(8.0);
+            let note_resp = ui.add(
+                TextEdit::multiline(&mut state.annotation_draft)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 6))
+                    .hint_text("+ Add inline note or edit request…"),
+            );
+            let add_pressed = note_resp.has_focus()
+                && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter));
+
+            ui.add_space(6.0);
+            let selected_gap_texts: Vec<String> = fresh_gaps
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| state.selected_gaps.contains(idx))
+                .map(|(_, gap)| gap.clone())
+                .collect();
+            let draft_note = state.annotation_draft.trim().to_owned();
+            let has_revisable = !selected_gap_texts.is_empty()
+                || !state.custom_annotations.is_empty()
+                || !draft_note.is_empty();
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::secondary_btn(ui, p, "+ Pin note", !draft_note.is_empty() && !busy)
+                    .on_hover_text("Add as a review note above")
+                    .clicked()
+                    || (add_pressed && !draft_note.is_empty())
+                {
+                    state.custom_annotations.push(draft_note.clone());
+                    state.annotation_draft.clear();
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_revise = has_draft && has_revisable && !busy;
+                    let mut rev_btn = if has_revisable {
+                        widgets::primary_btn(ui, p, "Revise", can_revise)
+                    } else {
+                        widgets::secondary_btn(ui, p, "Revise", can_revise)
+                    };
+                    if state.candidate.is_some() {
+                        rev_btn = rev_btn.on_hover_text("Apply or discard the pending suggestion first.");
+                    } else {
+                        rev_btn = rev_btn.on_hover_text("Apply checked annotations and notes in one pass");
+                    }
+                    if rev_btn.clicked() {
+                        let mut combined_notes = state.custom_annotations.clone();
+                        if !draft_note.is_empty() {
+                            combined_notes.push(draft_note.clone());
+                        }
+                        actions.push(UiAction::LabReviseAnnotations {
+                            selected_gaps: selected_gap_texts,
+                            note: combined_notes.join("\n"),
+                        });
+                    }
+                });
+            });
+        });
+}
+
+fn render_archived_panel(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    if !state
+        .archived
+        .iter()
+        .any(|item| item.id == state.selected_archived)
+    {
+        state.selected_archived = state
+            .archived
+            .first()
+            .map(|item| item.id.clone())
+            .unwrap_or_default();
+    }
+    let count_badge = format!("{} saved", state.archived.len());
+    widgets::frame_titled(ui, p, "Archived drafts", Some(&count_badge), true, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let selected_label = state
+                .archived
+                .iter()
+                .find(|item| item.id == state.selected_archived)
+                .map(|item| item.label.as_str())
+                .unwrap_or("Select archived draft");
+
+            ComboBox::from_id_salt("lab_archived_drafts")
+                .width((ui.available_width() - 220.0).clamp(160.0, 360.0))
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for item in &state.archived {
+                        ui.selectable_value(
+                            &mut state.selected_archived,
+                            item.id.clone(),
+                            &item.label,
+                        );
+                    }
+                });
+
+            let has_sel = !state.selected_archived.is_empty();
+            if widgets::secondary_btn(ui, p, "Restore", has_sel && !busy).clicked() {
+                state.show_archived = false;
+                actions.push(UiAction::LabRestoreArchived(
+                    state.selected_archived.clone(),
+                ));
+            }
+            if widgets::danger_btn(ui, p, "Delete", has_sel && !busy).clicked() {
+                actions.push(UiAction::LabDeleteArchived(
+                    state.selected_archived.clone(),
+                ));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                    state.show_archived = false;
                 }
             });
-        }
+        });
     });
-    if body_toggled && !legend_toggled {
-        show_more = !show_more;
-    }
-    state.show_more_tools = show_more;
 }
 
 fn render_compare_modal(
@@ -1476,15 +1813,16 @@ fn render_compare_modal(
                 }
                 if let Some(cand_assess) = cand.assessment.as_ref() {
                     if let Some(score) = cand_assess.score {
-                        let tint = Some(score_tier_color(p, score));
+                        let (r_lbl, r_tint) = readiness_badge(p, Some(cand_assess), false);
+                        let badge_txt = format!("{r_lbl} · {}/10", fmt_half(score));
                         if cand_assess.criteria.is_empty() {
-                            widgets::badge(ui, p, &format!("Score {score}/10"), tint);
+                            widgets::badge(ui, p, &badge_txt, r_tint);
                         } else {
                             let resp = widgets::hoverable_badge(
                                 ui,
                                 p,
-                                &format!("Score {score}/10"),
-                                tint,
+                                &badge_txt,
+                                r_tint,
                             );
                             show_instant_score_tooltip(ui, &resp, p, Some(cand_assess), false, false);
                         }
@@ -1656,35 +1994,73 @@ fn render_readonly_pane(
         });
 }
 
-fn score_tier_color(p: &Palette, score: u32) -> Color32 {
-    if score >= 8 {
+fn fmt_half(v: f32) -> String {
+    let snapped = (v * 2.0).round() / 2.0;
+    if (snapped - snapped.round()).abs() < 0.05 {
+        format!("{:.0}", snapped.round())
+    } else {
+        format!("{snapped:.1}")
+    }
+}
+
+fn readiness_badge(
+    p: &Palette,
+    assess: Option<&LabAssessmentView>,
+    stale: bool,
+) -> (&'static str, Option<Color32>) {
+    if stale {
+        return ("Not checked", None);
+    }
+    let Some(a) = assess else {
+        return ("Not checked", None);
+    };
+    let Some(score) = a.score else {
+        return ("Not checked", None);
+    };
+    let min_crit = a
+        .criteria
+        .iter()
+        .map(|(_, v)| (*v).clamp(0.0, 5.0))
+        .fold(5.0_f32, f32::min);
+    if score >= 8.5 && min_crit >= 3.5 {
+        ("Paste ready", Some(p.green))
+    } else if score >= 6.0 {
+        ("Keep refining", Some(p.amber))
+    } else {
+        ("Needs detail", Some(p.rec))
+    }
+}
+
+fn score_tier_color(p: &Palette, score: f32) -> Color32 {
+    if score >= 8.5 {
         p.green
-    } else if score >= 6 {
+    } else if score >= 6.0 {
         p.amber
     } else {
         p.rec
     }
 }
 
-fn criterion_tier_color(p: &Palette, value: u32) -> Color32 {
-    if value >= 4 {
+fn criterion_tier_color(p: &Palette, value: f32) -> Color32 {
+    if value >= 4.0 {
         p.green
-    } else if value >= 3 {
+    } else if value >= 3.0 {
         p.amber
     } else {
         p.rec
     }
 }
 
-fn score_delta_display(p: &Palette, score: u32, prev: u32, compact: bool) -> (String, Color32) {
-    let delta = score as i64 - prev as i64;
+fn score_delta_display(p: &Palette, score: f32, prev: f32, compact: bool) -> (String, Color32) {
+    let delta = ((score - prev) * 2.0).round() / 2.0;
     let noun = if compact { "prev" } else { "previous" };
-    if delta > 0 {
-        (format!("+{delta} vs {noun} ({prev}/10)"), p.green)
-    } else if delta < 0 {
-        (format!("{delta} vs {noun} ({prev}/10)"), p.rec)
+    let prev_s = fmt_half(prev);
+    if delta > 0.05 {
+        (format!("+{} vs {noun} ({prev_s}/10)", fmt_half(delta)), p.green)
+    } else if delta < -0.05 {
+        (format!("{} vs {noun} ({prev_s}/10)", fmt_half(delta)), p.rec)
     } else {
-        (format!("unchanged ({prev}/10)"), p.muted)
+        (format!("unchanged ({prev_s}/10)"), p.muted)
     }
 }
 
@@ -1849,18 +2225,18 @@ fn render_pip_tile(
     p: &Palette,
     outer_w: f32,
     name: &str,
-    value: Option<u32>,
+    value: Option<f32>,
     highlight_weak: bool,
 ) -> PipTileGeometry {
     let (val_text, val_color, tier_opt, is_weak) = match value {
         Some(v) => {
-            let clamped = v.min(5);
+            let clamped = v.clamp(0.0, 5.0);
             let tier = criterion_tier_color(p, clamped);
             (
-                format!("{clamped}/5"),
+                format!("{}/5", fmt_half(clamped)),
                 tier,
                 Some(tier),
-                highlight_weak && clamped < 4,
+                highlight_weak && clamped < 4.0,
             )
         }
         None => ("--/5".to_owned(), p.muted, None, false),
@@ -1933,7 +2309,7 @@ fn render_pip_tile(
                 let painter = ui.painter();
                 let pip_gap = 3.5_f32;
                 let pip_w = ((pip_area_w - pip_gap * 4.0) / 5.0).max(4.0);
-                let filled_count = value.map_or(0, |v| v.min(5));
+                let filled_val = value.map_or(0.0, |v| v.clamp(0.0, 5.0));
                 for i in 0..5u32 {
                     let r = Rect::from_min_size(
                         pos2(
@@ -1942,8 +2318,19 @@ fn render_pip_tile(
                         ),
                         vec2(pip_w, pip_h),
                     );
-                    if i < filled_count {
+                    let threshold = i as f32;
+                    if filled_val >= threshold + 0.75 {
                         painter.rect_filled(r, CornerRadius::same(2), val_color);
+                    } else if filled_val >= threshold + 0.25 {
+                        painter.rect_filled(r, CornerRadius::same(2), p.surface2);
+                        let half_r = Rect::from_min_size(r.min, vec2(r.width() * 0.5, r.height()));
+                        painter.rect_filled(half_r, CornerRadius::same(2), val_color);
+                        painter.rect_stroke(
+                            r,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0_f32, empty_pip_stroke),
+                            StrokeKind::Inside,
+                        );
                     } else {
                         painter.rect_filled(r, CornerRadius::same(2), p.surface2);
                         painter.rect_stroke(
@@ -2084,9 +2471,9 @@ fn render_score_breakdown_tooltip_inner(
     };
 
     if let Some((a, score)) = scored_with_criteria {
-        let sum: u32 = a.criteria.iter().map(|(_, v)| (*v).min(5)).sum();
-        let avg = sum as f32 / a.criteria.len() as f32;
-        let op = if (avg * 2.0 - score as f32).abs() <= 0.15 {
+        let sum: f32 = a.criteria.iter().map(|(_, v)| (*v).clamp(0.0, 5.0)).sum();
+        let avg = sum / a.criteria.len() as f32;
+        let op = if (avg * 2.0 - score).abs() <= 0.25 {
             "="
         } else {
             "≈"
@@ -2105,7 +2492,7 @@ fn render_score_breakdown_tooltip_inner(
                     .font(FontId::monospace(11.5))
                     .color(p.faint),
             );
-            widgets::badge(ui, p, &format!("{score}/10"), Some(score_col));
+            widgets::badge(ui, p, &format!("{}/10", fmt_half(score)), Some(score_col));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.set_min_height(20.0);
                 if let Some(prev) = a.prev_score {
@@ -2124,17 +2511,23 @@ fn render_score_breakdown_tooltip_inner(
         let min_val = a
             .criteria
             .iter()
-            .map(|(_, v)| (*v).min(5))
-            .min()
-            .unwrap_or(5);
+            .map(|(_, v)| (*v).clamp(0.0, 5.0))
+            .fold(5.0_f32, f32::min);
         for chunk in a.criteria.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.set_min_width(tooltip_w);
                 ui.set_max_width(tooltip_w);
                 ui.spacing_mut().item_spacing.x = gap_x;
                 for (name, val) in chunk {
-                    let clamped = (*val).min(5);
-                    let geom = render_pip_tile(ui, p, tile_w, name, Some(clamped), clamped == min_val);
+                    let clamped = (*val).clamp(0.0, 5.0);
+                    let geom = render_pip_tile(
+                        ui,
+                        p,
+                        tile_w,
+                        name,
+                        Some(clamped),
+                        (clamped - min_val).abs() < 0.05 && clamped < 4.5,
+                    );
                     tile_rects.push(geom.tile_rect);
                     label_rects.push(geom.label_rect);
                     name_rects.push(geom.name_rect);
@@ -2191,7 +2584,7 @@ fn render_score_breakdown_tooltip_inner(
             if let Some(score) = a.score {
                 let score_col = score_tier_color(p, score);
                 let equation_rect = render_tooltip_banner(ui, p, tooltip_w, |ui| {
-                    widgets::badge(ui, p, &format!("Score {score}/10"), Some(score_col));
+                    widgets::badge(ui, p, &format!("Score {}/10", fmt_half(score)), Some(score_col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.set_min_height(20.0);
                         if let Some(prev) = a.prev_score {
@@ -2270,7 +2663,7 @@ fn render_score_breakdown_tooltip_inner(
             ui.set_min_height(20.0);
             if stale {
                 let stale_text = match prior_score {
-                    Some(prev) => format!("Stale (was {prev}/10)"),
+                    Some(prev) => format!("Stale (was {}/10)", fmt_half(prev)),
                     None => "Stale".to_owned(),
                 };
                 ui.label(
@@ -2306,9 +2699,9 @@ fn render_score_breakdown_tooltip_inner(
     }
 
     let callout_msg = if stale {
-        "Edit made after last score — run Check to refresh"
+        "Edit made after last check — click Check to refresh"
     } else {
-        "Run Check to score this draft across 6 criteria"
+        "Click Check to verify readiness across 6 criteria"
     };
     let callout_rect = Some(render_tooltip_callout(
         ui,
@@ -2363,8 +2756,13 @@ fn render_assessment_summary(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         if let Some(score) = assess.score {
-            let tint = Some(score_tier_color(p, score));
-            let resp = widgets::hoverable_badge(ui, p, &format!("Score {score}/10"), tint);
+            let (r_lbl, r_tint) = readiness_badge(p, Some(assess), false);
+            let resp = widgets::hoverable_badge(
+                ui,
+                p,
+                &format!("{r_lbl} · {}/10", fmt_half(score)),
+                r_tint,
+            );
             show_instant_score_tooltip(ui, &resp, p, Some(assess), false, false);
             if let Some(prev) = assess.prev_score {
                 let (delta_str, delta_col) = score_delta_display(p, score, prev, false);
@@ -2459,13 +2857,13 @@ fn friendly_candidate_title(raw: &str) -> &str {
     }
 }
 
-fn render_criterion_bar(ui: &mut Ui, p: &Palette, name: &str, value: u32) {
-    let clamped = value.min(5);
+fn render_criterion_bar(ui: &mut Ui, p: &Palette, name: &str, value: f32) {
+    let clamped = value.clamp(0.0, 5.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).size(12.5).color(p.fg));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{clamped}/5"))
+                RichText::new(format!("{}/5", fmt_half(clamped)))
                     .font(FontId::monospace(11.5))
                     .color(p.muted),
             );
@@ -2482,7 +2880,7 @@ fn render_criterion_bar(ui: &mut Ui, p: &Palette, name: &str, value: u32) {
         Stroke::new(1.0_f32, p.line_faint()),
         StrokeKind::Inside,
     );
-    let frac = (clamped as f32 / 5.0).clamp(0.0, 1.0);
+    let frac = (clamped / 5.0).clamp(0.0, 1.0);
     if frac > 0.0 {
         let fill_col = criterion_tier_color(p, clamped);
         let fill_rect = Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(6.0), rect.height()));
@@ -2592,19 +2990,19 @@ mod tests {
         out.expect("tooltip geometry should be captured")
     }
 
-    fn sample_assessment(prev_score: Option<u32>) -> LabAssessmentView {
+    fn sample_assessment(prev_score: Option<f32>) -> LabAssessmentView {
         LabAssessmentView {
-            score: Some(8),
+            score: Some(8.5),
             prev_score,
             by: "gemma4:e2b".into(),
             summary: "Clear prompt with a couple of missing edge-case constraints.".into(),
             criteria: vec![
-                ("clarity".into(), 5),
-                ("constraints".into(), 3),
-                ("context".into(), 4),
-                ("format".into(), 4),
-                ("success criteria".into(), 4),
-                ("task".into(), 5),
+                ("clarity".into(), 5.0),
+                ("constraints".into(), 3.5),
+                ("context".into(), 4.0),
+                ("format".into(), 4.5),
+                ("success criteria".into(), 4.0),
+                ("task".into(), 4.5),
             ],
             gaps: vec![
                 "Add explicit max length or target audience constraints.".into(),
@@ -2622,13 +3020,32 @@ mod tests {
     }
 
     #[test]
+    fn readiness_badge_maps_color_tiers_and_half_point_formatting() {
+        let p = ThemeId::Obsidian.palette();
+        assert_eq!(fmt_half(8.0), "8");
+        assert_eq!(fmt_half(8.5), "8.5");
+
+        let mut a = sample_assessment(None);
+        assert_eq!(readiness_badge(&p, Some(&a), false), ("Paste ready", Some(p.green)));
+        assert_eq!(readiness_badge(&p, Some(&a), true), ("Not checked", None));
+
+        // Even at 8.5 overall, a weak criterion (< 3.5) keeps the user refining.
+        a.criteria[1].1 = 3.0;
+        assert_eq!(readiness_badge(&p, Some(&a), false), ("Keep refining", Some(p.amber)));
+
+        a.score = Some(5.5);
+        assert_eq!(readiness_badge(&p, Some(&a), false), ("Needs detail", Some(p.rec)));
+        assert_eq!(readiness_badge(&p, None, false), ("Not checked", None));
+    }
+
+    #[test]
     fn tooltip_layout_geometry_aligns_columns_and_pip_strips() {
         for (theme, prev_score, stale) in [
             (ThemeId::Obsidian, None, false),
-            (ThemeId::Obsidian, Some(6), false),
+            (ThemeId::Obsidian, Some(6.5), false),
             (ThemeId::WarmCharcoal, None, false),
             (ThemeId::Paper, None, false),
-            (ThemeId::Obsidian, Some(8), true),
+            (ThemeId::Obsidian, Some(8.0), true),
         ] {
             let assess = sample_assessment(prev_score);
             let geom = run_tooltip_geometry(theme, Some(&assess), stale);
@@ -2767,7 +3184,7 @@ mod tests {
         assert!((unscored.footer_rect.width() - 344.0).abs() <= 0.5);
 
         let legacy = LabAssessmentView {
-            score: Some(7),
+            score: Some(7.0),
             prev_score: None,
             by: "claude".into(),
             summary: String::new(),
@@ -2805,7 +3222,7 @@ mod tests {
 
         // Frame 0 render with force_open = true opens the tooltip area immediately with 0ms delay.
         let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
-        let assess = sample_assessment(Some(6));
+        let assess = sample_assessment(Some(6.0));
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
             ..Default::default()
@@ -2813,7 +3230,7 @@ mod tests {
         let mut pill_resp_id: Option<egui::Id> = None;
         let _ = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let resp = widgets::hoverable_badge(ui, &p, "Score 8/10", None);
+                let resp = widgets::hoverable_badge(ui, &p, "Paste ready", Some(p.green));
                 pill_resp_id = Some(resp.id);
                 show_instant_score_tooltip(ui, &resp, &p, Some(&assess), false, true);
             });
@@ -2822,5 +3239,29 @@ mod tests {
         let last_size = ctx.data(|d| d.get_temp::<Vec2>(area_id.with("last_size")));
         let sz = last_size.expect("instant tooltip should render on frame 0 with force_open");
         assert!((sz.x - 370.0).abs() <= 1.0, "outer tooltip width {} != 370.0", sz.x);
+    }
+
+    #[test]
+    fn draft_card_renders_option_b_split_and_stacks_on_compact() {
+        for width in [920.0_f32, 480.0_f32] {
+            let (ctx, p) = test_egui_ctx(ThemeId::Obsidian);
+            let mut state = LabUiState {
+                draft: "Review src/workspace.rs and fix the stale lock.".into(),
+                assessment: Some(sample_assessment(Some(7.5))),
+                selected_gaps: [0usize, 1usize].into_iter().collect(),
+                custom_annotations: vec!["Keep existing tests green.".into()],
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_draft_card(ui, &p, &mut state, false, false, &mut actions);
+                });
+            });
+        }
     }
 }
