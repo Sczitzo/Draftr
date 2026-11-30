@@ -7,6 +7,7 @@
 use crate::cleanup;
 use crate::engine::{Cmd, Core, EngineState, Phase, UiEvent};
 use crate::meeting::MeetingNote;
+use crate::models::SavedBenchmarks;
 use crate::storage::{
     self, Destination, Favorite, HistoryEntry, PromptProvider, Settings,
 };
@@ -16,6 +17,7 @@ use crate::ui::{
     LabAssessmentView, LabCandidateView, LabUiState, MeetingUiState, ModelStatusSnapshot,
     SettingsSection, SettingsUiState, UiAction, UiView,
 };
+use crate::workspace::StageKind;
 use crate::{audio, lantern, models, updater, winput};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
@@ -24,7 +26,7 @@ use eframe::egui::{
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,7 +92,6 @@ pub struct Snap {
     pub anchor: isize,
     pub engine: EngineState,
     pub status: String,
-    pub lab_busy: bool,
     pub live_text: String,
     pub live_note: String,
     pub outcome: Option<String>,
@@ -99,6 +100,60 @@ pub struct Snap {
 const DEMO_LIVE: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
 const METER_LEN: usize = 220;
 const RAIL_H: f32 = 60.0;
+const EDIT_DEBOUNCE_IDLE: Duration = Duration::from_millis(400);
+const EDIT_DEBOUNCE_MAX: Duration = Duration::from_millis(2000);
+const LAB_METRICS_CAP: usize = 20;
+const MAX_LAB_TEXT_BYTES: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug)]
+struct DebouncedEdit {
+    first: Instant,
+    last: Instant,
+}
+
+impl DebouncedEdit {
+    fn new(now: Instant) -> Self {
+        Self { first: now, last: now }
+    }
+
+    fn touch(&mut self, now: Instant) {
+        self.last = now;
+    }
+
+    fn due(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last) >= EDIT_DEBOUNCE_IDLE
+            || now.saturating_duration_since(self.first) >= EDIT_DEBOUNCE_MAX
+    }
+}
+
+struct ActiveLabJob {
+    id: u64,
+    stage: StageKind,
+    provider: PromptProvider,
+    model: String,
+    started_at: Instant,
+    cancel: Arc<AtomicBool>,
+    stream_chars: Arc<AtomicUsize>,
+    json_output: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LabStageMetric {
+    stage: &'static str,
+    provider: &'static str,
+    model: String,
+    latency_ms: u64,
+    outcome: &'static str,
+    status: &'static str,
+}
+
+struct CachedDiskModels {
+    speech_dir: String,
+    installed_whisper_ids: HashSet<String>,
+    parakeet_installed: bool,
+    saved_benchmarks: SavedBenchmarks,
+    was_busy: bool,
+}
 
 #[derive(Clone)]
 enum PCmd {
@@ -141,6 +196,22 @@ pub struct ListenApp {
     lab_ui: LabUiState,
     lab_edit_id: i64,
     lab_composer_edit_id: i64,
+    lab_draft_dirty: Option<DebouncedEdit>,
+    lab_instruction_dirty: Option<DebouncedEdit>,
+    lab_draft_save_error: Option<String>,
+    lab_instruction_save_error: Option<String>,
+    pending_claude_model: Option<(String, DebouncedEdit)>,
+    active_lab_job: Option<ActiveLabJob>,
+    lab_app_context: Option<String>,
+    lab_metrics: VecDeque<LabStageMetric>,
+    storage_warnings: Vec<String>,
+    cached_vocab_suggestions: Option<Vec<String>>,
+    cached_history_stats: Option<(String, HistoryStatsView)>,
+    cached_disk_models: Option<CachedDiskModels>,
+    cached_model_status: Option<ModelStatusSnapshot>,
+    cached_api_keys: (bool, bool, bool),
+    was_window_focused: bool,
+    cached_diagnostics_summary: Option<String>,
     meeting_ui: MeetingUiState,
     last_meeting_notes_ver: Option<u64>,
     history_ui: HistoryUiState,
@@ -227,7 +298,23 @@ impl ListenApp {
         };
 
         let workspace = crate::workspace::Workspace::load(&profile);
-        let mut favorites = if preview { Vec::new() } else { storage::load_favorites() };
+        let mut storage_warnings = Vec::new();
+        if !preview {
+            if let Some(w) = storage::take_settings_warning() {
+                storage_warnings.push(w);
+            }
+            if let Some(w) = storage::take_history_error() {
+                storage_warnings.push(w);
+            }
+        }
+        let (mut favorites, fav_warning) = if preview {
+            (Vec::new(), None)
+        } else {
+            storage::load_favorites_with_warning()
+        };
+        if let Some(w) = fav_warning {
+            storage_warnings.push(w);
+        }
         if !preview {
             let legacy = workspace.legacy_favorites();
             if let Err(e) = crate::workspace::migrate_legacy_favorites_once(
@@ -289,7 +376,10 @@ impl ListenApp {
             storage::load_history()
         };
 
-        let mut settings_ui = SettingsUiState::default();
+        let mut settings_ui = SettingsUiState {
+            claude_model_input: settings.claude_model.clone(),
+            ..Default::default()
+        };
         if let Some(sec) = opts.settings_section.as_deref() {
             settings_ui.section = match sec.to_ascii_lowercase().as_str() {
                 "voice" | "voice_ai" | "ai" => SettingsSection::VoiceAi,
@@ -323,6 +413,14 @@ impl ListenApp {
 
         let vocab_buf = settings.vocab.clone();
         let layout = settings.layout;
+        let lab_app_context = if preview {
+            None
+        } else {
+            opts.launch_target
+                .filter(|t| !t.is_ours())
+                .and_then(winput::Target::app_name)
+        };
+        let cached_api_keys = compute_api_keys_present(preview);
 
         let updater = Arc::new(updater::UpdateManager::new());
         updater.set_ctx(cc.egui_ctx.clone());
@@ -356,6 +454,22 @@ impl ListenApp {
             lab_ui: LabUiState::default(),
             lab_edit_id: 0,
             lab_composer_edit_id: 0,
+            lab_draft_dirty: None,
+            lab_instruction_dirty: None,
+            lab_draft_save_error: None,
+            lab_instruction_save_error: None,
+            pending_claude_model: None,
+            active_lab_job: None,
+            lab_app_context,
+            lab_metrics: VecDeque::new(),
+            storage_warnings,
+            cached_vocab_suggestions: None,
+            cached_history_stats: None,
+            cached_disk_models: None,
+            cached_model_status: None,
+            cached_api_keys,
+            was_window_focused: true,
+            cached_diagnostics_summary: None,
             meeting_ui,
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
@@ -384,7 +498,6 @@ impl ListenApp {
                 anchor: 0,
                 engine: EngineState::Loading,
                 status: String::new(),
-                lab_busy: false,
                 live_text: String::new(),
                 live_note: String::new(),
                 outcome: None,
@@ -504,15 +617,38 @@ impl ListenApp {
         if let Some(cid) = snap.get("composer_edit_id").and_then(Value::as_i64) {
             self.lab_composer_edit_id = cid;
         }
-        if let Some(text) = snap.get("text").and_then(Value::as_str) {
-            if self.lab_ui.draft != text {
-                self.lab_ui.draft = text.to_owned();
+        if self.lab_draft_dirty.is_none()
+            && self.lab_draft_save_error.is_none()
+            && !self.workspace.is_read_only()
+        {
+            if let Some(text) = snap.get("text").and_then(Value::as_str) {
+                if self.lab_ui.draft != text {
+                    self.lab_ui.draft = text.to_owned();
+                }
+            }
+        }
+        if self.lab_instruction_dirty.is_none()
+            && self.lab_instruction_save_error.is_none()
+            && !self.workspace.is_read_only()
+        {
+            if let Some(composer) = snap.get("composer").and_then(Value::as_str) {
+                if self.lab_ui.instruction != composer {
+                    self.lab_ui.instruction = composer.to_owned();
+                }
             }
         }
         self.core.shared.lock().unwrap().active_draft =
             Some((self.workspace.context(), self.draft_change_stamp));
 
-        self.lab_ui.saved_note = if self.workspace.has_unsaved_recovery() {
+        self.lab_ui.saved_note = if self.lab_draft_dirty.is_some() || self.lab_instruction_dirty.is_some() {
+            "Unsaved edits…".into()
+        } else if self.lab_draft_save_error.is_some() || self.lab_instruction_save_error.is_some() {
+            if snap.get("saved").and_then(Value::as_bool) == Some(false) {
+                snap.get("save_error").and_then(Value::as_str).unwrap_or("Save failed").to_owned()
+            } else {
+                "Not saved locally".into()
+            }
+        } else if self.workspace.has_unsaved_recovery() {
             "Recovery pending".into()
         } else if snap.get("saved").and_then(Value::as_bool) == Some(false) {
             snap.get("save_error").and_then(Value::as_str).unwrap_or("Save failed").to_owned()
@@ -551,7 +687,9 @@ impl ListenApp {
             a.prev_score = snap.get("prev_score").and_then(Value::as_f64).map(|n| n.round() as u32);
         }
         self.lab_ui.assessment = assessment;
-        self.lab_ui.assessment_stale = snap.get("stale").and_then(Value::as_bool).unwrap_or(false);
+        self.lab_ui.assessment_stale = self.lab_draft_dirty.is_some()
+            || self.lab_draft_save_error.is_some()
+            || snap.get("stale").and_then(Value::as_bool).unwrap_or(false);
         self.lab_ui.status_note = snap
             .get("draft_pass")
             .and_then(|v| v.get("message"))
@@ -559,6 +697,12 @@ impl ListenApp {
             .unwrap_or("")
             .to_owned();
         if let Some(err) = snap.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.lab_ui.error = Some(err.to_owned());
+        } else if let Some(err) = self
+            .lab_draft_save_error
+            .as_deref()
+            .or(self.lab_instruction_save_error.as_deref())
+        {
             self.lab_ui.error = Some(err.to_owned());
         } else if !self.workspace.busy() {
             self.lab_ui.error = None;
@@ -588,6 +732,7 @@ impl ListenApp {
         });
         if !had_candidate && self.lab_ui.candidate.is_some() {
             self.lab_ui.busy_label.clear();
+            self.lab_ui.stream_chars = 0;
         }
         let busy_str = snap.get("busy").and_then(Value::as_str).unwrap_or("");
         if !busy_str.is_empty() {
@@ -596,6 +741,7 @@ impl ListenApp {
             }
         } else if !self.workspace.busy() {
             self.lab_ui.busy_label.clear();
+            self.lab_ui.stream_chars = 0;
         }
 
         // Workspace retained recovery entries
@@ -629,20 +775,300 @@ impl ListenApp {
         }
     }
 
-    fn save_lab_text(&mut self, text: &str) {
-        self.lab_edit_id += 1;
-        let ctx_id = self.workspace.context();
-        let _ = self.workspace.call("set_text", &[json!(text), json!(ctx_id), json!(self.lab_edit_id)]);
-        self.core.shared.lock().unwrap().active_draft = Some((ctx_id, self.draft_change_stamp));
+    fn lab_save_failure_message(&mut self, text: &str, label: &str, capitalized: &str) -> String {
+        if text.len() > MAX_LAB_TEXT_BYTES {
+            format!("{capitalized} exceeds the 1 MiB limit and could not be saved locally.")
+        } else if self.workspace.is_read_only() {
+            "Prompt Lab is read-only; edits stay in this session until recovery is resolved.".to_owned()
+        } else {
+            self.workspace
+                .call("get_lab", &[])
+                .and_then(|s| {
+                    s.get("save_error")
+                        .and_then(Value::as_str)
+                        .filter(|err| !err.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| {
+                    format!("Could not save {label} locally; your unsaved edits remain in the editor.")
+                })
+        }
     }
 
-    fn save_lab_composer(&mut self, instr: &str) {
+    fn save_lab_text(&mut self, text: &str) -> bool {
+        self.lab_edit_id += 1;
+        let ctx_id = self.workspace.context();
+        let saved = self
+            .workspace
+            .call("set_text", &[json!(text), json!(ctx_id), json!(self.lab_edit_id)])
+            == Some(json!(true));
+        self.core.shared.lock().unwrap().active_draft = Some((ctx_id, self.draft_change_stamp));
+        if saved {
+            self.lab_draft_save_error = None;
+        } else {
+            let msg = self.lab_save_failure_message(text, "draft", "Draft");
+            self.lab_draft_save_error = Some(msg.clone());
+            self.lab_ui.error = Some(msg);
+        }
+        saved
+    }
+
+    fn save_lab_composer(&mut self, instr: &str) -> bool {
         self.lab_composer_edit_id += 1;
         let ctx_id = self.workspace.context();
-        let _ = self.workspace.call(
+        let saved = self.workspace.call(
             "set_composer",
             &[json!(instr), json!(ctx_id), json!(self.lab_composer_edit_id)],
+        ) == Some(json!(true));
+        if saved {
+            self.lab_instruction_save_error = None;
+        } else {
+            let msg = self.lab_save_failure_message(instr, "instruction", "Instruction");
+            self.lab_instruction_save_error = Some(msg.clone());
+            self.lab_ui.error = Some(msg);
+        }
+        saved
+    }
+
+    fn flush_lab_draft(&mut self) {
+        if self.lab_draft_dirty.take().is_some() {
+            let text = self.lab_ui.draft.clone();
+            let _ = self.save_lab_text(&text);
+            self.sync_lab_ui();
+        }
+    }
+
+    fn flush_lab_instruction(&mut self) {
+        if self.lab_instruction_dirty.take().is_some() {
+            let instr = self.lab_ui.instruction.clone();
+            let _ = self.save_lab_composer(&instr);
+            self.sync_lab_ui();
+        }
+    }
+
+    fn flush_lab_edits(&mut self) {
+        let had_draft = self.lab_draft_dirty.take().is_some();
+        let had_instr = self.lab_instruction_dirty.take().is_some();
+        if had_draft {
+            let text = self.lab_ui.draft.clone();
+            let _ = self.save_lab_text(&text);
+        }
+        if had_instr {
+            let instr = self.lab_ui.instruction.clone();
+            let _ = self.save_lab_composer(&instr);
+        }
+        if had_draft || had_instr {
+            self.sync_lab_ui();
+        }
+    }
+
+    fn clear_lab_unsaved_guards(&mut self) {
+        self.lab_draft_dirty = None;
+        self.lab_instruction_dirty = None;
+        self.lab_draft_save_error = None;
+        self.lab_instruction_save_error = None;
+    }
+
+    fn flush_claude_model(&mut self) {
+        if let Some((clean, _)) = self.pending_claude_model.take() {
+            self.settings.claude_model = clean;
+            self.settings_ui.claude_model_error = None;
+        }
+    }
+
+    fn flush_all_debounced(&mut self) {
+        self.flush_lab_edits();
+        self.flush_claude_model();
+    }
+
+    fn maybe_flush_debounced(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.lab_draft_dirty.is_some_and(|d| d.due(now)) {
+            self.flush_lab_draft();
+        }
+        if self.lab_instruction_dirty.is_some_and(|d| d.due(now)) {
+            self.flush_lab_instruction();
+        }
+        let claude_focused = ctx.memory(|m| m.has_focus(egui::Id::new("settings_claude_model")));
+        if self
+            .pending_claude_model
+            .as_ref()
+            .is_some_and(|(_, d)| !claude_focused || d.due(now))
+        {
+            self.flush_claude_model();
+        }
+        if self.lab_draft_dirty.is_some()
+            || self.lab_instruction_dirty.is_some()
+            || self.pending_claude_model.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn cancel_active_lab_job(&mut self) {
+        if let Some(job) = self.active_lab_job.take() {
+            job.cancel.store(true, Ordering::Release);
+            self.workspace.cancel_local(job.id);
+            self.record_lab_metric(&job, "canceled", "canceled");
+        }
+        self.lab_ui.busy_label.clear();
+        self.lab_ui.stream_chars = 0;
+    }
+
+    fn record_lab_metric(&mut self, job: &ActiveLabJob, outcome: &'static str, status: &'static str) {
+        let stage = match job.stage {
+            StageKind::Engineer => "engineer",
+            StageKind::Refine => "refine",
+            StageKind::Rebuild => "rebuild",
+            StageKind::Submit => "submit",
+            StageKind::Assess => "assess",
+        };
+        if self.lab_metrics.len() >= LAB_METRICS_CAP {
+            self.lab_metrics.pop_front();
+        }
+        self.lab_metrics.push_back(LabStageMetric {
+            stage,
+            provider: job.provider.id(),
+            model: job.model.clone(),
+            latency_ms: job.started_at.elapsed().as_millis() as u64,
+            outcome,
+            status,
+        });
+        self.cached_diagnostics_summary = None;
+    }
+
+    fn invalidate_vocab_cache(&mut self) {
+        self.cached_vocab_suggestions = None;
+    }
+
+    fn invalidate_history_cache(&mut self) {
+        self.cached_history_stats = None;
+    }
+
+    fn invalidate_model_cache(&mut self) {
+        self.cached_disk_models = None;
+        self.cached_model_status = None;
+        self.cached_diagnostics_summary = None;
+    }
+
+    fn refresh_api_keys(&mut self) {
+        self.cached_api_keys = compute_api_keys_present(self.preview());
+    }
+
+    fn push_storage_warning(&mut self, msg: String) {
+        if !self.storage_warnings.contains(&msg) {
+            self.storage_warnings.push(msg.clone());
+            self.toast(msg);
+        }
+    }
+
+    fn vocab_suggestions_cached(&mut self) -> &[String] {
+        if self.cached_vocab_suggestions.is_none() {
+            self.cached_vocab_suggestions = Some(storage::suggest_vocab(
+                &self.history,
+                &self.settings.vocab,
+                &self.settings.vocab_dismissed,
+                8,
+            ));
+        }
+        self.cached_vocab_suggestions.as_deref().unwrap_or(&[])
+    }
+
+    fn history_stats_cached(&mut self) -> &HistoryStatsView {
+        let today = current_date_key();
+        let needs_refresh = self
+            .cached_history_stats
+            .as_ref()
+            .is_none_or(|(d, _)| *d != today);
+        if needs_refresh {
+            let stats = self.build_history_stats();
+            self.cached_history_stats = Some((today, stats));
+        }
+        &self.cached_history_stats.as_ref().unwrap().1
+    }
+
+    fn model_status_cached(&mut self) -> &ModelStatusSnapshot {
+        let install_active = self.installer.is_active();
+        let benchmark_active = self.benchmarker.is_active();
+        let any_busy = install_active || benchmark_active;
+        let speech_dir = if self.preview() {
+            String::new()
+        } else {
+            models::speech_models_dir().to_string_lossy().into_owned()
+        };
+        let disk_stale = self.cached_disk_models.as_ref().is_none_or(|c| {
+            c.speech_dir != speech_dir || (c.was_busy && !any_busy)
+        });
+        if disk_stale {
+            let installed_whisper_ids = if self.preview() {
+                HashSet::new()
+            } else {
+                models::installed_managed_whisper_models(&models::speech_models_dir())
+                    .into_iter()
+                    .map(|e| e.id.to_owned())
+                    .collect()
+            };
+            self.cached_disk_models = Some(CachedDiskModels {
+                speech_dir,
+                installed_whisper_ids,
+                parakeet_installed: self.preview() || models::parakeet_installed(&self.settings),
+                saved_benchmarks: models::load_benchmarks(self.preview()),
+                was_busy: any_busy,
+            });
+            self.cached_model_status = None;
+        } else if let Some(disk) = self.cached_disk_models.as_mut() {
+            disk.was_busy = any_busy;
+        }
+
+        let active_id = models::active_speech_id(&self.settings);
+        let needs_rebuild = any_busy
+            || self.cached_model_status.as_ref().is_none_or(|s| {
+                s.active_speech_id != active_id
+                    || s.install_active != install_active
+                    || s.benchmark_active != benchmark_active
+            });
+        if needs_rebuild {
+            let disk = self.cached_disk_models.as_ref().unwrap();
+            self.cached_model_status = Some(self.build_model_status(disk, active_id));
+        }
+        self.cached_model_status.as_ref().unwrap()
+    }
+
+    fn diagnostics_summary_cached(&mut self) -> &str {
+        let engine_lbl = self.core.shared.lock().unwrap().engine_label();
+        let formatting_lbl = if self.settings.cleanup {
+            format!("{} (Ollama)", self.settings.local_model)
+        } else {
+            "Off".into()
+        };
+        let data_lbl = if self.preview() {
+            "Preview profile".into()
+        } else {
+            redacted_data_dir_label(&storage::data_dir())
+        };
+        let lab_line = self
+            .lab_metrics
+            .back()
+            .map(|last| {
+                format!(
+                    " | Prompt Lab: {} runs (last: {} via {}/{}, {}ms, {}, {})",
+                    self.lab_metrics.len(),
+                    last.stage,
+                    last.provider,
+                    last.model,
+                    last.latency_ms,
+                    last.outcome,
+                    last.status
+                )
+            })
+            .unwrap_or_default();
+        let summary = format!(
+            "Speech: {engine_lbl} | Formatting: {formatting_lbl} | Data: {data_lbl}{lab_line}"
         );
+        if self.cached_diagnostics_summary.as_deref() != Some(summary.as_str()) {
+            self.cached_diagnostics_summary = Some(summary);
+        }
+        self.cached_diagnostics_summary.as_deref().unwrap_or("")
     }
 
     fn sync_meetings_ui(&mut self) {
@@ -691,21 +1117,13 @@ impl ListenApp {
         }
     }
 
-    fn build_model_status(&self) -> ModelStatusSnapshot {
+    fn build_model_status(&self, disk: &CachedDiskModels, active_speech_id: String) -> ModelStatusSnapshot {
         let inst = self.installer.status();
         let bench = self.benchmarker.status();
-        let installed_whisper_ids: HashSet<String> = if self.preview() {
-            HashSet::new()
-        } else {
-            models::installed_managed_whisper_models(&models::speech_models_dir())
-                .into_iter()
-                .map(|e| e.id.to_owned())
-                .collect()
-        };
         ModelStatusSnapshot {
-            active_speech_id: models::active_speech_id(&self.settings),
-            parakeet_installed: self.preview() || models::parakeet_installed(&self.settings),
-            installed_whisper_ids,
+            active_speech_id,
+            parakeet_installed: disk.parakeet_installed,
+            installed_whisper_ids: disk.installed_whisper_ids.clone(),
             install_active: self.installer.is_active(),
             install_target_id: inst["id"].as_str().unwrap_or("").to_owned(),
             install_stage: inst["status"].as_str().unwrap_or("").to_owned(),
@@ -723,7 +1141,7 @@ impl ListenApp {
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0),
             benchmark_error: bench["error"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-            saved_benchmarks: models::load_benchmarks(self.preview()),
+            saved_benchmarks: disk.saved_benchmarks.clone(),
         }
     }
 
@@ -740,44 +1158,124 @@ impl ListenApp {
         let (provider, model) = cleanup::prompt_route(&settings, checking);
         let model = model.to_owned();
         let id = request.id;
+        if self.preview() {
+            self.workspace.finish_local(
+                id,
+                Err("Sample mode skips AI model requests.".into()),
+                "",
+            );
+            self.lab_ui.busy_label.clear();
+            self.lab_ui.stream_chars = 0;
+            self.sync_lab_ui();
+            return false;
+        }
         let core = self.core.clone();
         let draft_stamp = self.draft_change_stamp;
-        self.lab_ui.busy_label = if checking {
-            format!("Checking prompt with {model}…")
-        } else {
-            format!("Running Prompt Lab with {model}…")
+        self.lab_ui.busy_label = match request.stage {
+            StageKind::Assess => format!("Checking prompt with {model}…"),
+            StageKind::Refine => format!("Refining and scoring with {model}…"),
+            StageKind::Engineer => format!("Engineering and scoring with {model}…"),
+            StageKind::Rebuild | StageKind::Submit => format!("Writing with {model}…"),
         };
+        self.lab_ui.stream_chars = 0;
         self.lab_ui.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream_chars = Arc::new(AtomicUsize::new(0));
+        self.active_lab_job = Some(ActiveLabJob {
+            id,
+            stage: request.stage,
+            provider,
+            model: model.clone(),
+            started_at: Instant::now(),
+            cancel: cancel.clone(),
+            stream_chars: stream_chars.clone(),
+            json_output: request.json_output,
+        });
         let started = std::thread::Builder::new().name("prompt-lab".into()).spawn(move || {
-            let result = cleanup::run_prompt_stage(
+            let mut last_repaint = Instant::now();
+            let mut on_chunk = |chunk: &str| {
+                if !cancel.load(Ordering::Acquire) {
+                    stream_chars.fetch_add(chunk.chars().count(), Ordering::Relaxed);
+                    if last_repaint.elapsed() >= Duration::from_millis(120) {
+                        last_repaint = Instant::now();
+                        core.repaint();
+                    }
+                }
+            };
+            let result = cleanup::run_prompt_stage_cancelable(
                 provider,
                 &model,
                 &settings,
                 &request.system,
                 &request.user_prompt,
                 request.json_output,
-                || core.settings.lock().unwrap().cloud_enabled && storage::record_api_attempt().is_ok(),
+                || {
+                    let allowed = core.settings.lock().unwrap().cloud_enabled;
+                    if allowed {
+                        if let Err(err) = storage::record_api_attempt() {
+                            crate::diagnostics::error(&format!(
+                                "Could not record cloud API attempt count ({:?}).",
+                                err.kind()
+                            ));
+                        }
+                    }
+                    allowed
+                },
+                Some(&cancel),
+                (!request.json_output).then_some(&mut on_chunk as &mut dyn FnMut(&str)),
             );
             core.emit(UiEvent::LocalSuggestion {
                 id,
                 result,
                 model,
                 draft_stamp,
-                settings: Box::new(settings),
             });
         });
         if started.is_err() {
+            if let Some(job) = self.active_lab_job.take() {
+                self.record_lab_metric(&job, "error", "spawn_failed");
+            }
             self.workspace.finish_local(id, Err("Listen could not start the request. Try again.".into()), "");
             self.lab_ui.busy_label.clear();
+            self.lab_ui.stream_chars = 0;
             self.lab_ui.error = Some("Could not start Prompt Lab worker.".into());
             return false;
         }
         true
     }
 
-    fn trigger_lab_stage(&mut self, name: &str, args: &[Value]) {
+    fn lab_stage_blocked_error(
+        &self,
+        requires_no_pending: bool,
+        check_instruction_save: bool,
+    ) -> Option<String> {
         if self.core.phase() != Phase::Idle {
-            self.lab_ui.error = Some("Finish the active recording first.".into());
+            return Some("Finish the active recording first.".into());
+        }
+        if self.workspace.is_read_only() {
+            return Some("Prompt Lab is read-only until draft recovery is resolved.".into());
+        }
+        if let Some(err) = self.lab_draft_save_error.as_ref() {
+            return Some(err.clone());
+        }
+        if check_instruction_save {
+            if let Some(err) = self.lab_instruction_save_error.as_ref() {
+                return Some(err.clone());
+            }
+        }
+        if requires_no_pending && self.lab_ui.candidate.is_some() {
+            return Some(
+                "Open Compare suggestion to apply or discard the earlier suggestion before continuing.".into(),
+            );
+        }
+        None
+    }
+
+    fn trigger_lab_stage(&mut self, name: &str, args: &[Value]) {
+        self.flush_all_debounced();
+        let requires_no_pending = matches!(name, "improve" | "rebuild" | "submit");
+        if let Some(err) = self.lab_stage_blocked_error(requires_no_pending, name == "submit") {
+            self.lab_ui.error = Some(err);
             return;
         }
         if name == "improve" {
@@ -789,17 +1287,40 @@ impl ListenApp {
         let settings = self.settings.clone();
         let checking = matches!(name, "feedback" | "review_candidate" | "improve");
         let (_, model) = cleanup::prompt_route(&settings, checking);
-        let Some(request) = self.workspace.begin_local(name, args, model, settings.prompt_target) else {
-            self.lab_ui.error = Some("Draft is empty or a Prompt Lab request is already running.".into());
+        let Some(request) = self.workspace.begin_local_with_context(
+            name,
+            args,
+            model,
+            settings.prompt_target,
+            &settings.vocab,
+            self.lab_app_context.as_deref(),
+        ) else {
+            self.lab_ui.error = Some(
+                self.lab_stage_blocked_error(requires_no_pending, name == "submit")
+                    .unwrap_or_else(|| "Draft is empty or a Prompt Lab request is already running.".into()),
+            );
             return;
         };
         self.run_workspace_stage(request, settings, checking);
     }
 
+    fn switch_page(&mut self, next: Page) {
+        if self.page != next {
+            self.flush_all_debounced();
+            if matches!(next, Page::Lab | Page::Settings) {
+                self.refresh_api_keys();
+            }
+            if next == Page::Settings {
+                self.invalidate_model_cache();
+            }
+            self.page = next;
+        }
+    }
+
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
         for action in actions {
             match action {
-                UiAction::GoPage(p) => self.page = p,
+                UiAction::GoPage(p) => self.switch_page(p),
                 UiAction::RequestQuit => self.request_quit(ctx),
                 UiAction::CopyText(text, label) => {
                     if !text.is_empty() {
@@ -832,6 +1353,11 @@ impl ListenApp {
                             let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
                             self.sync_lab_ui();
                         }
+                    }
+                }
+                UiAction::DismissStorageWarning(idx) => {
+                    if idx < self.storage_warnings.len() {
+                        self.storage_warnings.remove(idx);
                     }
                 }
 
@@ -869,6 +1395,7 @@ impl ListenApp {
                     Ok(clean) => {
                         self.vocab_buf = clean.clone();
                         self.settings.vocab = clean;
+                        self.invalidate_vocab_cache();
                     }
                     Err(msg) => {
                         self.vocab_buf = self.settings.vocab.clone();
@@ -879,6 +1406,7 @@ impl ListenApp {
                     match crate::settings_bridge::add_vocab_word(&mut self.settings, &word) {
                         Ok(true) => {
                             self.vocab_buf = self.settings.vocab.clone();
+                            self.invalidate_vocab_cache();
                             self.toast(format!("Added “{}” to vocabulary", word.trim()));
                         }
                         Ok(false) => {}
@@ -888,21 +1416,65 @@ impl ListenApp {
                 UiAction::DismissVocabSuggestion(word) => {
                     if let Err(msg) = crate::settings_bridge::dismiss_vocab_word(&mut self.settings, &word) {
                         self.toast(msg);
+                    } else {
+                        self.invalidate_vocab_cache();
                     }
                 }
                 UiAction::ClearDismissedVocab => {
                     self.settings.vocab_dismissed.clear();
+                    self.invalidate_vocab_cache();
                     self.toast("Cleared dismissed vocabulary suggestions");
                 }
 
                 // Prompt Lab
                 UiAction::LabDraftChanged(text) => {
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                    self.lab_ui.draft = text.clone();
-                    self.save_lab_text(&text);
+                    self.cancel_active_lab_job();
+                    let normalized = if text.contains('\r') {
+                        text.replace("\r\n", "\n").replace('\r', "\n")
+                    } else {
+                        text
+                    };
+                    self.lab_ui.draft = normalized;
+                    self.lab_ui.assessment_stale = true;
+                    self.lab_ui.saved_note = "Unsaved edits…".into();
+                    let now = Instant::now();
+                    match &mut self.lab_draft_dirty {
+                        Some(d) => d.touch(now),
+                        slot => *slot = Some(DebouncedEdit::new(now)),
+                    }
+                    self.core.shared.lock().unwrap().active_draft =
+                        Some((self.workspace.context(), self.draft_change_stamp));
+                }
+                UiAction::LabDraftBlurred => {
+                    self.flush_lab_draft();
+                }
+                UiAction::LabInstructionChanged(instr) => {
+                    self.lab_ui.instruction = instr;
+                    if self
+                        .active_lab_job
+                        .as_ref()
+                        .is_some_and(|job| job.stage == StageKind::Submit)
+                    {
+                        self.cancel_active_lab_job();
+                    }
+                    self.lab_ui.saved_note = "Unsaved edits…".into();
+                    let now = Instant::now();
+                    match &mut self.lab_instruction_dirty {
+                        Some(d) => d.touch(now),
+                        slot => *slot = Some(DebouncedEdit::new(now)),
+                    }
+                }
+                UiAction::LabCancel => {
+                    self.cancel_active_lab_job();
+                    self.sync_lab_ui();
                 }
                 UiAction::LabNewDraft => {
+                    self.cancel_active_lab_job();
+                    self.flush_lab_edits();
+                    self.clear_lab_unsaved_guards();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                    self.lab_app_context = None;
                     let _ = self.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.instruction.clear();
@@ -911,14 +1483,9 @@ impl ListenApp {
                     self.sync_lab_ui();
                 }
                 UiAction::LabEngineer => {
-                    if self.core.phase() != Phase::Idle {
-                        self.lab_ui.error = Some("Finish the active recording first.".into());
-                        continue;
-                    }
-                    if self.lab_ui.candidate.is_some() {
-                        self.lab_ui.error = Some(
-                            "Open Compare suggestion to apply or discard the earlier suggestion before continuing.".into(),
-                        );
+                    self.flush_all_debounced();
+                    if let Some(err) = self.lab_stage_blocked_error(true, false) {
+                        self.lab_ui.error = Some(err);
                         continue;
                     }
                     let ctx_id = self.workspace.context();
@@ -926,59 +1493,89 @@ impl ListenApp {
                     let settings = self.settings.clone();
                     let model_name = cleanup::prompt_route(&settings, false).1.to_owned();
                     let try_refine = self.lab_ui.assessment.is_some() && !self.lab_ui.assessment_stale;
+                    let app_ctx = self.lab_app_context.as_deref();
                     let req = if try_refine {
                         self.workspace
-                            .begin_local("draft_pass", &[json!(ctx_id), json!(text), json!(true)], &model_name, settings.prompt_target)
+                            .begin_local_with_context(
+                                "draft_pass",
+                                &[json!(ctx_id), json!(text), json!(true)],
+                                &model_name,
+                                settings.prompt_target,
+                                &settings.vocab,
+                                app_ctx,
+                            )
                             .or_else(|| {
-                                self.workspace.begin_local(
+                                self.workspace.begin_local_with_context(
                                     "draft_pass",
                                     &[json!(ctx_id), json!(text), json!(false)],
                                     &model_name,
                                     settings.prompt_target,
+                                    &settings.vocab,
+                                    app_ctx,
                                 )
                             })
                     } else {
-                        self.workspace.begin_local(
+                        self.workspace.begin_local_with_context(
                             "draft_pass",
                             &[json!(ctx_id), json!(text), json!(false)],
                             &model_name,
                             settings.prompt_target,
+                            &settings.vocab,
+                            app_ctx,
                         )
                     };
                     if let Some(request) = req {
                         self.lab_ui.status_note.clear();
                         self.run_workspace_stage(request, settings, false);
-                        self.lab_ui.busy_label = if try_refine {
-                            format!("Refining and scoring with {model_name}…")
-                        } else {
-                            format!("Engineering and scoring with {model_name}…")
-                        };
                     } else {
-                        self.lab_ui.error = Some("Draft is empty or a Prompt Lab request is already running.".into());
+                        self.lab_ui.error = Some(
+                            self.lab_stage_blocked_error(true, false)
+                                .unwrap_or_else(|| "Draft is empty or a Prompt Lab request is already running.".into()),
+                        );
                     }
                 }
                 UiAction::LabSuggestChanges => {
-                    self.trigger_lab_stage("improve", &[]);
+                    self.flush_lab_edits();
+                    let ctx_id = self.workspace.context();
+                    let text = self.lab_ui.draft.clone();
+                    self.trigger_lab_stage("improve", &[json!(ctx_id), json!(text)]);
                 }
                 UiAction::LabRewriteScratch => {
-                    self.trigger_lab_stage("rebuild", &[]);
+                    self.flush_lab_edits();
+                    let ctx_id = self.workspace.context();
+                    let text = self.lab_ui.draft.clone();
+                    self.trigger_lab_stage("rebuild", &[json!(ctx_id), json!(text)]);
                 }
                 UiAction::LabApplyInstruction(instr) => {
-                    self.save_lab_composer(&instr);
+                    self.flush_lab_edits();
+                    self.lab_instruction_dirty = None;
+                    if !self.save_lab_composer(&instr) {
+                        if let Some(err) = self.lab_stage_blocked_error(true, true) {
+                            self.lab_ui.error = Some(err);
+                        }
+                        continue;
+                    }
                     let ctx_id = self.workspace.context();
-                    self.trigger_lab_stage("submit", &[json!(instr), json!(ctx_id)]);
+                    let text = self.lab_ui.draft.clone();
+                    self.trigger_lab_stage("submit", &[json!(instr), json!(ctx_id), json!(text)]);
                 }
                 UiAction::LabScoreDraft => {
+                    self.flush_lab_edits();
                     let ctx_id = self.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("feedback", &[json!(ctx_id), json!(text)]);
                 }
                 UiAction::LabApplyCandidate => {
+                    self.flush_lab_edits();
                     if let Some(cand) = &self.lab_ui.candidate {
                         let applied = self.workspace.call(
                             "apply_candidate",
                             &[json!(cand.id), json!(cand.version_idx as u64)],
                         ) == Some(json!(true));
+                        if applied {
+                            self.lab_draft_dirty = None;
+                            self.lab_draft_save_error = None;
+                        }
                         self.lab_ui.compare_open = false;
                         self.sync_lab_ui();
                         if applied {
@@ -989,6 +1586,7 @@ impl ListenApp {
                     }
                 }
                 UiAction::LabDiscardCandidate => {
+                    self.flush_lab_edits();
                     if let Some(cand) = &self.lab_ui.candidate {
                         let _ = self.workspace.call("discard_candidate", &[json!(cand.id)]);
                         self.lab_ui.compare_open = false;
@@ -996,6 +1594,7 @@ impl ListenApp {
                     }
                 }
                 UiAction::LabReviewCandidate => {
+                    self.flush_lab_edits();
                     if let Some(cand) = &self.lab_ui.candidate {
                         let id = cand.id;
                         let ver = cand.version_idx as u64;
@@ -1003,11 +1602,18 @@ impl ListenApp {
                     }
                 }
                 UiAction::LabSelectRevision(idx) => {
-                    let _ = self.workspace.call("select_rev", &[json!(idx as u64)]);
+                    self.cancel_active_lab_job();
+                    self.flush_lab_edits();
+                    self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                    if self.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
+                        self.lab_draft_dirty = None;
+                        self.lab_draft_save_error = None;
+                    }
                     self.sync_lab_ui();
                 }
                 UiAction::LabPasteDraft => self.paste_draft(ctx),
                 UiAction::LabSaveFavorite(name) => {
+                    self.flush_lab_edits();
                     let (when, _) = storage::now_stamp();
                     let preview = self.preview();
                     match save_favorite_with(
@@ -1032,6 +1638,8 @@ impl ListenApp {
                     }
                 }
                 UiAction::LabLoadFavorite(idx) => {
+                    self.cancel_active_lab_job();
+                    self.flush_lab_edits();
                     if let Some(f) = self.favorites.get_mut(idx) {
                         let prev_uses = f.uses;
                         f.uses = f.uses.saturating_add(1);
@@ -1041,7 +1649,7 @@ impl ListenApp {
                                 if let Some(f) = self.favorites.get_mut(idx) {
                                     f.uses = prev_uses;
                                 }
-                                eprintln!("could not save favorite use count: {e}");
+                                self.push_storage_warning(format!("Could not save favorite use count: {e}"));
                             }
                         }
                         if !self.lab_ui.draft.trim().is_empty()
@@ -1051,11 +1659,13 @@ impl ListenApp {
                             let _ = self.workspace.call("new_draft", &[]);
                         }
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                        self.lab_app_context = None;
+                        self.clear_lab_unsaved_guards();
                         self.lab_ui.draft = text.clone();
                         self.lab_ui.instruction.clear();
                         self.lab_ui.candidate = None;
                         self.lab_ui.compare_open = false;
-                        self.save_lab_text(&text);
+                        let _ = self.save_lab_text(&text);
                         self.sync_lab_ui();
                         if self.workspace.is_read_only() {
                             self.lab_ui.draft = text;
@@ -1078,11 +1688,18 @@ impl ListenApp {
                     }
                 }
                 UiAction::LabRestoreArchived(id) => {
-                    let _ = self.workspace.call("restore_draft", &[json!(id)]);
+                    self.cancel_active_lab_job();
+                    self.flush_lab_edits();
+                    self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                    self.lab_app_context = None;
+                    if self.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
+                        self.clear_lab_unsaved_guards();
+                    }
                     self.sync_lab_ui();
                     self.toast("Restored draft");
                 }
                 UiAction::LabDeleteArchived(id) => {
+                    self.flush_lab_edits();
                     let _ = self.workspace.call("delete_draft", &[json!(id), json!("DELETE")]);
                     self.sync_lab_ui();
                     self.toast("Deleted archived draft");
@@ -1159,12 +1776,19 @@ impl ListenApp {
                         }
                         self.history.clear();
                         self.history_ui.confirm_clear = false;
+                        self.invalidate_history_cache();
+                        self.invalidate_vocab_cache();
                         self.toast("History cleared");
                     }
                 }
 
                 // Settings
-                UiAction::SetCommandHotkey(hk) => self.settings.command_hotkey = hk,
+                UiAction::SetCommandHotkey(hk) => {
+                    match crate::settings_bridge::validate_command_hotkey_choice(hk, &self.settings) {
+                        Ok(clean) => self.settings.command_hotkey = clean,
+                        Err(msg) => self.toast(msg),
+                    }
+                }
                 UiAction::SetMicrophone(mic) => self.settings.microphone = mic,
                 UiAction::SetDestination(d) => self.settings.destination = d,
                 UiAction::SetLivePreview(v) => self.settings.live_preview = v,
@@ -1183,14 +1807,22 @@ impl ListenApp {
                     } else {
                         self.settings.speech_engine = e;
                         self.persist();
+                        self.invalidate_model_cache();
                         self.core.send(Cmd::ReloadEngine);
                     }
                 }
-                UiAction::SetCleanup(v) => self.settings.cleanup = v,
+                UiAction::SetCleanup(v) => {
+                    self.settings.cleanup = v;
+                    self.cached_diagnostics_summary = None;
+                }
                 UiAction::SetStyle(s) => self.settings.style = s,
-                UiAction::SetLocalModel(m) => self.settings.local_model = m,
+                UiAction::SetLocalModel(m) => {
+                    self.settings.local_model = m;
+                    self.cached_diagnostics_summary = None;
+                }
                 UiAction::RefreshModels => {
                     self.refresh_local_models_async();
+                    self.invalidate_model_cache();
                     self.toast("Refreshing Ollama models…");
                 }
                 UiAction::InstallSpeechModel(id) => {
@@ -1198,6 +1830,7 @@ impl ListenApp {
                         self.toast("Stop the active meeting or benchmark before installing a speech model.");
                     } else {
                         let res = self.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview());
+                        self.invalidate_model_cache();
                         if res["ok"].as_bool() != Some(true) {
                             self.toast(res["message"].as_str().unwrap_or("Could not start install"));
                         }
@@ -1219,6 +1852,8 @@ impl ListenApp {
                             self.settings = self.core.settings.lock().unwrap().clone();
                             self.saved = self.settings.clone();
                             self.vocab_buf = self.settings.vocab.clone();
+                            self.invalidate_vocab_cache();
+                            self.invalidate_model_cache();
                             self.toast("Switched active speech model");
                         } else {
                             self.toast("Could not switch to that speech model.");
@@ -1227,6 +1862,7 @@ impl ListenApp {
                 }
                 UiAction::CancelModelInstall => {
                     self.installer.cancel();
+                    self.invalidate_model_cache();
                     self.toast("Install canceled");
                 }
                 UiAction::StartBenchmark => {
@@ -1240,6 +1876,7 @@ impl ListenApp {
                         self.toast("Finish active dictation, meeting, model install, or Prompt Lab work first.");
                     } else {
                         let res = self.benchmarker.start(self.settings.clone(), "", self.preview());
+                        self.invalidate_model_cache();
                         if res["ok"].as_bool() == Some(true) {
                             self.core
                                 .benchmark_active
@@ -1251,6 +1888,7 @@ impl ListenApp {
                 }
                 UiAction::CancelBenchmark => {
                     self.benchmarker.cancel();
+                    self.invalidate_model_cache();
                     self.core
                         .benchmark_active
                         .store(self.benchmarker.is_active(), Ordering::Relaxed);
@@ -1305,10 +1943,35 @@ impl ListenApp {
                 UiAction::SetEngineLocalModel(m) => self.settings.engine_local_model = m,
                 UiAction::SetJudgeLocalModel(m) => self.settings.judge_local_model = m,
                 UiAction::SetCloudEnabled(v) => self.settings.cloud_enabled = v,
-                UiAction::SetClaudeModel(m) => self.settings.claude_model = m,
+                UiAction::SetClaudeModel(m) => {
+                    self.settings_ui.claude_model_input = m.clone();
+                    match storage::validate_claude_model(&m) {
+                        Ok(clean) => {
+                            self.settings_ui.claude_model_error = None;
+                            let now = Instant::now();
+                            match &mut self.pending_claude_model {
+                                Some((val, deb)) => {
+                                    *val = clean;
+                                    deb.touch(now);
+                                }
+                                slot => *slot = Some((clean, DebouncedEdit::new(now))),
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_claude_model = None;
+                            self.settings_ui.claude_model_error = Some(err);
+                        }
+                    }
+                }
+                UiAction::FlushClaudeModel => {
+                    self.flush_claude_model();
+                }
                 UiAction::ClearDrafts => {
-                    let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
+                    self.cancel_active_lab_job();
+                    self.clear_lab_unsaved_guards();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                    self.lab_app_context = None;
+                    let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.instruction.clear();
                     self.lab_ui.candidate = None;
@@ -1413,12 +2076,21 @@ impl ListenApp {
             anchor: sh.last_target.map_or(0, winput::Target::window),
             engine: sh.engine.clone(),
             status: sh.status.clone(),
-            lab_busy: sh.lab_busy,
             live_text: sh.live_text.clone(),
             live_note: sh.live_note.clone(),
             outcome,
         };
         drop(sh);
+        if let Some(job) = &self.active_lab_job {
+            if !job.json_output {
+                self.lab_ui.stream_chars = job.stream_chars.load(Ordering::Relaxed);
+            }
+        }
+        if !self.preview() {
+            if let Some(err) = storage::take_history_error() {
+                self.push_storage_warning(err);
+            }
+        }
         if self.demo_recording {
             self.snap.phase = Phase::Recording;
             self.snap.started = Some(
@@ -1458,35 +2130,69 @@ impl ListenApp {
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                UiEvent::History(e) => self.history.push(e),
+                UiEvent::History(e) => {
+                    self.history.push(e);
+                    self.invalidate_history_cache();
+                    self.invalidate_vocab_cache();
+                }
                 UiEvent::Retained { text, reason } => self.retained.push((text, reason)),
-                UiEvent::ToWorkspace(t, draft) => {
-                    if let Some((context, _)) = draft.filter(|(_, stamp)| *stamp == self.draft_change_stamp) {
-                        self.workspace.accept_dictation(&t, context);
-                    } else {
-                        let mut next = self.lab_ui.draft.trim_end().to_owned();
-                        if !next.is_empty() {
-                            next.push_str("\n\n");
+                UiEvent::ToWorkspace(t, draft, app_label) => {
+                    self.flush_lab_edits();
+                    if self.workspace.is_read_only() {
+                        self.workspace.retain_text(
+                            &t,
+                            "Prompt Lab is read-only. Copy your dictation from recovery.",
+                        );
+                    } else if let Some((context, _)) =
+                        draft.filter(|(_, stamp)| *stamp == self.draft_change_stamp)
+                    {
+                        if self.workspace.accept_dictation(&t, context) && app_label.is_some() {
+                            self.lab_app_context = app_label;
                         }
-                        next.push_str(t.trim());
-                        self.save_lab_text(&next);
+                    } else {
+                        self.workspace.retain_text(
+                            &t,
+                            "The active draft changed while dictating. Copy your dictation into the draft you want.",
+                        );
                     }
                     self.sync_lab_ui();
                 }
-                UiEvent::LabDone(Ok(t)) => {
-                    self.lab_ui.error = None;
-                    self.save_lab_text(&t);
-                    self.sync_lab_ui();
-                }
-                UiEvent::LabDone(Err(e)) => self.lab_ui.error = Some(e),
-                UiEvent::LocalSuggestion { id, result, model, draft_stamp, settings } => {
+                UiEvent::LocalSuggestion { id, result, model, draft_stamp } => {
+                    self.invalidate_history_cache();
+                    let finished_job = if self.active_lab_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.active_lab_job.take()
+                    } else {
+                        None
+                    };
+                    let Some(job) = finished_job else {
+                        self.workspace.cancel_local(id);
+                        continue;
+                    };
+                    self.lab_ui.stream_chars = 0;
                     if draft_stamp != self.draft_change_stamp {
+                        self.record_lab_metric(&job, "stale", "stale");
                         self.workspace.cancel_local(id);
                         self.lab_ui.busy_label.clear();
+                        self.sync_lab_ui();
                         continue;
                     }
+                    match &result {
+                        Ok(_) => self.record_lab_metric(&job, "ok", "ok"),
+                        Err(err) if err == "Request canceled." => {
+                            self.record_lab_metric(&job, "canceled", "canceled");
+                            self.workspace.cancel_local(id);
+                            self.lab_ui.busy_label.clear();
+                            self.sync_lab_ui();
+                            continue;
+                        }
+                        Err(err) => {
+                            self.record_lab_metric(&job, "error", classify_lab_error(err));
+                        }
+                    }
                     if let Some(request) = self.workspace.finish_local(id, result, &model) {
-                        self.run_workspace_stage(request, *settings, true);
+                        self.flush_claude_model();
+                        let live_settings = self.settings.clone();
+                        self.run_workspace_stage(request, live_settings, true);
                     } else if let Some(pass_id) = self
                         .workspace
                         .call("get_lab", &[])
@@ -1502,6 +2208,7 @@ impl ListenApp {
                 UiEvent::Models { models, available } => {
                     self.ollama_available = available;
                     self.models = models;
+                    self.invalidate_model_cache();
                 }
             }
         }
@@ -1537,8 +2244,13 @@ impl ListenApp {
     fn persist(&mut self) {
         if self.settings != self.saved {
             if !self.preview() {
-                storage::save_settings(&self.settings);
+                if let Err(e) = storage::save_settings_checked(&self.settings) {
+                    self.push_storage_warning(format!("Could not save settings: {e}"));
+                    return;
+                }
             }
+            self.storage_warnings
+                .retain(|w| !w.starts_with("Could not save settings:"));
             *self.core.settings.lock().unwrap() = self.settings.clone();
             self.saved = self.settings.clone();
         }
@@ -1567,11 +2279,11 @@ impl ListenApp {
                 handles_esc && i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
-        if p1 { self.page = Page::Dictate; }
-        if p2 { self.page = Page::Lab; }
-        if p3 { self.page = Page::Meetings; }
-        if p4 { self.page = Page::History; }
-        if p5 { self.page = Page::Settings; }
+        if p1 { self.switch_page(Page::Dictate); }
+        if p2 { self.switch_page(Page::Lab); }
+        if p3 { self.switch_page(Page::Meetings); }
+        if p4 { self.switch_page(Page::History); }
+        if p5 { self.switch_page(Page::Settings); }
         if k {
             self.palette_open = !self.palette_open;
             self.palette_query.clear();
@@ -1595,6 +2307,7 @@ impl ListenApp {
     }
 
     fn paste_draft(&mut self, ctx: &egui::Context) {
+        self.flush_lab_edits();
         let text = self.lab_ui.draft.trim().to_owned();
         if text.is_empty() {
             self.toast("The draft is empty");
@@ -1606,14 +2319,9 @@ impl ListenApp {
             }
             return;
         }
-        let target = self
-            .core
-            .shared
-            .lock()
-            .unwrap()
-            .last_target
-            .filter(|target| !target.is_ours())
-            .or(self.launch_target);
+        let fg_target = winput::capture_target();
+        let last_target = self.core.shared.lock().unwrap().last_target;
+        let target = resolve_paste_target(fg_target, last_target, self.launch_target);
         if target.is_some_and(|target| self.core.queue_draft_delivery(text, target)) {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         } else {
@@ -1633,8 +2341,8 @@ impl ListenApp {
             }
             match a {
                 TrayAction::Open => {}
-                TrayAction::PromptLab => self.page = Page::Lab,
-                TrayAction::Settings => self.page = Page::Settings,
+                TrayAction::PromptLab => self.switch_page(Page::Lab),
+                TrayAction::Settings => self.switch_page(Page::Settings),
                 TrayAction::CopyFavorite(i) => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
                         self.toast("Resolve clipboard recovery in Listen first");
@@ -1713,6 +2421,8 @@ impl ListenApp {
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         if should_hide_on_close(self.tray.is_some(), self.preview()) {
+            self.flush_all_debounced();
+            self.persist();
             if self.hotkey_modal.open || self.hotkey_lease.is_some() {
                 self.cancel_hotkey_modal();
             }
@@ -1723,10 +2433,8 @@ impl ListenApp {
     }
 
     fn can_safely_restart(&mut self) -> Result<(), &'static str> {
-        let (phase, lab_busy) = {
-            let live = self.core.shared.lock().unwrap();
-            (live.phase, live.lab_busy)
-        };
+        self.flush_all_debounced();
+        let phase = self.core.shared.lock().unwrap().phase;
         if phase == Phase::Recording {
             return Err("Finish or cancel the recording first.");
         }
@@ -1740,7 +2448,6 @@ impl ListenApp {
             return Err("Wait for the active model install or benchmark to finish first.");
         }
         if phase == Phase::Working
-            || lab_busy
             || self.workspace.busy()
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
@@ -1773,6 +2480,8 @@ impl ListenApp {
             self.core.capture_paused.store(was_paused, Ordering::Release);
             return;
         }
+        self.cancel_active_lab_job();
+        self.flush_all_debounced();
         self.persist();
         storage::flush_history_updates();
         let current_exe = match std::env::current_exe() {
@@ -1815,10 +2524,7 @@ impl ListenApp {
             core.capture_paused.store(was_paused, Ordering::Release);
             Err(message)
         };
-        let (phase, lab_busy) = {
-            let live = self.core.shared.lock().unwrap();
-            (live.phase, live.lab_busy)
-        };
+        let phase = self.core.shared.lock().unwrap().phase;
         if phase == Phase::Recording {
             return reject(&self.core, "Finish or cancel the recording, then close Listen.");
         }
@@ -1826,12 +2532,13 @@ impl ListenApp {
             return reject(&self.core, "Stop or cancel the active meeting recording, then close Listen.");
         }
         if phase == Phase::Working
-            || lab_busy
-            || self.workspace.busy()
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
             return reject(&self.core, "Listen is still working. Wait for it to finish, then close Listen.");
         }
+        self.cancel_active_lab_job();
+        self.flush_all_debounced();
+        self.persist();
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
             return reject(&self.core, "Copy or save your recovered text before closing Listen.");
@@ -2025,24 +2732,28 @@ impl ListenApp {
         actions
     }
 
+    fn ensure_view_caches(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_window_focused {
+            self.refresh_api_keys();
+        }
+        self.was_window_focused = focused;
+
+        let _ = self.vocab_suggestions_cached();
+        let _ = self.history_stats_cached();
+        let _ = self.model_status_cached();
+        self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
+    }
+
     fn render_central(&mut self, ctx: &egui::Context, p: &Palette, max_w: f32, margin: Margin, actions: &mut Vec<UiAction>) {
-        // Prepare snapshots for view
+        // Prepare cached snapshots for view
+        self.ensure_view_caches(ctx);
         let (hotkey_display, hotkey_parts) = self.hotkey_display_parts();
-        let vocab_suggestions = storage::suggest_vocab(&self.history, &self.settings.vocab, &self.settings.vocab_dismissed, 8);
-        let history_stats = self.build_history_stats();
-        let model_status = self.build_model_status();
+        let vocab_suggestions = self.cached_vocab_suggestions.as_deref().unwrap_or(&[]);
+        let history_stats = &self.cached_history_stats.as_ref().unwrap().1;
+        let model_status = self.cached_model_status.as_ref().unwrap();
         let update_status = self.updater.snapshot();
-        let api_keys_present = (
-            !self.preview() && cleanup::provider_key(PromptProvider::Anthropic).is_some(),
-            !self.preview() && cleanup::provider_key(PromptProvider::OpenAi).is_some(),
-            !self.preview() && cleanup::provider_key(PromptProvider::Gemini).is_some(),
-        );
-        self.settings_ui.diagnostics_summary = format!(
-            "Speech: {} | Formatting: {} | Data: {}",
-            self.core.shared.lock().unwrap().engine_label(),
-            if self.settings.cleanup { format!("{} (Ollama)", self.settings.local_model) } else { "Off".into() },
-            if self.preview() { "Preview profile".into() } else { storage::data_dir().display().to_string() },
-        );
+        let api_keys_present = self.cached_api_keys;
 
         let show_update_banner = !self.preview() && self.snap.phase != Phase::Recording;
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
@@ -2058,13 +2769,13 @@ impl ListenApp {
             snap: &self.snap,
             levels: &self.levels,
             history: &self.history,
-            history_stats: &history_stats,
+            history_stats,
             favorites: &self.favorites,
-            vocab_suggestions: &vocab_suggestions,
+            vocab_suggestions,
             models: &self.models,
             ollama_available: self.ollama_available,
             mics: &self.mics,
-            model_status: &model_status,
+            model_status,
             update_status: &update_status,
             api_keys_present,
             hotkey_display: &hotkey_display,
@@ -2094,6 +2805,9 @@ impl ListenApp {
                             ui.set_max_width(w);
                             if show_update_banner {
                                 render_update_banner(ui, p, &update_status, actions);
+                            }
+                            if !self.storage_warnings.is_empty() {
+                                render_storage_warning_banners(ui, p, &self.storage_warnings, actions);
                             }
                             match self.page {
                                 Page::Dictate => ui::dictate_lab::render_dictate(
@@ -2233,7 +2947,7 @@ impl ListenApp {
         if let Some(cmd) = picked {
             self.palette_open = false;
             match cmd {
-                PCmd::Go(pg) => self.page = pg,
+                PCmd::Go(pg) => self.switch_page(pg),
                 PCmd::Theme(t) => self.settings.theme = t,
                 PCmd::Layout(l) => self.settings.layout = l,
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
@@ -2264,7 +2978,7 @@ impl ListenApp {
                     if self.preview() {
                         self.toast("Sample mode skips online update checks.");
                     } else {
-                        self.page = Page::Settings;
+                        self.switch_page(Page::Settings);
                         self.settings_ui.section = SettingsSection::System;
                         self.updater.check_async(Duration::ZERO, false);
                     }
@@ -2446,6 +3160,7 @@ impl eframe::App for ListenApp {
         self.drain_events();
         self.sync_meetings_ui();
         self.close_step(ctx);
+        self.maybe_flush_debounced(ctx);
         self.shortcuts(ctx);
         self.apply_settings(ctx);
         self.tick_levels();
@@ -2463,7 +3178,7 @@ impl eframe::App for ListenApp {
         self.persist();
 
         let busy = self.snap.phase != Phase::Idle
-            || self.snap.lab_busy
+            || self.workspace.busy()
             || self.meeting_ui.active
             || self.meeting_ui.summarizing
             || self.installer.is_active()
@@ -2539,6 +3254,119 @@ fn desk_nav_metrics(win_w: f32) -> DeskNavMetrics {
             font_size: 12.5,
             btn_pad_x: 6.0,
         }
+    }
+}
+
+fn compute_api_keys_present(preview: bool) -> (bool, bool, bool) {
+    if preview {
+        (false, false, false)
+    } else {
+        (
+            cleanup::provider_key(PromptProvider::Anthropic).is_some(),
+            cleanup::provider_key(PromptProvider::OpenAi).is_some(),
+            cleanup::provider_key(PromptProvider::Gemini).is_some(),
+        )
+    }
+}
+
+fn current_date_key() -> String {
+    let (stamp, _) = storage::now_stamp();
+    stamp.get(..10).unwrap_or(&stamp).to_owned()
+}
+
+fn redacted_data_dir_label(path: &std::path::Path) -> String {
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        if let Ok(rel) = path.strip_prefix(appdata) {
+            let rel_str = rel.to_string_lossy();
+            return if rel_str.is_empty() {
+                "%APPDATA%".to_owned()
+            } else {
+                format!("%APPDATA%\\{rel_str}")
+            };
+        }
+    }
+    let raw = path.display().to_string();
+    for marker in ["\\Users\\", "/Users/"] {
+        if let Some(idx) = raw.find(marker) {
+            let after = idx + marker.len();
+            let sep = if marker.starts_with('\\') { '\\' } else { '/' };
+            if let Some(rest_idx) = raw[after..].find(sep) {
+                return format!("{}{}<user>{}", &raw[..idx], marker, &raw[after + rest_idx..]);
+            }
+        }
+    }
+    raw
+}
+
+fn classify_lab_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("canceled") {
+        "canceled"
+    } else if lower.contains("too long") || lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("api key") || lower.contains("unauthorized") || lower.contains("401") || lower.contains("403") {
+        "auth"
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        "rate_limit"
+    } else if lower.contains("allow paid cloud") {
+        "cloud_disabled"
+    } else if lower.contains("ollama") {
+        "ollama_offline"
+    } else if lower.contains("nothing") || lower.contains("empty") {
+        "empty"
+    } else {
+        "error"
+    }
+}
+
+fn resolve_paste_target(
+    foreground: Option<winput::Target>,
+    last_target: Option<winput::Target>,
+    launch_target: Option<winput::Target>,
+) -> Option<winput::Target> {
+    foreground
+        .filter(|t| !t.is_ours())
+        .or_else(|| last_target.filter(|t| !t.is_ours()))
+        .or_else(|| launch_target.filter(|t| !t.is_ours()))
+}
+
+fn render_storage_warning_banners(
+    ui: &mut Ui,
+    p: &Palette,
+    warnings: &[String],
+    actions: &mut Vec<UiAction>,
+) {
+    for (idx, msg) in warnings.iter().enumerate() {
+        Frame::default()
+            .fill(blend(p.surface, p.amber, 0.10))
+            .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                            actions.push(UiAction::DismissStorageWarning(idx));
+                        }
+                        let text_w = (ui.available_width() - 8.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(text_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg).size(12.5).color(p.amber),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                    });
+                });
+            });
+        ui.add_space(8.0);
     }
 }
 
@@ -3147,5 +3975,573 @@ mod close_policy_tests {
 
         // Dead learned preferences keyword removed from Prompt Lab settings section.
         assert!(!SettingsSection::PromptLab.keywords().contains("learned"));
+    }
+
+    fn test_profile(label: &str) -> std::path::PathBuf {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "listen-rs-app-test-{label}-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn remove_test_profile(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path.join("workspace.json"));
+        let _ = std::fs::remove_dir(path);
+    }
+
+    fn make_test_app(profile: &std::path::Path) -> super::ListenApp {
+        let settings = Settings::default();
+        let (core, rx) = Core::new(settings.clone(), true);
+        let workspace = crate::workspace::Workspace::load(profile);
+        let mut app = super::ListenApp {
+            core,
+            rx,
+            workspace,
+            installer: std::sync::Arc::new(crate::models::InstallManager::new()),
+            benchmarker: std::sync::Arc::new(crate::models::BenchmarkManager::new()),
+            updater: std::sync::Arc::new(crate::updater::UpdateManager::new()),
+            saved: settings.clone(),
+            applied: None,
+            last_layout: settings.layout,
+            settings,
+            page: super::Page::Lab,
+            history: Vec::new(),
+            favorites: Vec::new(),
+            retained: Vec::new(),
+            workspace_retained: Vec::new(),
+            vocab_buf: String::new(),
+            show_how: false,
+            recent_open: false,
+            lab_ui: crate::ui::LabUiState::default(),
+            lab_edit_id: 0,
+            lab_composer_edit_id: 0,
+            lab_draft_dirty: None,
+            lab_instruction_dirty: None,
+            lab_draft_save_error: None,
+            lab_instruction_save_error: None,
+            pending_claude_model: None,
+            active_lab_job: None,
+            lab_app_context: None,
+            lab_metrics: std::collections::VecDeque::new(),
+            storage_warnings: Vec::new(),
+            cached_vocab_suggestions: None,
+            cached_history_stats: None,
+            cached_disk_models: None,
+            cached_model_status: None,
+            cached_api_keys: (false, false, false),
+            was_window_focused: true,
+            cached_diagnostics_summary: None,
+            meeting_ui: MeetingUiState::default(),
+            last_meeting_notes_ver: None,
+            history_ui: crate::ui::HistoryUiState::default(),
+            settings_ui: crate::ui::SettingsUiState::default(),
+            hotkey_modal: crate::ui::HotkeyModalState::default(),
+            hotkey_lease: None,
+            lease_count: 0,
+            draft_change_stamp: 0,
+            launch_target: None,
+            palette_open: false,
+            palette_query: String::new(),
+            levels: std::collections::VecDeque::new(),
+            models: Vec::new(),
+            ollama_available: false,
+            mics: Vec::new(),
+            ui_check: None,
+            ui_check_step_idx: 0,
+            screenshot: None,
+            frames: 0,
+            shot_requested: false,
+            toast: None,
+            snap: super::Snap {
+                phase: crate::engine::Phase::Idle,
+                started: None,
+                generation: 0,
+                anchor: 0,
+                engine: crate::engine::EngineState::Ready("Parakeet".into()),
+                status: String::new(),
+                live_text: String::new(),
+                live_note: String::new(),
+                outcome: None,
+            },
+            demo_recording: false,
+            demo_lantern: false,
+            demo_score_tooltip: false,
+            lantern: crate::lantern::State::default(),
+            lantern_animation: false,
+            hwnd: 0,
+            tray: None,
+            quitting: false,
+            hide_test: None,
+        };
+        app.sync_lab_ui();
+        app
+    }
+
+    #[test]
+    fn debounced_draft_and_claude_model_flush_before_actions_and_on_blur() {
+        let path = test_profile("debounce-flush");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        // Typing sets dirty state without immediately committing to workspace.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabDraftChanged("Hello debounced draft".into())],
+        );
+        assert!(app.lab_draft_dirty.is_some());
+        assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "");
+        assert_eq!(app.lab_ui.saved_note, "Unsaved edits…");
+
+        // Blur flushes draft to workspace and updates saved_note.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabDraftBlurred]);
+        assert!(app.lab_draft_dirty.is_none());
+        assert_eq!(
+            app.workspace.call("get_lab", &[]).unwrap()["text"],
+            "Hello debounced draft"
+        );
+        assert_eq!(app.lab_ui.saved_note, "Saved locally");
+
+        // Claude model validation rejects incomplete input and debounces valid input until flush.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetClaudeModel("claude-".into())],
+        );
+        assert!(app.settings_ui.claude_model_error.is_some());
+        assert!(app.pending_claude_model.is_none());
+
+        let prev_model = app.settings.claude_model.clone();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetClaudeModel("  claude-sonnet-4-5  ".into())],
+        );
+        assert!(app.settings_ui.claude_model_error.is_none());
+        assert!(app.pending_claude_model.is_some());
+        assert_eq!(app.settings.claude_model, prev_model);
+
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::FlushClaudeModel]);
+        assert!(app.pending_claude_model.is_none());
+        assert_eq!(app.settings.claude_model, "claude-sonnet-4-5");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn to_workspace_stamp_mismatch_and_read_only_route_to_recovery_without_splicing() {
+        let path = test_profile("to-workspace-retain");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Base draft".into()),
+                crate::ui::UiAction::LabDraftBlurred,
+            ],
+        );
+        let captured = (app.workspace.context(), app.draft_change_stamp);
+
+        // User edits again after dictation started -> stamp mismatches.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabDraftChanged("Base draft edited".into())],
+        );
+        app.core.emit(UiEvent::ToWorkspace(
+            "Late dictation".into(),
+            Some(captured),
+            Some("VS Code".into()),
+        ));
+        app.drain_events();
+
+        assert_eq!(app.lab_ui.draft, "Base draft edited");
+        assert!(app.lab_app_context.is_none());
+        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.workspace_retained[0].1, "Late dictation");
+
+        // Matching stamp accepts dictation and captures sanitized external app_label.
+        let matching = (app.workspace.context(), app.draft_change_stamp);
+        app.core.emit(UiEvent::ToWorkspace(
+            "Appended dictation".into(),
+            Some(matching),
+            Some("VS Code".into()),
+        ));
+        app.drain_events();
+        assert_eq!(app.lab_ui.draft, "Base draft edited\n\nAppended dictation");
+        assert_eq!(app.lab_app_context.as_deref(), Some("VS Code"));
+
+        remove_test_profile(&path);
+
+        // Read-only workspace must retain dictation rather than splicing into lab_ui.draft.
+        let ro_path = test_profile("to-workspace-ro");
+        std::fs::write(ro_path.join("workspace.json"), "{corrupt").unwrap();
+        let mut ro_app = make_test_app(&ro_path);
+        assert!(ro_app.workspace.is_read_only());
+        ro_app.lab_ui.draft = "Unsaved local editor text".into();
+        let ro_match = (ro_app.workspace.context(), ro_app.draft_change_stamp);
+        ro_app.core.emit(UiEvent::ToWorkspace(
+            "Dictation in read-only".into(),
+            Some(ro_match),
+            None,
+        ));
+        ro_app.drain_events();
+        assert_eq!(ro_app.lab_ui.draft, "Unsaved local editor text");
+        assert_eq!(ro_app.workspace_retained.len(), 1);
+        assert_eq!(ro_app.workspace_retained[0].1, "Dictation in read-only");
+        remove_test_profile(&ro_path);
+    }
+
+    #[test]
+    fn lab_actions_pass_checked_args_bump_stamps_and_respect_preview_guard() {
+        let path = test_profile("actions-preview");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        // Populate draft and verify `improve`, `rebuild`, and `submit` pass checked args
+        // (in preview mode, begin_local succeeds and run_workspace_stage safely finishes without network).
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabDraftChanged("Draft v1".into())],
+        );
+
+        for action in [
+            crate::ui::UiAction::LabSuggestChanges,
+            crate::ui::UiAction::LabRewriteScratch,
+            crate::ui::UiAction::LabApplyInstruction("Make it concise".into()),
+        ] {
+            app.handle_actions(&ctx, vec![action]);
+            assert!(!app.workspace.busy(), "preview guard must clear active local job");
+            assert!(app.lab_ui.busy_label.is_empty());
+            assert_eq!(
+                app.lab_ui.error.as_deref(),
+                Some("Sample mode skips AI model requests.")
+            );
+        }
+
+        // Create second revision and verify LabSelectRevision bumps draft_change_stamp & cancels active token.
+        assert!(app.workspace.accept_dictation("More text", app.workspace.context()));
+        app.sync_lab_ui();
+        assert_eq!(app.lab_ui.revisions.len(), 2);
+
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.active_lab_job = Some(super::ActiveLabJob {
+            id: 999,
+            stage: crate::workspace::StageKind::Assess,
+            provider: crate::storage::PromptProvider::Local,
+            model: "qwen3.5:2b".into(),
+            started_at: std::time::Instant::now(),
+            cancel: cancel_flag.clone(),
+            stream_chars: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            json_output: true,
+        });
+        let stamp_before_rev = app.draft_change_stamp;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabSelectRevision(0)]);
+        assert_ne!(app.draft_change_stamp, stamp_before_rev);
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(app.lab_ui.draft, "Draft v1");
+
+        // Archive current draft via LabNewDraft, then verify LabRestoreArchived bumps stamp.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabNewDraft]);
+        let archived_id = app.lab_ui.archived[0].id.clone();
+        let stamp_before_restore = app.draft_change_stamp;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabRestoreArchived(archived_id)],
+        );
+        assert_ne!(app.draft_change_stamp, stamp_before_restore);
+        assert_eq!(app.lab_ui.draft, "Draft v1");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn paste_target_filters_ours_and_diagnostics_redacts_user_path() {
+        let external = crate::winput::Target::fixture();
+        assert_eq!(super::resolve_paste_target(None, None, Some(external)), Some(external));
+        assert_eq!(super::resolve_paste_target(None, Some(external), None), Some(external));
+
+        let redacted = super::redacted_data_dir_label(std::path::Path::new(
+            r"C:\Users\alice\AppData\Roaming\ListenRs",
+        ));
+        assert!(!redacted.contains("alice"), "path leaked username: {redacted}");
+
+        assert_eq!(super::classify_lab_error("Request canceled."), "canceled");
+        assert_eq!(
+            super::classify_lab_error("The local model took too long."),
+            "timeout"
+        );
+    }
+
+    #[test]
+    fn save_lab_text_and_composer_failure_preserves_unsaved_edits_and_surfaces_error() {
+        let path = test_profile("save-failure-preserve");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        // Seed a valid saved draft and instruction first.
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Saved base draft".into()),
+                crate::ui::UiAction::LabInstructionChanged("Saved base instruction".into()),
+                crate::ui::UiAction::LabDraftBlurred,
+            ],
+        );
+        app.flush_lab_edits();
+        assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
+        assert_eq!(
+            app.workspace.call("get_lab", &[]).unwrap()["composer"],
+            "Saved base instruction"
+        );
+
+        // Oversized (> 1 MiB) draft edit fails `set_text`, sets error, and is preserved across flush + sync_lab_ui.
+        let oversized_draft = "x".repeat(super::MAX_LAB_TEXT_BYTES + 1);
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabDraftChanged(oversized_draft.clone())],
+        );
+        app.flush_lab_edits();
+        app.sync_lab_ui();
+        assert_eq!(app.lab_ui.draft, oversized_draft);
+        assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
+        assert_ne!(app.lab_ui.saved_note, "Saved locally");
+        assert!(app.lab_ui.assessment_stale);
+        assert!(
+            app.lab_ui
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("1 MiB")),
+            "expected 1 MiB save error, got {:?}",
+            app.lab_ui.error
+        );
+
+        // Oversized (> 1 MiB) instruction edit fails `set_composer`, sets error, and is preserved across flush + sync_lab_ui.
+        let oversized_instr = "y".repeat(super::MAX_LAB_TEXT_BYTES + 1);
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabInstructionChanged(oversized_instr.clone())],
+        );
+        app.flush_lab_edits();
+        app.sync_lab_ui();
+        assert_eq!(app.lab_ui.instruction, oversized_instr);
+        assert_eq!(
+            app.workspace.call("get_lab", &[]).unwrap()["composer"],
+            "Saved base instruction"
+        );
+        assert!(
+            app.lab_ui
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("1 MiB")),
+            "expected 1 MiB instruction error, got {:?}",
+            app.lab_ui.error
+        );
+
+        // Subsequent valid save clears the unsaved guards and error.
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Recovered valid draft".into()),
+                crate::ui::UiAction::LabInstructionChanged("Recovered valid instruction".into()),
+            ],
+        );
+        app.flush_lab_edits();
+        app.sync_lab_ui();
+        assert_eq!(app.lab_ui.draft, "Recovered valid draft");
+        assert_eq!(app.lab_ui.instruction, "Recovered valid instruction");
+        assert!(app.lab_draft_save_error.is_none());
+        assert!(app.lab_instruction_save_error.is_none());
+        assert!(app.lab_ui.error.is_none());
+        assert_eq!(app.lab_ui.saved_note, "Saved locally");
+
+        // Explicit draft switch (`LabNewDraft`) clears a failed-save guard too.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabDraftChanged(oversized_draft)],
+        );
+        app.flush_lab_edits();
+        assert!(app.lab_draft_save_error.is_some());
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabNewDraft]);
+        assert!(app.lab_draft_save_error.is_none());
+        assert!(app.lab_instruction_save_error.is_none());
+        assert!(app.lab_ui.draft.is_empty());
+        assert!(app.lab_ui.error.is_none());
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn lab_engineer_and_trigger_lab_stage_surface_pending_and_read_only_errors() {
+        let path = test_profile("stage-errors");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Prompt to improve".into()),
+                crate::ui::UiAction::LabInstructionChanged("Tighten tone".into()),
+                crate::ui::UiAction::LabDraftBlurred,
+            ],
+        );
+        app.flush_lab_edits();
+
+        // Simulate a live pending suggestion waiting in Compare suggestion.
+        app.lab_ui.candidate = Some(crate::ui::LabCandidateView {
+            id: 42,
+            version_idx: 0,
+            original: "Prompt to improve".into(),
+            suggestion: "Improved prompt".into(),
+            label: "Suggestion".into(),
+            model: "claude-haiku-5-5".into(),
+            note: String::new(),
+            assessment: None,
+        });
+
+        let expected_pending =
+            "Open Compare suggestion to apply or discard the earlier suggestion before continuing.";
+        for action in [
+            crate::ui::UiAction::LabEngineer,
+            crate::ui::UiAction::LabSuggestChanges,
+            crate::ui::UiAction::LabRewriteScratch,
+            crate::ui::UiAction::LabApplyInstruction("Tighten tone".into()),
+        ] {
+            app.lab_ui.error = None;
+            app.handle_actions(&ctx, vec![action]);
+            assert_eq!(app.lab_ui.error.as_deref(), Some(expected_pending));
+        }
+
+        remove_test_profile(&path);
+
+        // Read-only workspace surfaces explicit read-only error for LabEngineer and trigger_lab_stage.
+        let ro_path = test_profile("stage-errors-ro");
+        std::fs::write(ro_path.join("workspace.json"), "{corrupt").unwrap();
+        let mut ro_app = make_test_app(&ro_path);
+        assert!(ro_app.workspace.is_read_only());
+        ro_app.lab_ui.draft = "Unsaved local draft".into();
+        ro_app.lab_ui.instruction = "Make shorter".into();
+
+        let expected_ro = "Prompt Lab is read-only until draft recovery is resolved.";
+        for action in [
+            crate::ui::UiAction::LabEngineer,
+            crate::ui::UiAction::LabSuggestChanges,
+            crate::ui::UiAction::LabRewriteScratch,
+            crate::ui::UiAction::LabApplyInstruction("Make shorter".into()),
+            crate::ui::UiAction::LabScoreDraft,
+        ] {
+            ro_app.lab_ui.error = None;
+            ro_app.handle_actions(&ctx, vec![action]);
+            assert_eq!(ro_app.lab_ui.error.as_deref(), Some(expected_ro));
+        }
+
+        remove_test_profile(&ro_path);
+    }
+
+    #[test]
+    fn claude_model_blur_frame_does_not_flicker_back_to_pre_debounce_value() {
+        let path = test_profile("claude-blur-no-flicker");
+        let mut app = make_test_app(&path);
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::PromptLab;
+        app.settings.claude_model = "claude-haiku-5-5".into();
+        app.settings_ui.claude_model_input = "claude-sonnet-4-5".into();
+        app.pending_claude_model = Some((
+            "claude-sonnet-4-5".into(),
+            super::DebouncedEdit::new(std::time::Instant::now()),
+        ));
+
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(eframe::egui::FontFamily::Name("semibold".into()), prop.clone());
+        fonts
+            .families
+            .insert(eframe::egui::FontFamily::Name("humanist".into()), prop.clone());
+        fonts.families.insert(
+            eframe::egui::FontFamily::Name("lantern-transcript".into()),
+            prop,
+        );
+        ctx.set_fonts(fonts);
+        let claude_id = eframe::egui::Id::new("settings_claude_model");
+        let raw_input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let p = app.settings.theme.palette();
+        let snap = app.snap.clone();
+        let levels = app.levels.clone();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = app.updater.snapshot();
+        let view = crate::ui::UiView {
+            page: super::Page::Settings,
+            settings: &app.settings,
+            snap: &snap,
+            levels: &levels,
+            history: &app.history,
+            history_stats: &history_stats,
+            favorites: &app.favorites,
+            vocab_suggestions: &[],
+            models: &app.models,
+            ollama_available: false,
+            mics: &app.mics,
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            toast: None,
+            time_secs: 0.0,
+        };
+        // Frame 1: render with focus on `settings_claude_model` so `was_focused` is recorded.
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            ctx.memory_mut(|m| m.request_focus(claude_id));
+            let mut actions = Vec::new();
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::settings::render_settings(ui, &p, &view, &mut app.settings_ui, &mut actions);
+            });
+            assert!(ctx.memory(|m| m.has_focus(claude_id)));
+        });
+        // Frame 2: surrender focus at the start of the blur frame and render before FlushClaudeModel runs.
+        let _ = ctx.run(raw_input, |ctx| {
+            ctx.memory_mut(|m| m.surrender_focus(claude_id));
+            assert!(!ctx.memory(|m| m.has_focus(claude_id)));
+
+            let mut actions = Vec::new();
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::settings::render_settings(ui, &p, &view, &mut app.settings_ui, &mut actions);
+            });
+            assert_eq!(app.settings_ui.claude_model_input, "claude-sonnet-4-5");
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, crate::ui::UiAction::FlushClaudeModel)),
+                "blur frame should still emit FlushClaudeModel"
+            );
+        });
+
+        // Calling maybe_flush_debounced when unfocused also commits pending_claude_model immediately.
+        app.maybe_flush_debounced(&ctx);
+        assert!(app.pending_claude_model.is_none());
+        assert_eq!(app.settings.claude_model, "claude-sonnet-4-5");
+
+        remove_test_profile(&path);
     }
 }

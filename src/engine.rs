@@ -2,7 +2,7 @@
 //! background "controller" thread so the window never freezes.
 
 use crate::audio::{self, Cue, Recorder};
-use crate::cleanup::{self, LabAction};
+use crate::cleanup;
 use crate::speech::{self, Speech};
 use crate::storage::{self, Destination, HistoryEntry, Settings};
 use crate::winput::Target;
@@ -49,7 +49,6 @@ pub enum Cmd {
     StopMeeting { reply: mpsc::SyncSender<Result<(), String>> },
     ResummarizeMeeting { id: u64, reply: mpsc::SyncSender<Result<(), String>> },
     CancelMeeting,
-    Lab { action: LabAction, text: String, instruction: String },
     Deliver { text: String, target: Option<Target> },
     ReloadEngine,
     RefreshModels,
@@ -58,9 +57,8 @@ pub enum Cmd {
 pub enum UiEvent {
     History(HistoryEntry),
     Retained { text: String, reason: String },
-    ToWorkspace(String, Option<(u64, u64)>),
-    LabDone(Result<String, String>),
-    LocalSuggestion { id: u64, result: Result<String, String>, model: String, draft_stamp: u64, settings: Box<Settings> },
+    ToWorkspace(String, Option<(u64, u64)>, Option<String>),
+    LocalSuggestion { id: u64, result: Result<String, String>, model: String, draft_stamp: u64 },
     Models { models: Vec<String>, available: bool },
 }
 
@@ -69,7 +67,6 @@ pub struct Shared {
     pub started: Option<Instant>,
     pub engine: EngineState,
     pub status: String,
-    pub lab_busy: bool,
     pub last_target: Option<Target>,
     /// What the live preview has heard so far in the current recording.
     pub live_text: String,
@@ -232,7 +229,6 @@ impl Core {
                 started: None,
                 engine: EngineState::Loading,
                 status: "Starting up…".into(),
-                lab_busy: false,
                 last_target: None,
                 live_text: String::new(),
                 live_note: String::new(),
@@ -598,8 +594,12 @@ impl Core {
     }
 
     pub fn queue_draft_delivery(&self, text: String, target: Target) -> bool {
-        if text.trim().is_empty() || self.preview || self.phase() != Phase::Idle
-            || self.draft_delivery_pending.swap(true, Ordering::AcqRel) {
+        if text.trim().is_empty()
+            || target.is_ours()
+            || self.preview
+            || self.phase() != Phase::Idle
+            || self.draft_delivery_pending.swap(true, Ordering::AcqRel)
+        {
             return false;
         }
         if self.tx.send(Cmd::Deliver { text, target: Some(target) }).is_err() {
@@ -2588,27 +2588,26 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
                 core.repaint();
             }
-            Cmd::Lab { action, text, instruction } => {
-                let c = core.clone();
-                c.shared.lock().unwrap().lab_busy = true;
-                c.repaint();
-                std::thread::spawn(move || {
-                    let s = c.settings();
-                    let r = cleanup::run_lab(&s, action, &text, &instruction);
-                    c.shared.lock().unwrap().lab_busy = false;
-                    c.emit(UiEvent::LabDone(r));
-                });
-            }
             Cmd::Deliver { text, target } => {
                 if text.is_empty() || core.phase() != Phase::Idle {
                     core.draft_delivery_pending.store(false, Ordering::Release);
                     continue;
                 }
+                if target.is_some_and(Target::is_ours) {
+                    core.emit(UiEvent::Retained {
+                        text,
+                        reason: "Listen was the active window. Copy and paste where you want the draft.".into(),
+                    });
+                    core.set_status("Open Listen to copy the saved draft.");
+                    core.cue(Cue::DeliveryMissed);
+                    core.draft_delivery_pending.store(false, Ordering::Release);
+                    continue;
+                }
                 core.set_phase(Phase::Working);
                 // Allow Windows to finish minimizing Listen and returning focus to the previous app.
-                std::thread::sleep(Duration::from_millis(160));
+                std::thread::sleep(Duration::from_millis(120));
                 if let Some(expected) = target {
-                    let wait_until = Instant::now() + Duration::from_millis(340);
+                    let wait_until = Instant::now() + Duration::from_millis(480);
                     while Instant::now() < wait_until && crate::winput::capture_target() != Some(expected) {
                         std::thread::sleep(Duration::from_millis(15));
                     }
@@ -3547,7 +3546,8 @@ fn save_and_deliver_with_store(
     }
     let outcome = if to_workspace {
         let draft = core.shared.lock().unwrap().captured_draft;
-        core.emit(UiEvent::ToWorkspace(text.clone(), draft));
+        let app_label = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
+        core.emit(UiEvent::ToWorkspace(text.clone(), draft, app_label));
         core.set_outcome("Review in Listen", 3.0);
         "added to Prompt Lab".to_string()
     } else {
@@ -5010,7 +5010,6 @@ mod tests {
                 started: None,
                 engine: EngineState::Ready("Test".into()),
                 status: String::new(),
-                lab_busy: false,
                 last_target: None,
                 live_text: String::new(),
                 live_note: String::new(),

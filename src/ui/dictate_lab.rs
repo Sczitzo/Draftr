@@ -676,7 +676,9 @@ pub fn render_lab(
     state: &mut LabUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let busy = !state.busy_label.is_empty() || view.snap.lab_busy;
+    render_recovery_banners(ui, p, view, actions);
+
+    let busy = !state.busy_label.is_empty();
     let has_draft = !state.draft.trim().is_empty();
     let has_fresh_grade = state.assessment.as_ref().and_then(|a| a.score).is_some() && !state.assessment_stale;
     let has_pending = state.candidate.is_some();
@@ -698,7 +700,7 @@ pub fn render_lab(
 
     // Clean full-height Draft card (score badge on border, saved note + revisions dropdown, uncluttered editor)
     ui.add_space(10.0);
-    render_draft_card(ui, p, state, view.demo_score_tooltip, actions);
+    render_draft_card(ui, p, state, busy, view.demo_score_tooltip, actions);
 
     // Primary action row matching main:
     // - Before scoring: [ Engineer ]  ...  [ ··· ]
@@ -840,7 +842,37 @@ fn render_models_popover(
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             widgets::badge(ui, p, view.settings.prompt_target.label(), Some(p.accent));
             widgets::badge(ui, p, &format!("Writing: {writing}"), None);
+            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+                view.settings.prompt_engine,
+                view.settings.cloud_enabled,
+                view.api_keys_present,
+            ) {
+                widgets::badge(
+                    ui,
+                    p,
+                    &format!("Writing: {warn}"),
+                    Some(if is_missing_key { p.rec } else { p.amber }),
+                );
+            }
             widgets::badge(ui, p, &format!("Checking: {checking}"), None);
+            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+                view.settings.prompt_judge,
+                view.settings.cloud_enabled,
+                view.api_keys_present,
+            ) {
+                widgets::badge(
+                    ui,
+                    p,
+                    &format!("Checking: {warn}"),
+                    Some(if is_missing_key { p.rec } else { p.amber }),
+                );
+            }
+            if !view.ollama_available
+                && (view.settings.prompt_engine == PromptProvider::Local
+                    || view.settings.prompt_judge == PromptProvider::Local)
+            {
+                widgets::badge(ui, p, "Ollama offline", Some(p.amber));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::ghost_btn(ui, p, "Close", true).clicked() {
                     state.show_models_popover = false;
@@ -873,11 +905,19 @@ fn render_more_actions_bar(
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if widgets::secondary_btn(ui, p, "Suggest changes", has_draft && !busy).clicked() {
+                let mut suggest_btn = widgets::secondary_btn(ui, p, "Suggest changes", has_draft && !busy);
+                if state.candidate.is_some() {
+                    suggest_btn = suggest_btn.on_hover_text("Apply or discard the pending suggestion first.");
+                }
+                if suggest_btn.clicked() {
                     state.show_more_menu = false;
                     actions.push(UiAction::LabSuggestChanges);
                 }
-                if widgets::secondary_btn(ui, p, "Rewrite from scratch", has_draft && !busy).clicked() {
+                let mut rewrite_btn = widgets::secondary_btn(ui, p, "Rewrite from scratch", has_draft && !busy);
+                if state.candidate.is_some() {
+                    rewrite_btn = rewrite_btn.on_hover_text("Apply or discard the pending suggestion first.");
+                }
+                if rewrite_btn.clicked() {
                     state.show_more_menu = false;
                     actions.push(UiAction::LabRewriteScratch);
                 }
@@ -976,6 +1016,7 @@ fn render_draft_card(
     ui: &mut Ui,
     p: &Palette,
     state: &mut LabUiState,
+    busy: bool,
     force_tooltip_open: bool,
     actions: &mut Vec<UiAction>,
 ) {
@@ -1035,17 +1076,19 @@ fn render_draft_card(
                         })
                         .unwrap_or("Current draft");
 
-                    ComboBox::from_id_salt("lab_revisions_combo")
-                        .width(190.0)
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            for (rev_idx, rev_label) in &state.revisions {
-                                let is_cur = state.current_rev == *rev_idx;
-                                if ui.selectable_label(is_cur, rev_label).clicked() && !is_cur {
-                                    actions.push(UiAction::LabSelectRevision(*rev_idx));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ComboBox::from_id_salt("lab_revisions_combo")
+                            .width(190.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (rev_idx, rev_label) in &state.revisions {
+                                    let is_cur = state.current_rev == *rev_idx;
+                                    if ui.selectable_label(is_cur, rev_label).clicked() && !is_cur {
+                                        actions.push(UiAction::LabSelectRevision(*rev_idx));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                 });
             } else if !state.version_label.trim().is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1069,6 +1112,9 @@ fn render_draft_card(
         );
         if resp.changed() {
             actions.push(UiAction::LabDraftChanged(state.draft.clone()));
+        }
+        if resp.lost_focus() {
+            actions.push(UiAction::LabDraftBlurred);
         }
     });
     let assess_ref = state.assessment.as_ref();
@@ -1118,10 +1164,15 @@ fn render_lab_status_bars(
     let has_feedback = state.assessment.is_some();
 
     let status_msg: Option<(String, Color32)> = if busy {
-        let msg = if state.busy_label.trim().is_empty() {
+        let base = if state.busy_label.trim().is_empty() {
             "Working on your draft…".to_owned()
         } else {
             state.busy_label.clone()
+        };
+        let msg = if state.stream_chars > 0 {
+            format!("{base} ({} chars)", state.stream_chars)
+        } else {
+            base
         };
         Some((msg, p.fg))
     } else if let Some(err) = state.error.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -1160,7 +1211,11 @@ fn render_lab_status_bars(
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if has_pending {
+                if busy {
+                    if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                        actions.push(UiAction::LabCancel);
+                    }
+                } else if has_pending {
                     if widgets::secondary_btn(ui, p, "Compare suggestion →", true).clicked() {
                         state.compare_open = true;
                     }
@@ -1216,17 +1271,24 @@ fn render_earlier_tools(
 
             ui.label(RichText::new("Instruction").size(13.0).strong().color(p.fg));
         ui.add_space(4.0);
-        ui.add(
+        let instr_resp = ui.add(
             TextEdit::multiline(&mut state.instruction)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(10, 8))
                 .hint_text("Describe a targeted edit — e.g. \"Tighten the constraints and add an output schema\""),
         );
+        if instr_resp.changed() {
+            actions.push(UiAction::LabInstructionChanged(state.instruction.clone()));
+        }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let can_apply = has_draft && !state.instruction.trim().is_empty() && !busy;
-            if widgets::secondary_btn(ui, p, "Write suggestion", can_apply).clicked() {
+            let mut apply_btn = widgets::secondary_btn(ui, p, "Write suggestion", can_apply);
+            if state.candidate.is_some() {
+                apply_btn = apply_btn.on_hover_text("Apply or discard the pending suggestion first.");
+            }
+            if apply_btn.clicked() {
                 actions.push(UiAction::LabApplyInstruction(
                     state.instruction.trim().to_owned(),
                 ));
@@ -1525,12 +1587,15 @@ fn render_compare_modal(
                 if widgets::secondary_btn(ui, p, "Review suggestion", !busy).clicked() {
                     actions.push(UiAction::LabReviewCandidate);
                 }
+                if busy && widgets::ghost_btn(ui, p, "Cancel review", true).clicked() {
+                    actions.push(UiAction::LabCancel);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::primary_btn(ui, p, "Apply suggestion", true).clicked() {
+                    if widgets::primary_btn(ui, p, "Apply suggestion", !busy).clicked() {
                         actions.push(UiAction::LabApplyCandidate);
                         close_modal = true;
                     }
-                    if widgets::danger_btn(ui, p, "Discard", true).clicked() {
+                    if widgets::danger_btn(ui, p, "Discard", !busy).clicked() {
                         actions.push(UiAction::LabDiscardCandidate);
                         close_modal = true;
                     }

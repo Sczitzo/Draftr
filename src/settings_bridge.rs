@@ -32,7 +32,6 @@ pub fn validate_command_hotkey(hotkey: &str, dict_hotkey: &str) -> Result<String
     Ok(hotkey_id(key).to_owned())
 }
 
-#[allow(dead_code)]
 pub fn validate_command_hotkey_choice(
     command_hotkey: Option<Hotkey>,
     settings: &Settings,

@@ -285,7 +285,7 @@ fn render_section_content(
         SettingsSection::VoiceAi => render_voice_ai(ui, p, view, state, actions),
         SettingsSection::Snippets => render_snippets(ui, p, view, state, actions),
         SettingsSection::Appearance => render_appearance(ui, p, view, actions),
-        SettingsSection::PromptLab => render_prompt_lab(ui, p, view, actions),
+        SettingsSection::PromptLab => render_prompt_lab(ui, p, view, state, actions),
         SettingsSection::System => render_system(ui, p, view, state, actions),
     }
 }
@@ -374,11 +374,6 @@ fn render_general(
             |ui| {
                 let mut cmd_hk = view.settings.command_hotkey;
                 let selected_text = cmd_hk.map_or("Off (not set)", Hotkey::label);
-                let primary_legacy = view
-                    .settings
-                    .registered_hotkey
-                    .is_none()
-                    .then_some(view.settings.hotkey);
                 let mut changed = false;
                 ComboBox::from_id_salt("settings_command_hotkey")
                     .width(190.0)
@@ -388,7 +383,11 @@ fn render_general(
                             changed = true;
                         }
                         for hk in Hotkey::ALL {
-                            let conflicts = primary_legacy == Some(hk);
+                            let conflicts = crate::settings_bridge::validate_command_hotkey_choice(
+                                Some(hk),
+                                view.settings,
+                            )
+                            .is_err();
                             let text = if conflicts {
                                 format!("{} (dictation key)", hk.label())
                             } else {
@@ -1289,6 +1288,7 @@ fn render_prompt_lab(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     // Card 1: Target & Providers
@@ -1361,6 +1361,18 @@ fn render_prompt_lab(
                 view.models,
                 |m| actions.push(UiAction::SetEngineLocalModel(m)),
             );
+        } else if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+            view.settings.prompt_engine,
+            view.settings.cloud_enabled,
+            view.api_keys_present,
+        ) {
+            ui.add_space(4.0);
+            widgets::badge(
+                ui,
+                p,
+                warn,
+                Some(if is_missing_key { p.rec } else { p.amber }),
+            );
         }
 
         ui.add_space(8.0);
@@ -1400,6 +1412,18 @@ fn render_prompt_lab(
                 view.models,
                 |m| actions.push(UiAction::SetJudgeLocalModel(m)),
             );
+        } else if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+            view.settings.prompt_judge,
+            view.settings.cloud_enabled,
+            view.api_keys_present,
+        ) {
+            ui.add_space(4.0);
+            widgets::badge(
+                ui,
+                p,
+                warn,
+                Some(if is_missing_key { p.rec } else { p.amber }),
+            );
         }
     });
 
@@ -1414,9 +1438,17 @@ fn render_prompt_lab(
             "Allow paid cloud APIs",
             Some("Enable Anthropic, OpenAI, or Gemini when selected above."),
             |ui| {
-                if widgets::pill_toggle(ui, p, &mut cloud).changed() {
-                    actions.push(UiAction::SetCloudEnabled(cloud));
-                }
+                ui.horizontal(|ui| {
+                    if !cloud
+                        && (view.settings.prompt_engine != PromptProvider::Local
+                            || view.settings.prompt_judge != PromptProvider::Local)
+                    {
+                        widgets::badge(ui, p, "Required for selected cloud AI", Some(p.amber));
+                    }
+                    if widgets::pill_toggle(ui, p, &mut cloud).changed() {
+                        actions.push(UiAction::SetCloudEnabled(cloud));
+                    }
+                });
             },
         );
 
@@ -1430,19 +1462,43 @@ fn render_prompt_lab(
             "Claude model",
             Some("Model identifier used when Claude is selected."),
             |ui| {
-                let mut claude = view.settings.claude_model.clone();
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut claude)
-                            .hint_text("claude-haiku-5-5")
-                            .desired_width(210.0),
-                    )
-                    .changed()
+                let claude_id = egui::Id::new("settings_claude_model");
+                let was_focused_id = claude_id.with("was_focused");
+                let claude_focused = ui.ctx().memory(|m| m.has_focus(claude_id));
+                let claude_had_focus = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(was_focused_id))
+                    .unwrap_or(false);
+                // Skip syncing on the focus-lost frame itself so a still-debouncing edit
+                // cannot briefly reset to the pre-debounce settings value before FlushClaudeModel runs.
+                if !claude_focused
+                    && !claude_had_focus
+                    && state.claude_model_error.is_none()
+                    && state.claude_model_input != view.settings.claude_model
                 {
-                    actions.push(UiAction::SetClaudeModel(claude));
+                    state.claude_model_input = view.settings.claude_model.clone();
                 }
+                let resp = ui.add(
+                    TextEdit::singleline(&mut state.claude_model_input)
+                        .id(claude_id)
+                        .hint_text("claude-haiku-5-5")
+                        .desired_width(210.0),
+                );
+                if resp.changed() {
+                    actions.push(UiAction::SetClaudeModel(state.claude_model_input.clone()));
+                }
+                if resp.lost_focus() {
+                    actions.push(UiAction::FlushClaudeModel);
+                }
+                let still_focused = resp.has_focus();
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(was_focused_id, still_focused));
             },
         );
+        if let Some(err) = state.claude_model_error.as_deref() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).size(12.0).color(p.rec));
+        }
 
         ui.add_space(8.0);
         widgets::hline(ui, p);
@@ -1793,7 +1849,10 @@ fn render_system(
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(text).size(12.0).monospace().color(p.muted));
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(12.0).monospace().color(p.muted))
+                        .wrap(),
+                );
             });
     });
 }

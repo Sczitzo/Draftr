@@ -437,20 +437,25 @@ fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
     )
 }
 
-#[allow(dead_code)]
+static SETTINGS_WARNING: Mutex<Option<String>> = Mutex::new(None);
+
 pub fn load_settings_with_warning() -> (Settings, Option<String>) {
     load_settings_from(&data_dir().join("settings.json"))
 }
 
+pub fn take_settings_warning() -> Option<String> {
+    SETTINGS_WARNING.lock().unwrap().take()
+}
+
 pub fn load_settings() -> Settings {
-    load_settings_with_warning().0
+    let (settings, warning) = load_settings_with_warning();
+    if let Some(msg) = warning {
+        *SETTINGS_WARNING.lock().unwrap() = Some(msg);
+    }
+    settings
 }
 
-pub fn save_settings(s: &Settings) {
-    let _ = save_settings_checked(s);
-}
-
-pub(crate) fn save_settings_checked(s: &Settings) -> std::io::Result<()> {
+pub fn save_settings_checked(s: &Settings) -> std::io::Result<()> {
     write_settings(&data_dir().join("settings.json"), s)
 }
 
@@ -980,13 +985,8 @@ fn load_favorites_from(path: &Path) -> (Vec<Favorite>, Option<String>) {
     load_json_with_quarantine(path, "favorites", parse_favorites_json, Vec::new)
 }
 
-#[allow(dead_code)]
 pub fn load_favorites_with_warning() -> (Vec<Favorite>, Option<String>) {
     load_favorites_from(&data_dir().join("favorites.json"))
-}
-
-pub fn load_favorites() -> Vec<Favorite> {
-    load_favorites_with_warning().0
 }
 
 pub fn save_favorites(f: &[Favorite]) -> std::io::Result<()> {

@@ -781,6 +781,55 @@
       "value": 120,
       "unit": "frames",
       "source": "app/src/app.rs screenshot_step"
+    },
+    {
+      "name": "prompt_lab.stage_timeout",
+      "group": "prompt_lab",
+      "value": 120,
+      "unit": "s",
+      "source": "src/cleanup.rs LAB_TIMEOUT"
+    },
+    {
+      "name": "prompt_lab.max_revisions",
+      "group": "prompt_lab",
+      "value": 30,
+      "unit": "revisions",
+      "source": "src/workspace.rs MAX_REVISIONS_PER_DRAFT"
+    },
+    {
+      "name": "prompt_lab.max_archived",
+      "group": "prompt_lab",
+      "value": 50,
+      "unit": "drafts",
+      "source": "src/workspace.rs MAX_ARCHIVED_DRAFTS"
+    },
+    {
+      "name": "prompt_lab.max_draft_bytes",
+      "group": "prompt_lab",
+      "value": 1048576,
+      "unit": "bytes",
+      "source": "src/workspace.rs MAX_TEXT_BYTES"
+    },
+    {
+      "name": "prompt_lab.edit_debounce_idle",
+      "group": "prompt_lab",
+      "value": 400,
+      "unit": "ms",
+      "source": "src/app.rs EDIT_DEBOUNCE_IDLE"
+    },
+    {
+      "name": "prompt_lab.edit_debounce_max",
+      "group": "prompt_lab",
+      "value": 2000,
+      "unit": "ms",
+      "source": "src/app.rs EDIT_DEBOUNCE_MAX"
+    },
+    {
+      "name": "prompt_lab.routing",
+      "group": "prompt_lab",
+      "value": "independent local/Anthropic/OpenAI/Gemini for writing and checking",
+      "unit": "rule",
+      "source": "src/cleanup.rs prompt_route and src/storage.rs PromptProvider"
     }
   ]
 }

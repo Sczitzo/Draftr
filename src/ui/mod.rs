@@ -106,6 +106,7 @@ pub struct LabUiState {
     pub draft: String,
     pub instruction: String,
     pub busy_label: String,
+    pub stream_chars: usize,
     pub status_note: String,
     pub error: Option<String>,
     pub saved_note: String,
@@ -187,6 +188,8 @@ pub struct SettingsUiState {
     pub tone_app_input: String,
     pub tone_preset_input: TonePreset,
     pub tone_error: Option<String>,
+    pub claude_model_input: String,
+    pub claude_model_error: Option<String>,
     pub confirm_clear_drafts: bool,
     pub confirm_clear_logs: bool,
     pub diagnostics_summary: String,
@@ -245,6 +248,7 @@ pub enum UiAction {
     RestoreClipboard,
     DiscardClipboard,
     DismissRetained(usize),
+    DismissStorageWarning(usize),
 
     // Dictate
     OpenHotkeyPicker,
@@ -258,6 +262,9 @@ pub enum UiAction {
 
     // Prompt Lab
     LabDraftChanged(String),
+    LabDraftBlurred,
+    LabInstructionChanged(String),
+    LabCancel,
     LabNewDraft,
     LabEngineer,
     LabSuggestChanges,
@@ -320,6 +327,7 @@ pub enum UiAction {
     SetJudgeLocalModel(String),
     SetCloudEnabled(bool),
     SetClaudeModel(String),
+    FlushClaudeModel,
     ClearDrafts,
     ClearLogs,
     CheckAppUpdates,
@@ -333,4 +341,61 @@ pub enum UiAction {
     HotkeyModalBeginController,
     HotkeyModalApply(String),
     HotkeyModalCancel,
+}
+
+pub(crate) fn provider_warning(
+    provider: PromptProvider,
+    cloud_enabled: bool,
+    api_keys_present: (bool, bool, bool),
+) -> Option<(&'static str, bool)> {
+    let has_key = match provider {
+        PromptProvider::Local => return None,
+        PromptProvider::Anthropic => api_keys_present.0,
+        PromptProvider::OpenAi => api_keys_present.1,
+        PromptProvider::Gemini => api_keys_present.2,
+    };
+    if !cloud_enabled {
+        Some(("Paid cloud off", false))
+    } else if !has_key {
+        let msg = match provider {
+            PromptProvider::Anthropic => "Missing ANTHROPIC_API_KEY",
+            PromptProvider::OpenAi => "Missing OPENAI_API_KEY",
+            PromptProvider::Gemini => "Missing GEMINI_API_KEY",
+            PromptProvider::Local => unreachable!(),
+        };
+        Some((msg, true))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_warning;
+    use crate::storage::PromptProvider;
+
+    #[test]
+    fn provider_warning_flags_disabled_cloud_and_missing_env_keys() {
+        assert_eq!(provider_warning(PromptProvider::Local, false, (false, false, false)), None);
+        assert_eq!(
+            provider_warning(PromptProvider::Anthropic, false, (true, false, false)),
+            Some(("Paid cloud off", false))
+        );
+        assert_eq!(
+            provider_warning(PromptProvider::Anthropic, true, (false, true, true)),
+            Some(("Missing ANTHROPIC_API_KEY", true))
+        );
+        assert_eq!(
+            provider_warning(PromptProvider::OpenAi, true, (false, false, true)),
+            Some(("Missing OPENAI_API_KEY", true))
+        );
+        assert_eq!(
+            provider_warning(PromptProvider::Gemini, true, (true, true, false)),
+            Some(("Missing GEMINI_API_KEY", true))
+        );
+        assert_eq!(
+            provider_warning(PromptProvider::Anthropic, true, (true, false, false)),
+            None
+        );
+    }
 }

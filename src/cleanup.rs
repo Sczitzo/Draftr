@@ -98,6 +98,7 @@ fn is_coding_app_context(app_name: &str) -> bool {
         "cursor",
         "code",
         "code - insiders",
+        "vs code",
         "vscode",
         "codium",
         "vscodium",
@@ -187,12 +188,10 @@ pub fn resolve_prompt_target_with_context(
         PromptTarget::ClaudeCode => ResolvedTarget::CodingAgent,
         PromptTarget::General => ResolvedTarget::General,
         PromptTarget::Auto => {
-            if app_name.is_some_and(is_coding_app_context) {
-                return ResolvedTarget::CodingAgent;
-            }
             if CODING_STRONG.is_match(text) {
                 return ResolvedTarget::CodingAgent;
             }
+            let coding_app = app_name.is_some_and(is_coding_app_context);
             let mut unambiguous = HashSet::new();
             for m in CODING_UNAMBIGUOUS.find_iter(text) {
                 unambiguous.insert(m.as_str().trim().to_ascii_lowercase());
@@ -201,12 +200,17 @@ pub fn resolve_prompt_target_with_context(
                 }
             }
             if !unambiguous.is_empty() {
+                if coding_app {
+                    return ResolvedTarget::CodingAgent;
+                }
                 for m in CODING_AMBIGUOUS.find_iter(text) {
                     let term = m.as_str().trim().to_ascii_lowercase();
                     if !unambiguous.contains(&term) {
                         return ResolvedTarget::CodingAgent;
                     }
                 }
+            } else if coding_app && CODING_AMBIGUOUS.is_match(text) {
+                return ResolvedTarget::CodingAgent;
             }
             ResolvedTarget::General
         }
@@ -290,7 +294,6 @@ pub fn assess_system(target: ResolvedTarget) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 pub fn prompt_lab_system(base: &str, vocab: &str, app_context: Option<&str>) -> String {
     let mut s = base.to_owned();
     if let Some(app) = app_context.map(str::trim).filter(|a| !a.is_empty()) {
@@ -316,47 +319,49 @@ pub fn prompt_lab_system(base: &str, vocab: &str, app_context: Option<&str>) -> 
     s
 }
 
-#[allow(dead_code)]
+fn scoped_app_context(target: ResolvedTarget, app_context: Option<&str>) -> Option<&str> {
+    (target == ResolvedTarget::CodingAgent)
+        .then_some(app_context)
+        .flatten()
+}
+
 pub fn engineer_system_with_context(
     target: ResolvedTarget,
     vocab: &str,
     app_context: Option<&str>,
 ) -> String {
-    prompt_lab_system(engineer_system(target), vocab, app_context)
+    prompt_lab_system(engineer_system(target), vocab, scoped_app_context(target, app_context))
 }
 
-#[allow(dead_code)]
 pub fn refine_system_with_context(
     target: ResolvedTarget,
     vocab: &str,
     app_context: Option<&str>,
 ) -> String {
-    prompt_lab_system(refine_system(target), vocab, app_context)
+    prompt_lab_system(refine_system(target), vocab, scoped_app_context(target, app_context))
 }
 
-#[allow(dead_code)]
 pub fn rebuild_system_with_context(
     target: ResolvedTarget,
     vocab: &str,
     app_context: Option<&str>,
 ) -> String {
-    prompt_lab_system(rebuild_system(target), vocab, app_context)
+    prompt_lab_system(rebuild_system(target), vocab, scoped_app_context(target, app_context))
 }
 
-#[allow(dead_code)]
 pub fn revise_system_with_context(vocab: &str, app_context: Option<&str>) -> String {
     prompt_lab_system(revise_system(), vocab, app_context)
 }
 
-#[allow(dead_code)]
 pub fn assess_system_with_context(
     target: ResolvedTarget,
     vocab: &str,
     app_context: Option<&str>,
 ) -> String {
-    prompt_lab_system(assess_system(target), vocab, app_context)
+    prompt_lab_system(assess_system(target), vocab, scoped_app_context(target, app_context))
 }
 
+#[cfg(test)]
 pub fn system_prompt(style: Style, vocab: &str) -> String {
     system_prompt_with_tone(style, vocab, crate::app_tone::TonePreset::Default)
 }
@@ -466,13 +471,13 @@ pub fn sanitize_lab_output(text: &str) -> String {
     });
     static PREAMBLE_LINE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(?:(?:sure|certainly|of course|absolutely|no problem|gladly)\b[^\n]{0,120}[:!.]|(?:i(?:'d| would) be happy to|i can help)\b[^\n]{0,120}[:!.]|(?:here(?:'s| is| are)|below is)\s+(?:the|your|a|an)\s+(?:[a-z-]+\s+){0,3}(?:prompt|draft|revision|version|rewrite|output|result)\b[^\n]{0,60}[:.])\s*$",
+            r"(?i)^(?:(?:sure|certainly|of course|absolutely|no problem|gladly)(?:[!.,—–-]\s+|\s*[,—–-]\s*))?(?:(?:i(?:'d| would) be happy to|i can help)(?:\s+(?:with\s+that|you))?[!.]?\s+)?(?:(?:here(?:'s| is)|below is)\s+(?:(?:the|your)\s+(?:(?:rewritten|revised|improved|refined|engineered|updated|polished|cleaned|final|new)\s+)?(?:prompt|revision|rewrite)|(?:the|your|a)\s+(?:rewritten|revised|improved|refined|engineered|updated|polished|cleaned|final)\s+(?:prompt|revision|rewrite|version|draft))(?:\s+(?:for|to|of)\s+(?:the|your)\s+[a-z-]{1,20}(?:\s+[a-z-]{1,20})?)?\s*[:.]|(?:i(?:'d| would) be happy to|i can help(?:\s+you)?)\s+(?:rewrite|revise|improve|refine|engineer|polish)\s+(?:the|your|this)\s+prompt\b[^\n]{0,40}[:.])\s*$",
         )
         .unwrap()
     });
     static INLINE_PREAMBLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(?:(?:sure|certainly|of course|absolutely)[!,.]?\s+)?(?:here(?:'s| is| are)|below is)\s+(?:the|your|a|an)\s+(?:[a-z-]+\s+){0,3}(?:prompt|draft|revision|version|rewrite|output|result)\s*:\s*",
+            r"(?i)^(?:(?:sure|certainly|of course|absolutely|no problem|gladly)[!.,—–-]?\s+)?(?:here(?:'s| is)|below is)\s+(?:(?:the|your)\s+(?:(?:rewritten|revised|improved|refined|engineered|updated|polished|cleaned|final|new)\s+)?(?:prompt|revision|rewrite)|(?:the|your|a)\s+(?:rewritten|revised|improved|refined|engineered|updated|polished|cleaned|final)\s+(?:prompt|revision|rewrite|version|draft))\s*:\s*",
         )
         .unwrap()
     });
@@ -557,16 +562,18 @@ fn local_agent() -> &'static ureq::Agent {
     })
 }
 
+fn build_local_streaming_agent(read_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout_connect(Duration::from_secs(3).min(read_timeout))
+        .timeout_read(read_timeout)
+        .build()
+}
+
 fn local_streaming_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .timeout_connect(Duration::from_secs(3))
-            .timeout_read(STREAM_READ_TIMEOUT)
-            .build()
-    })
+    AGENT.get_or_init(|| build_local_streaming_agent(STREAM_READ_TIMEOUT))
 }
 
 fn cloud_agent() -> &'static ureq::Agent {
@@ -580,16 +587,30 @@ fn cloud_agent() -> &'static ureq::Agent {
     })
 }
 
+fn build_cloud_streaming_agent(read_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10).min(read_timeout))
+        .timeout_read(read_timeout)
+        .try_proxy_from_env(true)
+        .build()
+}
+
 fn cloud_streaming_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(STREAM_READ_TIMEOUT)
-            .try_proxy_from_env(true)
-            .build()
-    })
+    AGENT.get_or_init(|| build_cloud_streaming_agent(STREAM_READ_TIMEOUT))
+}
+
+fn with_cloud_streaming_agent<T>(
+    remaining: Duration,
+    f: impl FnOnce(&ureq::Agent) -> T,
+) -> T {
+    if remaining < STREAM_READ_TIMEOUT {
+        let scoped = build_cloud_streaming_agent(remaining);
+        f(&scoped)
+    } else {
+        f(cloud_streaming_agent())
+    }
 }
 
 #[derive(Default)]
@@ -1003,10 +1024,21 @@ fn ollama_chat_with_options(
             stream,
             include_think_false,
         );
-        agent
-            .post(&format!("{url}/api/chat"))
-            .timeout(remaining)
-            .send_json(body)
+        let chat_url = format!("{url}/api/chat");
+        if stream {
+            // Avoid `.timeout(remaining)` on streaming requests: ureq 2.12.1 overwrites the
+            // socket read timeout with the full deadline, defeating STREAM_READ_TIMEOUT.
+            let scoped;
+            let stream_agent = if remaining < STREAM_READ_TIMEOUT {
+                scoped = build_local_streaming_agent(remaining);
+                &scoped
+            } else {
+                agent
+            };
+            stream_agent.post(&chat_url).send_json(body)
+        } else {
+            agent.post(&chat_url).timeout(remaining).send_json(body)
+        }
     };
 
     let resp = match send_chat(true) {
@@ -1015,6 +1047,9 @@ fn ollama_chat_with_options(
             let err_body = r.into_string().unwrap_or_default();
             if err_body.to_ascii_lowercase().contains("think") {
                 send_chat(false).map_err(|e| {
+                    if is_cancelled(cancel) {
+                        return "Request canceled.".into();
+                    }
                     invalidate_verified(url, Some(model));
                     friendly(e)
                 })?
@@ -1027,6 +1062,9 @@ fn ollama_chat_with_options(
             }
         }
         Err(e) => {
+            if is_cancelled(cancel) {
+                return Err("Request canceled.".into());
+            }
             invalidate_verified(url, Some(model));
             return Err(friendly(e));
         }
@@ -1166,9 +1204,6 @@ fn windows_user_env(_: &str) -> Option<String> {
     None
 }
 
-const CLAUDE_JSON_REINFORCEMENT: &str =
-    "Return ONLY a single valid raw JSON object with no markdown code fences, prose, or extra text before or after the JSON object.";
-
 #[cfg(test)]
 fn claude_request_payload(model: &str, system: &str, prompt: &str, json_output: bool) -> Value {
     claude_request_payload_with_stream(model, system, prompt, json_output, false)
@@ -1181,19 +1216,10 @@ fn claude_request_payload_with_stream(
     json_output: bool,
     stream: bool,
 ) -> Value {
-    let effective_system = if json_output {
-        if system.trim().is_empty() {
-            CLAUDE_JSON_REINFORCEMENT.to_owned()
-        } else {
-            format!("{}\n\n{CLAUDE_JSON_REINFORCEMENT}", system.trim_end())
-        }
-    } else {
-        system.to_owned()
-    };
     let mut payload = json!({
         "model": model,
         "max_tokens": if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS },
-        "system": effective_system,
+        "system": system,
         "messages": [{ "role": "user", "content": prompt }]
     });
     if json_output {
@@ -1426,6 +1452,9 @@ where
                     }
                     continue;
                 }
+                if is_cancelled(cancel) {
+                    return Err("Request canceled.".into());
+                }
                 return Err(cloud_error(provider, ureq::Error::Transport(t)));
             }
         }
@@ -1612,6 +1641,7 @@ fn read_claude_sse_stream<R: BufRead>(
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut full = String::new();
+    let mut done_seen = false;
     read_sse_events(reader, deadline, cancel, |payload| {
         let v: Value = serde_json::from_str(payload)
             .map_err(|_| "Claude returned an unreadable stream event".to_string())?;
@@ -1636,6 +1666,9 @@ fn read_claude_sse_stream<R: BufRead>(
                     if reason == "refusal" {
                         return Err("Claude declined to process this request.".into());
                     }
+                    if !reason.trim().is_empty() {
+                        done_seen = true;
+                    }
                 }
             }
             Some("error") => {
@@ -1646,11 +1679,20 @@ fn read_claude_sse_stream<R: BufRead>(
                     .unwrap_or_else(|| "streaming error".into());
                 return Err(format!("Claude error: {msg}. Your draft is still saved."));
             }
-            Some("message_stop") => return Ok(false),
+            Some("message_stop") => {
+                done_seen = true;
+                return Ok(false);
+            }
             _ => {}
         }
         Ok(true)
     })?;
+    if !done_seen {
+        if full.trim().is_empty() {
+            return Err("Claude returned nothing".into());
+        }
+        return Err("Claude stopped before finishing (incomplete stream). Your draft is still saved.".into());
+    }
     let cleaned = strip_think(&full);
     if cleaned.is_empty() {
         Err("Claude returned nothing".into())
@@ -1666,6 +1708,7 @@ fn read_openai_sse_stream<R: BufRead>(
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut full = String::new();
+    let mut done_seen = false;
     read_sse_events(reader, deadline, cancel, |payload| {
         let v: Value = serde_json::from_str(payload)
             .map_err(|_| "OpenAI returned an unreadable stream event".to_string())?;
@@ -1691,6 +1734,7 @@ fn read_openai_sse_stream<R: BufRead>(
                         }
                     }
                 }
+                done_seen = true;
                 return Ok(false);
             }
             Some("response.incomplete") => {
@@ -1709,6 +1753,12 @@ fn read_openai_sse_stream<R: BufRead>(
         }
         Ok(true)
     })?;
+    if !done_seen {
+        if full.trim().is_empty() {
+            return Err("OpenAI did not return text".into());
+        }
+        return Err("OpenAI stopped before finishing (incomplete stream). Your draft is still saved.".into());
+    }
     let cleaned = strip_think(&full);
     if cleaned.is_empty() {
         Err("OpenAI did not return text".into())
@@ -1744,6 +1794,7 @@ fn read_gemini_sse_stream<R: BufRead>(
     mut on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut full = String::new();
+    let mut done_seen = false;
     read_sse_events(reader, deadline, cancel, |payload| {
         let v: Value = serde_json::from_str(payload)
             .map_err(|_| "Gemini returned an unreadable stream event".to_string())?;
@@ -1754,6 +1805,12 @@ fn read_gemini_sse_stream<R: BufRead>(
             ));
         }
         check_gemini_safety_and_finish(&v)?;
+        if v["candidates"][0]["finishReason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty())
+        {
+            done_seen = true;
+        }
         if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
             for part in parts {
                 if part["thought"] == true {
@@ -1771,6 +1828,12 @@ fn read_gemini_sse_stream<R: BufRead>(
         }
         Ok(true)
     })?;
+    if !done_seen {
+        if full.trim().is_empty() {
+            return Err("Gemini did not return text".into());
+        }
+        return Err("Gemini stopped before finishing (incomplete stream). Your draft is still saved.".into());
+    }
     let cleaned = strip_think(&full);
     if cleaned.is_empty() {
         Err("Gemini did not return text".into())
@@ -1791,14 +1854,23 @@ fn claude_request(
 ) -> Result<String, String> {
     let stream = !json_output;
     let payload = claude_request_payload_with_stream(model, system, prompt, json_output, stream);
-    let agent = if stream { cloud_streaming_agent() } else { cloud_agent() };
     let resp = execute_cloud_with_retry(PromptProvider::Anthropic, deadline, cancel, |remaining| {
-        agent
-            .post("https://api.anthropic.com/v1/messages")
-            .set("x-api-key", key)
-            .set("anthropic-version", "2023-06-01")
-            .timeout(remaining)
-            .send_json(payload.clone())
+        if stream {
+            with_cloud_streaming_agent(remaining, |stream_agent| {
+                stream_agent
+                    .post("https://api.anthropic.com/v1/messages")
+                    .set("x-api-key", key)
+                    .set("anthropic-version", "2023-06-01")
+                    .send_json(payload.clone())
+            })
+        } else {
+            cloud_agent()
+                .post("https://api.anthropic.com/v1/messages")
+                .set("x-api-key", key)
+                .set("anthropic-version", "2023-06-01")
+                .timeout(remaining)
+                .send_json(payload.clone())
+        }
     })?;
     if stream {
         let mut reader = BufReader::new(resp.into_reader());
@@ -1819,6 +1891,7 @@ pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &st
     (provider, provider.model(local_model, &settings.claude_model))
 }
 
+#[cfg(test)]
 pub fn run_prompt_stage(
     provider: PromptProvider,
     model: &str,
@@ -1922,7 +1995,6 @@ pub fn run_prompt_stage_cancelable(
         claude_request(&key, model, system, user_prompt, deadline, json_output, cancel, on_chunk)?
     } else {
         let stream = !json_output;
-        let agent = if stream { cloud_streaming_agent() } else { cloud_agent() };
         let (endpoint, body, auth_header, auth_value) = match provider {
             PromptProvider::OpenAi => (
                 "https://api.openai.com/v1/responses".to_owned(),
@@ -1939,11 +2011,20 @@ pub fn run_prompt_stage_cancelable(
             _ => return Err("Unknown prompt provider".into()),
         };
         let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
-            agent
-                .post(&endpoint)
-                .set(auth_header, &auth_value)
-                .timeout(remaining)
-                .send_json(body.clone())
+            if stream {
+                with_cloud_streaming_agent(remaining, |stream_agent| {
+                    stream_agent
+                        .post(&endpoint)
+                        .set(auth_header, &auth_value)
+                        .send_json(body.clone())
+                })
+            } else {
+                cloud_agent()
+                    .post(&endpoint)
+                    .set(auth_header, &auth_value)
+                    .timeout(remaining)
+                    .send_json(body.clone())
+            }
         })?;
         if stream {
             let mut reader = BufReader::new(resp.into_reader());
@@ -2027,10 +2108,6 @@ fn cloud_text(provider: PromptProvider, response: &Value) -> Option<String> {
     };
     let text = strip_think(&texts.join(""));
     (!text.is_empty()).then_some(text)
-}
-
-fn ask(s: &Settings, system: &str, prompt: &str, timeout: Duration) -> Result<String, String> {
-    ollama_chat(&s.ollama_url, &s.local_model, system, prompt, timeout, false, false)
 }
 
 /// Cleanup for a fresh dictation (short timeout; the caller falls back to the raw text).
@@ -2924,20 +3001,22 @@ mod local_tests {
             "expected vocab words in command mode prompt, got: {with_vocab}"
         );
 
-        // claude_request_payload reinforces JSON-only system instruction without assistant `{` prefill.
+        // claude_request_payload uses tool_choice without contradictory raw-JSON text reinforcement or `{` prefill.
         let plain = claude_request_payload("claude-haiku-5-5", "Review draft.", "<draft>hi</draft>", false);
         assert_eq!(plain["system"], "Review draft.");
         assert_eq!(plain["messages"].as_array().unwrap().len(), 1);
         assert_eq!(plain["messages"][0]["role"], "user");
 
         let json_payload = claude_request_payload("claude-haiku-5-5", "Review draft.", "<draft>hi</draft>", true);
-        let reinforced = json_payload["system"].as_str().unwrap();
-        assert!(reinforced.starts_with("Review draft."));
-        assert!(
-            reinforced.to_ascii_lowercase().contains("json"),
-            "expected JSON-only reinforcement in system prompt, got: {reinforced}"
+        assert_eq!(
+            json_payload["system"].as_str().unwrap(),
+            "Review draft.",
+            "must not append contradictory raw-JSON text instruction when tool_choice is set"
         );
-        assert!(reinforced.len() > "Review draft.".len());
+        assert_eq!(
+            json_payload["tool_choice"],
+            json!({"type": "tool", "name": "submit_assessment"})
+        );
         let messages = json_payload["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "must NOT add assistant '{{' prefill message");
         assert_eq!(messages[0]["role"], "user");
@@ -3204,6 +3283,26 @@ mod local_tests {
             sanitize_lab_output("Here is the context for our migration:\n1. Back up data."),
             "Here is the context for our migration:\n1. Back up data."
         );
+        assert_eq!(
+            sanitize_lab_output("Here is the output format:\n- Bullet 1"),
+            "Here is the output format:\n- Bullet 1"
+        );
+        assert_eq!(
+            sanitize_lab_output("Sure, feel free to ask clarifying questions.\nGoal: Draft launch notes."),
+            "Sure, feel free to ask clarifying questions.\nGoal: Draft launch notes."
+        );
+        assert_eq!(
+            sanitize_lab_output("Here is a draft of the email:\nHello team."),
+            "Here is a draft of the email:\nHello team."
+        );
+        assert_eq!(
+            sanitize_lab_output("Here is your rewritten prompt:\nGoal: Fix parser."),
+            "Goal: Fix parser."
+        );
+        assert_eq!(
+            sanitize_lab_output("Sure, here's the improved prompt:\nGoal: Fix parser."),
+            "Goal: Fix parser."
+        );
     }
 
     #[test]
@@ -3219,9 +3318,39 @@ mod local_tests {
             resolve_prompt_target(PromptTarget::Auto, "Fix the bugs in our SQL database schema"),
             ResolvedTarget::CodingAgent
         );
+        // Zero-cue non-coding prose stays General even when an IDE/terminal is active.
+        for prose in [
+            "Write a birthday email",
+            "Summarize the quarterly budget meeting notes",
+        ] {
+            assert_eq!(
+                resolve_prompt_target_with_context(PromptTarget::Auto, prose, Some("VS Code")),
+                ResolvedTarget::General,
+                "expected General for non-coding prose with VS Code: {prose}"
+            );
+            assert_eq!(
+                resolve_prompt_target_with_context(PromptTarget::Auto, prose, Some("WindowsTerminal.exe")),
+                ResolvedTarget::General,
+                "expected General for non-coding prose with WindowsTerminal: {prose}"
+            );
+        }
+        // Single-cue drafts stay General without IDE context, and promote to CodingAgent with coding app context.
+        assert_eq!(
+            resolve_prompt_target_with_context(PromptTarget::Auto, "Fix the login bug", None),
+            ResolvedTarget::General
+        );
+        assert_eq!(
+            resolve_prompt_target_with_context(PromptTarget::Auto, "Explain this API", None),
+            ResolvedTarget::General
+        );
+        assert_eq!(
+            resolve_prompt_target_with_context(PromptTarget::Auto, "Explain this API", Some("VS Code")),
+            ResolvedTarget::CodingAgent
+        );
         for app in [
             "Cursor.exe",
             "Code.exe",
+            "VS Code",
             "windsurf",
             "Zed.exe",
             "WindowsTerminal.exe",
@@ -3233,7 +3362,7 @@ mod local_tests {
             "codex",
         ] {
             assert_eq!(
-                resolve_prompt_target_with_context(PromptTarget::Auto, "Fix the login flow", Some(app)),
+                resolve_prompt_target_with_context(PromptTarget::Auto, "Fix the login bug", Some(app)),
                 ResolvedTarget::CodingAgent,
                 "expected CodingAgent for {app}"
             );
@@ -3245,10 +3374,14 @@ mod local_tests {
         let injected = engineer_system_with_context(ResolvedTarget::CodingAgent, "listen-rs; Parakeet", Some("Cursor.exe"));
         assert!(injected.contains("listen-rs, Parakeet"));
         assert!(injected.contains("Cursor.exe"));
-        assert!(refine_system_with_context(ResolvedTarget::General, "Ollama", None).contains("Ollama"));
+        assert!(refine_system_with_context(ResolvedTarget::General, "Ollama", Some("Cursor.exe")).contains("Ollama"));
+        assert!(!refine_system_with_context(ResolvedTarget::General, "Ollama", Some("Cursor.exe")).contains("Cursor.exe"));
+        assert!(!engineer_system_with_context(ResolvedTarget::General, "listen-rs", Some("VS Code")).contains("VS Code"));
+        assert!(!rebuild_system_with_context(ResolvedTarget::General, "", Some("Code.exe")).contains("Code.exe"));
         assert!(rebuild_system_with_context(ResolvedTarget::CodingAgent, "", Some("Code.exe")).contains("Code.exe"));
         assert!(revise_system_with_context("Parakeet", None).contains("Parakeet"));
-        assert!(assess_system_with_context(ResolvedTarget::General, "", Some("wt.exe")).contains("wt.exe"));
+        assert!(!assess_system_with_context(ResolvedTarget::General, "", Some("wt.exe")).contains("wt.exe"));
+        assert!(assess_system_with_context(ResolvedTarget::CodingAgent, "", Some("wt.exe")).contains("wt.exe"));
     }
 
     #[test]
@@ -3529,35 +3662,121 @@ mod local_tests {
         )
         .unwrap_err();
         assert_eq!(err_stream_cancel, "Request canceled.");
+
+        // 5. Truncated cloud SSE streams must fail on premature EOF instead of returning partial text.
+        let truncated_claude = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Halfway\"}}\n\n";
+        let err_claude_eof = read_claude_sse_stream(
+            &mut BufReader::new(Cursor::new(truncated_claude)),
+            deadline,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_claude_eof.contains("incomplete stream"), "got: {err_claude_eof}");
+
+        let claude_stop_reason_only = concat!(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Complete via stop_reason\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+        );
+        assert_eq!(
+            read_claude_sse_stream(&mut BufReader::new(Cursor::new(claude_stop_reason_only)), deadline, None, None).unwrap(),
+            "Complete via stop_reason"
+        );
+
+        let truncated_openai = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Halfway\"}\n\n";
+        let err_openai_eof = read_openai_sse_stream(
+            &mut BufReader::new(Cursor::new(truncated_openai)),
+            deadline,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_openai_eof.contains("incomplete stream"), "got: {err_openai_eof}");
+
+        let openai_done_without_completed = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Halfway\"}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(
+            read_openai_sse_stream(
+                &mut BufReader::new(Cursor::new(openai_done_without_completed)),
+                deadline,
+                None,
+                None
+            )
+            .unwrap_err()
+            .contains("incomplete stream")
+        );
+
+        let truncated_gemini = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Halfway\"}]}}]}\n\n";
+        let err_gemini_eof = read_gemini_sse_stream(
+            &mut BufReader::new(Cursor::new(truncated_gemini)),
+            deadline,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_gemini_eof.contains("incomplete stream"), "got: {err_gemini_eof}");
+
+        // 6. Multi-line SSE `data:` payloads are joined with `\n` and parsed as one JSON event.
+        let multiline_claude = concat!(
+            "data: {\"type\":\"content_block_delta\",\n",
+            "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"Multi-line OK\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        assert_eq!(
+            read_claude_sse_stream(&mut BufReader::new(Cursor::new(multiline_claude)), deadline, None, None).unwrap(),
+            "Multi-line OK"
+        );
+
+        let multiline_openai = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\n",
+            "data: \"delta\":\"Split JSON\"}\n\n",
+            "data: {\"type\":\"response.completed\",\n",
+            "data: \"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        assert_eq!(
+            read_openai_sse_stream(&mut BufReader::new(Cursor::new(multiline_openai)), deadline, None, None).unwrap(),
+            "Split JSON"
+        );
+
+        // 7. Streaming agent without `.timeout(remaining)` honors short read timeout for cooperative cancel.
+        let listener_stream_cancel = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_sc = listener_stream_cancel.local_addr().unwrap();
+        let sc_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_stream_cancel.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+        let stream_cancel_flag = Arc::new(AtomicBool::new(false));
+        let flag_setter = Arc::clone(&stream_cancel_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            flag_setter.store(true, Ordering::Relaxed);
+        });
+        let short_stream_agent = build_cloud_streaming_agent(Duration::from_millis(40));
+        let started = Instant::now();
+        let resp = short_stream_agent
+            .post(&format!("http://{addr_sc}/sse"))
+            .send_string("{}")
+            .unwrap();
+        let mut reader = BufReader::new(resp.into_reader());
+        let cancel_err = read_openai_sse_stream(
+            &mut reader,
+            Instant::now() + Duration::from_secs(5),
+            Some(&stream_cancel_flag),
+            None,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = sc_handle.join();
+        assert_eq!(cancel_err, "Request canceled.");
+        assert!(elapsed < Duration::from_millis(450), "cooperative cancel took too long: {elapsed:?}");
     }
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LabAction {
-    Clean,
-    Tighten,
-    Prompt,
-    Instruct,
-}
-
-#[allow(dead_code)]
-pub fn run_lab(s: &Settings, action: LabAction, text: &str, instruction: &str) -> Result<String, String> {
-    let (system, user) = match action {
-        LabAction::Clean => (system_prompt(Style::Clean, &s.vocab), wrap(text)),
-        LabAction::Tighten => (system_prompt(Style::Tighten, &s.vocab), wrap(text)),
-        LabAction::Prompt => (
-            engineer_system(resolve_prompt_target(s.prompt_target, text)).to_string(),
-            wrap_untrusted_xml("draft", text),
-        ),
-        LabAction::Instruct => (
-            revise_system().to_string(),
-            format!(
-                "{}\n{}",
-                wrap_untrusted_xml("draft", text),
-                wrap_untrusted_xml("edit_request", instruction)
-            ),
-        ),
-    };
-    ask(s, &system, &user, LAB_TIMEOUT)
 }

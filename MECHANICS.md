@@ -92,12 +92,12 @@ when opening the speech session. The app defaults to four threads.
 
 ## Dashboard and Lantern
 
-- The Rust dashboard uses embedded HTML/CSS/JS assets in Wry
-  0.57.3 and Windows WebView2. Rust handles settings, capture, local storage,
+- The Rust dashboard runs natively in pure Rust (`eframe`/`egui`, zero WebView2
+  or embedded browser/JS runtime), handling settings, capture, local storage,
   and the native Lantern. The dashboard exposes twelve WCAG AA-verified color
   schemes and three layouts (Writer's desk, Sidebar, and Compact) in
   Appearance. The normal
-  window starts at 900 x 700 points, or 480 x 760 in Compact. Preview
+  window starts at 920 x 720 points, or 480 x 760 in Compact. Preview
   captures use approximately 120 frames and leave focus with the user.
 - Current Dictate has the shortcut picker and one status indicator. Speech
   is labelled slow after 15 seconds, desktop connection after five seconds.
@@ -110,8 +110,13 @@ when opening the speech session. The app defaults to four threads.
   storage from Python Listen. Data import requires a separate decision and
   test with safe copies.
 - Prompt Lab allows independent local, Claude, OpenAI, and Gemini routing
-  for writing and checking. Cloud needs the paid-cloud setting and an
-  environment variable. Requests are counted as unpriced attempts. A result
-  is still a suggestion to review. Full live multi-pass review is open.
+  for writing and checking with a 120-second stage timeout, cooperative
+  cancellation, XML boundary wrapping, debounced draft persistence (400 ms
+  idle / 2 s max-wait), and sanitized originating app context. Cloud needs
+  the paid-cloud setting and a user environment API key (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, or `GEMINI_API_KEY`). Requests are counted as unpriced
+  attempts without blocking on counter I/O errors. Engineer and Refine runs
+  write a candidate draft, score it across 6 criteria, and commit only on
+  improvement while retaining invalidated suggestions in recovery.
 
 See the upgrade record for verification and limits.
