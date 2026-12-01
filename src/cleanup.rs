@@ -1230,14 +1230,28 @@ fn local_openai_compat_payload(
 }
 
 #[allow(dead_code)]
-fn local_compat_error(error: ureq::Error) -> String {
+fn scrub_secret(text: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(trimmed, "[redacted]")
+    }
+}
+
+#[allow(dead_code)]
+fn local_compat_error(error: ureq::Error, api_key: &str) -> String {
     match error {
         ureq::Error::Status(code, resp) => {
             let mut body = String::new();
             let _ = resp.into_reader().take(4096).read_to_string(&mut body);
-            let (_, detail) = extract_provider_error_info(&body);
+            let scrubbed_body = scrub_secret(&body, api_key);
+            let (_, detail) = extract_provider_error_info(&scrubbed_body);
             match detail {
-                Some(msg) => format!("Built-in local AI answered HTTP {code}: {msg}"),
+                Some(msg) => format!(
+                    "Built-in local AI answered HTTP {code}: {}",
+                    scrub_secret(&msg, api_key)
+                ),
                 None => format!("Built-in local AI answered HTTP {code}."),
             }
         }
@@ -1381,7 +1395,7 @@ pub fn local_openai_compat_chat(
             if is_cancelled(cancel) {
                 "Request canceled.".into()
             } else {
-                local_compat_error(e)
+                local_compat_error(e, &endpoint.api_key)
             }
         })?;
     if is_cancelled(cancel) {
@@ -1389,8 +1403,13 @@ pub fn local_openai_compat_chat(
     }
     let body: Value = resp
         .into_json()
-        .map_err(|e| format!("failed to parse JSON response from built-in local AI: {e}"))?;
-    extract_openai_compat_chat_text(&body)
+        .map_err(|e| {
+            scrub_secret(
+                &format!("failed to parse JSON response from built-in local AI: {e}"),
+                &endpoint.api_key,
+            )
+        })?;
+    extract_openai_compat_chat_text(&body).map_err(|e| scrub_secret(&e, &endpoint.api_key))
 }
 
 /// Streaming SSE OpenAI-compatible `POST /v1/chat/completions` call against a managed loopback
@@ -1448,11 +1467,12 @@ pub fn local_openai_compat_stream(
             if is_cancelled(cancel) {
                 "Request canceled.".into()
             } else {
-                local_compat_error(e)
+                local_compat_error(e, &endpoint.api_key)
             }
         })?;
     let mut reader = BufReader::new(resp.into_reader());
     read_openai_compat_sse_stream(&mut reader, deadline, cancel, on_chunk)
+        .map_err(|e| scrub_secret(&e, &endpoint.api_key))
 }
 
 /// Resolution result for unified local AI routing: Built-in `llama-server.exe` → Ollama →
@@ -5089,6 +5109,7 @@ mod local_tests {
         //    Call 2: SSE streaming with split <think> tag across chunks.
         //    Call 3: SSE streaming mid-stream cooperative cancellation.
         //    Call 4: HTTP 401 error echoing Bearer token (must be redacted).
+        //    Call 5: HTTP 401 error echoing raw api_key without Bearer prefix (must be redacted).
         let api_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let expected_auth = format!("authorization: bearer {api_key}");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5099,7 +5120,7 @@ mod local_tests {
         let api_key_srv = api_key.to_owned();
 
         let server = std::thread::spawn(move || {
-            for call_idx in 1..=4usize {
+            for call_idx in 1..=5usize {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut raw = Vec::new();
@@ -5154,9 +5175,19 @@ mod local_tests {
                             );
                             let _ = stream.write_all(resp.as_bytes());
                         }
-                        _ => {
+                        4 => {
                             let body = format!(
                                 "{{\"error\":{{\"message\":\"invalid Bearer {api_key_srv}\"}}}}"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        _ => {
+                            let body = format!(
+                                "{{\"error\":{{\"message\":\"rejected raw token {api_key_srv} on loopback\"}}}}"
                             );
                             let resp = format!(
                                 "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5254,8 +5285,29 @@ mod local_tests {
         assert!(!auth_err.contains(api_key), "error leaked api_key: {auth_err}");
         assert!(auth_err.contains("[redacted]"), "expected redacted token: {auth_err}");
 
+        // Call 5: Error response echoing raw endpoint.api_key (no Bearer prefix) must still be scrubbed.
+        let raw_auth_err = local_openai_compat_chat(
+            &endpoint,
+            "SYS",
+            "USR",
+            Duration::from_secs(5),
+            256,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(raw_auth_err.contains("HTTP 401"), "got: {raw_auth_err}");
+        assert!(
+            !raw_auth_err.contains(api_key),
+            "error leaked raw api_key: {raw_auth_err}"
+        );
+        assert!(
+            raw_auth_err.contains("[redacted]"),
+            "expected redacted raw token: {raw_auth_err}"
+        );
+
         let _ = server.join();
-        assert_eq!(auth_seen.load(Ordering::SeqCst), 4);
+        assert_eq!(auth_seen.load(Ordering::SeqCst), 5);
 
         // 4. Truncated SSE stream (missing finish_reason) and finish_reason: "length" fail cleanly.
         let deadline = Instant::now() + Duration::from_secs(5);

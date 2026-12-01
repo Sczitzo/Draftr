@@ -781,6 +781,27 @@ fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically swap `staging` into `target` using move-before-delete on Windows so an
+/// open/locked file inside `target` fails cleanly without partially deleting the existing tree.
+fn atomic_swap_dir(staging: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() {
+        let backup = target.with_extension(format!("old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&backup);
+        std::fs::rename(target, &backup).map_err(|e| {
+            format!("Existing runtime directory is busy and could not be moved aside: {e}")
+        })?;
+        if let Err(e) = std::fs::rename(staging, target) {
+            let _ = std::fs::rename(&backup, target);
+            return Err(format!("Could not finish installing llama.cpp runtime: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+    } else {
+        std::fs::rename(staging, target)
+            .map_err(|e| format!("Could not finish installing llama.cpp runtime: {e}"))?;
+    }
+    Ok(())
+}
+
 fn extract_llama_runtime_zip(
     zip_path: &Path,
     runtime_dir: &Path,
@@ -818,13 +839,10 @@ fn extract_llama_runtime_zip(
     }
     // Ensure no active child process holds a lock on files in `runtime_dir` before swapping.
     local_llm::supervisor().unload_now();
-    if runtime_dir.exists() {
-        let _ = std::fs::remove_dir_all(runtime_dir);
-    }
-    std::fs::rename(&staging, runtime_dir).map_err(|e| {
+    if let Err(err) = atomic_swap_dir(&staging, runtime_dir) {
         let _ = std::fs::remove_dir_all(&staging);
-        format!("Could not finish installing llama.cpp runtime: {e}")
-    })?;
+        return Err(err);
+    }
     local_llm::find_llama_server_in(runtime_dir)
         .ok_or_else(|| "llama-server.exe was not found after extraction.".to_string())
 }
@@ -918,7 +936,7 @@ fn sweep_stale_artifacts(dir: &Path) {
             || (name.starts_with("llama-runtime-") && name.ends_with(".zip"))
         {
             let _ = std::fs::remove_file(entry.path());
-        } else if name.contains(".staging-") && entry.path().is_dir() {
+        } else if (name.contains(".staging-") || name.contains(".old-")) && entry.path().is_dir() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -2324,5 +2342,39 @@ mod tests {
         assert!(verify_sha256_file(&sample, &digest).is_ok());
         assert!(verify_sha256_file(&sample, &"0".repeat(64)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_swap_dir_moves_old_aside_before_deleting() {
+        let base = std::env::temp_dir().join(format!("draftr-swap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("llama-cpp");
+        let staging1 = base.join("llama-cpp.staging-1");
+        std::fs::create_dir_all(&staging1).unwrap();
+        std::fs::write(staging1.join("version.txt"), b"v1").unwrap();
+
+        // Fresh install (target does not exist yet)
+        atomic_swap_dir(&staging1, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("version.txt")).unwrap(), "v1");
+        assert!(!staging1.exists());
+
+        // Replacement install (moves existing target aside before deleting)
+        let staging2 = base.join("llama-cpp.staging-2");
+        std::fs::create_dir_all(&staging2).unwrap();
+        std::fs::write(staging2.join("version.txt"), b"v2").unwrap();
+        atomic_swap_dir(&staging2, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("version.txt")).unwrap(), "v2");
+        assert!(!staging2.exists());
+        let backup = target.with_extension(format!("old-{}", std::process::id()));
+        assert!(!backup.exists());
+
+        // Failed swap when staging is missing restores existing target intact
+        let missing_staging = base.join("llama-cpp.staging-missing");
+        assert!(atomic_swap_dir(&missing_staging, &target).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("version.txt")).unwrap(), "v2");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

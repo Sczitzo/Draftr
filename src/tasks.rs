@@ -295,6 +295,7 @@ pub fn aggregate_tasks_with_meeting_states(
             }
             let done = ext_done
                 .and_then(|v| v.get(idx).copied())
+                .or_else(|| meeting.completed_action_items.get(idx).copied())
                 .unwrap_or_else(|| store.is_meeting_item_done(meeting.id, idx));
             out.push(UnifiedTask {
                 key: format!("meeting:{}:{}", meeting.id, idx),
@@ -362,16 +363,39 @@ pub fn filter_tasks<'a>(
         .collect()
 }
 
+fn toggle_meeting_action(
+    store: &mut TaskStore,
+    meetings: &mut [MeetingNote],
+    meeting_id: u64,
+    item_index: usize,
+) -> Option<bool> {
+    let meeting = meetings.iter_mut().find(|m| m.id == meeting_id)?;
+    if item_index >= meeting.action_items.len() {
+        return None;
+    }
+    if meeting.completed_action_items.get(item_index).is_none()
+        && store.is_meeting_item_done(meeting_id, item_index)
+    {
+        meeting.set_action_item_completed(item_index, true);
+    }
+    let next = meeting.toggle_action_item(item_index);
+    store
+        .meeting_completions
+        .remove(&meeting_completion_key(meeting_id, item_index));
+    Some(next)
+}
+
 /// Toggle completion for a [`UnifiedTask`] directly in its authoritative store:
 /// - `Manual`: toggles `StandaloneTask.done` in `store`
 /// - `Scratchpad`: toggles `- [ ]` <-> `- [x]` right inside `ScratchNote.body`
-/// - `Meeting`: toggles completion state in `store.meeting_completions`
+/// - `Meeting`: toggles `MeetingNote.completed_action_items[item_index]` via `toggle_action_item`
 ///
 /// Returns `Some(new_done_state)` if the toggle succeeded.
 pub fn toggle_unified_task(
     task: &UnifiedTask,
     store: &mut TaskStore,
     scratchpad: &mut ScratchpadStore,
+    meetings: &mut [MeetingNote],
     now_unix: u64,
 ) -> Option<bool> {
     match task.source {
@@ -392,7 +416,7 @@ pub fn toggle_unified_task(
         TaskSource::Meeting {
             meeting_id,
             item_index,
-        } => Some(store.toggle_meeting_item(meeting_id, item_index)),
+        } => toggle_meeting_action(store, meetings, meeting_id, item_index),
     }
 }
 
@@ -402,6 +426,7 @@ pub fn toggle_task_by_key(
     key: &str,
     store: &mut TaskStore,
     scratchpad: &mut ScratchpadStore,
+    meetings: &mut [MeetingNote],
     now_unix: u64,
 ) -> Option<bool> {
     let mut parts = key.trim().split(':');
@@ -422,7 +447,7 @@ pub fn toggle_task_by_key(
         "meeting" => {
             let meeting_id = parts.next()?.parse::<u64>().ok()?;
             let item_index = parts.next()?.parse::<usize>().ok()?;
-            Some(store.toggle_meeting_item(meeting_id, item_index))
+            toggle_meeting_action(store, meetings, meeting_id, item_index)
         }
         _ => None,
     }
@@ -496,7 +521,7 @@ mod tests {
             )
             .id;
 
-        let meetings = vec![MeetingNote {
+        let mut meetings = vec![MeetingNote {
             id: 900,
             title: "Design Review".into(),
             action_items: vec![
@@ -525,15 +550,34 @@ mod tests {
             .find(|t| matches!(t.source, TaskSource::Scratchpad { line_index: 1, .. }))
             .unwrap()
             .clone();
-        assert_eq!(toggle_unified_task(&scratch_task, &mut task_store, &mut scratch, 600), Some(true));
+        assert_eq!(
+            toggle_unified_task(&scratch_task, &mut task_store, &mut scratch, &mut meetings, 600),
+            Some(true)
+        );
         assert!(scratch.get(note_id).unwrap().body.contains("- [x] Write transforms module"));
 
-        // Toggle meeting task via stable key
-        assert_eq!(toggle_task_by_key("meeting:900:0", &mut task_store, &mut scratch, 610), Some(true));
-        assert!(task_store.is_meeting_item_done(900, 0));
+        // Toggle meeting task via stable key writes directly into MeetingNote.completed_action_items
+        assert_eq!(
+            toggle_task_by_key("meeting:900:0", &mut task_store, &mut scratch, &mut meetings, 610),
+            Some(true)
+        );
+        assert!(meetings[0].is_action_item_completed(0));
+        assert_eq!(meetings[0].completed_action_items, vec![true, false]);
+        // Out-of-bounds or missing meeting IDs fail safely
+        assert_eq!(
+            toggle_task_by_key("meeting:900:9", &mut task_store, &mut scratch, &mut meetings, 611),
+            None
+        );
+        assert_eq!(
+            toggle_task_by_key("meeting:999:0", &mut task_store, &mut scratch, &mut meetings, 612),
+            None
+        );
 
         // Toggle manual task
-        assert_eq!(toggle_unified_task(&unified[0], &mut task_store, &mut scratch, 620), Some(true));
+        assert_eq!(
+            toggle_unified_task(&unified[0], &mut task_store, &mut scratch, &mut meetings, 620),
+            Some(true)
+        );
         assert!(task_store.get(manual_id).unwrap().done);
         assert_eq!(task_store.get(manual_id).unwrap().completed_unix, Some(620));
 
@@ -541,11 +585,24 @@ mod tests {
         let refreshed = aggregate_tasks(&task_store, &scratch.notes, &meetings);
         assert_eq!(count_open_tasks(&refreshed), 0);
 
+        // Toggling meeting task back off via toggle_unified_task updates MeetingNote directly
+        let meeting_task = refreshed
+            .iter()
+            .find(|t| matches!(t.source, TaskSource::Meeting { meeting_id: 900, item_index: 0 }))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            toggle_unified_task(&meeting_task, &mut task_store, &mut scratch, &mut meetings, 625),
+            Some(false)
+        );
+        assert!(!meetings[0].is_action_item_completed(0));
+        let reopened = aggregate_tasks(&task_store, &scratch.notes, &meetings);
+        assert_eq!(count_open_tasks(&reopened), 1);
+
         // Persistence roundtrip
         save_tasks_to(&path, &task_store).unwrap();
         let loaded = load_tasks_from(&path);
         assert_eq!(loaded.tasks.len(), 1);
-        assert!(loaded.is_meeting_item_done(900, 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

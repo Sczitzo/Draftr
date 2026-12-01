@@ -653,13 +653,19 @@ pub fn compute_insights(
             }
         }
 
-        // Fixes / corrections accounting
+        // Fixes / corrections accounting: explicit override > persisted HistoryEntry.fixes > raw/cleaned estimate.
         if let Some(ov) = fixes_override.and_then(|f| f.per_entry.get(idx)) {
             words_corrected = words_corrected.saturating_add(u64::from(ov.0));
             dictionary_fixes_per_entry = dictionary_fixes_per_entry.saturating_add(u64::from(ov.1));
         } else if !is_command {
-            let est = estimate_entry_corrections(&entry.raw, &entry.cleaned);
-            words_corrected = words_corrected.saturating_add(u64::from(est));
+            if !entry.fixes.is_zero() {
+                words_corrected = words_corrected.saturating_add(u64::from(entry.fixes.total()));
+                dictionary_fixes_per_entry =
+                    dictionary_fixes_per_entry.saturating_add(u64::from(entry.fixes.dictionary));
+            } else {
+                let est = estimate_entry_corrections(&entry.raw, &entry.cleaned);
+                words_corrected = words_corrected.saturating_add(u64::from(est));
+            }
         }
 
         if is_command {
@@ -1436,5 +1442,36 @@ mod tests {
         assert_eq!(y_snap.current_streak_days, 2);
         assert_eq!(y_snap.words_corrected, 5);
         assert_eq!(y_snap.dictionary_fixes, 5);
+    }
+
+    #[test]
+    fn compute_insights_reads_history_entry_fixes_automatically() {
+        let mut with_fixes = make_entry(
+            "2026-12-01 09:00",
+            "Code.exe",
+            "um ship cube control",
+            "Ship kubectl.",
+            4.0,
+        );
+        with_fixes.fixes = crate::storage::FixCounts {
+            fillers: 1,
+            corrections: 1,
+            dictionary: 2,
+            snippets: 1,
+        };
+        let legacy_no_fixes = make_entry(
+            "2026-12-01 09:05",
+            "Slack",
+            "uh um quick check",
+            "Quick check.",
+            3.0,
+        );
+        let entries = vec![with_fixes, legacy_no_fixes];
+
+        let snap = compute_insights(&entries, MeetingStats::default(), None, "2026-12-01 12:00", 0);
+        // Entry 0: fixes.total() == 5, fixes.dictionary == 2
+        // Entry 1: legacy fallback estimates >= 2 ("uh", "um")
+        assert_eq!(snap.dictionary_fixes, 2);
+        assert!(snap.words_corrected >= 7, "words_corrected={}", snap.words_corrected);
     }
 }
