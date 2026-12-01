@@ -10,6 +10,8 @@
 pub mod dictate_lab;
 pub mod insights_view;
 pub mod meetings_history;
+pub mod personalize;
+pub mod scratchpad_tasks;
 pub mod settings;
 pub mod tour_overlay;
 pub mod widgets;
