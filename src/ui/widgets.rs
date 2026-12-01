@@ -109,18 +109,85 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
     }
 }
 
-/// Paint the embedded Keywick Combo 2 brand icon (cached on GPU) in header / dock slots.
+/// Paint the embedded Draftr Option B brand icon (cached on GPU) in header / dock slots.
 pub fn brand_mark(ui: &mut Ui, _p: &Palette, size: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let cache_id = Id::new("keywick_brand_mark_tex");
+    let cache_id = Id::new("draftr_brand_mark_tex");
     let tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(cache_id)).unwrap_or_else(|| {
         let rgba = crate::mark::icon_rgba(128);
         let ci = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
-        let handle = ui.ctx().load_texture("keywick_brand_mark", ci, TextureOptions::LINEAR);
+        let handle = ui.ctx().load_texture("draftr_brand_mark", ci, TextureOptions::LINEAR);
         ui.ctx().data_mut(|d| d.insert_temp(cache_id, handle.clone()));
         handle
     });
     egui::Image::from_texture((tex.id(), r.size())).paint_at(ui, r);
+}
+
+/// Brand wordmark font (`Sora` SemiBold), falling back cleanly to `humanist` in headless tests.
+pub fn brand_font(ui: &Ui, size: f32) -> FontId {
+    let has_brand = ui.fonts(|f| f.families().contains(&FontFamily::Name("brand".into())));
+    let family = if has_brand { "brand" } else { "humanist" };
+    FontId::new(size, FontFamily::Name(family.into()))
+}
+
+/// Paint the two-tone `Draft` + accent `r` wordmark using the embedded Sora brand font.
+pub fn brand_wordmark(ui: &mut Ui, p: &Palette, size: f32) {
+    let font = brand_font(ui, size);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "Draft",
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: p.fg,
+            ..Default::default()
+        },
+    );
+    job.append(
+        "r",
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: p.accent,
+            ..Default::default()
+        },
+    );
+    ui.add(egui::Label::new(job).selectable(false));
+}
+
+/// Paint whisper-faint architectural drafting grid lines behind app surfaces when enabled by the theme.
+pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    let Some((base, minor_w, major_w)) = p.grid else { return };
+    if !rect.is_positive() {
+        return;
+    }
+    let minor = 28.0_f32;
+    let major = 112.0_f32;
+    // Blend directly in sRGB space with p.bg so GPU linear-alpha compositing never blows up dark lines.
+    let minor_col = blend(p.bg, base, f32::from(minor_w) / 255.0);
+    let major_col = blend(p.bg, base, f32::from(major_w) / 255.0);
+    let minor_st = Stroke::new(0.75_f32, minor_col);
+    let major_st = Stroke::new(1.0_f32, major_col);
+    let mut shapes = Vec::new();
+    let mut x = (rect.left() / minor).ceil() * minor;
+    while x < rect.right() {
+        let is_major = ((x / major).round() * major - x).abs() < 0.5;
+        shapes.push(Shape::line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            if is_major { major_st } else { minor_st },
+        ));
+        x += minor;
+    }
+    let mut y = (rect.top() / minor).ceil() * minor;
+    while y < rect.bottom() {
+        let is_major = ((y / major).round() * major - y).abs() < 0.5;
+        shapes.push(Shape::line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            if is_major { major_st } else { minor_st },
+        ));
+        y += minor;
+    }
+    painter.extend(shapes);
 }
 
 pub fn hline(ui: &mut Ui, p: &Palette) {
@@ -150,36 +217,249 @@ fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
     }
 }
 
+fn corner_chord_trim(dist_from_edge: f32, radius: f32) -> f32 {
+    if dist_from_edge >= radius {
+        return 0.0;
+    }
+    let d = radius - dist_from_edge.max(0.0);
+    radius - (radius * radius - d * d).max(0.0).sqrt()
+}
+
 fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
-    let bounds = rect.shrink(3.0);
-    if !bounds.is_positive() {
+    if rect.width() <= 6.0 || rect.height() <= 6.0 {
         return Vec::new();
     }
+    let radius = 12.0_f32;
     let step = 20.0_f32;
-    let col = p.accent.gamma_multiply(if p.dark { 0.055 } else { 0.065 });
+    let col = if let Some((base, _, major_a)) = p.grid {
+        let a = ((u16::from(major_a) * 2) / 3).clamp(8, 24) as u8;
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+    } else {
+        p.accent.gamma_multiply(if p.dark { 0.055 } else { 0.065 })
+    };
     let st = Stroke::new(1.0_f32, col);
     let mut shapes = Vec::new();
-    let mut x = bounds.left() + step;
-    while x < bounds.right() {
-        shapes.push(Shape::line_segment([pos2(x, bounds.top()), pos2(x, bounds.bottom())], st));
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        let edge_d = (x - rect.left()).min(rect.right() - x);
+        let trim = corner_chord_trim(edge_d, radius).max(2.0);
+        if rect.top() + trim < rect.bottom() - trim {
+            shapes.push(Shape::line_segment(
+                [pos2(x, rect.top() + trim), pos2(x, rect.bottom() - trim)],
+                st,
+            ));
+        }
         x += step;
     }
-    let mut y = bounds.top() + step;
-    while y < bounds.bottom() {
-        shapes.push(Shape::line_segment([pos2(bounds.left(), y), pos2(bounds.right(), y)], st));
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        let edge_d = (y - rect.top()).min(rect.bottom() - y);
+        let trim = corner_chord_trim(edge_d, radius).max(2.0);
+        if rect.left() + trim < rect.right() - trim {
+            shapes.push(Shape::line_segment(
+                [pos2(rect.left() + trim, y), pos2(rect.right() - trim, y)],
+                st,
+            ));
+        }
         y += step;
     }
     shapes
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlueprintMotif {
+    None,
+    Dictate,
+    Meetings,
+    History,
+}
+
+fn arc_points(center: Pos2, radius: f32, start_deg: f32, end_deg: f32, steps: usize) -> Vec<Pos2> {
+    (0..=steps)
+        .map(|i| {
+            let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
+            let rad = deg.to_radians();
+            pos2(center.x + radius * rad.cos(), center.y + radius * rad.sin())
+        })
+        .collect()
+}
+
+fn push_dashed_line(shapes: &mut Vec<Shape>, a: Pos2, b: Pos2, dash: f32, gap: f32, stroke: Stroke) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    let mut d = 0.0_f32;
+    while d < len {
+        let end = (d + dash).min(len);
+        shapes.push(Shape::line_segment([a + dir * d, a + dir * end], stroke));
+        d += dash + gap;
+    }
+}
+
+fn blueprint_motif_shapes(rect: Rect, p: &Palette, motif: BlueprintMotif) -> Vec<Shape> {
+    if motif == BlueprintMotif::None || rect.width() < 160.0 || rect.height() < 60.0 {
+        return Vec::new();
+    }
+    let base = p.grid.map(|(c, _, _)| c).unwrap_or(p.accent);
+    let comp = p.card_composite_bg();
+    let ink = blend(comp, base, if p.dark { 0.14 } else { 0.16 });
+    let guide = blend(comp, base, if p.dark { 0.08 } else { 0.095 });
+    let ink_st = Stroke::new(0.95_f32, ink);
+    let guide_st = Stroke::new(0.75_f32, guide);
+    let mut shapes = Vec::new();
+
+    // Delicate 8px L-shaped drafting crop marks inset cleanly inside corners.
+    let m = 9.0_f32;
+    let arm = 7.0_f32;
+    for (cx, cy, sx, sy) in [
+        (rect.left() + m, rect.top() + m, 1.0_f32, 1.0_f32),
+        (rect.right() - m, rect.top() + m, -1.0, 1.0),
+        (rect.left() + m, rect.bottom() - m, 1.0, -1.0),
+        (rect.right() - m, rect.bottom() - m, -1.0, -1.0),
+    ] {
+        shapes.push(Shape::line_segment([pos2(cx, cy), pos2(cx + sx * arm, cy)], guide_st));
+        shapes.push(Shape::line_segment([pos2(cx, cy), pos2(cx, cy + sy * arm)], guide_st));
+    }
+
+    // Subtle registration crosshair in the quiet bottom-left corner.
+    let reg = pos2(rect.left() + 20.0, rect.bottom() - 20.0);
+    shapes.push(Shape::circle_stroke(reg, 4.0, guide_st));
+    shapes.push(Shape::line_segment([pos2(reg.x - 6.0, reg.y), pos2(reg.x + 6.0, reg.y)], guide_st));
+    shapes.push(Shape::line_segment([pos2(reg.x, reg.y - 6.0), pos2(reg.x, reg.y + 6.0)], guide_st));
+
+    let wide = rect.width() >= 520.0;
+
+    match motif {
+        BlueprintMotif::None => {}
+        BlueprintMotif::Dictate => {
+            if wide {
+                // Drafted condenser mic schematic in the open middle-right gap (left of "ready, local speech").
+                let cx = rect.right() - 216.0;
+                let cy = rect.center().y + 2.0;
+                push_dashed_line(&mut shapes, pos2(cx, cy - 28.0), pos2(cx, cy + 30.0), 3.0, 3.0, guide_st);
+                shapes.push(Shape::rect_stroke(
+                    Rect::from_center_size(pos2(cx, cy - 6.0), vec2(12.0, 22.0)),
+                    CornerRadius::same(6),
+                    ink_st,
+                    StrokeKind::Middle,
+                ));
+                for dy in [-10.0_f32, -6.0, -2.0] {
+                    shapes.push(Shape::line_segment([pos2(cx - 3.0, cy + dy), pos2(cx + 3.0, cy + dy)], guide_st));
+                }
+                shapes.push(Shape::line(arc_points(pos2(cx, cy - 4.0), 10.5, 18.0, 162.0, 12), ink_st));
+                shapes.push(Shape::line_segment([pos2(cx, cy + 6.5), pos2(cx, cy + 19.0)], ink_st));
+                shapes.push(Shape::line(arc_points(pos2(cx, cy + 25.0), 11.0, 220.0, 320.0, 8), ink_st));
+                // Subtle radiating acoustic wave arcs
+                shapes.push(Shape::line(arc_points(pos2(cx + 2.0, cy - 6.0), 15.0, -34.0, 34.0, 8), guide_st));
+                shapes.push(Shape::line(arc_points(pos2(cx + 2.0, cy - 6.0), 21.0, -28.0, 28.0, 8), guide_st));
+            }
+            // Artist cookie #1: crisp drafted paper airplane + dotted flight trail in top-right quiet space.
+            let nose = pos2(rect.right() - 22.0, rect.top() + 18.0);
+            let wing_top = pos2(nose.x - 16.0, nose.y + 4.5);
+            let fold = pos2(nose.x - 9.5, nose.y + 8.5);
+            let wing_bot = pos2(nose.x - 5.5, nose.y + 13.0);
+            shapes.push(Shape::line(vec![wing_top, nose, wing_bot, fold, wing_top], ink_st));
+            shapes.push(Shape::line_segment([nose, fold], guide_st));
+            for (dx, dy) in [(-18.0_f32, 14.0_f32), (-23.0, 16.5), (-28.5, 17.5)] {
+                shapes.push(Shape::circle_stroke(pos2(nose.x + dx, nose.y + dy), 0.7, guide_st));
+            }
+        }
+        BlueprintMotif::Meetings => {
+            if wide {
+                // Polar acoustic pattern blueprint in the open bottom-right area cleanly away from header/buttons.
+                let cx = rect.right() - 102.0;
+                let cy = rect.bottom() - 36.0;
+                shapes.push(Shape::circle_stroke(pos2(cx, cy), 19.0, guide_st));
+                shapes.push(Shape::circle_stroke(pos2(cx, cy), 11.0, guide_st));
+                push_dashed_line(&mut shapes, pos2(cx - 24.0, cy), pos2(cx + 24.0, cy), 2.5, 2.5, guide_st);
+                push_dashed_line(&mut shapes, pos2(cx, cy - 24.0), pos2(cx, cy + 24.0), 2.5, 2.5, guide_st);
+                let mut cardioid = Vec::with_capacity(25);
+                for i in 0..=24 {
+                    let th = (i as f32 / 24.0) * std::f32::consts::TAU;
+                    let r = 8.5 * (1.0 - 0.72 * th.sin());
+                    cardioid.push(pos2(cx + r * th.cos(), cy + r * th.sin()));
+                }
+                shapes.push(Shape::line(cardioid, ink_st));
+            }
+            // Artist cookie #2: classic architect's drafting mug top-view (ring + handle loop) in bottom-right.
+            let cup = pos2(rect.right() - 26.0, rect.bottom() - 23.0);
+            shapes.push(Shape::circle_stroke(cup, 7.5, ink_st));
+            shapes.push(Shape::circle_stroke(cup, 5.2, guide_st));
+            shapes.push(Shape::line(arc_points(pos2(cup.x + 7.2, cup.y), 3.2, -70.0, 70.0, 6), ink_st));
+        }
+        BlueprintMotif::History => {
+            // Subtle architectural scale ruler ticks along the bottom inner edge below sparklines.
+            let ry = rect.bottom() - 5.5;
+            let x0 = rect.left() + 36.0;
+            let x1 = rect.right() - 46.0;
+            if x1 > x0 + 40.0 {
+                shapes.push(Shape::line_segment([pos2(x0, ry), pos2(x1, ry)], guide_st));
+                let mut x = x0;
+                let mut idx = 0_u32;
+                while x <= x1 {
+                    let h = if idx % 4 == 0 { 4.5 } else { 2.4 };
+                    shapes.push(Shape::line_segment([pos2(x, ry), pos2(x, ry - h)], guide_st));
+                    x += 14.0;
+                    idx += 1;
+                }
+            }
+            // Top-left drafting protractor quarter arc + tick marks.
+            let pt = pos2(rect.left() + 12.0, rect.top() + 12.0);
+            shapes.push(Shape::line(arc_points(pt, 20.0, 12.0, 78.0, 10), guide_st));
+            for deg in [20.0_f32, 35.0, 55.0, 70.0] {
+                let rad = deg.to_radians();
+                shapes.push(Shape::line_segment(
+                    [pos2(pt.x + 17.0 * rad.cos(), pt.y + 17.0 * rad.sin()), pos2(pt.x + 21.0 * rad.cos(), pt.y + 21.0 * rad.sin())],
+                    guide_st,
+                ));
+            }
+            // Artist cookie #3: tiny angled drafting pen nib (bottom-right) + D-wave seal (top-right).
+            let tip = pos2(rect.right() - 20.0, rect.bottom() - 28.0);
+            let nib = vec![
+                tip,
+                pos2(tip.x - 3.5, tip.y + 8.5),
+                pos2(tip.x - 10.0, tip.y + 12.5),
+                pos2(tip.x - 13.0, tip.y + 9.5),
+                pos2(tip.x - 9.0, tip.y + 3.0),
+                tip,
+            ];
+            shapes.push(Shape::line(nib, ink_st));
+            shapes.push(Shape::line_segment([tip, pos2(tip.x - 6.0, tip.y + 6.0)], guide_st));
+            let seal = pos2(rect.right() - 26.0, rect.top() + 20.0);
+            shapes.push(Shape::line(arc_points(pos2(seal.x - 1.0, seal.y), 6.0, -90.0, 90.0, 8), guide_st));
+            shapes.push(Shape::line_segment([pos2(seal.x - 6.0, seal.y - 2.2), pos2(seal.x - 6.0, seal.y + 2.2)], guide_st));
+            shapes.push(Shape::line_segment([pos2(seal.x - 3.5, seal.y - 3.6), pos2(seal.x - 3.5, seal.y + 3.6)], ink_st));
+            shapes.push(Shape::line_segment([pos2(seal.x - 1.0, seal.y - 2.2), pos2(seal.x - 1.0, seal.y + 2.2)], guide_st));
+        }
+    }
+
+    shapes
+}
+
 /// Tactile double-bezel chassis housing inspired by machined audio hardware:
-/// outer 4px recessed collar (`16px` radius) + soft elevation shadow + matte inner deck (`12px` radius)
-/// + subtle rounded inner specular rim highlight + optional drafting grid.
+/// outer 4px recessed collar (`16px` radius) + soft elevation shadow + matte/semi-opaque inner deck
+/// (`12px` radius) + subtle inner rim highlight + architectural blueprint motifs or grid.
 pub fn machined_bezel_frame(
     ui: &mut Ui,
     p: &Palette,
     focused: bool,
     grid_bg: bool,
+    margin: Margin,
+    add: impl FnOnce(&mut Ui),
+) -> Rect {
+    let motif = if grid_bg { BlueprintMotif::Dictate } else { BlueprintMotif::None };
+    machined_bezel_frame_motif(ui, p, focused, grid_bg, motif, margin, add)
+}
+
+pub fn machined_bezel_frame_motif(
+    ui: &mut Ui,
+    p: &Palette,
+    focused: bool,
+    grid_bg: bool,
+    motif: BlueprintMotif,
     margin: Margin,
     add: impl FnOnce(&mut Ui),
 ) -> Rect {
@@ -202,7 +482,17 @@ pub fn machined_bezel_frame(
         });
     let outer_rect = inner.response.rect;
     let inner_rect = outer_rect.shrink(pad as f32);
-    let bezel_fill = blend(p.bg, p.surface, if p.dark { 0.35 } else { 0.45 });
+    let bezel_rgb = blend(p.bg, p.surface, if p.dark { 0.35 } else { 0.45 });
+    let bezel_fill = if p.grid.is_some() {
+        Color32::from_rgba_unmultiplied(
+            bezel_rgb.r(),
+            bezel_rgb.g(),
+            bezel_rgb.b(),
+            if p.dark { 182 } else { 196 },
+        )
+    } else {
+        bezel_rgb
+    };
     let inner_stroke = if focused { p.accent } else { p.line_soft() };
     let shadow_shape = card_shadow(p, 14, 5).as_shape(inner_rect, CornerRadius::same(12));
 
@@ -215,9 +505,13 @@ pub fn machined_bezel_frame(
             StrokeKind::Inside,
         ),
         Shape::from(shadow_shape),
-        Shape::rect_filled(inner_rect, CornerRadius::same(12), p.surface),
+        Shape::rect_filled(inner_rect, CornerRadius::same(12), p.hero_fill()),
     ];
-    if grid_bg {
+    if p.grid.is_some() {
+        // Avoid double-grid moire against the background grid showing through hero_fill();
+        // draw delicate architectural blueprint motifs / artist cookies instead.
+        shapes.extend(blueprint_motif_shapes(inner_rect, p, motif));
+    } else if grid_bg {
         shapes.extend(drafting_grid_shapes(inner_rect, p));
     }
     shapes.push(Shape::rect_stroke(
@@ -239,7 +533,7 @@ pub fn machined_bezel_frame(
     outer_rect
 }
 
-/// Soft-shadow elevated matte card (`12px` radius) with subtle rounded inner specular highlight.
+/// Soft-shadow elevated matte/semi-opaque card (`12px` radius) with subtle rounded inner specular highlight.
 pub fn elevated_card(
     ui: &mut Ui,
     p: &Palette,
@@ -264,7 +558,7 @@ pub fn elevated_card(
         bg_idx,
         Shape::Vec(vec![
             Shape::from(shadow_shape),
-            Shape::rect_filled(rect, CornerRadius::same(12), p.surface),
+            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
             Shape::rect_stroke(
                 rect.shrink(1.0),
                 CornerRadius::same(11),
@@ -594,7 +888,7 @@ fn frame_titled_ext_with_badges(
         bg_idx,
         Shape::Vec(vec![
             Shape::from(shadow_shape),
-            Shape::rect_filled(rect, CornerRadius::same(12), p.surface),
+            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
             Shape::rect_stroke(
                 rect,
                 CornerRadius::same(12),
@@ -657,11 +951,18 @@ fn frame_titled_ext_with_badges(
     let mask_w = (mask_right - mask_left).max(0.0);
     let half_h = (title_h * 0.56).max(min_half_h).max(7.0);
 
-    // Two-tone mask: top half matches page bg, bottom half matches card surface.
-    let top_mask = Rect::from_min_size(pos2(mask_left, rect.top() - half_h), vec2(mask_w, half_h));
-    let bot_mask = Rect::from_min_size(pos2(mask_left, rect.top()), vec2(mask_w, half_h));
-    painter.rect_filled(top_mask, CornerRadius::ZERO, p.bg);
-    painter.rect_filled(bot_mask, CornerRadius::ZERO, p.surface);
+    if p.grid.is_some() {
+        // Erase only the 1px top border behind the inline title so the background grid stays intact.
+        let seam_col = blend(p.bg, p.card_composite_bg(), 0.5);
+        let seam_mask = Rect::from_min_size(pos2(mask_left, rect.top() - 0.75), vec2(mask_w, 2.5));
+        painter.rect_filled(seam_mask, CornerRadius::ZERO, seam_col);
+    } else {
+        // Two-tone mask: top half matches page bg, bottom half matches card surface.
+        let top_mask = Rect::from_min_size(pos2(mask_left, rect.top() - half_h), vec2(mask_w, half_h));
+        let bot_mask = Rect::from_min_size(pos2(mask_left, rect.top()), vec2(mask_w, half_h));
+        painter.rect_filled(top_mask, CornerRadius::ZERO, p.bg);
+        painter.rect_filled(bot_mask, CornerRadius::ZERO, p.surface);
+    }
 
     // Paint leading ornament on the border line
     match cfg.lead {
@@ -982,7 +1283,7 @@ pub fn hero_bars(ui: &mut Ui, p: &Palette, levels: &VecDeque<f32>, active: bool,
     }
 }
 
-/// Compact bold 3-band color swatch tile for the 6×2 Appearance theme grid.
+/// Compact bold 3-band color swatch tile for the Appearance theme grid.
 pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bool, width: f32) -> Response {
     let pal = theme.palette();
     let h = 64.0;
@@ -1014,15 +1315,32 @@ pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bo
         let sx = rect.left() + pad + i as f32 * (sw_w + gap);
         let sr = Rect::from_min_size(pos2(sx, rect.top() + pad), vec2(sw_w, sw_h));
         painter.rect_filled(sr, CornerRadius::same(5), *col);
+        if i == 0 {
+            if let Some((base, _, _)) = theme.grid_style() {
+                let grid_col = blend(pal.bg, base, if pal.dark { 0.16 } else { 0.18 });
+                let gst = Stroke::new(1.0_f32, grid_col);
+                let step = 8.0_f32;
+                let mut gx = sr.left() + step;
+                while gx < sr.right() - 2.0 {
+                    painter.line_segment([pos2(gx, sr.top() + 2.0), pos2(gx, sr.bottom() - 2.0)], gst);
+                    gx += step;
+                }
+                let mut gy = sr.top() + step;
+                while gy < sr.bottom() - 2.0 {
+                    painter.line_segment([pos2(sr.left() + 2.0, gy), pos2(sr.right() - 2.0, gy)], gst);
+                    gy += step;
+                }
+            }
+        }
         painter.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.0_f32, cur.line_soft()), StrokeKind::Inside);
     }
 
     let lbl_col = if selected { cur.fg } else { cur.muted };
-    painter.text(
+    painter.with_clip_rect(rect.shrink2(vec2(pad * 0.75, 2.0))).text(
         pos2(rect.left() + pad, rect.bottom() - 14.0),
         Align2::LEFT_CENTER,
         theme.label(),
-        FontId::proportional(12.0),
+        FontId::proportional(11.5),
         lbl_col,
     );
     if resp.has_focus() {

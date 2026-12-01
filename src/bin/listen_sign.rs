@@ -1,9 +1,9 @@
-//! Release signing tool for Listen auto-updates (Ed25519 via `ring`).
+//! Release signing tool for Draftr auto-updates (Ed25519 via `ring`).
 //!
 //! Usage:
 //!   listen-sign keygen <private-key-path> [--force]
 //!   listen-sign sign [--key <private-key-path>] [--version <X.Y.Z>] \
-//!                    --exe <path/to/Listen.exe> --out <path/to/update-manifest.json> \
+//!                    --exe <path/to/Draftr.exe> --out <path/to/update-manifest.json> \
 //!                    [--notes "..."]
 
 use base64::Engine;
@@ -160,8 +160,10 @@ fn sign(
     out_path: &Path,
     notes: &str,
 ) -> Result<(), String> {
-    if !matches!(asset, "Listen.exe" | "Keywick.exe") {
-        return Err(format!("unsupported --asset '{asset}' (expected Listen.exe or Keywick.exe)"));
+    if asset != "Draftr.exe" {
+        return Err(format!(
+            "unsupported --asset '{asset}' (expected Draftr.exe)"
+        ));
     }
     let version = parse_canonical_semver(version)?;
     let pair = load_keypair(key_path)?;
@@ -235,7 +237,7 @@ fn main() {
         "sign" => {
             let mut key: Option<String> = None;
             let mut version: String = env!("CARGO_PKG_VERSION").to_owned();
-            let mut asset = String::from("Listen.exe");
+            let mut asset = String::from("Draftr.exe");
             let mut exe: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
             let mut notes = String::new();
@@ -268,7 +270,7 @@ fn main() {
             match (exe, out) {
                 (Some(e), Some(o)) => sign(key.as_deref(), &version, &asset, &e, &o, &notes),
                 _ => Err(
-                    "Usage: listen-sign sign [--key <path>] [--version <X.Y.Z>] [--asset <Listen.exe|Keywick.exe>] --exe <path> --out <update-manifest.json> [--notes \"...\"]"
+                    "Usage: listen-sign sign [--key <path>] [--version <X.Y.Z>] [--asset Draftr.exe] --exe <path> --out <update-manifest.json> [--notes \"...\"]"
                         .into(),
                 ),
             }
@@ -294,7 +296,7 @@ mod tests {
 
     #[test]
     fn keygen_and_sign_roundtrip_verifies_pe_and_rejects_non_pe() {
-        let dir = std::env::temp_dir().join(format!("listen_sign_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr_sign_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let key_file = dir.join("key.b64");
         let manifest_file = dir.join("update-manifest.json");
@@ -304,26 +306,24 @@ mod tests {
 
         let bad_exe = dir.join("not_pe.exe");
         std::fs::write(&bad_exe, vec![0_u8; 2048]).unwrap();
-        assert!(sign(key_file.to_str(), "1.2.0", "Listen.exe", &bad_exe, &manifest_file, "Notes").is_err());
+        assert!(sign(key_file.to_str(), "1.4.0", "Draftr.exe", &bad_exe, &manifest_file, "Notes").is_err());
 
         let mut good_exe = vec![0x55_u8; 2048];
         good_exe[0] = b'M';
         good_exe[1] = b'Z';
-        let exe_file = dir.join("Listen.exe");
+        let exe_file = dir.join("Draftr.exe");
         std::fs::write(&exe_file, &good_exe).unwrap();
-        sign(key_file.to_str(), "1.2.0", "Listen.exe", &exe_file, &manifest_file, "Notes\nLine 2").unwrap();
+        sign(key_file.to_str(), "1.4.0", "Draftr.exe", &exe_file, &manifest_file, "Notes\nLine 2").unwrap();
 
         let raw = std::fs::read_to_string(&manifest_file).unwrap();
         let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(val["version"], "1.2.0");
-        assert_eq!(val["asset"], "Listen.exe");
+        assert_eq!(val["version"], "1.4.0");
+        assert_eq!(val["asset"], "Draftr.exe");
         assert_eq!(val["notes"], "Notes Line 2");
 
-        sign(key_file.to_str(), "1.3.0", "Keywick.exe", &exe_file, &manifest_file, "Keywick").unwrap();
-        let raw_kw = std::fs::read_to_string(&manifest_file).unwrap();
-        let val_kw: serde_json::Value = serde_json::from_str(&raw_kw).unwrap();
-        assert_eq!(val_kw["asset"], "Keywick.exe");
-        assert!(sign(key_file.to_str(), "1.3.0", "Evil.exe", &exe_file, &manifest_file, "Bad").is_err());
+        for disallowed in ["Listen.exe", "Keywick.exe", "Evil.exe"] {
+            assert!(sign(key_file.to_str(), "1.4.0", disallowed, &exe_file, &manifest_file, "Bad").is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

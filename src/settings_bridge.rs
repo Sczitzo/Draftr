@@ -132,6 +132,7 @@ fn settings_view(settings: &Settings) -> Value {
         "assistant_provider": settings.assistant_provider.id(),
         "assistant_live_mode": settings.assistant_live_mode,
         "assistant_live_model": settings.assistant_live_model,
+        "assistant_live_voice": settings.assistant_live_voice,
         "assistant_local_model": settings.assistant_local_model,
         "assistant_capture_full_screen": settings.assistant_capture_full_screen,
         "assistant_speak_reply": settings.assistant_speak_reply,
@@ -347,6 +348,12 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 };
                 s.assistant_live_model = clean;
             }
+            ("assistant_live_voice", Some(voice), _) => {
+                let Ok(clean) = crate::gemini_live::validate_live_voice(voice) else {
+                    return false;
+                };
+                s.assistant_live_voice = clean;
+            }
             ("assistant_capture_full_screen", _, Some(on)) => s.assistant_capture_full_screen = on,
             ("assistant_speak_reply", _, Some(on)) => s.assistant_speak_reply = on,
             ("assistant_use_elevenlabs", _, Some(on)) => s.assistant_use_elevenlabs = on,
@@ -422,7 +429,11 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
     if saved
         && matches!(
             key,
-            "assistant_live_mode" | "assistant_live_model" | "assistant_provider" | "cloud_enabled"
+            "assistant_live_mode"
+                | "assistant_live_model"
+                | "assistant_live_voice"
+                | "assistant_provider"
+                | "cloud_enabled"
         )
     {
         if key == "cloud_enabled" && core.settings.lock().unwrap().cloud_enabled {
@@ -1390,8 +1401,14 @@ mod tests {
             call(&core, "set_setting", &[json!("assistant_live_model"), json!("  gemini-2.5-flash-live-test ")]),
             Some(json!(true))
         );
+        assert_eq!(call(&core, "set_setting", &[json!("assistant_live_voice"), json!("robot_voice")]), Some(json!(false)));
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_live_voice"), json!("  aoede ")]),
+            Some(json!(true))
+        );
         let view = call(&core, "get_settings", &[]).unwrap();
         assert_eq!(view["assistant_live_mode"], true);
         assert_eq!(view["assistant_live_model"], "gemini-2.5-flash-live-test");
+        assert_eq!(view["assistant_live_voice"], "Aoede");
     }
 }

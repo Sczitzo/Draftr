@@ -145,7 +145,7 @@ fn section_matches(section: SettingsSection, query_lower: &str) -> bool {
 fn render_filter_box(ui: &mut Ui, p: &Palette, filter: &mut String, width: f32) {
     let has_text = !filter.is_empty();
     Frame::default()
-        .fill(p.surface)
+        .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 5))
@@ -307,7 +307,7 @@ fn render_setup_strip(
                 let fill = if resp.hovered() {
                     p.surface2
                 } else {
-                    p.surface
+                    p.card_fill()
                 };
                 let border = if resp.hovered() {
                     p.accent.gamma_multiply(0.7)
@@ -748,7 +748,7 @@ fn render_general_behavior_card(
                         ui,
                         p,
                         "Auto-resume when recording stops",
-                        Some("Resumes media paused by Keywick once recording ends."),
+                        Some("Resumes media paused by Draftr once recording ends."),
                         |ui| {
                             if widgets::pill_toggle(ui, p, &mut auto_resume_media).changed() {
                                 actions.push(UiAction::SetAutoResumeMedia(auto_resume_media));
@@ -892,6 +892,34 @@ fn render_general_screen_assistant_card(
             }
 
             if is_live {
+                ui.add_space(6.0);
+                setting_row(
+                    ui,
+                    p,
+                    "Live voice",
+                    Some("Built-in Gemini voice used for Screen Assistant replies."),
+                    |ui| {
+                        let mut selected_voice = crate::gemini_live::effective_live_voice(
+                            &view.settings.assistant_live_voice,
+                        );
+                        let voice_lbl = crate::gemini_live::GEMINI_LIVE_VOICES
+                            .iter()
+                            .find_map(|&(id, label)| (id == selected_voice).then_some(label))
+                            .unwrap_or("Aoede (Warm, natural)");
+                        if widgets::styled_combo(
+                            ui,
+                            "settings_assistant_live_voice",
+                            &mut selected_voice,
+                            voice_lbl,
+                            195.0,
+                            &crate::gemini_live::GEMINI_LIVE_VOICES,
+                        ) {
+                            actions.push(UiAction::SetAssistantLiveVoice(
+                                selected_voice.to_owned(),
+                            ));
+                        }
+                    },
+                );
                 ui.add_space(6.0);
                 setting_row(
                     ui,
@@ -1059,7 +1087,7 @@ fn render_voice_speech_card(
             ui,
             p,
             "Speech engine",
-            Some("Choose how Keywick runs speech-to-text locally."),
+            Some("Choose how Draftr runs speech-to-text locally."),
             |ui| {
                 let mut choice = view.settings.speech_engine;
                 let opts = [
@@ -1220,7 +1248,7 @@ fn render_voice_formatting_card(
             ui,
             p,
             "Formatting style",
-            Some("How much Keywick tightens phrasing when cleaning up speech."),
+            Some("How much Draftr tightens phrasing when cleaning up speech."),
             |ui| {
                 let mut style = view.settings.style;
                 let opts = [
@@ -1845,7 +1873,7 @@ fn render_appearance(
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Pick any WCAG AA palette. Previews update instantly across Keywick.")
+                            RichText::new("Pick any WCAG AA palette. Previews update instantly across Draftr.")
                                 .size(12.5)
                                 .color(p.muted),
                         )
@@ -1922,7 +1950,7 @@ fn render_appearance(
             ui,
             p,
             "Text size / Zoom",
-            Some("Scale interface text and controls across Keywick."),
+            Some("Scale interface text and controls across Draftr."),
             |ui| {
                 let can_reset = (view.settings.zoom - 1.0).abs() > 0.005;
                 if widgets::secondary_btn(ui, p, "Reset (100%)", can_reset).clicked() {
@@ -2311,28 +2339,28 @@ fn render_system_updates_card(
         let (status_title, status_sub, is_err) = match &view.update_status.phase {
             UpdatePhase::Idle => (
                 "Signed updates via GitHub Releases".to_owned(),
-                "Checks verify an Ed25519 signature and SHA-256 hash before replacing Keywick."
+                "Checks verify an Ed25519 signature and SHA-256 hash before replacing Draftr."
                     .to_owned(),
                 false,
             ),
             UpdatePhase::Checking => (
                 "Checking for updates…".to_owned(),
-                "Contacting GitHub Releases for Keywick.".to_owned(),
+                "Contacting GitHub Releases for Draftr.".to_owned(),
                 false,
             ),
             UpdatePhase::UpToDate => (
                 "You're up to date".to_owned(),
-                format!("Keywick v{CURRENT_VERSION} is the latest verified release."),
+                format!("Draftr v{CURRENT_VERSION} is the latest verified release."),
                 false,
             ),
             UpdatePhase::Available(u) => {
                 let mb = u.size as f64 / (1024.0 * 1024.0);
                 let sub = if u.notes.is_empty() {
-                    format!("Signed Keywick update ({mb:.1} MB) ready to download and install.")
+                    format!("Signed Draftr update ({mb:.1} MB) ready to download and install.")
                 } else {
                     format!("{mb:.1} MB: {}", u.notes)
                 };
-                (format!("Keywick v{} is available", u.version), sub, false)
+                (format!("Draftr v{} is available", u.version), sub, false)
             }
             UpdatePhase::Downloading {
                 update,
@@ -2345,13 +2373,13 @@ fn render_system_updates_card(
                     0.0
                 };
                 (
-                    format!("Downloading Keywick v{}… ({pct:.0}%)", update.version),
+                    format!("Downloading Draftr v{}… ({pct:.0}%)", update.version),
                     "Verifying signature and SHA-256 before restarting.".to_owned(),
                     false,
                 )
             }
             UpdatePhase::ReadyToApply { update, .. } => (
-                format!("Ready to install Keywick v{}", update.version),
+                format!("Ready to install Draftr v{}", update.version),
                 "Verified and staged. Waiting for active work to finish before restarting.".to_owned(),
                 false,
             ),
@@ -2396,7 +2424,7 @@ fn render_system_updates_card(
         if is_err {
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Your current Keywick binary was not modified.")
+                RichText::new("Your current Draftr binary was not modified.")
                     .size(11.5)
                     .color(p.rec),
             );
@@ -2519,7 +2547,7 @@ fn render_system_maintenance_card(
             ui,
             p,
             "Clear app logs",
-            Some("Clears local diagnostic log files written by Keywick."),
+            Some("Clears local diagnostic log files written by Draftr."),
             |ui| {
                 if state.confirm_clear_logs {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
@@ -3256,6 +3284,7 @@ mod tests {
             }
             let joined = texts.join("\n");
             assert!(joined.contains("Gemini Live (Instant voice)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Live voice"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live model"), "w={w} h={h} got:\n{joined}");
             assert!(!joined.contains("Spoken voice"), "w={w} h={h} got:\n{joined}");
         }

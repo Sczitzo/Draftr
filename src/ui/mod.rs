@@ -344,6 +344,7 @@ pub enum UiAction {
         live_mode: bool,
     },
     SetAssistantLiveModel(String),
+    SetAssistantLiveVoice(String),
     SetAssistantLocalModel(String),
     SetAssistantCaptureFullScreen(bool),
     SetAssistantSpeakReply(bool),

@@ -924,13 +924,13 @@ mod tests {
 
     #[test]
     fn sanitize_for_speech_strips_markdown_and_caps_length() {
-        let raw = "# Overview\nUse **`ctrl+v`** in [Keywick](https://example.com/docs?x=1)!\n- First item\n2. Second item\n```rust\nlet a = 1;\n```";
+        let raw = "# Overview\nUse **`ctrl+v`** in [Draftr](https://example.com/docs?x=1)!\n- First item\n2. Second item\n```rust\nlet a = 1;\n```";
         let clean = sanitize_for_speech(raw);
         assert!(!clean.contains('#'));
         assert!(!clean.contains("**"));
         assert!(!clean.contains('`'));
         assert!(!clean.contains("https://example.com"));
-        assert!(clean.contains("Keywick"));
+        assert!(clean.contains("Draftr"));
         assert!(clean.contains("First item"));
         assert!(clean.contains("let a = 1;"));
 

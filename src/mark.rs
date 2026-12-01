@@ -1,38 +1,51 @@
-//! Keywick app mark and state-tinted system tray icon rendering.
+//! Draftr app mark and state-tinted system tray icon rendering.
 
 use image::imageops::FilterType;
 use image::ImageFormat;
 use std::sync::OnceLock;
 
-/// Embedded 512x512 transparent rounded-keycap Keywick icon (Combo 2).
-pub const ICON_PNG: &[u8] = include_bytes!("../assets/keywick-icon.png");
+/// Embedded 512x512 transparent rounded-squircle Draftr hero icon (Option B Blueprint with subtle micro-grid).
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/draftr-icon.png");
 
-/// Idle flame accent color (warm molten tangerine matching the Keywick keycap icon).
-pub const IDLE: [u8; 3] = [0xFF, 0x8C, 0x1A];
+/// Embedded 512x512 transparent rounded-squircle Draftr small icon (clean solid tile for <= 32px OS/tray sizes).
+pub const ICON_SMALL_PNG: &[u8] = include_bytes!("../assets/draftr-icon-small.png");
+
+/// Idle Blueprint Cobalt accent color matching the tall center bar and D arc.
+pub const IDLE: [u8; 3] = [0x52, 0xA5, 0xFF];
 
 static BASE_ICON: OnceLock<image::RgbaImage> = OnceLock::new();
+static BASE_ICON_SMALL: OnceLock<image::RgbaImage> = OnceLock::new();
 
 fn base_icon() -> &'static image::RgbaImage {
     BASE_ICON.get_or_init(|| {
         image::load_from_memory_with_format(ICON_PNG, ImageFormat::Png)
-            .expect("decode embedded Keywick icon PNG")
+            .expect("decode embedded Draftr hero icon PNG")
             .to_rgba8()
     })
 }
 
-/// Resized straight-alpha Keywick icon pixels at `size x size`.
+fn base_icon_small() -> &'static image::RgbaImage {
+    BASE_ICON_SMALL.get_or_init(|| {
+        image::load_from_memory_with_format(ICON_SMALL_PNG, ImageFormat::Png)
+            .expect("decode embedded Draftr small icon PNG")
+            .to_rgba8()
+    })
+}
+
+/// Resized straight-alpha Draftr icon pixels at `size x size`.
+/// Uses the clean solid tile for `size <= 32` and the micro-grid hero tile for `size > 32`.
 pub fn icon_rgba(size: u32) -> Vec<u8> {
     if size == 0 {
         return Vec::new();
     }
-    let base = base_icon();
+    let base = if size <= 32 { base_icon_small() } else { base_icon() };
     if base.width() == size && base.height() == size {
         return base.as_raw().clone();
     }
     image::imageops::resize(base, size, size, FilterType::Triangle).into_raw()
 }
 
-/// Straight-alpha Keywick icon pixels at `size x size`, recolored for tray/window status.
+/// Straight-alpha Draftr icon pixels at `size x size`, recolored for tray/window status.
 pub fn rgba(size: u32, color: [u8; 3]) -> Vec<u8> {
     let mut pixels = icon_rgba(size);
     if size == 0 || color == IDLE {
@@ -48,8 +61,11 @@ pub fn rgba(size: u32, color: [u8; 3]) -> Vec<u8> {
         if a == 0 {
             continue;
         }
-        let warmth = (f32::from(px[0]) - f32::from(px[2]) - 18.0) / 110.0;
-        let w = warmth.clamp(0.0, 1.0);
+        // Recolor bright cobalt accent pixels (#52A5FF center bar & D arc) while leaving the
+        // dark blueprint tile (#0E1E38-#081222), hairline rim (#2B4E80, B=128), and ivory bars (#F2F6FC) intact.
+        let blue_excess = (f32::from(px[2]) - f32::from(px[0]) - 50.0) / 80.0;
+        let bright_gate = (f32::from(px[2]) - 132.0) / 50.0;
+        let w = blue_excess.clamp(0.0, 1.0) * bright_gate.clamp(0.0, 1.0);
         if w <= 0.01 {
             continue;
         }
@@ -114,20 +130,40 @@ mod tests {
         assert!(idle_16[3] < 160);
         assert!(rec_16[3] < 160);
 
-        // Keycap corner interior near top-left edge stays dark smoked glass across states.
+        // Tile corner stays transparent; dark blueprint interior stays dark navy across states.
         let idle_32 = rgba(32, IDLE);
         let rec_32 = rgba(32, recording);
         assert!(idle_32[3] < 8);
-        let shell_px = (6 * 32 + 6) * 4;
+        let shell_px = (4 * 32 + 4) * 4;
         assert!(idle_32[shell_px + 3] > 200);
         assert_eq!(&rec_32[shell_px..shell_px + 4], &idle_32[shell_px..shell_px + 4]);
 
-        // Warm flame pixels shift toward active recording red while preserving full opacity.
-        let warm_idx = (0..(32 * 32))
+        // Ivory flanking bars stay bright ivory untouched during recoloring.
+        let ivory_idx = (0..(32 * 32))
             .map(|i| i * 4)
-            .find(|&idx| idle_32[idx + 3] == 255 && idle_32[idx] > idle_32[idx + 2].saturating_add(100))
-            .expect("idle keywick icon should contain warm flame pixels");
-        assert!(rec_32[warm_idx] > rec_32[warm_idx + 1] + 20);
-        assert!(rec_32[warm_idx + 1] < idle_32[warm_idx + 1]);
+            .find(|&idx| {
+                idle_32[idx + 3] == 255
+                    && idle_32[idx] > 220
+                    && idle_32[idx + 1] > 220
+                    && idle_32[idx + 2] > 220
+            })
+            .expect("idle draftr icon should contain ivory flanking bar pixels");
+        assert_eq!(&rec_32[ivory_idx..ivory_idx + 4], &idle_32[ivory_idx..ivory_idx + 4]);
+
+        // Cobalt accent pixels (center tall bar / D arc) shift cleanly toward active recording red.
+        let cobalt_idx = (0..(32 * 32))
+            .map(|i| i * 4)
+            .find(|&idx| {
+                idle_32[idx + 3] == 255
+                    && idle_32[idx + 2] > 210
+                    && idle_32[idx + 2] > idle_32[idx].saturating_add(130)
+            })
+            .expect("idle draftr icon should contain cobalt accent pixels");
+        assert!(rec_32[cobalt_idx] > rec_32[cobalt_idx + 2].saturating_add(40));
+        assert!(rec_32[cobalt_idx] > rec_32[cobalt_idx + 1].saturating_add(20));
+
+        // Hero icon (>32px) includes subtle tile grid difference compared to small clean icon.
+        let hero_128 = icon_rgba(128);
+        assert_eq!(hero_128.len(), 128 * 128 * 4);
     }
 }

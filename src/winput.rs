@@ -128,7 +128,7 @@ fn usage_check(value: &str, parsed: Binding) -> Assessment {
     }
     let Binding::Registered { modifiers, key } = parsed else { return ("clear", "") };
     if matches!(value, "ctrl+1" | "ctrl+2" | "ctrl+3" | "ctrl+4" | "ctrl+k" | "ctrl+s" | "ctrl+enter") {
-        return ("warning", "Keywick already uses this shortcut. Using it for dictation takes priority.");
+        return ("warning", "Draftr already uses this shortcut. Using it for dictation takes priority.");
     }
     if modifiers & 3 == 3 && ((0x30..=0x5A).contains(&key) || key == 0x20) {
         return ("warning", "This shortcut can override characters typed with AltGr on some keyboards.");
@@ -268,10 +268,10 @@ fn admit_delivery(
     modifiers_down: bool,
 ) -> Result<(), &'static str> {
     if target.is_ours() || Some(target) != foreground {
-        return Err("The original destination lost focus. Your text was kept in Keywick.");
+        return Err("The original destination lost focus. Your text was kept in Draftr.");
     }
     if modifiers_down {
-        return Err("A modifier key is still held. Your text was kept in Keywick.");
+        return Err("A modifier key is still held. Your text was kept in Draftr.");
     }
     Ok(())
 }
@@ -821,7 +821,7 @@ mod imp {
                         let _ = request.reply.send(result);
                         if stop {
                             if let Some(registration) = current.take() { registration.release(); }
-                            core.set_shortcut_error("Windows could not update the shortcut. Reopen Keywick to try again.");
+                            core.set_shortcut_error("Windows could not update the shortcut. Reopen Draftr to try again.");
                             return;
                         }
                         if result.0 == "saved" { core.set_shortcut_error(""); }
@@ -1097,7 +1097,7 @@ mod imp {
         ready()?;
         // Final hardware-level guard right before SendInput.
         if unsafe { GetForegroundWindow() } != target.window as HWND {
-            return Err("The original destination lost focus. Your text was kept in Keywick.".into());
+            return Err("The original destination lost focus. Your text was kept in Draftr.".into());
         }
         let expected = events.len() as u32;
         let accepted = unsafe {
@@ -1108,7 +1108,7 @@ mod imp {
         } else if accepted == 0 {
             let code = unsafe { GetLastError() };
             Err(DeliveryError::NotSent(format!(
-                "Windows did not accept text entry (error {code}). Your text is saved in Keywick."
+                "Windows did not accept text entry (error {code}). Your text is saved in Draftr."
             )))
         } else {
             Err(DeliveryError::Uncertain(
@@ -1162,7 +1162,7 @@ mod imp {
         send_unicode: impl FnOnce(&str, Target, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
         send_clipboard: impl FnOnce(&str, Target, bool, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
     ) -> Result<Delivery, DeliveryError> {
-        let target = target.ok_or("No verified destination. Your text was kept in Keywick.")?;
+        let target = target.ok_or("No verified destination. Your text was kept in Draftr.")?;
         let count = text.encode_utf16().count();
         if count == 0
             || count > MAX_CLIPBOARD_UNITS
@@ -1170,7 +1170,7 @@ mod imp {
                 (c.is_control() && !matches!(c, '\r' | '\n' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
             })
         {
-            return Err("This text needs manual paste. It was kept in Keywick.".into());
+            return Err("This text needs manual paste. It was kept in Draftr.".into());
         }
         let started = Instant::now();
         loop {
@@ -1215,7 +1215,7 @@ mod imp {
         if can_send_unicode(text) {
             return send_unicode(text, target, &ready);
         }
-        Err("Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Keywick.".into())
+        Err("Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr.".into())
     }
 
     pub(crate) fn delivery_status() -> serde_json::Value {
@@ -1535,8 +1535,8 @@ mod imp {
         use windows_sys::w;
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
         unsafe { MessageBoxW(hwnd as HWND,
-            w!("Keywick could not save and close. Copy any unsaved text, then try closing again."),
-            w!("Keywick"), MB_OK | MB_ICONERROR) };
+            w!("Draftr could not save and close. Copy any unsaved text, then try closing again."),
+            w!("Draftr"), MB_OK | MB_ICONERROR) };
     }
 }
 

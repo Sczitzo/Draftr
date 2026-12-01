@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ThemeId {
+    ClassicBlueprint,
+    BlueprintPaper,
+    CadSlate,
+    CadPaper,
+    GraphiteDesk,
+    VellumGraph,
     WarmCharcoal,
     Paper,
     Midnight,
@@ -20,7 +26,13 @@ pub enum ThemeId {
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 12] = [
+    pub const ALL: [ThemeId; 18] = [
+        ThemeId::ClassicBlueprint,
+        ThemeId::BlueprintPaper,
+        ThemeId::CadSlate,
+        ThemeId::CadPaper,
+        ThemeId::GraphiteDesk,
+        ThemeId::VellumGraph,
         ThemeId::WarmCharcoal,
         ThemeId::Paper,
         ThemeId::Midnight,
@@ -37,6 +49,12 @@ impl ThemeId {
 
     pub fn label(self) -> &'static str {
         match self {
+            ThemeId::ClassicBlueprint => "Classic blueprint",
+            ThemeId::BlueprintPaper => "Blueprint paper",
+            ThemeId::CadSlate => "CAD slate",
+            ThemeId::CadPaper => "CAD paper",
+            ThemeId::GraphiteDesk => "Graphite desk",
+            ThemeId::VellumGraph => "Vellum graph",
             ThemeId::WarmCharcoal => "Warm charcoal",
             ThemeId::Paper => "Paper",
             ThemeId::Midnight => "Midnight",
@@ -54,6 +72,12 @@ impl ThemeId {
 
     pub fn key(self) -> &'static str {
         match self {
+            ThemeId::ClassicBlueprint => "blueprint",
+            ThemeId::BlueprintPaper => "blueprint-paper",
+            ThemeId::CadSlate => "cad-slate",
+            ThemeId::CadPaper => "cad-paper",
+            ThemeId::GraphiteDesk => "graphite",
+            ThemeId::VellumGraph => "vellum",
             ThemeId::WarmCharcoal => "warm",
             ThemeId::Paper => "paper",
             ThemeId::Midnight => "midnight",
@@ -69,6 +93,21 @@ impl ThemeId {
         }
     }
 
+    /// Optional subtle drafting-grid styling `(base_rgb, minor_weight_255, major_weight_255)` for
+    /// blueprint / draft-paper themes (`None` on legacy solid-canvas themes). Weights are sRGB blend
+    /// ratios out of `255` against `p.bg` so GPU alpha compositing never inflates dark line brightness.
+    pub fn grid_style(self) -> Option<(Color32, u8, u8)> {
+        match self {
+            ThemeId::ClassicBlueprint => Some((hex(0x93c5fd), 8, 17)),
+            ThemeId::BlueprintPaper => Some((hex(0x1d5cd6), 9, 19)),
+            ThemeId::CadSlate => Some((hex(0x38bdf8), 8, 16)),
+            ThemeId::CadPaper => Some((hex(0x0369a1), 9, 19)),
+            ThemeId::GraphiteDesk => Some((hex(0xffffff), 7, 15)),
+            ThemeId::VellumGraph => Some((hex(0x0e7490), 10, 21)),
+            _ => None,
+        }
+    }
+
     pub fn from_key(s: &str) -> Option<Self> {
         let s = s.to_ascii_lowercase();
         Self::ALL.into_iter().find(|t| t.key() == s || t.label().to_ascii_lowercase() == s)
@@ -80,7 +119,116 @@ impl ThemeId {
     }
 
     pub fn palette(self) -> Palette {
+        let grid = self.grid_style();
         match self {
+            ThemeId::ClassicBlueprint => Palette {
+                dark: true,
+                bg: hex(0x0a1526),
+                surface: hex(0x0f1e36),
+                surface2: hex(0x162b4d),
+                nav: hex(0x08101e),
+                line: hex(0x6283ae),
+                fg: hex(0xf2f6fc),
+                muted: hex(0xb6cbe8),
+                faint: hex(0x9bb6db),
+                accent: hex(0x52a5ff),
+                accent_fg: hex(0x061326),
+                rec: hex(0xff8088),
+                amber: hex(0xf5b249),
+                green: hex(0x4ade80),
+                blue: hex(0x74b9ff),
+                grid,
+            },
+            ThemeId::BlueprintPaper => Palette {
+                dark: false,
+                bg: hex(0xf5f8fc),
+                surface: hex(0xffffff),
+                surface2: hex(0xe8f0fa),
+                nav: hex(0xecf2fa),
+                line: hex(0x647c9b),
+                fg: hex(0x0b192c),
+                muted: hex(0x3a506e),
+                faint: hex(0x4c6382),
+                accent: hex(0x1d5cd6),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xc42b37),
+                amber: hex(0x9e5800),
+                green: hex(0x16794b),
+                blue: hex(0x1d5cd6),
+                grid,
+            },
+            ThemeId::CadSlate => Palette {
+                dark: true,
+                bg: hex(0x0e131a),
+                surface: hex(0x151c26),
+                surface2: hex(0x1e2836),
+                nav: hex(0x0a0e14),
+                line: hex(0x60768d),
+                fg: hex(0xf0f6fc),
+                muted: hex(0xb0c2d6),
+                faint: hex(0x93a9c0),
+                accent: hex(0x38bdf8),
+                accent_fg: hex(0x071824),
+                rec: hex(0xff828b),
+                amber: hex(0xf4b342),
+                green: hex(0x4ade80),
+                blue: hex(0x60b5ff),
+                grid,
+            },
+            ThemeId::CadPaper => Palette {
+                dark: false,
+                bg: hex(0xf6f9fc),
+                surface: hex(0xffffff),
+                surface2: hex(0xe7f1f8),
+                nav: hex(0xecf3f9),
+                line: hex(0x627b8e),
+                fg: hex(0x0d1924),
+                muted: hex(0x395163),
+                faint: hex(0x4b6478),
+                accent: hex(0x0369a1),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xc42b37),
+                amber: hex(0x9a5700),
+                green: hex(0x157a4b),
+                blue: hex(0x0369a1),
+                grid,
+            },
+            ThemeId::GraphiteDesk => Palette {
+                dark: true,
+                bg: hex(0x151618),
+                surface: hex(0x1e2024),
+                surface2: hex(0x282b31),
+                nav: hex(0x101113),
+                line: hex(0x69717d),
+                fg: hex(0xf3f4f6),
+                muted: hex(0xb6bcc6),
+                faint: hex(0x99a1ae),
+                accent: hex(0xf4833b),
+                accent_fg: hex(0x1c0d03),
+                rec: hex(0xff8589),
+                amber: hex(0xf5b249),
+                green: hex(0x4ade80),
+                blue: hex(0x6ea8fe),
+                grid,
+            },
+            ThemeId::VellumGraph => Palette {
+                dark: false,
+                bg: hex(0xf7f3e8),
+                surface: hex(0xfffdf8),
+                surface2: hex(0xede6d5),
+                nav: hex(0xf0eadb),
+                line: hex(0x766d61),
+                fg: hex(0x1f1c18),
+                muted: hex(0x524b42),
+                faint: hex(0x635b51),
+                accent: hex(0xb84312),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xbd2c36),
+                amber: hex(0x935300),
+                green: hex(0x17784a),
+                blue: hex(0x1d5e96),
+                grid,
+            },
             // Values taken from the original app.css (:root) — see MECHANICS.md.
             ThemeId::WarmCharcoal => Palette {
                 dark: true,
@@ -98,6 +246,7 @@ impl ThemeId {
                 amber: hex(0xf5a524),
                 green: hex(0x4ade80),
                 blue: hex(0x5b8cff),
+                grid,
             },
             ThemeId::Paper => Palette {
                 dark: false,
@@ -115,6 +264,7 @@ impl ThemeId {
                 amber: hex(0x8a5508),
                 green: hex(0x247240),
                 blue: hex(0x3a6ee8),
+                grid,
             },
             ThemeId::Midnight => Palette {
                 dark: true,
@@ -132,6 +282,7 @@ impl ThemeId {
                 amber: hex(0xf5b041),
                 green: hex(0x4ade80),
                 blue: hex(0x5b8cff),
+                grid,
             },
             ThemeId::Sage => Palette {
                 dark: true,
@@ -149,6 +300,7 @@ impl ThemeId {
                 amber: hex(0xf2b84b),
                 green: hex(0x6ee7a0),
                 blue: hex(0x6aa0ff),
+                grid,
             },
             ThemeId::HighContrast => Palette {
                 dark: true,
@@ -166,6 +318,7 @@ impl ThemeId {
                 amber: hex(0xffb000),
                 green: hex(0x3cff7a),
                 blue: hex(0x5b8cff),
+                grid,
             },
             ThemeId::Espresso => Palette {
                 dark: true,
@@ -183,6 +336,7 @@ impl ThemeId {
                 amber: hex(0xf4b342),
                 green: hex(0x62d98b),
                 blue: hex(0x7aa8ff),
+                grid,
             },
             ThemeId::Nordic => Palette {
                 dark: true,
@@ -200,6 +354,7 @@ impl ThemeId {
                 amber: hex(0xf0be59),
                 green: hex(0x6bdba0),
                 blue: hex(0x78b0ff),
+                grid,
             },
             ThemeId::Plum => Palette {
                 dark: true,
@@ -217,6 +372,7 @@ impl ThemeId {
                 amber: hex(0xf4bc56),
                 green: hex(0x6ce0a4),
                 blue: hex(0x86b3ff),
+                grid,
             },
             ThemeId::Ocean => Palette {
                 dark: true,
@@ -234,6 +390,7 @@ impl ThemeId {
                 amber: hex(0xf5ba52),
                 green: hex(0x64e09e),
                 blue: hex(0x73b6ff),
+                grid,
             },
             ThemeId::Obsidian => Palette {
                 dark: true,
@@ -251,6 +408,7 @@ impl ThemeId {
                 amber: hex(0xf6b942),
                 green: hex(0x56df8c),
                 blue: hex(0x6ea4ff),
+                grid,
             },
             ThemeId::Mist => Palette {
                 dark: false,
@@ -268,6 +426,7 @@ impl ThemeId {
                 amber: hex(0x8f5600),
                 green: hex(0x1a7244),
                 blue: hex(0x2557c2),
+                grid,
             },
             ThemeId::Blossom => Palette {
                 dark: false,
@@ -285,6 +444,7 @@ impl ThemeId {
                 amber: hex(0x8a5108),
                 green: hex(0x226e44),
                 blue: hex(0x325ec4),
+                grid,
             },
         }
     }
@@ -358,6 +518,7 @@ pub struct Palette {
     pub green: Color32,
     #[allow(dead_code)]
     pub blue: Color32,
+    pub grid: Option<(Color32, u8, u8)>,
 }
 
 impl Palette {
@@ -372,9 +533,40 @@ impl Palette {
         blend(self.bg, self.line, 0.25)
     }
 
+    /// Semi-opaque card surface fill when canvas blueprint grids are active so background grid
+    /// lines faintly bleed through cards; opaque `self.surface` on legacy solid-canvas themes.
+    pub fn card_fill(&self) -> Color32 {
+        if self.grid.is_some() {
+            let a = if self.dark { 206 } else { 212 };
+            Color32::from_rgba_unmultiplied(self.surface.r(), self.surface.g(), self.surface.b(), a)
+        } else {
+            self.surface
+        }
+    }
+
+    /// Slightly lighter semi-opaque hero deck fill so blueprint grid & motifs breathe cleanly.
+    pub fn hero_fill(&self) -> Color32 {
+        if self.grid.is_some() {
+            let a = if self.dark { 194 } else { 204 };
+            Color32::from_rgba_unmultiplied(self.surface.r(), self.surface.g(), self.surface.b(), a)
+        } else {
+            self.surface
+        }
+    }
+
+    /// Effective opaque background behind text inside semi-opaque cards (sRGB-blended with `self.bg`).
+    pub fn card_composite_bg(&self) -> Color32 {
+        if self.grid.is_some() {
+            let t = if self.dark { 206.0 / 255.0 } else { 212.0 / 255.0 };
+            blend(self.bg, self.surface, t)
+        } else {
+            self.surface
+        }
+    }
+
     /// Theme-aware `(label_fg, ts_fg, dot, fill, stroke)` colors for Asymmetric Dialogue Thread
     /// turns (`You` on Microphone vs up to 4 distinct remote speaker colors), guaranteed `>= 4.5:1`
-    /// WCAG AA contrast across all 12 themes.
+    /// WCAG AA contrast across all themes.
     pub fn speaker_thread_colors(&self, is_you: bool, speaker_slot: u8) -> SpeakerThreadStyle {
         let base_hue = if is_you {
             self.accent
@@ -533,7 +725,7 @@ mod tests {
 
     #[test]
     fn all_themes_meet_wcag_aa_contrast() {
-        assert_eq!(ThemeId::ALL.len(), 12);
+        assert_eq!(ThemeId::ALL.len(), 18);
 
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
@@ -544,13 +736,17 @@ mod tests {
 
             let fg_bg = contrast_ratio(p.fg, p.bg);
             let fg_sf = contrast_ratio(p.fg, p.surface);
+            let fg_comp = contrast_ratio(p.fg, p.card_composite_bg());
             assert!(fg_bg >= 7.0, "{name}: fg vs bg = {fg_bg:.2} (< 7.0)");
             assert!(fg_sf >= 7.0, "{name}: fg vs surface = {fg_sf:.2} (< 7.0)");
+            assert!(fg_comp >= 7.0, "{name}: fg vs card_composite_bg = {fg_comp:.2} (< 7.0)");
 
             let muted_bg = contrast_ratio(p.muted, p.bg);
             let muted_sf = contrast_ratio(p.muted, p.surface);
+            let muted_comp = contrast_ratio(p.muted, p.card_composite_bg());
             assert!(muted_bg >= 4.5, "{name}: muted vs bg = {muted_bg:.2} (< 4.5)");
             assert!(muted_sf >= 4.5, "{name}: muted vs surface = {muted_sf:.2} (< 4.5)");
+            assert!(muted_comp >= 4.5, "{name}: muted vs card_composite_bg = {muted_comp:.2} (< 4.5)");
 
             let faint_bg = contrast_ratio(p.faint, p.bg);
             let faint_sf = contrast_ratio(p.faint, p.surface);
@@ -593,7 +789,13 @@ mod tests {
 
             if matches!(
                 theme,
-                ThemeId::Espresso
+                ThemeId::ClassicBlueprint
+                    | ThemeId::BlueprintPaper
+                    | ThemeId::CadSlate
+                    | ThemeId::CadPaper
+                    | ThemeId::GraphiteDesk
+                    | ThemeId::VellumGraph
+                    | ThemeId::Espresso
                     | ThemeId::Nordic
                     | ThemeId::Plum
                     | ThemeId::Ocean
@@ -614,6 +816,14 @@ mod tests {
                     assert!(vs_sf >= 4.5, "{name}: {label} vs surface = {vs_sf:.2} (< 4.5)");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn legacy_and_blueprint_themes_roundtrip_serde() {
+        for raw in ["\"WarmCharcoal\"", "\"ClassicBlueprint\"", "\"VellumGraph\""] {
+            let parsed: ThemeId = serde_json::from_str(raw).unwrap();
+            assert_eq!(ThemeId::from_key(parsed.key()), Some(parsed));
         }
     }
 }

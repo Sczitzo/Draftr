@@ -977,14 +977,14 @@ pub(super) fn deliver(
     *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
     if PENDING.lock().unwrap().is_some() {
         return Err(DeliveryError::NotSentKeepClipboard(
-            "Previous clipboard recovery is pending. Resolve it in Keywick before pasting again.".into(),
+            "Previous clipboard recovery is pending. Resolve it in Draftr before pasting again.".into(),
         ));
     }
     let owner = ensure_owner().ok_or_else(|| {
-        DeliveryError::NotSent("Windows clipboard helper is unavailable. Your text is saved in Keywick.".into())
+        DeliveryError::NotSent("Windows clipboard helper is unavailable. Your text is saved in Draftr.".into())
     })?;
     let privacy = privacy_formats().ok_or_else(|| {
-        DeliveryError::NotSent("Windows clipboard privacy formats are unavailable. Your text is saved in Keywick.".into())
+        DeliveryError::NotSent("Windows clipboard privacy formats are unavailable. Your text is saved in Draftr.".into())
     })?;
 
     ready()?;
@@ -994,7 +994,7 @@ pub(super) fn deliver(
     let (phase1, had_carried) = {
         let Some(_clip) = OpenClip::acquire(owner) else {
             return Err(DeliveryError::NotSentKeepClipboard(
-                "Clipboard is busy right now. Your text is saved in Keywick.".into(),
+                "Clipboard is busy right now. Your text is saved in Draftr.".into(),
             ));
         };
         let carried = take_manual_restore_open(owner);
@@ -1007,7 +1007,7 @@ pub(super) fn deliver(
                 Err(_) => {
                     // Keep the user's exotic/large clipboard untouched; do not let copy_fallback overwrite it.
                     return Err(DeliveryError::NotSentKeepClipboard(
-                        "Keywick kept your current clipboard untouched. Copy your text from Keywick.".into(),
+                        "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
                     ));
                 }
             },
@@ -1018,19 +1018,19 @@ pub(super) fn deliver(
                     if write_snapshot_open_clipboard(prev).is_err() {
                         record_pending(saved, unsafe { GetClipboardSequenceNumber() });
                         return Err(DeliveryError::NotSentKeepClipboard(
-                            "The original destination lost focus. Resolve clipboard recovery in Keywick.".into(),
+                            "The original destination lost focus. Resolve clipboard recovery in Draftr.".into(),
                         ));
                     }
                 }
             }
             Err(DeliveryError::NotSent(
-                "The original destination lost focus. Your text was kept in Keywick.".into(),
+                "The original destination lost focus. Your text was kept in Draftr.".into(),
             ))
         } else {
             let saved = if restore_clipboard { saved } else { None };
             if publish_delayed_clipboard_open(owner, privacy, active, &saved).is_err() {
                 Err(DeliveryError::NotSentKeepClipboard(
-                    "Keywick could not stage your dictation on the clipboard. It is saved in Keywick.".into(),
+                    "Draftr could not stage your dictation on the clipboard. It is saved in Draftr.".into(),
                 ))
             } else {
                 Ok(saved)
@@ -1095,7 +1095,7 @@ pub(super) fn deliver(
                 record_pending(saved, active_sequence());
             }
         }
-        let reason = "Automatic paste could not fire because focus or keys changed. Your text is saved in Keywick.".to_owned();
+        let reason = "Automatic paste could not fire because focus or keys changed. Your text is saved in Draftr.".to_owned();
         if restored_clean {
             *LAST_SELF_RESTORE_SEQ.lock().unwrap() = Some(unsafe { GetClipboardSequenceNumber() });
             return Err(DeliveryError::NotSent(reason));
@@ -1162,7 +1162,7 @@ pub(super) fn deliver(
                 }
                 record_pending(Some(snap), recovery_seq);
                 return Err(DeliveryError::Uncertain(
-                    "Text was pasted, but Keywick could not restore your previous clipboard yet. Resolve clipboard recovery in Keywick.".into(),
+                    "Text was pasted, but Draftr could not restore your previous clipboard yet. Resolve clipboard recovery in Draftr.".into(),
                 ));
             }
             *ACTIVE.lock().unwrap() = None;
@@ -1263,7 +1263,7 @@ where
             }
             record_pending_fn(Some(prev), current_seq());
             return Err(
-                "Could not restore staged clipboard. Resolve clipboard recovery in Keywick.".into(),
+                "Could not restore staged clipboard. Resolve clipboard recovery in Draftr.".into(),
             );
         }
         return if restore_clipboard {
@@ -1278,7 +1278,7 @@ where
     match snapshot_clip() {
         Ok(saved) => Ok(Some(CommandClipboardSnapshot { saved })),
         Err(_) => Err(
-            "Keywick kept your current clipboard untouched because it cannot be restored safely."
+            "Draftr kept your current clipboard untouched because it cannot be restored safely."
                 .into(),
         ),
     }
@@ -1294,7 +1294,7 @@ pub(crate) fn snapshot_for_command(
     *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
     if PENDING.lock().unwrap().is_some() {
         return Err(
-            "Previous clipboard recovery is pending. Resolve it in Keywick before using Command Mode."
+            "Previous clipboard recovery is pending. Resolve it in Draftr before using Command Mode."
                 .into(),
         );
     }
@@ -1348,7 +1348,7 @@ where
             let seq = post_copy_seq.unwrap_or_else(&current_seq);
             record_pending_with_owner(Some(snapshot.saved), seq, false);
             return Err(format!(
-                "Could not restore previous clipboard ({reason}). Resolve clipboard recovery in Keywick."
+                "Could not restore previous clipboard ({reason}). Resolve clipboard recovery in Draftr."
             ));
         }
     };
@@ -1367,7 +1367,7 @@ where
             let seq = current_seq();
             record_pending_with_owner(Some(snapshot.saved), seq, false);
             Err(format!(
-                "Could not restore previous clipboard ({reason}). Resolve clipboard recovery in Keywick."
+                "Could not restore previous clipboard ({reason}). Resolve clipboard recovery in Draftr."
             ))
         }
     }
@@ -1703,7 +1703,7 @@ mod tests {
             move || seq_for_read.load(AtomicOrdering::SeqCst),
         )
         .unwrap_err();
-        assert!(err.contains("Resolve clipboard recovery in Keywick."));
+        assert!(err.contains("Resolve clipboard recovery in Draftr."));
         let (recorded_saved, recorded_seq) = {
             let guard = PENDING.lock().unwrap();
             let pending = guard.as_ref().expect("non-empty snapshot must be recorded in PENDING");
@@ -2061,7 +2061,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(err.contains("Resolve clipboard recovery in Keywick."));
+        assert!(err.contains("Resolve clipboard recovery in Draftr."));
         let pending = PENDING.lock().unwrap();
         let item = pending.as_ref().expect("prev must be preserved in PENDING");
         assert_eq!(item.saved, prev);

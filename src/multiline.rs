@@ -19,7 +19,7 @@ const TM_PLAINTEXT: usize = 1;
 const TM_MULTICODEPAGE: usize = 32;
 const MAX_FIELD_UNITS: usize = 65_534;
 const READ_TIMEOUT_MS: u32 = 200;
-const UNSUPPORTED: &str = "Keywick could not verify this text field. Your text is saved for manual paste.";
+const UNSUPPORTED: &str = "Draftr could not verify this text field. Your text is saved for manual paste.";
 const CHANGED: &str = "The original field changed before delivery. Your text is saved for manual paste.";
 const UNKNOWN: &str = "The edit could not be confirmed. Wait for the original app to finish and check it before copying again.";
 
@@ -293,7 +293,7 @@ pub fn check_native(directory: &std::path::Path) -> std::io::Result<()> {
         );
         match outcome.as_deref() {
             Some("paste confirmed") => "verified",
-            Some("kept in Keywick") | Some("kept in Listen") => "not_sent",
+            Some("kept in Draftr") | Some("kept in Keywick") | Some("kept in Listen") => "not_sent",
             _ => "uncertain",
         }
     })();
@@ -331,7 +331,7 @@ mod tests {
             let none = std::ptr::null_mut();
             let library = Library(LoadLibraryExW(w!("msftedit.dll"), none, LOAD_LIBRARY_SEARCH_SYSTEM32));
             assert!(!library.0.is_null());
-            let root = Window(CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!("Listen paste test"),
+            let root = Window(CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!("Draftr paste test"),
                 WS_POPUP | WS_VISIBLE, -30_000, -30_000, 300, 100, none, none, none, std::ptr::null()));
             assert!(!root.0.is_null());
             let field = Window(CreateWindowExW(0, w!("RICHEDIT50W"), w!(""),

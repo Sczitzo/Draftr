@@ -62,7 +62,14 @@ pub fn render_meetings(
         None
     };
 
-    widgets::machined_bezel_frame(ui, p, state.active, true, Margin::symmetric(16, 14), |ui| {
+    widgets::machined_bezel_frame_motif(
+        ui,
+        p,
+        state.active,
+        true,
+        widgets::BlueprintMotif::Meetings,
+        Margin::symmetric(16, 14),
+        |ui| {
         let timer_text = format_timer(state.elapsed_secs);
         let timer_fill = if state.active {
             blend(p.surface, p.rec, 0.16)
@@ -198,7 +205,7 @@ pub fn render_meetings(
 
     // Search bar for saved meeting notes (Ctrl+F focuses)
     Frame::default()
-        .fill(p.surface)
+        .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 5))
@@ -1235,7 +1242,14 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
         ("Avg speed", speed_value, speed_sub, &stats.trend_latency),
     ];
 
-    widgets::machined_bezel_frame(ui, p, false, true, Margin::symmetric(16, 14), |ui| {
+    widgets::machined_bezel_frame_motif(
+        ui,
+        p,
+        false,
+        true,
+        widgets::BlueprintMotif::History,
+        Margin::symmetric(16, 14),
+        |ui| {
         let avail_w = ui.available_width();
         let gap = 12.0;
         let cols = if avail_w >= 540.0 { 4 } else { 2 };
@@ -1301,7 +1315,7 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
     let avail_w = ui.available_width().max(260.0);
     let mut render_search = |ui: &mut Ui, width: f32, hint: &str| {
         Frame::default()
-            .fill(p.surface)
+            .fill(p.card_fill())
             .stroke(Stroke::new(1.0_f32, p.line_soft()))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 5))

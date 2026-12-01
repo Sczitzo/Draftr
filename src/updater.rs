@@ -1,13 +1,13 @@
-//! Pure-Rust self-updater for distributed Keywick / Listen builds via GitHub Releases.
+//! Pure-Rust self-updater for distributed Draftr builds via GitHub Releases.
 //!
 //! Trust model:
-//! - Fetches latest stable release metadata from `Sczitzo/keywick` (with fallback to
-//!   `Sczitzo/listen-rs` during the rename transition) over HTTPS with manual redirect
-//!   validation (HTTPS-only, strict GitHub host & repo path allowlist) and bounded reads.
+//! - Fetches latest stable release metadata from `Sczitzo/draftr` (with GitHub repository ID
+//!   `1472242417` redirect support) over HTTPS with manual redirect validation (HTTPS-only,
+//!   strict GitHub host & repo path allowlist) and bounded reads.
 //! - Downloads `update-manifest.json` (<= 64 KiB) and verifies its Ed25519 signature
 //!   (covering canonical version, asset, size, SHA-256, and sanitized notes) against the
 //!   compiled-in public key BEFORE downloading any executable.
-//! - Streams the verified `Keywick.exe` or `Listen.exe` asset (<= 64 MiB) to `<exe>.new`
+//! - Streams the verified `Draftr.exe` asset (<= 64 MiB) to `<exe>.new`
 //!   (refusing symlinks/reparse points), checking exact byte length, PE `MZ` header, and
 //!   SHA-256 hash before staging.
 //! - Re-verifies signature, version upgrade (> current), PE header, and SHA-256 on disk
@@ -26,14 +26,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const REPO_SLUG: &str = "Sczitzo/keywick";
-pub const LEGACY_REPO_SLUG: &str = "Sczitzo/listen-rs";
-pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG, LEGACY_REPO_SLUG];
+pub const REPO_SLUG: &str = "Sczitzo/draftr";
+const FALLBACK_REPO_SLUG: &str = "Sczitzo/listen-rs";
+pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG, FALLBACK_REPO_SLUG];
 const REPO_ID: &str = "1472242417";
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
-pub const EXE_ASSET_NAME: &str = "Keywick.exe";
-pub const LEGACY_EXE_ASSET_NAME: &str = "Listen.exe";
-pub const ALLOWED_EXE_ASSET_NAMES: &[&str] = &[EXE_ASSET_NAME, LEGACY_EXE_ASSET_NAME];
+pub const EXE_ASSET_NAME: &str = "Draftr.exe";
+pub const ALLOWED_EXE_ASSET_NAMES: &[&str] = &[EXE_ASSET_NAME];
 
 /// Base64-encoded 32-byte Ed25519 public key used to verify signed release manifests.
 /// Private signing key lives outside the repository.
@@ -240,7 +239,7 @@ impl UpdateManager {
 
         let mgr = Arc::clone(self);
         let spawn = std::thread::Builder::new()
-            .name("listen-update-check".into())
+            .name("draftr-update-check".into())
             .spawn(move || {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
@@ -295,7 +294,7 @@ impl UpdateManager {
 
     pub fn start_download(self: &Arc<Self>) -> Result<(), String> {
         let current_exe = std::env::current_exe()
-            .map_err(|e| format!("Could not locate the running Keywick executable: {e}"))?;
+            .map_err(|e| format!("Could not locate the running Draftr executable: {e}"))?;
         let staged_path = staged_exe_path(&current_exe);
 
         let update = {
@@ -326,7 +325,7 @@ impl UpdateManager {
         let mgr = Arc::clone(self);
         let update_for_err = update.clone();
         let spawn = std::thread::Builder::new()
-            .name("listen-update-download".into())
+            .name("draftr-update-download".into())
             .spawn(move || {
                 let res = download_and_verify_update(
                     &update,
@@ -638,30 +637,45 @@ fn check_latest_github_release(
         .timeout_connect(Duration::from_secs(4))
         .timeout_read(Duration::from_secs(6))
         .build();
-    let ua = format!("keywick/{current_version}");
+    let ua = format!("draftr/{current_version}");
 
-    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = match https_get_verified(
-        &agent,
-        &api_url,
-        UrlKind::GitHubApi,
-        &ua,
-        Some("application/vnd.github+json"),
-    ) {
-        Ok(r) => r,
-        Err(HttpGetError::NotFound) if repo != LEGACY_REPO_SLUG => {
-            let legacy_url =
-                format!("https://api.github.com/repos/{LEGACY_REPO_SLUG}/releases/latest");
-            https_get_verified(
-                &agent,
-                &legacy_url,
-                UrlKind::GitHubApi,
-                &ua,
-                Some("application/vnd.github+json"),
-            )
-            .map_err(|e| format!("Could not check GitHub Releases: {}", e.into_message()))?
+    let mut candidates = vec![repo];
+    for &slug in ALLOWED_REPO_SLUGS {
+        if slug != repo {
+            candidates.push(slug);
         }
-        Err(e) => return Err(format!("Could not check GitHub Releases: {}", e.into_message())),
+    }
+    let mut last_err = None;
+    let mut found_resp = None;
+    for slug in candidates {
+        let api_url = format!("https://api.github.com/repos/{slug}/releases/latest");
+        match https_get_verified(
+            &agent,
+            &api_url,
+            UrlKind::GitHubApi,
+            &ua,
+            Some("application/vnd.github+json"),
+        ) {
+            Ok(r) => {
+                found_resp = Some(r);
+                break;
+            }
+            Err(HttpGetError::NotFound) => {
+                last_err = Some(HttpGetError::NotFound);
+            }
+            Err(e) => return Err(format!("Could not check GitHub Releases: {}", e.into_message())),
+        }
+    }
+    let resp = match found_resp {
+        Some(r) => r,
+        None => {
+            return Err(format!(
+                "Could not check GitHub Releases: {}",
+                last_err
+                    .unwrap_or(HttpGetError::NotFound)
+                    .into_message()
+            ));
+        }
     };
 
     let mut api_raw = Vec::new();
@@ -821,7 +835,7 @@ fn download_and_verify_update(
         .open(staged_path)
         .map_err(|e| {
             format!(
-                "Keywick cannot write to its app folder ({e}). Download the latest release manually from GitHub."
+                "Draftr cannot write to its app folder ({e}). Download the latest release manually from GitHub."
             )
         })?;
 
@@ -831,7 +845,7 @@ fn download_and_verify_update(
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .build();
-    let ua = format!("keywick/{current_version}");
+    let ua = format!("draftr/{current_version}");
 
     let resp = https_get_verified(&agent, &update.download_url, UrlKind::ReleaseAsset, &ua, None)
         .map_err(|e| format!("Could not download {}: {}", update.asset, e.into_message()))?;
@@ -999,13 +1013,13 @@ pub fn swap_and_relaunch(
     remove_file_if_regular(&backup)?;
 
     fs::rename(current_exe, &backup)
-        .map_err(|e| format!("Could not move current Keywick executable aside for update: {e}"))?;
+        .map_err(|e| format!("Could not move current Draftr executable aside for update: {e}"))?;
 
     if let Err(err) = fs::rename(staged_path, current_exe) {
         return match retry_rename(&backup, current_exe) {
-            Ok(()) => Err(format!("Could not install new Keywick update (rolled back): {err}")),
+            Ok(()) => Err(format!("Could not install new Draftr update (rolled back): {err}")),
             Err(rb) => Err(format!(
-                "Could not install new Keywick update ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
+                "Could not install new Draftr update ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
                 backup.display()
             )),
         };
@@ -1020,10 +1034,10 @@ pub fn swap_and_relaunch(
             let _ = retry_rename(current_exe, staged_path);
             return match retry_rename(&backup, current_exe) {
                 Ok(()) => Err(format!(
-                    "New Keywick update failed to launch (rolled back to previous version): {err}"
+                    "New Draftr update failed to launch (rolled back to previous version): {err}"
                 )),
                 Err(rb) => Err(format!(
-                    "New Keywick update failed to launch ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
+                    "New Draftr update failed to launch ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
                     backup.display()
                 )),
             };
@@ -1149,7 +1163,7 @@ mod tests {
             signature,
             notes: clean_notes,
             download_url: format!(
-                "https://github.com/Sczitzo/keywick/releases/download/v{version}/{asset}"
+                "https://github.com/Sczitzo/draftr/releases/download/v{version}/{asset}"
             ),
         };
         (manifest, update)
@@ -1189,13 +1203,13 @@ mod tests {
     #[test]
     fn download_url_allowlist_enforces_https_host_port_and_repo_path() {
         assert!(is_allowed_download_url(
-            "https://github.com/Sczitzo/keywick/releases/download/v1.3.0/Keywick.exe"
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/Draftr.exe"
         ));
         assert!(is_allowed_download_url(
-            "https://github.com/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"
+            "https://github.com/Sczitzo/listen-rs/releases/download/v1.4.0/Draftr.exe"
         ));
         assert!(is_allowed_url(
-            "https://api.github.com/repos/Sczitzo/keywick/releases/latest",
+            "https://api.github.com/repos/Sczitzo/draftr/releases/latest",
             UrlKind::GitHubApi
         ));
         assert!(is_allowed_url(
@@ -1215,11 +1229,11 @@ mod tests {
             UrlKind::GitHubApi
         ));
         assert!(!is_allowed_url(
-            "https://api.github.com/repos/Sczitzo/keywick/releases/../other",
+            "https://api.github.com/repos/Sczitzo/draftr/releases/../other",
             UrlKind::GitHubApi
         ));
         assert!(!is_allowed_download_url(
-            "https://github.com/Sczitzo/keywick/releases/download/v1.3.0\\Keywick.exe"
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0\\Draftr.exe"
         ));
         assert!(is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
@@ -1228,34 +1242,39 @@ mod tests {
             "https://release-assets.githubusercontent.com/asset/123"
         ));
         assert!(!is_allowed_download_url(
-            "https://github.com/OtherUser/other-repo/releases/download/v1.2.0/Listen.exe"
+            "https://github.com/OtherUser/other-repo/releases/download/v1.4.0/Draftr.exe"
         ));
-        assert!(!is_allowed_download_url("http://github.com/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"));
-        assert!(!is_allowed_download_url("https://github.com:8443/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"));
-        assert!(!is_allowed_download_url("https://evil.example.com/Listen.exe"));
-        assert!(!is_allowed_download_url("https://github.com.evil.com/Listen.exe"));
-        assert!(!is_allowed_download_url("https://user@github.com/Sczitzo/listen-rs/releases/download/v1.2.0/Listen.exe"));
+        assert!(!is_allowed_download_url(
+            "https://github.com/Sczitzo/keywick/releases/download/v1.3.0/Draftr.exe"
+        ));
+        assert!(!is_allowed_download_url("http://github.com/Sczitzo/draftr/releases/download/v1.4.0/Draftr.exe"));
+        assert!(!is_allowed_download_url("https://github.com:8443/Sczitzo/draftr/releases/download/v1.4.0/Draftr.exe"));
+        assert!(!is_allowed_download_url("https://evil.example.com/Draftr.exe"));
+        assert!(!is_allowed_download_url("https://github.com.evil.com/Draftr.exe"));
+        assert!(!is_allowed_download_url("https://user@github.com/Sczitzo/draftr/releases/download/v1.4.0/Draftr.exe"));
     }
 
     #[test]
-    fn verify_manifest_accepts_both_keywick_and_legacy_listen_assets() {
+    fn verify_manifest_accepts_only_draftr_asset() {
         let (pair, pub_b64) = test_keypair();
         let mut fake_exe = vec![0_u8; 2048];
         fake_exe[0] = b'M';
         fake_exe[1] = b'Z';
-        let (legacy_manifest, legacy_update) =
-            sign_bytes_for_asset(&pair, "1.3.0", LEGACY_EXE_ASSET_NAME, &fake_exe, "Bridge");
-        assert!(verify_manifest_signature(&legacy_manifest, &pub_b64).is_ok());
+        let (draftr_manifest, draftr_update) =
+            sign_bytes_for_asset(&pair, "1.4.0", EXE_ASSET_NAME, &fake_exe, "Draftr");
+        assert!(verify_manifest_signature(&draftr_manifest, &pub_b64).is_ok());
 
-        let (keywick_manifest, _) =
-            sign_bytes_for_asset(&pair, "1.3.1", EXE_ASSET_NAME, &fake_exe, "Renamed");
-        assert!(verify_manifest_signature(&keywick_manifest, &pub_b64).is_ok());
+        for disallowed in ["Listen.exe", "Keywick.exe", "Evil.exe"] {
+            let (bad_manifest, _) =
+                sign_bytes_for_asset(&pair, "1.4.0", disallowed, &fake_exe, "Rejected");
+            assert!(verify_manifest_signature(&bad_manifest, &pub_b64).is_err());
+        }
 
-        let dir = std::env::temp_dir().join(format!("keywick_bridge_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr_asset_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let staged = dir.join("Listen.exe.new");
+        let staged = dir.join("Draftr.exe.new");
         fs::write(&staged, &fake_exe).unwrap();
-        verify_staged_file(&staged, &legacy_update, "1.2.9", &pub_b64).unwrap();
+        verify_staged_file(&staged, &draftr_update, "1.3.9", &pub_b64).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1307,7 +1326,7 @@ mod tests {
     fn staged_swap_rejects_tampering_and_downgrade_and_replaces_cleanly() {
         let (pair, pub_b64) = test_keypair();
         let dir = std::env::temp_dir().join(format!(
-            "listen_updater_test_{}_{}",
+            "draftr_updater_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1320,16 +1339,16 @@ mod tests {
         let mut new_bytes = vec![0x42_u8; 2048];
         new_bytes[0] = b'M';
         new_bytes[1] = b'Z';
-        let (_, update) = sign_bytes(&pair, "1.2.0", &new_bytes, "Faster startup");
+        let (_, update) = sign_bytes(&pair, "1.4.0", &new_bytes, "Faster startup");
 
-        let current_exe = dir.join("Listen.exe");
+        let current_exe = dir.join("Draftr.exe");
         let staged_exe = staged_exe_path(&current_exe);
         let backup_exe = backup_exe_path(&current_exe);
         fs::write(&current_exe, old_bytes).unwrap();
 
         // Downgrade or equal version must be rejected even with a valid signature.
         fs::write(&staged_exe, &new_bytes).unwrap();
-        assert!(swap_and_relaunch(&current_exe, &staged_exe, &update, "1.2.0", &pub_b64, false).is_err());
+        assert!(swap_and_relaunch(&current_exe, &staged_exe, &update, "1.4.0", &pub_b64, false).is_err());
         assert!(swap_and_relaunch(&current_exe, &staged_exe, &update, "2.0.0", &pub_b64, false).is_err());
         assert_eq!(fs::read(&current_exe).unwrap(), old_bytes);
 
@@ -1337,22 +1356,22 @@ mod tests {
         let mut tampered = new_bytes.clone();
         tampered[500] ^= 0xFF;
         fs::write(&staged_exe, &tampered).unwrap();
-        assert!(swap_and_relaunch(&current_exe, &staged_exe, &update, "1.1.0", &pub_b64, false).is_err());
+        assert!(swap_and_relaunch(&current_exe, &staged_exe, &update, "1.3.0", &pub_b64, false).is_err());
         assert_eq!(fs::read(&current_exe).unwrap(), old_bytes);
 
         // Non-PE (missing MZ header) must be rejected even if signed.
         let non_pe = vec![0x20_u8; 2048];
-        let (_, bad_pe_update) = sign_bytes(&pair, "1.2.0", &non_pe, "Bad");
+        let (_, bad_pe_update) = sign_bytes(&pair, "1.4.0", &non_pe, "Bad");
         fs::write(&staged_exe, &non_pe).unwrap();
         assert!(
-            swap_and_relaunch(&current_exe, &staged_exe, &bad_pe_update, "1.1.0", &pub_b64, false)
+            swap_and_relaunch(&current_exe, &staged_exe, &bad_pe_update, "1.3.0", &pub_b64, false)
                 .is_err()
         );
         assert_eq!(fs::read(&current_exe).unwrap(), old_bytes);
 
         // Valid signed PE swaps cleanly and preserves backup.
         fs::write(&staged_exe, &new_bytes).unwrap();
-        swap_and_relaunch(&current_exe, &staged_exe, &update, "1.1.0", &pub_b64, false).unwrap();
+        swap_and_relaunch(&current_exe, &staged_exe, &update, "1.3.0", &pub_b64, false).unwrap();
         assert_eq!(fs::read(&current_exe).unwrap(), new_bytes);
         assert_eq!(fs::read(&backup_exe).unwrap(), old_bytes);
         assert!(!staged_exe.exists());
@@ -1375,9 +1394,9 @@ mod tests {
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::Idle));
 
         // Cancel set right as download finishes must revert to Available (never ReadyToApply).
-        let dir = std::env::temp_dir().join(format!("listen_cancel_race_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr_cancel_race_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let staged = dir.join("Listen.exe.new");
+        let staged = dir.join("Draftr.exe.new");
         fs::write(&staged, &fake_exe).unwrap();
         mgr.cancel.store(true, Ordering::Release);
         mgr.finish_download(update.clone(), staged.clone(), Ok(()));

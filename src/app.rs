@@ -1,7 +1,7 @@
-//! Pure-Rust native `egui` desktop shell for Listen.
+//! Pure-Rust native `egui` desktop shell for Draftr.
 //!
 //! Coordinates the 5 pages (`Dictate`, `Prompt Lab`, `Meetings`, `History`, `Settings`),
-//! 3 layouts (`Writer's desk`, `Sidebar`, `Compact`), 12 WCAG AA themes, Command Palette (`Ctrl+K`),
+//! 3 layouts (`Writer's desk`, `Sidebar`, `Compact`), 18 WCAG AA themes, Command Palette (`Ctrl+K`),
 //! native floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
 use crate::cleanup;
@@ -166,7 +166,8 @@ enum RetainedSource {
 pub(crate) fn is_missed_delivery_outcome(outcome: &str) -> bool {
     matches!(
         outcome.trim(),
-        "Open Keywick to recover text"
+        "Open Draftr to recover text"
+            | "Open Keywick to recover text"
             | "Open Listen to recover text"
             | "Check the original app first"
     )
@@ -298,7 +299,7 @@ impl ListenApp {
         install_fonts(&cc.egui_ctx);
         let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
         if opts.screenshot.is_some() {
-            settings.theme = ThemeId::WarmCharcoal;
+            settings.theme = ThemeId::ClassicBlueprint;
             settings.layout = LayoutId::Desk;
         }
         if let Some(t) = opts.theme {
@@ -407,8 +408,8 @@ impl ListenApp {
                 HistoryEntry {
                     when,
                     unix,
-                    raw: "Let's meet at 3 PM to review the native Rust UI across all 12 themes.".into(),
-                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 12 themes.".into(),
+                    raw: "Let's meet at 3 PM to review the native Rust UI across all 18 themes.".into(),
+                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 18 themes.".into(),
                     seconds: 3.8,
                     processing_secs: 0.3,
                     engine: "Parakeet".into(),
@@ -449,7 +450,7 @@ impl ListenApp {
                 title: "Weekly Product Sync (Sample)".into(),
                 duration_secs: 185,
                 loopback_used: true,
-                summary: "Reviewed the pure-Rust migration checklist and verified local speech performance across all 12 WCAG AA themes.".into(),
+                summary: "Reviewed the pure-Rust migration checklist and verified local speech performance across all 18 WCAG AA themes.".into(),
                 action_items: vec![
                     "Verify dark and light theme contrast in Meetings".into(),
                     "Run full offline verification suite before tagging".into(),
@@ -1351,7 +1352,7 @@ impl ListenApp {
             if let Some(job) = self.active_lab_job.take() {
                 self.record_lab_metric(&job, "error", "spawn_failed");
             }
-            self.workspace.finish_local(id, Err("Keywick could not start the request. Try again.".into()), "");
+            self.workspace.finish_local(id, Err("Draftr could not start the request. Try again.".into()), "");
             self.lab_ui.busy_label.clear();
             self.lab_ui.stream_chars = 0;
             self.lab_ui.error = Some("Could not start Prompt Lab worker.".into());
@@ -2080,6 +2081,18 @@ impl ListenApp {
                         }
                     }
                 }
+                UiAction::SetAssistantLiveVoice(v) => {
+                    match crate::gemini_live::validate_live_voice(&v) {
+                        Ok(clean) => {
+                            if self.settings.assistant_live_voice != clean {
+                                self.settings.assistant_live_voice = clean;
+                                self.core.cancel_assistant_stream();
+                                self.core.live.shutdown();
+                            }
+                        }
+                        Err(err) => self.toast(err),
+                    }
+                }
                 UiAction::SetAssistantLocalModel(m) => {
                     self.settings.assistant_local_model = m;
                 }
@@ -2538,7 +2551,7 @@ impl ListenApp {
                                 t,
                                 "The original destination lost focus. Copy your text here.".into(),
                             ));
-                            "kept in Keywick"
+                            "kept in Draftr"
                         };
                         if let Some(last) = self.history.last_mut() {
                             if last.outcome == "added to Prompt Lab" {
@@ -2817,7 +2830,7 @@ impl ListenApp {
         }
         if self.preview() || winput::clipboard_recovery_pending() {
             if !self.preview() {
-                self.toast("Resolve clipboard recovery in Keywick before pasting.");
+                self.toast("Resolve clipboard recovery in Draftr before pasting.");
             }
             return;
         }
@@ -2847,7 +2860,7 @@ impl ListenApp {
                 TrayAction::Settings => self.switch_page(Page::Settings),
                 TrayAction::CopyLastDictation => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
-                        self.toast("Resolve clipboard recovery in Keywick first");
+                        self.toast("Resolve clipboard recovery in Draftr first");
                     } else if let Some(entry) = self.history.last() {
                         let text = entry.text().to_owned();
                         if !text.is_empty()
@@ -2878,7 +2891,7 @@ impl ListenApp {
                 }
                 TrayAction::CopyFavorite(i) => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
-                        self.toast("Resolve clipboard recovery in Keywick first");
+                        self.toast("Resolve clipboard recovery in Draftr first");
                     } else if let Some(f) = self.favorites.get_mut(i) {
                         let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(f.text.clone())).is_ok();
                         if ok {
@@ -2995,7 +3008,7 @@ impl ListenApp {
             || self.workspace.busy()
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
-            return Err("Keywick is still working. Wait for it to finish first.");
+            return Err("Draftr is still working. Wait for it to finish first.");
         }
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
@@ -3032,7 +3045,7 @@ impl ListenApp {
             Ok(p) => p,
             Err(e) => {
                 self.core.capture_paused.store(was_paused, Ordering::Release);
-                self.updater.set_error(format!("Could not locate Keywick executable: {e}"));
+                self.updater.set_error(format!("Could not locate Draftr executable: {e}"));
                 return;
             }
         };
@@ -3070,28 +3083,28 @@ impl ListenApp {
         };
         let phase = self.core.shared.lock().unwrap().phase;
         if phase == Phase::Recording {
-            return reject(&self.core, "Finish or cancel the recording, then close Keywick.");
+            return reject(&self.core, "Finish or cancel the recording, then close Draftr.");
         }
         if self.core.meeting_active() {
-            return reject(&self.core, "Stop or cancel the active meeting recording, then close Keywick.");
+            return reject(&self.core, "Stop or cancel the active meeting recording, then close Draftr.");
         }
         if self.core.file_import_active() {
-            return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Keywick.");
+            return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Draftr.");
         }
         if phase == Phase::Working
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
-            return reject(&self.core, "Keywick is still working. Wait for it to finish, then close Keywick.");
+            return reject(&self.core, "Draftr is still working. Wait for it to finish, then close Draftr.");
         }
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
-            return reject(&self.core, "Copy or save your recovered text before closing Keywick.");
+            return reject(&self.core, "Copy or save your recovered text before closing Draftr.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
-            return reject(&self.core, "Clipboard recovery is pending. Open Keywick and resolve it before quitting.");
+            return reject(&self.core, "Clipboard recovery is pending. Open Draftr and resolve it before quitting.");
         }
         self.quitting = true;
         self.benchmarker.cancel();
@@ -3129,7 +3142,7 @@ impl ListenApp {
                         // Claim Quit on the right FIRST so nav pills can never overlap it at any width or zoom.
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if nav_pill_sized(ui, p, "Quit", false, false, nav.font_size, nav.btn_pad_x)
-                                .on_hover_text("Quit Keywick completely")
+                                .on_hover_text("Quit Draftr completely")
                                 .clicked()
                             {
                                 actions.push(UiAction::RequestQuit);
@@ -3160,12 +3173,7 @@ impl ListenApp {
                                                 ui::widgets::brand_mark(ui, p, nav.mark_size);
                                                 if nav.show_wordmark {
                                                     ui.add_space(4.0);
-                                                    ui.label(
-                                                        RichText::new("Keywick")
-                                                            .font(FontId::new(19.0, FontFamily::Name("humanist".into())))
-                                                            .strong()
-                                                            .color(p.fg),
-                                                    );
+                                                    ui::widgets::brand_wordmark(ui, p, 19.0);
                                                 }
                                                 ui.add_space(nav.brand_gap);
                                                 Frame::default()
@@ -3221,7 +3229,7 @@ impl ListenApp {
                         ui.horizontal(|ui| {
                             ui::widgets::brand_mark(ui, p, 28.0);
                             ui.add_space(4.0);
-                            ui.label(RichText::new("Keywick").font(FontId::new(19.0, FontFamily::Name("humanist".into()))).strong().color(p.fg));
+                            ui::widgets::brand_wordmark(ui, p, 19.0);
                         });
                         ui.add_space(18.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -3265,7 +3273,7 @@ impl ListenApp {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if nav_pill_sized(ui, p, "Quit", false, false, 12.5, 8.0)
-                                    .on_hover_text("Quit Keywick completely")
+                                    .on_hover_text("Quit Draftr completely")
                                     .clicked()
                                 {
                                     actions.push(UiAction::RequestQuit);
@@ -3488,6 +3496,16 @@ impl ListenApp {
         egui::CentralPanel::default()
             .frame(Frame::default().fill(p.bg).inner_margin(margin))
             .show(ctx, |ui| {
+                let r = ui.max_rect();
+                let grid_rect = egui::Rect::from_min_max(
+                    pos2(r.left() - f32::from(margin.left), r.top() - f32::from(margin.top)),
+                    pos2(r.right() + f32::from(margin.right), r.bottom() + f32::from(margin.bottom)),
+                );
+                ui::widgets::paint_canvas_grid(
+                    &ui.painter().with_clip_rect(grid_rect),
+                    grid_rect,
+                    p,
+                );
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     // Reserve a clean 14px right gutter so the vertical scrollbar never overlaps cards
                     let inner_avail = (ui.available_width() - 14.0).max(220.0);
@@ -4238,7 +4256,7 @@ impl ListenApp {
             lantern::Action::Copy => {
                 if winput::clipboard_recovery_pending() {
                     winput::show_window(self.hwnd);
-                    self.toast("Resolve clipboard recovery in Keywick first.");
+                    self.toast("Resolve clipboard recovery in Draftr first.");
                 } else if let Some((src, text)) = recovery_src {
                     if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
                         match src {
@@ -4341,14 +4359,14 @@ impl ListenApp {
     fn ui_check_step(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.ui_check.clone() else { return };
         let steps: &[(Page, SettingsSection, ThemeId, LayoutId)] = &[
-            (Page::Dictate, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk),
-            (Page::Lab, SettingsSection::General, ThemeId::Midnight, LayoutId::Desk),
-            (Page::Meetings, SettingsSection::General, ThemeId::Ocean, LayoutId::Desk),
-            (Page::History, SettingsSection::General, ThemeId::Paper, LayoutId::Desk),
-            (Page::Settings, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk),
-            (Page::Settings, SettingsSection::VoiceAi, ThemeId::Nordic, LayoutId::Desk),
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk),
+            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Desk),
+            (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk),
+            (Page::History, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Desk),
+            (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk),
+            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk),
             (Page::Settings, SettingsSection::Snippets, ThemeId::Plum, LayoutId::Desk),
-            (Page::Settings, SettingsSection::Appearance, ThemeId::WarmCharcoal, LayoutId::Desk),
+            (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk),
             (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar),
             (Page::Settings, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact),
         ];
@@ -4704,9 +4722,9 @@ fn render_update_banner(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let summary = if u.notes.is_empty() {
-                        format!("Keywick v{} is available.", u.version)
+                        format!("Draftr v{} is available.", u.version)
                     } else {
-                        format!("Keywick v{} is available — {}", u.version, u.notes)
+                        format!("Draftr v{} is available — {}", u.version, u.notes)
                     };
                     if narrow {
                         ui.add(egui::Label::new(RichText::new(summary).size(12.5).strong().color(p.fg)).wrap());
@@ -4758,7 +4776,7 @@ fn render_update_banner(
             } else {
                 0.0
             };
-            let title = format!("Downloading Keywick v{}… ({:.0}%)", update.version, frac * 100.0);
+            let title = format!("Downloading Draftr v{}… ({:.0}%)", update.version, frac * 100.0);
             Frame::default()
                 .fill(blend(p.surface, p.accent, 0.08))
                 .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)))
@@ -4791,7 +4809,7 @@ fn render_update_banner(
         }
         UpdatePhase::ReadyToApply { update, .. } => {
             let msg = format!(
-                "Keywick v{} is verified and ready — waiting for current work to finish before restarting.",
+                "Draftr v{} is verified and ready — waiting for current work to finish before restarting.",
                 update.version
             );
             Frame::default()
@@ -5024,10 +5042,19 @@ fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("lantern-transcript".into(), Arc::new(FontData::from_owned(b)));
         transcript.insert(0, "lantern-transcript".into());
     }
+    let mut brand = humanist.clone();
+    fonts.font_data.insert(
+        "sora-semibold".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/Sora-SemiBold.ttf"
+        ))),
+    );
+    brand.insert(0, "sora-semibold".into());
     fonts.families.insert(FontFamily::Name("lantern-transcript".into()), transcript);
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
     fonts.families.insert(FontFamily::Name("humanist".into()), humanist);
+    fonts.families.insert(FontFamily::Name("brand".into()), brand);
     fonts.families.insert(FontFamily::Name("serif".into()), serif);
     ctx.set_fonts(fonts);
 }
@@ -6408,11 +6435,12 @@ mod close_policy_tests {
 
     #[test]
     fn missed_delivery_outcome_filter_and_snippet_in_place_rename() {
+        assert!(super::is_missed_delivery_outcome("Open Draftr to recover text"));
         assert!(super::is_missed_delivery_outcome("Open Keywick to recover text"));
         assert!(super::is_missed_delivery_outcome("Open Listen to recover text"));
         assert!(super::is_missed_delivery_outcome("Check the original app first"));
         assert!(!super::is_missed_delivery_outcome("Copied · Press Ctrl+V"));
-        assert!(!super::is_missed_delivery_outcome("Review in Keywick"));
+        assert!(!super::is_missed_delivery_outcome("Review in Draftr"));
         assert!(!super::is_missed_delivery_outcome("Paste confirmed"));
         assert!(!super::is_missed_delivery_outcome("No speech heard"));
 
@@ -6485,7 +6513,7 @@ mod close_policy_tests {
             .get(&eframe::egui::FontFamily::Proportional)
             .cloned()
             .unwrap_or_default();
-        for fam in ["semibold", "humanist", "serif", "lantern-transcript"] {
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
             fonts
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
@@ -6497,7 +6525,11 @@ mod close_policy_tests {
             (crate::theme::LayoutId::Desk, eframe::egui::vec2(920.0, 760.0)),
         ] {
             app.settings.layout = layout;
-            for theme in [crate::theme::ThemeId::WarmCharcoal, crate::theme::ThemeId::Paper] {
+            for theme in [
+                crate::theme::ThemeId::ClassicBlueprint,
+                crate::theme::ThemeId::WarmCharcoal,
+                crate::theme::ThemeId::Paper,
+            ] {
                 app.settings.theme = theme;
                 let p = theme.palette();
                 for page in super::Page::ALL {

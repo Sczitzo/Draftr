@@ -49,7 +49,7 @@ fn render_assistant_reply_card(
     let has_err = reply.error.as_deref().is_some_and(|s| !s.trim().is_empty());
     let border_accent = if has_err { p.rec } else { p.accent };
     Frame::default()
-        .fill(p.surface)
+        .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, blend(p.surface, border_accent, 0.48)))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 12))
@@ -174,7 +174,14 @@ pub fn render_dictate(
     let unavailable = !recording && !working && matches!(view.snap.engine, EngineState::Unavailable(_));
 
     // Top tactile voice instrument deck (double-bezel housing + drafting grid, no border-inline legend)
-    widgets::machined_bezel_frame(ui, p, recording, true, Margin::symmetric(16, 14), |ui| {
+    widgets::machined_bezel_frame_motif(
+        ui,
+        p,
+        recording,
+        true,
+        widgets::BlueprintMotif::Dictate,
+        Margin::symmetric(16, 14),
+        |ui| {
         let can_start = !working && !loading && !unavailable;
         render_hero_details(
             ui, p, view, recording, working, loading, unavailable, can_start, show_how, actions,
@@ -244,7 +251,7 @@ fn render_clipboard_recovery_banner(
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Keywick saved your earlier clipboard before pasting a dictation.")
+                    RichText::new("Draftr saved your earlier clipboard before pasting a dictation.")
                         .size(12.5)
                         .color(p.muted),
                 );

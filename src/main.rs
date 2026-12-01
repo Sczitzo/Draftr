@@ -156,8 +156,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if opts.hardware_trial.is_some() { "Keywick Trial" } else { "Keywick" })
-        .with_app_id("keywick")
+        .with_title(if opts.hardware_trial.is_some() { "Draftr Trial" } else { "Draftr" })
+        .with_app_id("draftr")
         .with_inner_size(size)
         .with_min_inner_size([480.0, 520.0])
         .with_icon(std::sync::Arc::new(icon(256)));
@@ -177,12 +177,12 @@ fn main() -> eframe::Result<()> {
     }
     let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let result = eframe::run_native(
-        "Keywick",
+        "Draftr",
         native,
         Box::new(move |cc| Ok(Box::new(ListenApp::new(cc, settings, opts)))),
     );
     if result.is_err() {
-        diagnostics::error_at(&report_profile, "Keywick could not start or run the desktop window.");
+        diagnostics::error_at(&report_profile, "Draftr could not start or run the desktop window.");
     }
     result
 }
