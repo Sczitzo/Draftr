@@ -497,16 +497,6 @@ fn compile_trigger_regex(trigger: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
-/// Expands spoken snippet triggers inside `text` deterministically.
-///
-/// Returns `(expanded_text, did_expand)`. Call [`expand_snippets_detailed`] when you also
-/// need to know whether the entire utterance was a single standalone snippet trigger.
-#[allow(dead_code)]
-pub fn expand_snippets(text: &str, snippets: &[Snippet]) -> (String, bool) {
-    let res = expand_snippets_detailed(text, snippets);
-    (res.text, res.matched)
-}
-
 /// Expands spoken snippet triggers inside `text` deterministically, returning both whether
 /// any snippet matched and whether the entire utterance was a single standalone trigger.
 ///
@@ -743,6 +733,11 @@ mod tests {
         validate_snippet(trigger, expansion).expect("valid test snippet")
     }
 
+    fn expand_pair(text: &str, snippets: &[Snippet]) -> (String, bool) {
+        let res = expand_with_stats(text, snippets, None);
+        (res.text, res.matched)
+    }
+
     #[test]
     fn validate_snippet_trims_trigger_and_rejects_invalid_inputs() {
         let s = validate_snippet("  my email  ", "cam@example.com").unwrap();
@@ -776,31 +771,31 @@ mod tests {
         let snippets = vec![snippet("my email", "cam@example.com")];
 
         assert_eq!(
-            expand_snippets("my email.", &snippets),
+            expand_pair("my email.", &snippets),
             ("cam@example.com".into(), true)
         );
         assert_eq!(
-            expand_snippets("My Email.", &snippets),
+            expand_pair("My Email.", &snippets),
             ("cam@example.com".into(), true)
         );
         assert_eq!(
-            expand_snippets("MY EMAIL", &snippets),
+            expand_pair("MY EMAIL", &snippets),
             ("cam@example.com".into(), true)
         );
         assert_eq!(
-            expand_snippets("send it to my email please", &snippets),
+            expand_pair("send it to my email please", &snippets),
             ("send it to cam@example.com please".into(), true)
         );
         assert_eq!(
-            expand_snippets("Send it to MY   EMAIL, please.", &snippets),
+            expand_pair("Send it to MY   EMAIL, please.", &snippets),
             ("Send it to cam@example.com, please.".into(), true)
         );
         assert_eq!(
-            expand_snippets("Send it to my email.", &snippets),
+            expand_pair("Send it to my email.", &snippets),
             ("Send it to cam@example.com.".into(), true)
         );
         assert_eq!(
-            expand_snippets("Is that my email?", &snippets),
+            expand_pair("Is that my email?", &snippets),
             ("Is that cam@example.com?".into(), true)
         );
     }
@@ -815,21 +810,21 @@ mod tests {
 
         // Must not corrupt partial words or contractions.
         assert_eq!(
-            expand_snippets("category scatter concatenate cat's", &snippets),
+            expand_pair("category scatter concatenate cat's", &snippets),
             ("category scatter concatenate cat's".into(), false)
         );
         assert_eq!(
-            expand_snippets("dummy email and my emailed note", &snippets),
+            expand_pair("dummy email and my emailed note", &snippets),
             ("dummy email and my emailed note".into(), false)
         );
         assert_eq!(
-            expand_snippets("I'm sure I'll go.", &snippets),
+            expand_pair("I'm sure I'll go.", &snippets),
             ("I'm sure I'll go.".into(), false)
         );
 
         // Quoted or parenthesized whole words still expand cleanly.
         assert_eq!(
-            expand_snippets("The 'cat' (cat) sat.", &snippets),
+            expand_pair("The 'cat' (cat) sat.", &snippets),
             ("The 'feline' (feline) sat.".into(), true)
         );
     }
@@ -843,12 +838,12 @@ mod tests {
         ];
 
         assert_eq!(
-            expand_snippets("Use my email address or my email.", &snippets),
+            expand_pair("Use my email address or my email.", &snippets),
             ("Use full@example.com or personal@example.com.".into(), true)
         );
         // Single-pass: "email" -> "my email" must NOT re-trigger "my email".
         assert_eq!(
-            expand_snippets("Check email now.", &snippets),
+            expand_pair("Check email now.", &snippets),
             ("Check my email now.".into(), true)
         );
     }
@@ -863,31 +858,31 @@ mod tests {
 
         // Multiline suppresses trailing terminal punctuation.
         assert_eq!(
-            expand_snippets("Thanks for the update. my sig.", &snippets),
+            expand_pair("Thanks for the update. my sig.", &snippets),
             ("Thanks for the update. Best regards,\nCam".into(), true)
         );
         assert_eq!(
-            expand_snippets("my sig.", &snippets),
+            expand_pair("my sig.", &snippets),
             ("Best regards,\nCam".into(), true)
         );
 
         // Terminal punctuation in expansion suppresses duplicate terminal punctuation.
         assert_eq!(
-            expand_snippets("Please tell them cheers.", &snippets),
+            expand_pair("Please tell them cheers.", &snippets),
             ("Please tell them Thank you so much!".into(), true)
         );
         assert_eq!(
-            expand_snippets("cheers?", &snippets),
+            expand_pair("cheers?", &snippets),
             ("Thank you so much!".into(), true)
         );
         // Non-terminal inline punctuation is preserved.
         assert_eq!(
-            expand_snippets("Send the zoom link, please.", &snippets),
+            expand_pair("Send the zoom link, please.", &snippets),
             ("Send the https://zoom.us/j/12345, please.".into(), true)
         );
         // Standalone URL drops ASR period.
         assert_eq!(
-            expand_snippets("Zoom link.", &snippets),
+            expand_pair("Zoom link.", &snippets),
             ("https://zoom.us/j/12345".into(), true)
         );
     }
@@ -898,15 +893,15 @@ mod tests {
             snippet("c++", "C++20"),
             snippet("café", "Blue Bottle Café"),
         ];
-        assert_eq!(expand_snippets("", &snippets), ("".into(), false));
-        assert_eq!(expand_snippets("hello", &[]), ("hello".into(), false));
+        assert_eq!(expand_pair("", &snippets), ("".into(), false));
+        assert_eq!(expand_pair("hello", &[]), ("hello".into(), false));
         assert_eq!(
-            expand_snippets("We write c++ at the CAFÉ.", &snippets),
+            expand_pair("We write c++ at the CAFÉ.", &snippets),
             ("We write C++20 at the Blue Bottle Café.".into(), true)
         );
         // Does not match inside C++17.
         assert_eq!(
-            expand_snippets("Use c++17 here.", &snippets),
+            expand_pair("Use c++17 here.", &snippets),
             ("Use c++17 here.".into(), false)
         );
     }
@@ -943,11 +938,11 @@ mod tests {
         );
         // Trailing whitespace after stripped punctuation is still preserved.
         assert_eq!(
-            expand_snippets("my email . ", &snippets),
+            expand_pair("my email . ", &snippets),
             ("cam@example.com ".into(), true)
         );
         assert_eq!(
-            expand_snippets("my sig ! ", &snippets),
+            expand_pair("my sig ! ", &snippets),
             ("Best regards,\nCam ".into(), true)
         );
 

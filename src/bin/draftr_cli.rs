@@ -45,68 +45,15 @@ mod audio {
     pub const NORMAL_SILENCE_RMS: f32 = 0.004;
 }
 
+#[path = "../xml_guard.rs"]
+mod xml_guard;
+
 mod cleanup {
-    use regex::Regex;
+    pub use crate::xml_guard::wrap_untrusted_xml;
     use serde_json::Value;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, LazyLock};
+    use std::sync::Arc;
     use std::time::Duration;
-
-    fn sanitize_xml_tag(tag: &str) -> String {
-        let clean: String = tag
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if clean.is_empty() {
-            "data".into()
-        } else {
-            clean
-        }
-    }
-
-    pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
-        static BOUNDARY_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)<\s*(/?\s*(?:draft|edit_request|annotations_to_apply|resolved_annotations|transcript|feedback|segment_summaries|question)\b[^>\n]*)(>?)")
-                .unwrap()
-        });
-        let tag = sanitize_xml_tag(tag);
-        let mut neutralized = BOUNDARY_TAGS
-            .replace_all(content, |caps: &regex::Captures| {
-                let inner = &caps[1];
-                if &caps[2] == ">" {
-                    format!("[{inner}]")
-                } else {
-                    format!("[{inner}")
-                }
-            })
-            .into_owned();
-        if !matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "draft"
-                | "edit_request"
-                | "annotations_to_apply"
-                | "resolved_annotations"
-                | "transcript"
-                | "feedback"
-                | "segment_summaries"
-                | "question"
-        ) {
-            let pattern = format!(r"(?i)<\s*(/?\s*{}\b[^>\n]*)(>?)", regex::escape(&tag));
-            if let Ok(re) = Regex::new(&pattern) {
-                neutralized = re
-                    .replace_all(&neutralized, |caps: &regex::Captures| {
-                        let inner = &caps[1];
-                        if &caps[2] == ">" {
-                            format!("[{inner}]")
-                        } else {
-                            format!("[{inner}")
-                        }
-                    })
-                    .into_owned();
-            }
-        }
-        format!("<{tag}>\n{neutralized}\n</{tag}>")
-    }
 
     #[allow(dead_code)]
     pub enum ResolvedLocalEndpoint {
@@ -183,6 +130,7 @@ mod transforms;
 #[path = "../voice_profile.rs"]
 mod voice_profile;
 
+#[allow(dead_code)]
 #[path = "../automation.rs"]
 mod automation;
 
@@ -1160,14 +1108,15 @@ fn execute_cli(raw_args: &[String]) -> (i32, String, String) {
             (0, format!("{raw_json}\n"), String::new())
         }
         ParsedAction::Tool { name, args } => {
-            let mut ctx = AutomationContext::default_cli(
-                parsed.global.allow_writes,
-                parsed.global.data_dir,
-            );
-            // Only notify GUI when operating on the real user profile (not isolated --data-dir).
-            if ctx.data_dir != storage::data_dir() {
-                ctx.notify_gui = false;
-            }
+            let data_dir = parsed.global.data_dir.unwrap_or_else(storage::data_dir);
+            let notify_gui = data_dir == storage::data_dir();
+            let ctx = AutomationContext {
+                data_dir,
+                allow_writes_override: parsed.global.allow_writes.then_some(true),
+                allow_local_llm: true,
+                notify_gui,
+                caller_source: "cli".into(),
+            };
             match automation::execute_tool(&ctx, name, &args) {
                 Ok(val) => {
                     let out = if parsed.global.json {

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Pure-Rust local Insights analytics engine & PNG blueprint share-card renderer.
 //!
 //! Computes single-pass KPIs, typing time saved (vs. 40 WPM baseline), streaks,
@@ -45,18 +44,6 @@ impl AppCategory {
         AppCategory::Other,
     ];
 
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::AiPrompts => "ai_prompts",
-            Self::CodeAndTerminal => "code_and_terminal",
-            Self::Email => "email",
-            Self::WorkMessages => "work_messages",
-            Self::PersonalMessages => "personal_messages",
-            Self::Documents => "documents",
-            Self::Other => "other",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::AiPrompts => "AI Prompts",
@@ -79,10 +66,7 @@ fn normalize_app_key(raw: &str) -> String {
         .to_owned()
 }
 
-fn ascii_tokens(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-}
+use crate::app_tone::ascii_tokens;
 
 fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {

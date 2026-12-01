@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Scratchpad notes, shared Folders, version history snapshots, Markdown export,
 //! and Markdown checklist extraction/toggling.
 //!
@@ -31,20 +30,6 @@ pub enum FolderScope {
 }
 
 impl FolderScope {
-    pub const ALL: [FolderScope; 3] = [
-        FolderScope::Meetings,
-        FolderScope::Scratchpad,
-        FolderScope::Shared,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Meetings => "Meetings",
-            Self::Scratchpad => "Scratchpad",
-            Self::Shared => "Shared",
-        }
-    }
-
     pub fn matches(self, target: FolderScope) -> bool {
         self == FolderScope::Shared || target == FolderScope::Shared || self == target
     }

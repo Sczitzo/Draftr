@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Transforms / Polish recipe catalog, persistence, prompt builder, and
 //! deterministic Tier-0 fallback engine.
 //!
@@ -335,10 +334,6 @@ impl TransformStore {
         Ok(())
     }
 
-    pub fn by_hotkey_slot(&self, slot: u8) -> Option<&TransformRecipe> {
-        self.recipes.iter().find(|r| r.hotkey_slot == Some(slot))
-    }
-
     /// Find the best matching auto-apply recipe for `app_name` (exact match first,
     /// then longest normalized substring match).
     pub fn match_auto_apply(&self, app_name: &str) -> Option<&TransformRecipe> {
@@ -636,7 +631,7 @@ mod tests {
         store.set_hotkey_slot(&custom_id, Some(1)).unwrap();
         // Previous holder of slot 1 was cleared cleanly
         assert_eq!(store.get("polish-clarify").unwrap().hotkey_slot, None);
-        assert_eq!(store.by_hotkey_slot(1).unwrap().id, custom_id);
+        assert_eq!(store.get(&custom_id).unwrap().hotkey_slot, Some(1));
         assert!(store.set_hotkey_slot(&custom_id, Some(10)).is_err());
 
         // Auto-apply matches app name
@@ -651,7 +646,7 @@ mod tests {
         let loaded = load_transforms_from(&path);
         assert_eq!(loaded.recipes.len(), 9);
         assert_eq!(loaded.get(&custom_id).unwrap().use_count, 1);
-        assert_eq!(loaded.by_hotkey_slot(1).unwrap().id, custom_id);
+        assert_eq!(loaded.get(&custom_id).unwrap().hotkey_slot, Some(1));
 
         assert!(store.delete_custom(&custom_id));
         assert_eq!(store.recipes.len(), 8);

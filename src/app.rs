@@ -2502,6 +2502,10 @@ impl DraftrApp {
                     } else if self.benchmarker.is_active() || self.installer.is_active() {
                         self.toast("Wait for or cancel the active benchmark or model install before starting a meeting.");
                     } else {
+                        self.core.set_active_meeting_template(
+                            (!self.meeting_ui.selected_template_id.trim().is_empty())
+                                .then(|| self.meeting_ui.selected_template_id.clone()),
+                        );
                         match self.core.start_meeting_with_loopback(self.meeting_ui.include_system_audio) {
                             Ok(info) => {
                                 self.meeting_ui.status_text = info
@@ -2513,11 +2517,22 @@ impl DraftrApp {
                     }
                 }
                 UiAction::MeetingStopAndSummarize => {
+                    self.core.set_active_meeting_template(
+                        (!self.meeting_ui.selected_template_id.trim().is_empty())
+                            .then(|| self.meeting_ui.selected_template_id.clone()),
+                    );
                     if let Err(msg) = self.core.stop_meeting() {
                         self.toast(msg);
                     }
                 }
                 UiAction::MeetingResummarize(id) => {
+                    if let Some(note) = self.meeting_ui.notes.iter().find(|n| n.id == id) {
+                        self.core.sync_meeting_note_meta(
+                            id,
+                            note.template_id.clone(),
+                            Some(note.my_notes.clone()),
+                        );
+                    }
                     self.core
                         .benchmark_active
                         .store(self.benchmarker.is_active(), Ordering::Relaxed);
@@ -3170,6 +3185,8 @@ impl DraftrApp {
                     note_id,
                     template_id,
                 } => {
+                    self.core
+                        .sync_meeting_note_meta(note_id, Some(template_id.clone()), None);
                     if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
                         note.template_id = Some(template_id);
                         if !self.preview() {
@@ -3385,7 +3402,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadCreate { folder_id } => {
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     let note = self
                         .scratchpad
                         .create_note("", "", folder_id, "manual", now_unix);
@@ -3404,7 +3421,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadUpdate { id, title, body } => {
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     if self.scratchpad.update_note(id, &title, &body, None, now_unix) {
                         if !self.preview() {
                             let _ = scratchpad::save_scratchpad(&self.scratchpad);
@@ -3436,7 +3453,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadRestoreVersion { id, version_index } => {
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     if self.scratchpad.restore_version(id, version_index, now_unix) {
                         if !self.preview() {
                             let _ = scratchpad::save_scratchpad(&self.scratchpad);
@@ -3486,7 +3503,7 @@ impl DraftrApp {
                     priority,
                     due_date,
                 } => {
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     match self.tasks_store.add_task(&text, priority, due_date, now_unix) {
                         Ok(_) => {
                             if !self.preview() {
@@ -3501,7 +3518,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::TaskToggle(key) => {
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     if tasks::toggle_task_by_key(
                         &key,
                         &mut self.tasks_store,
@@ -3888,7 +3905,7 @@ impl DraftrApp {
                 }
                 UiAction::StyleAddSample { category, text }
                 | UiAction::StyleImportSampleFromHistory { category, text } => {
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     match self.style_profile.add_sample(category, &text, now_unix) {
                         Ok(_) => {
                             if !self.preview() {
@@ -6179,7 +6196,7 @@ impl DraftrApp {
                 return true;
             }
             FocusedDraftrField::ScratchpadEditor => {
-                let (_, now_unix) = storage::now_stamp();
+                let now_unix = storage::now_unix();
                 let note_id = if let Some(id) = self.scratchpad_ui.selected_note_id {
                     id
                 } else {
@@ -6246,7 +6263,7 @@ impl DraftrApp {
                 if self.page == Page::Scratchpad {
                     if let Some(note_id) = self.scratchpad_ui.selected_note_id {
                         append_block_text(&mut self.scratchpad_ui.editor_body, trimmed);
-                        let (_, now_unix) = storage::now_stamp();
+                        let now_unix = storage::now_unix();
                         let title = self.scratchpad_ui.editor_title.clone();
                         let body = self.scratchpad_ui.editor_body.clone();
                         let _ = self
@@ -7120,7 +7137,7 @@ impl eframe::App for DraftrApp {
                     self.narrative_rx = None;
                     self.insights_ui.generating_narrative = false;
                     self.insights_ui.narrative_error = None;
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     self.voice_profile_cache.narrative = text.trim().to_owned();
                     self.voice_profile_cache.generated_unix = now_unix;
                     self.voice_profile_cache.based_on_words = self.voice_profile.total_words;
@@ -7884,11 +7901,6 @@ fn render_update_banner(
         }
         _ => {}
     }
-}
-
-#[allow(dead_code)]
-fn nav_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool, full_width: bool) -> egui::Response {
-    nav_pill_sized(ui, p, label, active, full_width, 13.5, 10.0)
 }
 
 fn nav_pill_sized(

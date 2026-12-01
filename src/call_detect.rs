@@ -5,7 +5,6 @@
 //! conferencing calls in desktop apps or browser tabs without ever opening or
 //! recording any audio stream.
 
-#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 
@@ -144,13 +143,6 @@ impl CallDetectMonitor {
         }
     }
 
-    pub fn with_poll_interval(poll_interval: Duration) -> Self {
-        Self {
-            poll_interval,
-            ..Self::new()
-        }
-    }
-
     /// Suppresses call auto-detect prompts for 30 minutes.
     pub fn snooze_30m(&mut self) {
         self.snooze_for(Instant::now(), SNOOZE_DURATION);
@@ -160,16 +152,6 @@ impl CallDetectMonitor {
     pub fn snooze_for(&mut self, now: Instant, duration: Duration) {
         self.snoozed_until = Some(now + duration);
         self.active_call = None;
-    }
-
-    /// Clears any active snooze timer.
-    pub fn clear_snooze(&mut self) {
-        self.snoozed_until = None;
-    }
-
-    /// Returns `true` if call detection is currently snoozed.
-    pub fn is_snoozed(&self) -> bool {
-        self.is_snoozed_at(Instant::now())
     }
 
     pub fn is_snoozed_at(&self, now: Instant) -> bool {
@@ -184,6 +166,7 @@ impl CallDetectMonitor {
     }
 
     /// Returns the currently visible detected call, if any.
+    #[cfg(test)]
     pub fn active_call(&self) -> Option<&DetectedCall> {
         self.active_call.as_ref()
     }

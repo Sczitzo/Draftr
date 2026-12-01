@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Deterministic Voice Profile analyzer & cached narrative persistence.
 //!
 //! Computes catchphrases (2-gram / 3-gram phrases), top content words,
@@ -38,19 +37,6 @@ pub enum VoiceArchetype {
 }
 
 impl VoiceArchetype {
-    pub const ALL: [VoiceArchetype; 10] = [
-        VoiceArchetype::BlueprintArchitect,
-        VoiceArchetype::ClarificationSeeker,
-        VoiceArchetype::RapidSprinter,
-        VoiceArchetype::DeepThinker,
-        VoiceArchetype::NightOwl,
-        VoiceArchetype::PrecisionEditor,
-        VoiceArchetype::CodeWhisperer,
-        VoiceArchetype::ExecutiveBrief,
-        VoiceArchetype::Storyteller,
-        VoiceArchetype::Conversationalist,
-    ];
-
     pub fn id(self) -> &'static str {
         match self {
             Self::BlueprintArchitect => "blueprint_architect",
@@ -177,28 +163,8 @@ pub struct VoiceProfile {
     pub milestone: VoiceMilestone,
 }
 
-const STOPWORDS: &[&str] = &[
-    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
-    "aren't", "as", "at", "be", "because", "been", "before", "being", "below", "between", "both",
-    "but", "by", "can", "can't", "cannot", "could", "couldn't", "did", "didn't", "do", "does",
-    "doesn't", "doing", "don't", "down", "during", "each", "few", "for", "from", "further", "get",
-    "got", "had", "hadn't", "has", "hasn't", "have", "haven't", "having", "he", "he'd", "he'll",
-    "he's", "her", "here", "hers", "herself", "him", "himself", "his", "how", "i", "i'd", "i'll",
-    "i'm", "i've", "if", "in", "into", "is", "isn't", "it", "it's", "its", "itself", "just",
-    "let", "let's", "like", "me", "more", "most", "must", "my", "myself", "no", "nor", "not",
-    "now", "of", "off", "ok", "okay", "on", "once", "one", "only", "or", "other", "our", "ours",
-    "out", "over", "own", "really", "right", "same", "she", "she'd", "she'll", "she's", "should",
-    "shouldn't", "so", "some", "still", "such", "than", "that", "that's", "the", "their", "theirs",
-    "them", "themselves", "then", "there", "there's", "these", "they", "they'd", "they'll",
-    "they're", "they've", "this", "those", "through", "to", "too", "uh", "um", "under", "until",
-    "up", "us", "very", "want", "was", "wasn't", "we", "we'd", "we'll", "we're", "we've", "well",
-    "were", "weren't", "what", "when", "where", "which", "while", "who", "whom", "why", "will",
-    "with", "won't", "would", "wouldn't", "yeah", "yes", "yet", "you", "you'd", "you'll",
-    "you're", "you've", "your", "yours", "yourself",
-];
-
 fn is_stopword(word: &str) -> bool {
-    STOPWORDS.binary_search(&word).is_ok() || formatting::is_vocal_filler_word(word)
+    formatting::is_english_stopword(word) || formatting::is_vocal_filler_word(word)
 }
 
 fn is_content_token(word: &str) -> bool {
@@ -489,7 +455,6 @@ pub fn compute_voice_profile(
     };
 
     let (archetype, evidence) = score_archetype(&ArchetypeMetrics {
-        total_words,
         total_dictations,
         total_commands,
         avg_wpm,
@@ -540,7 +505,6 @@ fn ratio(num: u64, den: u64) -> f32 {
 }
 
 struct ArchetypeMetrics<'a> {
-    total_words: u64,
     total_dictations: u64,
     total_commands: u64,
     avg_wpm: f32,
@@ -714,6 +678,7 @@ impl Default for VoiceProfileCache {
 impl VoiceProfileCache {
     /// Returns true if the cache has a non-empty blurb and still matches the current
     /// archetype without major word-count drift (`< 500` new words and `< 7` days old).
+    #[cfg(test)]
     pub fn is_fresh_for(&self, profile: &VoiceProfile, now_unix: u64) -> bool {
         if self.narrative.trim().is_empty() {
             return false;
@@ -946,10 +911,10 @@ mod tests {
         assert!(usr.starts_with("<voice_stats>"));
         assert!(usr.ends_with("</voice_stats>"));
 
-        // STOPWORDS must remain strictly sorted for binary_search
+        // Shared ENGLISH_STOPWORDS must remain strictly sorted for binary_search
         assert!(
-            STOPWORDS.windows(2).all(|w| w[0] < w[1]),
-            "STOPWORDS must be strictly sorted in ASCII order"
+            formatting::ENGLISH_STOPWORDS.windows(2).all(|w| w[0] < w[1]),
+            "ENGLISH_STOPWORDS must be strictly sorted in ASCII order"
         );
 
         // Cache freshness checks

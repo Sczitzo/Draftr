@@ -1169,12 +1169,17 @@ fn save_favorites_to(path: &Path, f: &[Favorite]) -> std::io::Result<()> {
     atomic_write(path, &json)
 }
 
-/// Local time as "YYYY-MM-DD HH:MM" plus Unix seconds.
-pub fn now_stamp() -> (String, u64) {
-    let unix = std::time::SystemTime::now()
+/// Current Unix timestamp in seconds.
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Local time as "YYYY-MM-DD HH:MM" plus Unix seconds.
+pub fn now_stamp() -> (String, u64) {
+    let unix = now_unix();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::GetLocalTime;

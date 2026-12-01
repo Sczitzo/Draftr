@@ -13,7 +13,6 @@
 //!   (`SHQueryUserNotificationState` returning `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_BUSY`).
 
 // Wave 1 public supervisor/catalog APIs consumed by Wave 2 UI and engine wiring.
-#![allow(dead_code)]
 
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::VecDeque;
@@ -26,7 +25,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_LOCAL_LLM_ID: &str = "qwen2.5-1.5b";
 pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
 pub const LOCAL_LLM_CTX_SIZE: u32 = 8192;
 pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -37,11 +35,11 @@ const MIN_GGUF_FILE_BYTES: u64 = 1_000_000;
 
 /// Pinned MIT `ggml-org/llama.cpp` Windows Vulkan x64 release metadata.
 pub const LLAMA_CPP_PINNED_TAG: &str = "b12900";
-pub const LLAMA_CPP_WIN_VULKAN_ASSET: &str = "llama-b12900-bin-win-vulkan-x64.zip";
 pub const LLAMA_CPP_WIN_VULKAN_SHA256: &str =
     "7434b12aca65439475cf5c91d7cc48d08c3e4ee13ca804aaab0dc21aae9e4585";
 pub const LLAMA_CPP_WIN_VULKAN_URL: &str =
     "https://github.com/ggml-org/llama.cpp/releases/download/b12900/llama-b12900-bin-win-vulkan-x64.zip";
+#[cfg(test)]
 pub const LLAMA_CPP_LICENSE: &str = "MIT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,6 +482,7 @@ impl LocalLlmSupervisor {
         InFlightGuard::acquire(Arc::clone(&self.in_flight), Arc::clone(&self.last_activity))
     }
 
+    #[cfg(test)]
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }

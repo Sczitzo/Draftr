@@ -10,7 +10,6 @@
 //! - Read-only by default; write actions return an actionable error until opted in.
 //! - Zero destructive delete-all, microphone capture, or screen capture tools.
 
-#![allow(dead_code)]
 
 use crate::cleanup;
 use crate::dictionary::{self, DictSource};
@@ -86,18 +85,6 @@ impl AutomationContext {
             allow_local_llm: true,
             notify_gui: true,
             caller_source: "mcp".into(),
-        }
-    }
-
-    /// Default context for `draftr-cli.exe` (`--allow-writes` explicitly unlocks writes; otherwise
-    /// honors `settings.mcp_allow_writes`).
-    pub fn default_cli(allow_writes: bool, data_dir: Option<PathBuf>) -> Self {
-        Self {
-            data_dir: data_dir.unwrap_or_else(storage::data_dir),
-            allow_writes_override: if allow_writes { Some(true) } else { None },
-            allow_local_llm: true,
-            notify_gui: true,
-            caller_source: "cli".into(),
         }
     }
 
@@ -695,7 +682,7 @@ fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value
         .filter(|t| !t.is_empty())
         .collect();
 
-    let (_, now_unix) = storage::now_stamp();
+    let now_unix = storage::now_unix();
     let cutoff_unix = days
         .filter(|&d| d > 0)
         .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
@@ -1165,7 +1152,7 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
     require_writes_allowed(ctx)?;
 
     let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-    let (_, now_unix) = storage::now_stamp();
+    let now_unix = storage::now_unix();
 
     match action.as_str() {
         "add" => {
@@ -1323,7 +1310,7 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
             let folders = load_folders_in(&ctx.data_dir);
             let folder_id = folder_param.map(|f| resolve_folder_id(&folders, f));
-            let (_, now_unix) = storage::now_stamp();
+            let now_unix = storage::now_unix();
 
             let mut store = load_scratchpad_in(&ctx.data_dir);
             let note = store
@@ -1786,7 +1773,7 @@ mod tests {
     #[test]
     fn headless_dictations_meetings_ask_tasks_scratchpad_insights_and_personalization_roundtrip() {
         let dir = temp_data_dir("full");
-        let (_, now_unix) = storage::now_stamp();
+        let now_unix = storage::now_unix();
 
         // Seed rotated history.1.jsonl + active history.jsonl
         write_jsonl(

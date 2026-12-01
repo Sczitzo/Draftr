@@ -49,6 +49,7 @@ mod vibe_code;
 mod voice_profile;
 mod winput;
 mod workspace;
+mod xml_guard;
 
 use app::{DraftrApp, LaunchOptions, Page};
 use eframe::egui;

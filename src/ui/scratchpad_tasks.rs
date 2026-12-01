@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Pure-Rust native egui renderers for the Scratchpad and My Tasks workspace screens.
 
 use crate::engine::Phase;

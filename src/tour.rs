@@ -2,7 +2,6 @@
 //!
 //! Pure-Rust, zero external dependencies, 100% unit-testable without a live audio device or window.
 
-#![allow(dead_code)]
 
 use crate::app::Page;
 use crate::storage::Settings;
@@ -90,11 +89,13 @@ impl TourRegistry {
         g.rects.get(target_id).copied()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.rects.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

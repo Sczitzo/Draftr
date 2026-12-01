@@ -219,6 +219,7 @@ pub struct MeetingState {
     gen: u64,
     draft_id: u64,
     draft_ts: String,
+    active_template_id: Option<String>,
 }
 
 fn sample_meeting_notes() -> Vec<crate::meeting::MeetingNote> {
@@ -463,6 +464,7 @@ impl Core {
                 gen: 0,
                 draft_id: 0,
                 draft_ts: String::new(),
+                active_template_id: None,
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -741,6 +743,29 @@ impl Core {
         self.repaint();
         rx.recv_timeout(Duration::from_secs(6))
             .unwrap_or_else(|_| Err("Timed out stopping meeting recording.".into()))
+    }
+
+    pub fn set_active_meeting_template(&self, template_id: Option<String>) {
+        self.meeting.lock().unwrap().active_template_id = template_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+    }
+
+    pub fn sync_meeting_note_meta(
+        &self,
+        note_id: u64,
+        template_id: Option<String>,
+        my_notes: Option<String>,
+    ) {
+        let mut m = self.meeting.lock().unwrap();
+        if let Some(note) = m.notes.iter_mut().find(|n| n.id == note_id) {
+            if let Some(tid) = template_id {
+                note.template_id = (!tid.trim().is_empty()).then_some(tid);
+            }
+            if let Some(notes) = my_notes {
+                note.my_notes = notes;
+            }
+        }
     }
 
     pub fn resummarize_meeting(&self, id: u64) -> Result<(), String> {
@@ -2181,6 +2206,7 @@ struct MeetingDrainOutput {
     carry: Vec<f32>,
     sys_carry: Vec<f32>,
     carry_start_sample: u64,
+    speaker_clusterer: crate::meeting::SpeakerClusterer,
     failed_chunks: usize,
     last_error: Option<String>,
 }
@@ -2243,12 +2269,14 @@ where
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcribe_meeting_dual_with<F, C>(
     mic: &[f32],
     system: &[f32],
     start_sample: u64,
     loopback_active: bool,
     use_cli_mixed: bool,
+    clusterer: &mut crate::meeting::SpeakerClusterer,
     mut is_cancelled: C,
     mut transcribe_chunk: F,
 ) -> MeetingChunkResult
@@ -2295,9 +2323,10 @@ where
                 }
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
+                    let speaker_id = clusterer.assign_clip(clip.speaker, &clip.samples);
                     result.segments.push(crate::meeting::TranscriptSegment {
                         speaker: clip.speaker,
-                        speaker_id: None,
+                        speaker_id,
                         start_ms: clip.start_ms(),
                         end_ms: clip.end_ms(),
                         text: trimmed.to_owned(),
@@ -2316,6 +2345,7 @@ where
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcribe_meeting_tracks(
     core: &Core,
     mic: &[f32],
@@ -2324,6 +2354,7 @@ fn transcribe_meeting_tracks(
     loopback_active: bool,
     vocab: &str,
     my_gen: u64,
+    clusterer: &mut crate::meeting::SpeakerClusterer,
 ) -> MeetingChunkResult {
     let use_cli_mixed = matches!(
         core.engine.lock().unwrap().as_ref(),
@@ -2335,6 +2366,7 @@ fn transcribe_meeting_tracks(
         start_sample,
         loopback_active,
         use_cli_mixed,
+        clusterer,
         || core.meeting.lock().unwrap().gen != my_gen,
         |chunk| {
             let mut eng_guard = core.engine.lock().unwrap();
@@ -2344,16 +2376,6 @@ fn transcribe_meeting_tracks(
             }
         },
     )
-}
-
-#[allow(dead_code)]
-fn transcribe_meeting_audio(
-    core: &Core,
-    samples: &[f32],
-    vocab: &str,
-    my_gen: u64,
-) -> MeetingChunkResult {
-    transcribe_meeting_tracks(core, samples, &[], 0, false, vocab, my_gen)
 }
 
 fn persist_meeting_notes_for_gen<M, S>(
@@ -2468,12 +2490,13 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
         my_gen,
         draft_id,
         draft_ts,
+        None,
         loopback_used,
         duration_secs,
         drain_out,
         tail,
         &[],
-        |mic, _sys, _start| transcribe_tail(mic),
+        |mic, _sys, _start, _clusterer| transcribe_tail(mic),
         save_meetings,
         save_draft,
         load_draft,
@@ -2488,6 +2511,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     my_gen: u64,
     draft_id: u64,
     draft_ts: String,
+    template_id: Option<String>,
     loopback_used: bool,
     duration_secs: u64,
     drain_out: MeetingDrainOutput,
@@ -2500,7 +2524,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     mut clear_draft: CD,
     summarize: SUM,
 ) where
-    T: FnOnce(&[f32], &[f32], u64) -> MeetingChunkResult,
+    T: FnOnce(&[f32], &[f32], u64, &mut crate::meeting::SpeakerClusterer) -> MeetingChunkResult,
     SM: FnMut(&[crate::meeting::MeetingNote]) -> std::io::Result<()>,
     SD: FnMut(&crate::meeting::MeetingDraft) -> std::io::Result<()>,
     LD: FnMut() -> Option<crate::meeting::MeetingDraft>,
@@ -2513,6 +2537,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
         mut carry,
         mut sys_carry,
         carry_start_sample,
+        mut speaker_clusterer,
         mut failed_chunks,
         mut last_error,
     } = drain_out;
@@ -2524,7 +2549,8 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
             sys_carry.extend_from_slice(sys_tail);
         }
         if !carry.is_empty() || !sys_carry.is_empty() {
-            let tail_res = transcribe_tail(&carry, &sys_carry, carry_start_sample);
+            let tail_res =
+                transcribe_tail(&carry, &sys_carry, carry_start_sample, &mut speaker_clusterer);
             parts.extend(tail_res.parts);
             segments.extend(tail_res.segments);
             failed_chunks += tail_res.failed_chunks;
@@ -2597,6 +2623,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
                     segments: segments.clone(),
                     summary: chunk_warning.clone().unwrap_or_default(),
                     action_items: Vec::new(),
+                    template_id: template_id.clone(),
                     ..Default::default()
                 },
             );
@@ -3585,6 +3612,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             loopback_used,
                                             &vocab,
                                             my_gen,
+                                            &mut out.speaker_clusterer,
                                         );
                                         if drain_core.meeting.lock().unwrap().gen != my_gen {
                                             return out;
@@ -3670,10 +3698,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             elapsed_wall,
                             m.draft_id,
                             m.draft_ts.clone(),
+                            m.active_template_id.clone(),
                         ))
                     }
                 };
-                let Some((my_gen, loopback_used, elapsed_wall, draft_id, draft_ts)) = stop_info else {
+                let Some((
+                    my_gen,
+                    loopback_used,
+                    elapsed_wall,
+                    draft_id,
+                    draft_ts,
+                    template_id,
+                )) = stop_info else {
                     let _ = reply.send(Err("No meeting recording is active.".into()));
                     continue;
                 };
@@ -3698,17 +3734,19 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             .and_then(|h| h.join().ok())
                             .unwrap_or_default();
                         let cancel_core = fin_core.clone();
+                        let sum_template_id = template_id.clone();
                         finalize_meeting_tracks_with(
                             &fin_core,
                             my_gen,
                             draft_id,
                             draft_ts,
+                            template_id,
                             loopback_used,
                             duration_secs,
                             drain_out,
                             &tail_tracks.mic,
                             &tail_tracks.system,
-                            |mic, sys, start_sample| {
+                            |mic, sys, start_sample, clusterer| {
                                 transcribe_meeting_tracks(
                                     &fin_core,
                                     mic,
@@ -3717,6 +3755,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     loopback_used,
                                     &s.vocab,
                                     my_gen,
+                                    clusterer,
                                 )
                             },
                             crate::meeting::save_meetings,
@@ -3724,9 +3763,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             crate::meeting::load_draft,
                             crate::meeting::clear_draft,
                             |transcript| {
-                                cleanup::summarize_meeting_cancellable(&s, transcript, move || {
-                                    cancel_core.meeting.lock().unwrap().gen != my_gen
-                                })
+                                cleanup::summarize_meeting_with_template_cancellable(
+                                    &s,
+                                    transcript,
+                                    sum_template_id.as_deref(),
+                                    "",
+                                    move || cancel_core.meeting.lock().unwrap().gen != my_gen,
+                                )
                             },
                         );
                     });
@@ -3754,17 +3797,19 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         } else {
                             let transcript = note.transcript.clone();
                             let orig_ts = note.ts.clone();
+                            let template_id = note.template_id.clone();
+                            let my_notes = note.my_notes.clone();
                             m.gen = m.gen.wrapping_add(1);
                             let my_gen = m.gen;
                             m.transcribing = true;
                             m.status = "Re-summarizing meeting…".into();
-                            Ok((my_gen, transcript, orig_ts))
+                            Ok((my_gen, transcript, orig_ts, template_id, my_notes))
                         }
                     } else {
                         Err("Meeting note not found.".to_owned())
                     }
                 };
-                let (my_gen, transcript, orig_ts) = match prep {
+                let (my_gen, transcript, orig_ts, template_id, my_notes) = match prep {
                     Ok(v) => v,
                     Err(msg) => {
                         let _ = reply.send(Err(msg));
@@ -3780,9 +3825,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     .spawn(move || {
                         let s = fin_core.settings();
                         let cancel_core = fin_core.clone();
-                        let summary_res = cleanup::summarize_meeting_cancellable(
+                        let summary_res = cleanup::summarize_meeting_with_template_cancellable(
                             &s,
                             &transcript,
+                            template_id.as_deref(),
+                            &my_notes,
                             move || cancel_core.meeting.lock().unwrap().gen != my_gen,
                         );
                         match summary_res {
@@ -4087,7 +4134,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         .filter(|t| !t.is_ours())
                         .and_then(Target::app_name)
                         .unwrap_or_default();
-                    let (_, now_unix) = storage::now_stamp();
+                    let now_unix = storage::now_unix();
                     let _io = core.dictionary_io.lock().unwrap();
                     let (mut store, _) = crate::dictionary::load();
                     for (wrong, right) in candidates {
@@ -4588,7 +4635,7 @@ fn run_dictation_pipeline(
     // 7. Vibe Coding postpass when enabled and target is a coding app.
     if settings.vibe_coding_enabled
         && !to_workspace
-        && app_name.is_some_and(crate::vibe_code::is_coding_app_context)
+        && app_name.is_some_and(crate::cleanup::is_coding_app_context)
     {
         if let Some(index) = vibe_index.filter(|idx| !idx.is_empty()) {
             let (vibe_text, vibe_count) = crate::vibe_code::apply_vibe_coding(&current_text, index);
@@ -4767,9 +4814,9 @@ fn resolve_dictation_outcome(
         } else {
             cleaned.as_str()
         };
-        let (expanded, did_expand) = crate::snippets::expand_snippets(base, &settings.snippets);
-        if did_expand {
-            cleaned = expanded;
+        let expanded = crate::snippets::expand_with_stats(base, &settings.snippets, None);
+        if expanded.matched {
+            cleaned = expanded.text;
         }
     }
     TranscriptResult::Deliver { cleaned, note }
@@ -7640,6 +7687,7 @@ mod tests {
                 gen: 1,
                 draft_id: 100,
                 draft_ts: "2026-11-25 14:00".into(),
+                active_template_id: None,
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -7933,6 +7981,7 @@ mod tests {
                 gen: 0,
                 draft_id: 0,
                 draft_ts: String::new(),
+                active_template_id: None,
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -8052,6 +8101,7 @@ mod tests {
                 gen: 2,
                 draft_id: 42,
                 draft_ts: "2020-01-01 00:00".into(),
+                active_template_id: None,
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -8105,6 +8155,7 @@ mod tests {
             2,
             42,
             "2020-01-01 00:00".into(),
+            Some("daily-standup".into()),
             true,
             30,
             MeetingDrainOutput {
@@ -8113,7 +8164,7 @@ mod tests {
             },
             &[],
             &[],
-            |_, _, _| MeetingChunkResult::default(),
+            |_, _, _, _| MeetingChunkResult::default(),
             |notes| {
                 disk_notes = notes.to_vec();
                 Ok(())
@@ -8128,6 +8179,7 @@ mod tests {
         );
         assert_eq!(disk_notes.len(), 1);
         assert_eq!(disk_notes[0].id, 42, "finalize_meeting_with must preserve draft_id");
+        assert_eq!(disk_notes[0].template_id.as_deref(), Some("daily-standup"));
         assert_eq!(disk_notes[0].segments, segs);
 
         // 2. Crash between save_meetings and clear_draft: recover_meeting_draft_into must NOT duplicate!
@@ -8190,12 +8242,14 @@ mod tests {
 
         // 1. Parakeet dual-channel path: per-channel clips sorted chronologically, overlap preserved.
         let mut parakeet_calls = 0usize;
+        let mut clusterer = crate::meeting::SpeakerClusterer::new();
         let dual_res = transcribe_meeting_dual_with(
             &mic,
             &sys,
             0,
             true,
             false,
+            &mut clusterer,
             || false,
             |_clip| {
                 parakeet_calls += 1;
@@ -8217,6 +8271,7 @@ mod tests {
             0,
             true,
             true,
+            &mut clusterer,
             || false,
             |_chunk| {
                 cli_calls += 1;
@@ -8235,6 +8290,7 @@ mod tests {
             0,
             false,
             false,
+            &mut clusterer,
             || false,
             |_chunk| {
                 mono_calls += 1;
@@ -8244,6 +8300,77 @@ mod tests {
         assert_eq!(mono_calls, 1);
         assert!(mono_res.segments.is_empty());
         assert_eq!(mono_res.parts, vec!["mono transcript"]);
+    }
+
+    #[test]
+    fn transcribe_meeting_dual_with_clusters_distinct_remote_voices_and_preserves_manual_cycle() {
+        fn synth_voice(secs: f32, f0_hz: f32, formants: &[(f32, f32)], gain: f32) -> Vec<f32> {
+            let sr = speech::SAMPLE_RATE;
+            let len = (secs * sr as f32).round() as usize;
+            (0..len)
+                .map(|i| {
+                    let t = i as f64 / sr as f64;
+                    let mut s = 0.45 * (2.0 * std::f64::consts::PI * f0_hz as f64 * t).sin()
+                        + 0.25 * (2.0 * std::f64::consts::PI * (f0_hz as f64 * 2.0) * t).sin();
+                    for &(freq, w) in formants {
+                        s += w as f64 * (2.0 * std::f64::consts::PI * freq as f64 * t).sin();
+                    }
+                    (s * gain as f64) as f32
+                })
+                .collect()
+        }
+
+        let sr = speech::SAMPLE_RATE;
+        let voice_a = synth_voice(1.6, 115.0, &[(450.0, 0.5), (1200.0, 0.3), (2400.0, 0.15)], 0.40);
+        let voice_b = synth_voice(1.6, 245.0, &[(780.0, 0.55), (2250.0, 0.35), (3300.0, 0.2)], 0.35);
+        let local_mic = synth_voice(1.5, 140.0, &[(500.0, 0.45), (1500.0, 0.25)], 0.35);
+
+        // Layout:
+        //   0.2s..1.7s: Local mic
+        //   2.0s..3.6s: Remote Voice A (>= SPEAKER_CLUSTER_MIN_SAMPLES)
+        //   5.0s..6.6s: Remote Voice B (>= SPEAKER_CLUSTER_MIN_SAMPLES)
+        //   8.0s..9.6s: Remote Voice A again
+        let total = 10 * sr;
+        let mut mic = vec![0.0f32; total];
+        let mut sys = vec![0.0f32; total];
+        mic[(sr / 5)..(sr / 5 + local_mic.len())].copy_from_slice(&local_mic);
+        sys[(2 * sr)..(2 * sr + voice_a.len())].copy_from_slice(&voice_a);
+        sys[(5 * sr)..(5 * sr + voice_b.len())].copy_from_slice(&voice_b);
+        sys[(8 * sr)..(8 * sr + voice_a.len())].copy_from_slice(&voice_a);
+
+        let mut clusterer = crate::meeting::SpeakerClusterer::new();
+        let mut idx = 0usize;
+        let res = transcribe_meeting_dual_with(
+            &mic,
+            &sys,
+            0,
+            true,
+            false,
+            &mut clusterer,
+            || false,
+            |_clip| {
+                idx += 1;
+                Ok(format!("utterance {idx}"))
+            },
+        );
+
+        assert_eq!(res.segments.len(), 4);
+        assert_eq!(res.segments[0].speaker, crate::meeting::Speaker::Microphone);
+        assert_eq!(res.segments[0].speaker_id, None, "local mic must stay unclustered");
+        assert_eq!(res.segments[1].speaker, crate::meeting::Speaker::SystemAudio);
+        assert_eq!(res.segments[1].speaker_id, Some(1), "first remote voice -> Speaker 1");
+        assert_eq!(res.segments[2].speaker, crate::meeting::Speaker::SystemAudio);
+        assert_eq!(res.segments[2].speaker_id, Some(2), "distinct remote voice -> Speaker 2");
+        assert_eq!(res.segments[3].speaker, crate::meeting::Speaker::SystemAudio);
+        assert_eq!(res.segments[3].speaker_id, Some(1), "returning Voice A -> Speaker 1");
+
+        // Manual click-to-cycle override still works on clustered segments.
+        let mut note = crate::meeting::MeetingNote {
+            segments: res.segments,
+            ..Default::default()
+        };
+        assert!(crate::meeting::cycle_note_turn_speaker(&mut note, &[2]));
+        assert_eq!(note.segments[2].speaker_id, Some(3));
     }
 
     #[test]

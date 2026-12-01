@@ -1,11 +1,10 @@
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn write_report(path: &Path, event: &str, detail: &str) -> std::io::Result<()> {
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let time = crate::storage::now_unix();
     let report = format!(
         "Draftr {}\nTime (Unix seconds): {time}\nProcess: {}\nEvent: {event}\n{detail}\n",
         env!("CARGO_PKG_VERSION"), std::process::id()

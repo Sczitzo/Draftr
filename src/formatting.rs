@@ -2100,6 +2100,7 @@ fn list_item(line: &str) -> Option<&str> {
     ORDERED.captures(line)?.get(4).map(|item| item.as_str())
 }
 
+#[cfg(test)]
 pub fn keeps_list_lines(local: &str, candidate: &str, vocabulary: &str) -> bool {
     keeps_list_lines_for_style(
         local,
@@ -2165,6 +2166,7 @@ impl PreparedDictation {
     }
 
     /// Validates a model-cleaned candidate against the self-corrected source and any local list.
+    #[cfg(test)]
     pub fn is_safe_output(&self, candidate: &str, vocabulary: &str) -> bool {
         if self.discarded {
             return false;
@@ -2236,6 +2238,33 @@ fn strip_after_filler_punct(s: &str) -> &str {
     } else {
         s
     }
+}
+
+/// Strictly ASCII-sorted English stopwords shared across Voice Profile, Meeting Q&A BM25,
+/// and Dictionary edit-suggestion filtering.
+pub(crate) const ENGLISH_STOPWORDS: &[&str] = &[
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
+    "aren't", "as", "at", "be", "because", "been", "before", "being", "below", "between", "both",
+    "but", "by", "can", "can't", "cannot", "could", "couldn't", "did", "didn't", "do", "does",
+    "doesn't", "doing", "don't", "down", "during", "each", "few", "for", "from", "further", "get",
+    "got", "had", "hadn't", "has", "hasn't", "have", "haven't", "having", "he", "he'd", "he'll",
+    "he's", "her", "here", "hers", "herself", "him", "himself", "his", "how", "i", "i'd", "i'll",
+    "i'm", "i've", "if", "in", "into", "is", "isn't", "it", "it's", "its", "itself", "just",
+    "let", "let's", "like", "me", "more", "most", "must", "my", "myself", "no", "nor", "not",
+    "now", "of", "off", "ok", "okay", "on", "once", "one", "only", "or", "other", "our", "ours",
+    "out", "over", "own", "really", "right", "same", "she", "she'd", "she'll", "she's", "should",
+    "shouldn't", "so", "some", "still", "such", "than", "that", "that's", "the", "their", "theirs",
+    "them", "themselves", "then", "there", "there's", "these", "they", "they'd", "they'll",
+    "they're", "they've", "this", "those", "through", "to", "too", "uh", "um", "under", "until",
+    "up", "us", "very", "want", "was", "wasn't", "we", "we'd", "we'll", "we're", "we've", "well",
+    "were", "weren't", "what", "when", "where", "which", "while", "who", "whom", "why", "will",
+    "with", "won't", "would", "wouldn't", "yeah", "yes", "yet", "you", "you'd", "you'll",
+    "you're", "you've", "your", "yours", "yourself",
+];
+
+/// Returns `true` if lowercase `word` is in [`ENGLISH_STOPWORDS`].
+pub(crate) fn is_english_stopword(word: &str) -> bool {
+    ENGLISH_STOPWORDS.binary_search(&word).is_ok()
 }
 
 /// Deterministically removes spoken vocal hesitation fillers (`um`, `umm`, `uh`, `uhh`,
@@ -2477,14 +2506,16 @@ pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
             vocabulary: vocabulary.to_owned(),
         };
     }
-    let (corrected, vocab_fixes) = apply_vocab_postpass(&after_cmds, vocabulary);
-    let locally_edited = self_corrected || cmds_changed || vocab_fixes > 0;
+    let (after_nums, nums_changed) = normalize_spoken_numbers_and_currency(&after_cmds);
+    let (corrected, vocab_fixes) = apply_vocab_postpass(&after_nums, vocabulary);
+    let locally_edited = self_corrected || cmds_changed || nums_changed || vocab_fixes > 0;
     let local_list = spoken_list(&corrected, vocabulary);
     let list_formatted = local_list.is_some();
     let fixes = crate::storage::FixCounts {
         fillers: 0,
         corrections: self_count
             .saturating_add(cmd_count)
+            .saturating_add(u32::from(nums_changed))
             .saturating_add(u32::from(list_formatted)),
         dictionary: vocab_fixes,
         snippets: 0,
@@ -4261,7 +4292,6 @@ fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usiz
 ///
 /// Strictly skips matches inside quotes, inline/fenced code, URLs, emails, and technical literals.
 /// Returns `(normalized_text, changed)`.
-#[allow(dead_code)]
 pub fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
     if text.is_empty() || text.len() > 2_000_000 {
         return (text.to_owned(), false);
@@ -5327,5 +5357,17 @@ mod tests {
             assert!(!changed, "must not modify: {untouched} -> {out}");
             assert_eq!(out, untouched);
         }
+
+        // Verify prepare_dictation wires spoken number/currency normalization safely.
+        let prep = prepare_dictation(
+            "Meet at three thirty pm to review the twenty five dollars budget and fifty percent goal.",
+            "",
+        );
+        assert_eq!(
+            prep.corrected,
+            "Meet at 3:30 PM to review the $25 budget and 50% goal."
+        );
+        assert!(prep.locally_edited);
+        assert!(prep.fixes.corrections >= 1);
     }
 }

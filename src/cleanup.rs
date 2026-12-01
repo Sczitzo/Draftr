@@ -84,7 +84,7 @@ static CODING_AMBIGUOUS: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn is_coding_app_context(app_name: &str) -> bool {
+pub(crate) fn is_coding_app_context(app_name: &str) -> bool {
     let trimmed = app_name.trim();
     if trimmed.is_empty() {
         return false;
@@ -403,67 +403,7 @@ pub fn system_prompt_with_tone(style: Style, vocab: &str, tone: crate::app_tone:
     s
 }
 
-fn sanitize_xml_tag(tag: &str) -> String {
-    let clean: String = tag
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if clean.is_empty() {
-        "input".to_owned()
-    } else {
-        clean
-    }
-}
-
-/// Neutralize XML boundary tags inside untrusted content using bracket notation (without HTML-entity
-/// mangling) and wrap in `<tag>\n...\n</tag>` so user/dictation text cannot break out of its delimiter.
-pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
-    static BOUNDARY_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)<\s*(/?\s*(?:draft|edit_request|annotations_to_apply|resolved_annotations|transcript|feedback|segment_summaries|question)\b[^>\n]*)(>?)")
-            .unwrap()
-    });
-    let tag = sanitize_xml_tag(tag);
-    let mut neutralized = BOUNDARY_TAGS
-        .replace_all(content, |caps: &regex::Captures| {
-            let inner = &caps[1];
-            if &caps[2] == ">" {
-                format!("[{inner}]")
-            } else {
-                format!("[{inner}")
-            }
-        })
-        .into_owned();
-    if !matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "draft"
-            | "edit_request"
-            | "annotations_to_apply"
-            | "resolved_annotations"
-            | "transcript"
-            | "feedback"
-            | "segment_summaries"
-            | "question"
-    ) {
-        let pattern = format!(
-            r"(?i)<\s*(/?\s*{}\b[^>\n]*)(>?)",
-            regex::escape(&tag)
-        );
-        if let Ok(re) = Regex::new(&pattern) {
-            neutralized = re
-                .replace_all(&neutralized, |caps: &regex::Captures| {
-                    let inner = &caps[1];
-                    if &caps[2] == ">" {
-                        format!("[{inner}]")
-                    } else {
-                        format!("[{inner}")
-                    }
-                })
-                .into_owned();
-        }
-    }
-    format!("<{tag}>\n{neutralized}\n</{tag}>")
-}
+pub use crate::xml_guard::wrap_untrusted_xml;
 
 fn wrap(text: &str) -> String {
     wrap_untrusted_xml("transcript", text)
@@ -2888,8 +2828,10 @@ fn parse_final_meeting_summary(raw: &str) -> Result<(String, String, Vec<String>
         .ok_or_else(|| "Failed to parse meeting summary JSON returned by the local model.".into())
 }
 
-fn summarize_meeting_with_runner<C, R>(
+fn summarize_meeting_with_template_runner<C, R>(
     transcript: &str,
+    template: Option<&crate::meeting_qa::MeetingTemplate>,
+    my_notes: &str,
     is_cancelled: C,
     mut run_llm: R,
 ) -> Result<(String, String, Vec<String>), String>
@@ -2923,9 +2865,21 @@ where
     };
 
     if trimmed.chars().count() <= MEETING_SINGLE_SHOT_MAX_CHARS {
-        let system = crate::meeting::meeting_summary_system_prompt();
-        let prompt = crate::meeting::build_meeting_summary_prompt(trimmed);
-        let raw = invoke(&mut run_llm, system, &prompt, true)?;
+        let (system, prompt) = if let Some(tmpl) = template {
+            (
+                crate::meeting_qa::build_template_summary_system_prompt(tmpl),
+                crate::meeting_qa::build_template_summary_user_prompt(tmpl, trimmed, my_notes),
+            )
+        } else {
+            let mut user = crate::meeting::build_meeting_summary_prompt(trimmed);
+            let notes_trimmed = my_notes.trim();
+            if !notes_trimmed.is_empty() {
+                user.push('\n');
+                user.push_str(&wrap_untrusted_xml("my_notes", notes_trimmed));
+            }
+            (crate::meeting::meeting_summary_system_prompt().to_owned(), user)
+        };
+        let raw = invoke(&mut run_llm, &system, &prompt, true)?;
         return parse_final_meeting_summary(&raw);
     }
 
@@ -2976,25 +2930,99 @@ where
         combined = truncate_to_chars(&combined, MEETING_SINGLE_SHOT_MAX_CHARS);
     }
 
-    let final_prompt = wrap_untrusted_xml("segment_summaries", &combined);
-    let raw = invoke(&mut run_llm, MEETING_REDUCE_FINAL_SYSTEM, &final_prompt, true)?;
+    let (final_system, mut final_prompt) = if let Some(tmpl) = template {
+        let mut sys = MEETING_REDUCE_FINAL_SYSTEM.to_owned();
+        if !tmpl.sections.is_empty() {
+            sys.push_str(&format!(
+                " Organize the \"summary\" field cleanly around these sections: {}.",
+                tmpl.sections.join(", ")
+            ));
+        }
+        let guidance = tmpl.instructions.trim();
+        if !guidance.is_empty() {
+            sys.push_str(&format!(
+                " Template guidance ({}): {}",
+                tmpl.name.trim(),
+                guidance
+            ));
+        }
+        (
+            sys,
+            format!(
+                "Template: {}\n{}",
+                tmpl.name.trim(),
+                wrap_untrusted_xml("segment_summaries", &combined)
+            ),
+        )
+    } else {
+        (
+            MEETING_REDUCE_FINAL_SYSTEM.to_owned(),
+            wrap_untrusted_xml("segment_summaries", &combined),
+        )
+    };
+    let notes_trimmed = my_notes.trim();
+    if !notes_trimmed.is_empty() {
+        final_prompt.push('\n');
+        final_prompt.push_str(&wrap_untrusted_xml("my_notes", notes_trimmed));
+    }
+    let raw = invoke(&mut run_llm, &final_system, &final_prompt, true)?;
     parse_final_meeting_summary(&raw)
+}
+
+#[cfg(test)]
+fn summarize_meeting_with_runner<C, R>(
+    transcript: &str,
+    is_cancelled: C,
+    run_llm: R,
+) -> Result<(String, String, Vec<String>), String>
+where
+    C: Fn() -> bool,
+    R: FnMut(&str, &str, bool) -> Result<String, String>,
+{
+    summarize_meeting_with_template_runner(transcript, None, "", is_cancelled, run_llm)
+}
+
+/// Summarize a meeting transcript into `(title, summary, action_items)` via local Ollama,
+/// optionally guided by a built-in or custom meeting template and user notes,
+/// checking `is_cancelled` before starting and between every map/reduce chunk.
+pub fn summarize_meeting_with_template_cancellable<F: Fn() -> bool>(
+    s: &Settings,
+    transcript: &str,
+    template_id: Option<&str>,
+    my_notes: &str,
+    is_cancelled: F,
+) -> Result<(String, String, Vec<String>), String> {
+    let template = template_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| {
+            let custom = crate::meeting_qa::load_custom_templates();
+            crate::meeting_qa::find_template(id, &custom)
+        });
+    summarize_meeting_with_template_runner(
+        transcript,
+        template.as_ref(),
+        my_notes,
+        is_cancelled,
+        |system, prompt, json_output| {
+            ollama_chat(&s.ollama_url, &s.local_model, system, prompt, LAB_TIMEOUT, false, json_output)
+        },
+    )
 }
 
 /// Summarize a meeting transcript into `(title, summary, action_items)` via local Ollama,
 /// checking `is_cancelled` before starting and between every map/reduce chunk.
+#[cfg(test)]
 pub fn summarize_meeting_cancellable<F: Fn() -> bool>(
     s: &Settings,
     transcript: &str,
     is_cancelled: F,
 ) -> Result<(String, String, Vec<String>), String> {
-    summarize_meeting_with_runner(transcript, is_cancelled, |system, prompt, json_output| {
-        ollama_chat(&s.ollama_url, &s.local_model, system, prompt, LAB_TIMEOUT, false, json_output)
-    })
+    summarize_meeting_with_template_cancellable(s, transcript, None, "", is_cancelled)
 }
 
 /// Summarize a meeting transcript into `(title, summary, action_items)` via local Ollama.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn summarize_meeting(
     s: &Settings,
     transcript: &str,
@@ -3970,6 +3998,56 @@ mod local_tests {
             "Draftr could not verify the selected local Ollama model: Ollama isn't running",
         );
         assert!(verify_conn.to_ascii_lowercase().contains("connect"), "got: {verify_conn}");
+    }
+
+    #[test]
+    fn summarize_meeting_routes_selected_template_prompts_and_my_notes() {
+        let tmpl = crate::meeting_qa::find_template("engineering-design", &[])
+            .expect("engineering-design builtin template");
+        let mut seen_system = String::new();
+        let mut seen_user = String::new();
+        let (title, summary, items) = summarize_meeting_with_template_runner(
+            "Microphone: Let's discuss the caching architecture.\nSystem audio: Latency budget is 20ms.",
+            Some(&tmpl),
+            "Remember to note Redis vs in-memory tradeoffs.",
+            || false,
+            |system, prompt, json_output| {
+                assert!(json_output);
+                seen_system = system.to_owned();
+                seen_user = prompt.to_owned();
+                Ok(r#"{"title":"Caching Design","summary":"Architecture and latency tradeoffs.","action_items":["Benchmark cache"]}"#.into())
+            },
+        )
+        .expect("template summary succeeds");
+
+        assert_eq!(title, "Caching Design");
+        assert!(summary.contains("Architecture"));
+        assert_eq!(items, vec!["Benchmark cache"]);
+        assert!(seen_system.contains("Engineering Design"));
+        assert!(seen_system.contains("Problem & Proposed Architecture"));
+        assert!(seen_system.contains("Decisions & Risks"));
+        assert!(seen_user.contains("Template: Engineering Design"));
+        assert!(seen_user.contains("<transcript>"));
+        assert!(seen_user.contains("<my_notes>"));
+        assert!(seen_user.contains("Redis vs in-memory tradeoffs"));
+
+        // Default (no template) uses standard meeting summary prompt without template guidance.
+        let mut default_system = String::new();
+        let mut default_user = String::new();
+        let _ = summarize_meeting_with_template_runner(
+            "Microphone: Quick sync.",
+            None,
+            "",
+            || false,
+            |system, prompt, _| {
+                default_system = system.to_owned();
+                default_user = prompt.to_owned();
+                Ok(r#"{"title":"Quick Sync","summary":"Short check-in.","action_items":[]}"#.into())
+            },
+        )
+        .expect("default summary succeeds");
+        assert!(!default_system.contains("Template guidance"));
+        assert!(!default_user.contains("Template:"));
     }
 
     #[test]

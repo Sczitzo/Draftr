@@ -3055,7 +3055,7 @@ fn outcome_tint(p: &Palette, outcome: &str) -> Option<Color32> {
     }
 }
 
-fn month_short(m: u32) -> Option<&'static str> {
+pub(crate) fn month_short(m: u32) -> Option<&'static str> {
     match m {
         1 => Some("Jan"),
         2 => Some("Feb"),
@@ -3073,9 +3073,9 @@ fn month_short(m: u32) -> Option<&'static str> {
     }
 }
 
-fn parse_ymd(key: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = key.split('-');
-    let y = parts.next()?.parse::<u32>().ok()?;
+pub(crate) fn parse_ymd(key: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = key.trim().split('-');
+    let y = parts.next()?.parse::<i32>().ok()?;
     let m = parts.next()?.parse::<u32>().ok()?;
     let d = parts.next()?.parse::<u32>().ok()?;
     if (1..=12).contains(&m) && (1..=31).contains(&d) {

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Pure-Rust native egui renderers for Transforms & Polish, Dictionary & Rich Snippets,
 //! and Style & Writing Samples.
 

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Per-app writing Style Profile, Writing Samples, deterministic Tier-0 styler,
 //! and compact Tier-1 LLM `<writing_style_examples>` prompt builder.
 //!
@@ -45,16 +44,6 @@ impl StyleCategory {
         StyleCategory::CodeAndTechnical,
         StyleCategory::Other,
     ];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::PersonalMessages => "personal_messages",
-            Self::WorkMessages => "work_messages",
-            Self::Email => "email",
-            Self::CodeAndTechnical => "code_and_technical",
-            Self::Other => "other",
-        }
-    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -138,22 +127,6 @@ pub enum AutoCleanupLevel {
     #[default]
     Light,
     Medium,
-}
-
-impl AutoCleanupLevel {
-    pub const ALL: [AutoCleanupLevel; 3] = [
-        AutoCleanupLevel::None,
-        AutoCleanupLevel::Light,
-        AutoCleanupLevel::Medium,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "Off",
-            Self::Light => "Light (fillers)",
-            Self::Medium => "Medium (fillers + self-corrections)",
-        }
-    }
 }
 
 /// An authentic short user writing example (max 5 per category, max 400 chars).

@@ -1,7 +1,6 @@
 //! Local-first Meeting Intelligence: Summary Templates, Post-Meeting Skills,
 //! Pure-Rust BM25 Passage Retrieval (0 MB VRAM), Ask-a-Meeting Prompting,
 //! Deterministic Tier-0 Extractive Fallback, and `[MM:SS]` Citation Parsing.
-#![allow(dead_code)]
 
 use crate::meeting::{self, MeetingNote};
 use crate::storage;
@@ -10,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const TEMPLATES_FILENAME: &str = "meeting-templates.json";
-const SKILLS_FILENAME: &str = "meeting-skills.json";
 
 /// Target passage character length for BM25 indexing (~600 chars, UTF-8 safe).
 pub const PASSAGE_TARGET_CHARS: usize = 600;
@@ -455,62 +453,9 @@ pub fn builtin_skills() -> Vec<MeetingSkill> {
     ]
 }
 
-/// Load custom user skills from `%APPDATA%\Draftr\meeting-skills.json`.
-pub fn load_custom_skills() -> Vec<MeetingSkill> {
-    load_custom_skills_from(&storage::data_dir().join(SKILLS_FILENAME))
-}
-
-pub fn load_custom_skills_from(path: &Path) -> Vec<MeetingSkill> {
-    let mut loaded: Vec<MeetingSkill> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    for s in &mut loaded {
-        s.builtin = false;
-    }
-    loaded
-}
-
-/// Atomically persist custom user skills to `%APPDATA%\Draftr\meeting-skills.json`.
-pub fn save_custom_skills(skills: &[MeetingSkill]) -> std::io::Result<()> {
-    save_custom_skills_to(&storage::data_dir().join(SKILLS_FILENAME), skills)
-}
-
-pub fn save_custom_skills_to(path: &Path, skills: &[MeetingSkill]) -> std::io::Result<()> {
-    let custom_only: Vec<MeetingSkill> = skills
-        .iter()
-        .filter(|s| !s.builtin && !s.id.trim().is_empty())
-        .cloned()
-        .map(|mut s| {
-            s.builtin = false;
-            s
-        })
-        .collect();
-    let json = serde_json::to_vec_pretty(&custom_only)?;
-    storage::atomic_write(path, &json)
-}
-
-/// Return all skills: the 12 built-in skills followed by any custom user skills.
+/// Return all available post-meeting skills.
 pub fn all_skills() -> Vec<MeetingSkill> {
-    all_skills_from(&storage::data_dir().join(SKILLS_FILENAME))
-}
-
-pub fn all_skills_from(path: &Path) -> Vec<MeetingSkill> {
-    let mut out = builtin_skills();
-    let builtin_ids: HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
-    for s in load_custom_skills_from(path) {
-        if !s.id.trim().is_empty() && !builtin_ids.contains(&s.id) {
-            out.push(s);
-        }
-    }
-    out
-}
-
-pub fn find_skill(id: &str, custom: &[MeetingSkill]) -> Option<MeetingSkill> {
     builtin_skills()
-        .into_iter()
-        .find(|s| s.id == id)
-        .or_else(|| custom.iter().find(|s| s.id == id).cloned())
 }
 
 fn format_note_context_block(note: &MeetingNote, max_chars: usize) -> String {
@@ -622,75 +567,6 @@ struct RawPassage {
     title_tokens: HashSet<String>,
 }
 
-fn is_stopword(w: &str) -> bool {
-    matches!(
-        w,
-        "a" | "an"
-            | "and"
-            | "are"
-            | "as"
-            | "at"
-            | "be"
-            | "been"
-            | "but"
-            | "by"
-            | "can"
-            | "did"
-            | "do"
-            | "does"
-            | "for"
-            | "from"
-            | "had"
-            | "has"
-            | "have"
-            | "he"
-            | "her"
-            | "his"
-            | "how"
-            | "i"
-            | "if"
-            | "in"
-            | "into"
-            | "is"
-            | "it"
-            | "its"
-            | "me"
-            | "my"
-            | "no"
-            | "not"
-            | "of"
-            | "on"
-            | "or"
-            | "our"
-            | "she"
-            | "so"
-            | "that"
-            | "the"
-            | "their"
-            | "them"
-            | "then"
-            | "there"
-            | "these"
-            | "they"
-            | "this"
-            | "to"
-            | "us"
-            | "was"
-            | "we"
-            | "were"
-            | "what"
-            | "when"
-            | "where"
-            | "which"
-            | "who"
-            | "will"
-            | "with"
-            | "would"
-            | "you"
-            | "your"
-    )
-}
-
 fn tokenize_all(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -713,7 +589,7 @@ fn tokenize_query(query: &str) -> Vec<String> {
     let raw = tokenize_all(query);
     let filtered: Vec<String> = raw
         .iter()
-        .filter(|t| t.chars().count() >= 2 && !is_stopword(t))
+        .filter(|t| t.chars().count() >= 2 && !crate::formatting::is_english_stopword(t))
         .cloned()
         .collect();
     if !filtered.is_empty() {
@@ -1037,6 +913,7 @@ pub fn retrieve_passages(
 }
 
 /// Convenience wrapper for retrieving top-K passages from a single meeting.
+#[cfg(test)]
 pub fn retrieve_passages_for_meeting(
     meeting: &MeetingNote,
     query: &str,
@@ -1411,24 +1288,14 @@ mod tests {
             assert!(ids.contains(expected), "missing built-in skill {expected}");
         }
 
-        let dir = temp_test_dir("skills");
-        let path = dir.join("meeting-skills.json");
-        let custom = MeetingSkill {
-            id: "slack-update".into(),
-            name: "Slack Update".into(),
-            description: "Short Slack channel update.".into(),
-            category: "Follow-up".into(),
-            prompt: "Write a 4-line Slack update.".into(),
-            multi_meeting: false,
-            builtin: false,
-        };
-        save_custom_skills_to(&path, &[skills[0].clone(), custom.clone()]).unwrap();
-        assert_eq!(load_custom_skills_from(&path), vec![custom.clone()]);
-        assert_eq!(all_skills_from(&path).len(), 13);
-        assert!(find_skill("decision-log", &[custom]).is_some());
+        assert_eq!(all_skills().len(), 12);
 
         let note = sample_segmented_meeting(1, "2026-12-01 10:00", "GPU Architecture Sync");
-        let decision_skill = find_skill("decision-log", &[]).unwrap();
+        let decision_skill = skills
+            .iter()
+            .find(|s| s.id == "decision-log")
+            .unwrap()
+            .clone();
         let prompt = build_skill_prompt(&decision_skill, &note);
         assert!(prompt.system.contains("<meeting_context>"));
         assert!(prompt.user.contains("<skill_instructions>"));
@@ -1436,14 +1303,16 @@ mod tests {
         assert!(prompt.user.contains("[02:05] Alex:"));
         assert!(prompt.user.contains("[04:12] Speaker 2:"));
 
-        let weekly = find_skill("weekly-recap", &[]).unwrap();
+        let weekly = skills
+            .iter()
+            .find(|s| s.id == "weekly-recap")
+            .unwrap()
+            .clone();
         assert!(weekly.multi_meeting);
         let note2 = sample_segmented_meeting(2, "2026-11-30 09:00", "Sprint Planning");
         let multi = build_multi_meeting_skill_prompt(&weekly, &[note, note2], 4_000);
         assert!(multi.user.contains("GPU Architecture Sync"));
         assert!(multi.user.contains("Sprint Planning"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

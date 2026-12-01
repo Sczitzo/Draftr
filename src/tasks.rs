@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Unified My Tasks aggregator & standalone task persistence.
 //!
 //! Merges standalone tasks (`%APPDATA%\Draftr\tasks.json`), Scratchpad Markdown
@@ -149,6 +148,7 @@ impl TaskStore {
         Ok(self.tasks.last().expect("just pushed"))
     }
 
+    #[cfg(test)]
     pub fn get(&self, id: u64) -> Option<&StandaloneTask> {
         self.tasks.iter().find(|t| t.id == id)
     }
@@ -189,17 +189,6 @@ impl TaskStore {
             .get(&meeting_completion_key(meeting_id, item_index))
             .copied()
             .unwrap_or(false)
-    }
-
-    pub fn toggle_meeting_item(&mut self, meeting_id: u64, item_index: usize) -> bool {
-        let key = meeting_completion_key(meeting_id, item_index);
-        let next = !self.meeting_completions.get(&key).copied().unwrap_or(false);
-        if next {
-            self.meeting_completions.insert(key, true);
-        } else {
-            self.meeting_completions.remove(&key);
-        }
-        next
     }
 }
 
@@ -385,41 +374,6 @@ fn toggle_meeting_action(
     Some(next)
 }
 
-/// Toggle completion for a [`UnifiedTask`] directly in its authoritative store:
-/// - `Manual`: toggles `StandaloneTask.done` in `store`
-/// - `Scratchpad`: toggles `- [ ]` <-> `- [x]` right inside `ScratchNote.body`
-/// - `Meeting`: toggles `MeetingNote.completed_action_items[item_index]` via `toggle_action_item`
-///
-/// Returns `Some(new_done_state)` if the toggle succeeded.
-pub fn toggle_unified_task(
-    task: &UnifiedTask,
-    store: &mut TaskStore,
-    scratchpad: &mut ScratchpadStore,
-    meetings: &mut [MeetingNote],
-    now_unix: u64,
-) -> Option<bool> {
-    match task.source {
-        TaskSource::Manual => {
-            let id = task.standalone_id?;
-            store.toggle_standalone(id, now_unix)
-        }
-        TaskSource::Scratchpad {
-            note_id,
-            line_index,
-        } => {
-            let note = scratchpad.get_mut(note_id)?;
-            let (updated_body, new_done) = toggle_checklist_line(&note.body, line_index)?;
-            note.body = updated_body;
-            note.updated_unix = now_unix;
-            Some(new_done)
-        }
-        TaskSource::Meeting {
-            meeting_id,
-            item_index,
-        } => toggle_meeting_action(store, meetings, meeting_id, item_index),
-    }
-}
-
 /// Toggle a unified task by its stable key (`"manual:<id>"`, `"scratch:<note_id>:<line>"`,
 /// or `"meeting:<meeting_id>:<item_index>"`) for CLI/MCP convenience.
 pub fn toggle_task_by_key(
@@ -551,7 +505,7 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(
-            toggle_unified_task(&scratch_task, &mut task_store, &mut scratch, &mut meetings, 600),
+            toggle_task_by_key(&scratch_task.key, &mut task_store, &mut scratch, &mut meetings, 600),
             Some(true)
         );
         assert!(scratch.get(note_id).unwrap().body.contains("- [x] Write transforms module"));
@@ -575,7 +529,7 @@ mod tests {
 
         // Toggle manual task
         assert_eq!(
-            toggle_unified_task(&unified[0], &mut task_store, &mut scratch, &mut meetings, 620),
+            toggle_task_by_key(&unified[0].key, &mut task_store, &mut scratch, &mut meetings, 620),
             Some(true)
         );
         assert!(task_store.get(manual_id).unwrap().done);
@@ -585,14 +539,14 @@ mod tests {
         let refreshed = aggregate_tasks(&task_store, &scratch.notes, &meetings);
         assert_eq!(count_open_tasks(&refreshed), 0);
 
-        // Toggling meeting task back off via toggle_unified_task updates MeetingNote directly
+        // Toggling meeting task back off updates MeetingNote directly
         let meeting_task = refreshed
             .iter()
             .find(|t| matches!(t.source, TaskSource::Meeting { meeting_id: 900, item_index: 0 }))
             .unwrap()
             .clone();
         assert_eq!(
-            toggle_unified_task(&meeting_task, &mut task_store, &mut scratch, &mut meetings, 625),
+            toggle_task_by_key(&meeting_task.key, &mut task_store, &mut scratch, &mut meetings, 625),
             Some(false)
         );
         assert!(!meetings[0].is_action_item_completed(0));

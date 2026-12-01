@@ -1,7 +1,6 @@
 //! Opt-in `draftr://` Windows protocol registration (`HKCU`, zero UAC),
 //! strict allowlist URI parser, and single-instance `WM_COPYDATA` IPC dispatch.
 
-#![allow(dead_code)]
 
 use std::path::Path;
 

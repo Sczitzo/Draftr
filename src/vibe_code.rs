@@ -12,7 +12,6 @@
 //!   `"clean dictation"`, `"fix counts"`) into exact `DraftrApp` / `clean_dictation` / `FixCounts`
 //!   casing when uniquely matched in the index.
 
-#![allow(dead_code)]
 
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -110,101 +109,6 @@ static PROTECTED_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-
-/// Returns `true` when `app_name` identifies an IDE, code editor, coding agent, or terminal
-/// where Vibe Coding `@file` mentions and symbol casing post-passes should activate.
-pub fn is_coding_app_context(app_name: &str) -> bool {
-    let trimmed = app_name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim()
-        .to_ascii_lowercase();
-    let stem = normalized.strip_suffix(".exe").unwrap_or(&normalized);
-    const EXACT_APPS: &[&str] = &[
-        "cursor",
-        "code",
-        "code - insiders",
-        "vs code",
-        "vscode",
-        "codium",
-        "vscodium",
-        "windsurf",
-        "zed",
-        "terminal",
-        "windows terminal",
-        "windowsterminal",
-        "wt",
-        "powershell",
-        "pwsh",
-        "cmd",
-        "alacritty",
-        "wezterm",
-        "wezterm-gui",
-        "iterm",
-        "iterm2",
-        "kitty",
-        "warp",
-        "claude",
-        "codex",
-        "neovim",
-        "nvim",
-        "vim",
-        "rustrover",
-        "clion",
-        "pycharm",
-        "webstorm",
-        "goland",
-        "rider",
-        "idea",
-        "idea64",
-        "xcode",
-        "antigravity",
-        "helix",
-        "hx",
-        "sublime_text",
-    ];
-    if EXACT_APPS.contains(&stem) {
-        return true;
-    }
-    stem.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .filter(|tok| !tok.is_empty())
-        .any(|tok| {
-            matches!(
-                tok,
-                "cursor"
-                    | "vscode"
-                    | "codium"
-                    | "vscodium"
-                    | "windsurf"
-                    | "zed"
-                    | "terminal"
-                    | "windowsterminal"
-                    | "wt"
-                    | "powershell"
-                    | "pwsh"
-                    | "alacritty"
-                    | "wezterm"
-                    | "wezterm-gui"
-                    | "claude"
-                    | "codex"
-                    | "neovim"
-                    | "nvim"
-                    | "rustrover"
-                    | "clion"
-                    | "pycharm"
-                    | "webstorm"
-                    | "goland"
-                    | "rider"
-                    | "xcode"
-                    | "antigravity"
-            )
-        })
-}
 
 /// Summary statistics for UI badges and diagnostics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -548,6 +452,7 @@ impl WorkspaceCodeIndex {
     }
 
     /// Constructs an index directly from explicit relative paths and symbol lists (ideal for unit tests).
+    #[cfg(test)]
     pub fn from_entries(files: Vec<String>, symbols: Vec<String>) -> Self {
         let mut norm_files: Vec<String> = files
             .into_iter()
@@ -677,10 +582,12 @@ impl WorkspaceCodeIndex {
         self.files.is_empty() && self.symbols.is_empty()
     }
 
+    #[cfg(test)]
     pub fn files(&self) -> &[String] {
         &self.files
     }
 
+    #[cfg(test)]
     pub fn symbols(&self) -> &[String] {
         &self.symbols
     }
@@ -1293,12 +1200,12 @@ mod tests {
         assert!(capped.stats().truncated);
 
         // Coding app context check
-        assert!(is_coding_app_context("Cursor.exe"));
-        assert!(is_coding_app_context("Code.exe"));
-        assert!(is_coding_app_context("WindowsTerminal.exe"));
-        assert!(is_coding_app_context("Antigravity"));
-        assert!(!is_coding_app_context("Slack.exe"));
-        assert!(!is_coding_app_context("OUTLOOK.EXE"));
+        assert!(crate::cleanup::is_coding_app_context("Cursor.exe"));
+        assert!(crate::cleanup::is_coding_app_context("Code.exe"));
+        assert!(crate::cleanup::is_coding_app_context("WindowsTerminal.exe"));
+        assert!(crate::cleanup::is_coding_app_context("Antigravity"));
+        assert!(!crate::cleanup::is_coding_app_context("Slack.exe"));
+        assert!(!crate::cleanup::is_coding_app_context("OUTLOOK.EXE"));
 
         let _ = fs::remove_dir_all(&root);
     }

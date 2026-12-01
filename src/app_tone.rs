@@ -350,7 +350,7 @@ fn classify_browser_title(title: &str) -> TonePreset {
 }
 
 /// Splits a normalized lowercase app name into ASCII alphanumeric tokens.
-fn ascii_tokens(s: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn ascii_tokens(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
 }
@@ -487,6 +487,7 @@ pub fn resolve_tone_for_target(
 
 /// Backward-compatible wrapper around [`resolve_tone_for_target`] without a
 /// browser title.
+#[cfg(test)]
 pub fn resolve_tone(app_name: &str, auto_enabled: bool, rules: &[AppToneRule]) -> TonePreset {
     resolve_tone_for_target(app_name, None, rules, auto_enabled)
 }

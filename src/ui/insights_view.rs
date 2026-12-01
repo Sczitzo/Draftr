@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Pure-Rust native egui renderer for the Insights & Voice Profile dashboard.
 //!
 //! Three clean sub-tabs:
@@ -1651,40 +1650,12 @@ fn format_minutes_human(mins: f64) -> String {
     }
 }
 
-fn parse_ymd(date: &str) -> Option<(i32, u32, u32)> {
-    let mut parts = date.trim().split('-');
-    let y = parts.next()?.parse::<i32>().ok()?;
-    let m = parts.next()?.parse::<u32>().ok()?;
-    let d = parts.next()?.parse::<u32>().ok()?;
-    if (1..=12).contains(&m) && (1..=31).contains(&d) {
-        Some((y, m, d))
-    } else {
-        None
-    }
-}
+use super::meetings_history::{month_short, parse_ymd};
 
 fn weekday_from_ymd(date: &str) -> Option<u8> {
     let (y, m, d) = parse_ymd(date)?;
     let days = crate::insights::days_from_civil(y, m, d);
     Some(crate::insights::weekday_from_days(days))
-}
-
-fn month_short(m: u32) -> Option<&'static str> {
-    match m {
-        1 => Some("Jan"),
-        2 => Some("Feb"),
-        3 => Some("Mar"),
-        4 => Some("Apr"),
-        5 => Some("May"),
-        6 => Some("Jun"),
-        7 => Some("Jul"),
-        8 => Some("Aug"),
-        9 => Some("Sep"),
-        10 => Some("Oct"),
-        11 => Some("Nov"),
-        12 => Some("Dec"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

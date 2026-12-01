@@ -1,6 +1,5 @@
 //! Local misspelling -> replacement dictionary, vocab migration, and bounded post-paste edit learning.
 
-#![allow(dead_code)]
 
 use crate::storage::{atomic_write, data_dir, load_json_with_quarantine, now_stamp, vocab_words, CURRENT_SCHEMA_VERSION};
 use regex::Regex;
@@ -506,20 +505,17 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
     (out, matched_ids, count)
 }
 
-const EDIT_STOPWORDS: &[&str] = &[
-    "a", "an", "the", "and", "or", "but", "nor", "for", "yet", "so", "in", "on", "at", "to",
-    "of", "by", "as", "is", "am", "are", "was", "were", "be", "been", "being", "have", "has",
-    "had", "do", "does", "did", "done", "can", "could", "will", "would", "shall", "should",
-    "may", "might", "must", "this", "that", "these", "those", "with", "from", "into", "onto",
-    "over", "under", "about", "after", "before", "between", "through", "during", "without",
-    "because", "while", "where", "when", "what", "which", "who", "whom", "whose", "how", "why",
-    "there", "their", "they", "them", "here", "your", "yours", "our", "ours", "mine", "his",
-    "her", "hers", "him", "she", "he", "it", "its", "we", "us", "you", "me", "my", "i", "not",
-    "no", "yes", "yeah", "just", "only", "also", "very", "really", "actually", "basically",
-    "literally", "then", "than", "now", "too", "all", "some", "any", "each", "every", "more",
-    "most", "other", "such", "same", "good", "best", "well", "ok", "okay", "sure", "please",
-    "thanks", "thank", "hello", "hey", "hi",
+/// Additional conversational/greeting words excluded from auto-learned dictionary suggestions
+/// on top of [`crate::formatting::is_english_stopword`].
+const DICT_EXTRA_STOPWORDS: &[&str] = &[
+    "actually", "also", "basically", "best", "done", "every", "good", "hello", "hey", "hi",
+    "literally", "may", "might", "mine", "onto", "please", "shall", "sure", "thank", "thanks",
+    "whose", "without",
 ];
+
+fn is_edit_stopword(w: &str) -> bool {
+    crate::formatting::is_english_stopword(w) || DICT_EXTRA_STOPWORDS.contains(&w)
+}
 
 fn tokenize_edit_words(text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
@@ -551,11 +547,11 @@ fn contains_contraction(s: &str) -> bool {
 
 fn is_stopword_phrase(s: &str) -> bool {
     let lower = s.to_lowercase();
-    if EDIT_STOPWORDS.contains(&lower.as_str()) {
+    if is_edit_stopword(lower.as_str()) {
         return true;
     }
     let parts: Vec<&str> = lower.split_whitespace().collect();
-    !parts.is_empty() && parts.iter().all(|p| EDIT_STOPWORDS.contains(p))
+    !parts.is_empty() && parts.iter().all(|p| is_edit_stopword(p))
 }
 
 fn norm_edit_key(s: &str) -> String {
