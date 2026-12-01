@@ -12,7 +12,7 @@ const PARAKEET: &str = models::PARAKEET_ID;
 const PARAKEET_LABEL: &str = "Parakeet Unified English 0.6B (default)";
 const WINDOWS_MIC: &str = "Use Windows default microphone";
 const MAX_VOCAB: usize = 16_000;
-const MAX_SNIPPETS: usize = 200;
+const MAX_SNIPPETS: usize = crate::snippets::MAX_SNIPPETS;
 const MAX_APP_TONE_RULES: usize = 100;
 
 pub use crate::storage::validate_claude_model;

@@ -5475,6 +5475,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
             && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = job.allow_ctrl_v;
+    let auto_learn_edits = !core.preview && core.settings().auto_learn_edits;
     let final_target = if matches!(job.outcome, PipelineOutcome::Discarded)
         || core.preview
         || job.destination == Destination::Workspace
@@ -5483,6 +5484,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     } else {
         resolve_delivery_target(job.target, crate::winput::capture_target())
     };
+    let tx = core.tx.clone();
     apply_pipeline_outcome(
         core,
         job.raw,
@@ -5492,7 +5494,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
         job.total_secs,
         final_target,
         Some(job.captured_draft),
-        |text, _rich_html, target| {
+        |text, rich_html, target| {
             // Trailing space on single-line dictation keeps back-to-back dictations separated,
             // matching original Draftr (`dictate.py`), while History and clipboard recovery keep
             // the clean trimmed transcript.
@@ -5501,7 +5503,41 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
             } else {
                 text.to_owned()
             };
-            crate::winput::deliver_dictation(&spoken, target, allow_ctrl_v, restore_clipboard)
+            let result = if let Some(html) =
+                rich_html.filter(|h| allow_ctrl_v && !h.trim().is_empty())
+            {
+                crate::winput::paste_rich_html_and_restore(
+                    &spoken,
+                    html,
+                    target,
+                    allow_ctrl_v,
+                    restore_clipboard,
+                )
+            } else {
+                crate::winput::deliver_dictation(&spoken, target, allow_ctrl_v, restore_clipboard)
+            };
+            if auto_learn_edits {
+                if let (Ok(crate::winput::Delivery::Confirmed), Some(t)) = (&result, target) {
+                    if !t.is_ours() {
+                        let existing_entries = {
+                            let _io = core.dictionary_io.lock().unwrap();
+                            crate::dictionary::load().0.entries
+                        };
+                        let tx_cb = tx.clone();
+                        crate::winput::spawn_post_paste_edit_observer(
+                            t,
+                            text.to_owned(),
+                            existing_entries,
+                            move |candidates| {
+                                if !candidates.is_empty() {
+                                    let _ = tx_cb.send(Cmd::AddAutoLearnCandidates(candidates));
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+            result
         },
         copy,
     );

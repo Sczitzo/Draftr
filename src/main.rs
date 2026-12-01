@@ -60,35 +60,28 @@ fn icon(size: u32) -> egui::IconData {
 
 fn sanitize_deeplink_uri(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("draftr://") {
-        return None;
-    }
+    deeplink::parse_deeplink(trimmed).ok()?;
     Some(trimmed.to_owned())
 }
 
 fn apply_cold_start_deeplink(uri: &str, opts: &mut LaunchOptions) {
+    let Ok(target) = deeplink::parse_deeplink(uri) else {
+        return;
+    };
     automation::set_pending_deeplink(Some(uri.to_owned()));
-    let rest = &uri["draftr://".len()..];
-    let mut parts = rest.split('/').filter(|s| !s.is_empty());
-    match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("page") => {
-            if let Some(key) = parts.next() {
-                if let Some(page) = Page::from_key(key) {
-                    opts.page = Some(page);
-                }
+    match target {
+        deeplink::DeepLinkTarget::Page(name) => {
+            if let Some(page) = Page::from_key(&name) {
+                opts.page = Some(page);
             }
         }
-        Some("settings") => {
+        deeplink::DeepLinkTarget::Settings(section) => {
             opts.page = Some(Page::Settings);
-            if let Some(sec) = parts.next() {
-                opts.settings_section = Some(sec.to_owned());
+            opts.settings_section = Some(section);
+        }
+        deeplink::DeepLinkTarget::Meeting(_) => {
+            if let Some(page) = Page::from_key("meetings") {
+                opts.page = Some(page);
             }
         }
         _ => {}
@@ -181,9 +174,6 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
-    if let Some(uri) = deeplink_uri {
-        apply_cold_start_deeplink(&uri, &mut opts);
-    }
     let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
     if !preview {
         updater::wait_for_previous_instance(after_update_pid);
@@ -201,10 +191,16 @@ fn main() -> eframe::Result<()> {
             winput::single_instance()
         };
         if !acquired {
+            if let Some(ref uri) = deeplink_uri {
+                let _ = deeplink::send_deeplink_to_running_instance(uri);
+            }
             return Ok(());
         }
         // Only remove leftover .old / stale .new files AFTER confirming sole instance ownership.
         updater::cleanup_update_files();
+    }
+    if let Some(ref uri) = deeplink_uri {
+        apply_cold_start_deeplink(uri, &mut opts);
     }
     let report_profile = opts.ui_check.clone()
         .or_else(|| opts.screenshot.as_ref().map(|file| file.with_extension("profile")))
@@ -274,6 +270,8 @@ mod main_cli_tests {
         );
         assert!(sanitize_deeplink_uri("https://example.com").is_none());
         assert!(sanitize_deeplink_uri("draftr://page/bad\nline").is_none());
+        assert!(sanitize_deeplink_uri("draftr://page/../../etc").is_none());
+        assert!(sanitize_deeplink_uri("draftr://unknown/host").is_none());
         assert!(sanitize_deeplink_uri(&format!("draftr://{}", "a".repeat(600))).is_none());
 
         let mut opts = LaunchOptions::default();

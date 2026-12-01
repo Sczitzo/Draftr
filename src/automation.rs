@@ -379,6 +379,14 @@ fn maybe_notify_gui(ctx: &AutomationContext) {
     }
 }
 
+fn effective_ollama_url(settings: &Settings) -> &str {
+    if matches!(settings.local_ai_backend, LocalAiBackend::BuiltIn) {
+        ""
+    } else {
+        settings.ollama_url.as_str()
+    }
+}
+
 fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<String> {
     let prefer_builtin = !matches!(settings.local_ai_backend, LocalAiBackend::Ollama);
     let model_id = if prefer_builtin {
@@ -388,7 +396,7 @@ fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<St
     };
     let resolved = cleanup::resolve_local_endpoint(
         prefer_builtin,
-        &settings.ollama_url,
+        effective_ollama_url(settings),
         model_id,
         settings.local_ai_idle_unload_secs,
     );
@@ -1527,6 +1535,12 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     snippet.trigger
                 )));
             }
+            if settings.snippets.len() >= snippets::MAX_SNIPPETS {
+                return Err(ToolError::Execution(format!(
+                    "You can save up to {} snippets.",
+                    snippets::MAX_SNIPPETS
+                )));
+            }
             settings.snippets.push(snippet.clone());
             save_settings_in(&ctx.data_dir, &settings)?;
             maybe_notify_gui(ctx);
@@ -2016,5 +2030,40 @@ mod tests {
             r"C:\Program Files\Draftr\Draftr.exe"
         );
         assert_eq!(vscode["servers"]["draftr"]["args"], json!(["mcp"]));
+    }
+
+    #[test]
+    fn builtin_local_backend_suppresses_ollama_url_and_add_snippet_enforces_cap() {
+        let mut settings = Settings {
+            ollama_url: "http://127.0.0.1:11434".into(),
+            local_ai_backend: LocalAiBackend::BuiltIn,
+            ..Default::default()
+        };
+        assert_eq!(effective_ollama_url(&settings), "");
+        settings.local_ai_backend = LocalAiBackend::Auto;
+        assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
+        settings.local_ai_backend = LocalAiBackend::Ollama;
+        assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
+
+        let dir = temp_data_dir("snippet-cap");
+        let mut seeded = Settings::default();
+        seeded.snippets = (0..snippets::MAX_SNIPPETS)
+            .map(|i| snippets::validate_snippet(&format!("trig{i}"), "body").unwrap())
+            .collect();
+        save_settings_in(&dir, &seeded).unwrap();
+
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+        let err = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_snippet", "trigger": "overflow", "expansion": "too many"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ToolError::Execution(ref m) if m.contains("up to 200 snippets")),
+            "expected MAX_SNIPPETS cap error, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

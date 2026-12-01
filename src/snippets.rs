@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum allowed length (in Unicode scalar values) for a snippet trigger or expansion.
 pub const MAX_SNIPPET_LEN: usize = 4000;
+/// Maximum number of saved voice snippets allowed in `Settings.snippets`.
+pub const MAX_SNIPPETS: usize = 200;
 
 /// Output formatting mode for a voice snippet expansion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +501,7 @@ fn compile_trigger_regex(trigger: &str) -> Option<Regex> {
 ///
 /// Returns `(expanded_text, did_expand)`. Call [`expand_snippets_detailed`] when you also
 /// need to know whether the entire utterance was a single standalone snippet trigger.
+#[allow(dead_code)]
 pub fn expand_snippets(text: &str, snippets: &[Snippet]) -> (String, bool) {
     let res = expand_snippets_detailed(text, snippets);
     (res.text, res.matched)
