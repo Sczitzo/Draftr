@@ -3812,6 +3812,11 @@ impl DraftrApp {
                         {
                             self.dictionary_ui.snippet_error =
                                 Some(format!("A snippet named “{}” already exists.", snip.trigger));
+                        } else if self.settings.snippets.len() >= crate::snippets::MAX_SNIPPETS {
+                            self.dictionary_ui.snippet_error = Some(format!(
+                                "You can save up to {} snippets.",
+                                crate::snippets::MAX_SNIPPETS
+                            ));
                         } else {
                             snip.category = category.trim().to_owned();
                             snip.format = format;
@@ -7248,9 +7253,14 @@ fn run_local_text_prompt(
         storage::LocalAiBackend::Ollama => settings.local_model.as_str(),
         _ => settings.local_ai_model_id.as_str(),
     };
+    let ollama_url = if settings.local_ai_backend == storage::LocalAiBackend::BuiltIn {
+        ""
+    } else {
+        settings.ollama_url.as_str()
+    };
     let resolved = cleanup::resolve_local_endpoint(
         prefer_builtin,
-        &settings.ollama_url,
+        ollama_url,
         model_id,
         settings.local_ai_idle_unload_secs,
     );
