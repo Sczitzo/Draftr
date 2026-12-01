@@ -1,4 +1,4 @@
-Draftr is licensed under the MIT License, Copyright (c) 2026 Sczitzo.
+Draftr is licensed under the MIT License, Copyright (c) 2026 Sczitzo (https://github.com/Sczitzo/draftr).
 The full terms appear in LICENSE.
 
 A packaged copy (package.bat) also carries transcribe.dll 0.4.2 with its ggml libraries
