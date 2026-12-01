@@ -1713,13 +1713,24 @@ fn read_focused_uia_text(target: Target) -> Option<String> {
         }
     }
 
+    const MAX_UIA_VALUE_UTF16: usize = 65_536;
+    const MAX_UIA_TEXT_CHARS: usize = 16_384;
+
     if let Ok(val_pat) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
     {
         if let Ok(bstr) = unsafe { val_pat.CurrentValue() } {
-            let s = bstr.to_string();
-            if !s.trim().is_empty() {
-                return Some(s);
+            if bstr.len() <= MAX_UIA_VALUE_UTF16 {
+                let s = bstr.to_string();
+                if !s.trim().is_empty() {
+                    let bounded = if s.chars().count() > MAX_UIA_TEXT_CHARS {
+                        let skip = s.chars().count() - MAX_UIA_TEXT_CHARS;
+                        s.chars().skip(skip).collect()
+                    } else {
+                        s
+                    };
+                    return Some(bounded);
+                }
             }
         }
     }
@@ -1741,9 +1752,14 @@ fn read_focused_uia_text(target: Target) -> Option<String> {
 }
 
 /// Extracts a bounded slice from `field_text` aligned around `pasted` so post-paste
-/// edit diffing works cleanly even inside multi-paragraph editors.
+/// edit diffing works cleanly even inside multi-paragraph editors in `O(N)` time.
 #[allow(dead_code)]
 fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String> {
+    use std::collections::HashMap;
+
+    const MAX_PASTED_WORDS: usize = 160;
+    const MAX_FIELD_WORDS: usize = 2_000;
+
     let pasted_trim = pasted.trim();
     let field_trim = field_text.trim();
     if pasted_trim.is_empty() || field_trim.is_empty() || pasted_trim == field_trim {
@@ -1751,78 +1767,115 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
     }
 
     let pasted_words: Vec<&str> = pasted_trim.split_whitespace().collect();
-    if pasted_words.is_empty() {
+    if pasted_words.is_empty() || pasted_words.len() > MAX_PASTED_WORDS {
         return None;
     }
-    let field_words: Vec<&str> = field_trim.split_whitespace().take(4_000).collect();
+    let field_words: Vec<&str> = field_trim.split_whitespace().take(MAX_FIELD_WORDS).collect();
     if field_words.is_empty() {
         return None;
     }
 
+    let normalize_word = |w: &str| -> String {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+
     let pasted_lower: Vec<String> = pasted_words
         .iter()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
+        .map(|w| normalize_word(w))
         .filter(|w| !w.is_empty())
         .collect();
     if pasted_lower.is_empty() {
         return None;
     }
-    let field_lower: Vec<String> = field_words
-        .iter()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .collect();
+    let field_lower: Vec<String> = field_words.iter().map(|w| normalize_word(w)).collect();
 
     if field_trim.chars().count() <= 4_000
-        && field_words.len() <= 160
+        && field_words.len() <= MAX_PASTED_WORDS
         && field_words.len() <= pasted_words.len().saturating_add(6)
     {
         if pasted_lower.len() <= 1 && field_lower.len() <= 2 {
             return Some(field_trim.to_owned());
         }
-        let shared = pasted_lower
+        let pasted_set: std::collections::HashSet<&str> =
+            pasted_lower.iter().map(String::as_str).collect();
+        let has_shared = field_lower
             .iter()
-            .filter(|pw| field_lower.iter().any(|fw| fw == *pw))
-            .count();
-        return (shared > 0).then(|| field_trim.to_owned());
+            .any(|fw| !fw.is_empty() && pasted_set.contains(fw.as_str()));
+        return has_shared.then(|| field_trim.to_owned());
+    }
+
+    // O(N) sliding-window multiset overlap to locate the best-matching span without O(N * M^2) scans.
+    let mut target_counts: HashMap<&str, usize> = HashMap::with_capacity(pasted_lower.len());
+    for w in &pasted_lower {
+        *target_counts.entry(w.as_str()).or_insert(0) += 1;
     }
 
     let win_len = pasted_words.len().min(field_words.len());
-    let mut best_score = 0usize;
-    let mut best_start = 0usize;
+    let mut win_counts: HashMap<&str, usize> = HashMap::with_capacity(win_len);
+    let mut overlap = 0usize;
+    for w in &field_lower[..win_len] {
+        if let Some(&target_n) = target_counts.get(w.as_str()) {
+            let entry = win_counts.entry(w.as_str()).or_insert(0);
+            if *entry < target_n {
+                overlap += 1;
+            }
+            *entry += 1;
+        }
+    }
+
+    let mut best_overlap = overlap;
+    let mut best_starts: Vec<usize> = if overlap > 0 { vec![0] } else { Vec::new() };
+
     let max_start = field_words.len().saturating_sub(win_len);
-    for start in 0..=max_start {
-        let mut score = 0usize;
-        for (offset, pw) in pasted_lower.iter().enumerate() {
-            if let Some(fw) = field_lower.get(start + offset) {
-                if fw == pw {
-                    score += 2;
+    for start in 1..=max_start {
+        let out_w = field_lower[start - 1].as_str();
+        if let Some(&target_n) = target_counts.get(out_w) {
+            if let Some(entry) = win_counts.get_mut(out_w) {
+                if *entry <= target_n {
+                    overlap = overlap.saturating_sub(1);
                 }
+                *entry -= 1;
             }
         }
-        // Check unordered overlap for minor insertions/deletions within the window.
-        let window_slice = &field_lower[start..start + win_len];
-        for pw in &pasted_lower {
-            if window_slice.iter().any(|fw| fw == pw) {
-                score += 1;
+        let in_w = field_lower[start + win_len - 1].as_str();
+        if let Some(&target_n) = target_counts.get(in_w) {
+            let entry = win_counts.entry(in_w).or_insert(0);
+            if *entry < target_n {
+                overlap += 1;
             }
+            *entry += 1;
         }
-        if score > best_score {
-            best_score = score;
-            best_start = start;
+        if overlap > best_overlap {
+            best_overlap = overlap;
+            best_starts.clear();
+            best_starts.push(start);
+        } else if overlap == best_overlap && overlap > 0 && best_starts.len() < 16 {
+            best_starts.push(start);
         }
     }
 
     // Require meaningful token overlap so we never diff unrelated paragraphs.
-    let min_required = if pasted_lower.len() <= 2 { 1 } else { pasted_lower.len() };
-    if best_score < min_required {
+    let min_required = if pasted_lower.len() <= 2 {
+        1
+    } else {
+        pasted_lower.len().div_ceil(2)
+    };
+    if best_overlap < min_required || best_starts.is_empty() {
         return None;
     }
+
+    // Break ties among the small set of max-overlap starts using positional word alignment.
+    let best_start = best_starts
+        .into_iter()
+        .max_by_key(|&start| {
+            pasted_lower
+                .iter()
+                .enumerate()
+                .filter(|(offset, pw)| field_lower.get(start + *offset) == Some(pw))
+                .count()
+        })
+        .unwrap_or(0);
 
     let slice = field_words[best_start..(best_start + win_len).min(field_words.len())].join(" ");
     if slice.trim() == pasted_trim || slice.chars().count() > 4_000 {
@@ -2585,6 +2638,33 @@ mod tests {
             .expect("should locate aligned window inside long document");
         let cands = crate::dictionary::extract_edit_candidates(pasted, &aligned, &[]);
         assert_eq!(cands, vec![("parakeet".to_owned(), "Parakeet".to_owned())]);
+
+        // Large 120-word dictation inside a 1,800-word editor aligns in O(N) without stalling.
+        let filler_head = (0..800).map(|i| format!("head{i}")).collect::<Vec<_>>().join(" ");
+        let filler_tail = (0..800).map(|i| format!("tail{i}")).collect::<Vec<_>>().join(" ");
+        let body_orig: Vec<String> = (0..118)
+            .map(|i| format!("word{i}"))
+            .chain(std::iter::once("kubernetees".to_owned()))
+            .chain(std::iter::once("deploy".to_owned()))
+            .collect();
+        let body_edit: Vec<String> = (0..118)
+            .map(|i| format!("word{i}"))
+            .chain(std::iter::once("Kubernetes".to_owned()))
+            .chain(std::iter::once("deploy".to_owned()))
+            .collect();
+        let big_pasted = body_orig.join(" ");
+        let big_doc = format!("{filler_head} {} {filler_tail}", body_edit.join(" "));
+        let big_aligned = extract_relevant_edit_window(&big_pasted, &big_doc)
+            .expect("should locate 120-word pasted span inside 1,800-word editor");
+        let big_cands = crate::dictionary::extract_edit_candidates(&big_pasted, &big_aligned, &[]);
+        assert_eq!(
+            big_cands,
+            vec![("kubernetees".to_owned(), "Kubernetes".to_owned())]
+        );
+
+        // Overlong pasted utterances (>160 words) bail out cleanly.
+        let overlong_paste = "token ".repeat(200);
+        assert_eq!(extract_relevant_edit_window(&overlong_paste, "edited token"), None);
 
         // Unrelated text returns None.
         assert_eq!(

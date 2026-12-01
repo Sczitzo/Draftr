@@ -190,11 +190,15 @@ impl State {
         if self.generation != Some(card.generation) {
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
+            #[cfg(windows)]
+            let applied_capture_exclusion = self.applied_capture_exclusion;
             *self = Self {
                 generation: Some(card.generation),
                 window_seq: self.window_seq,
                 exclude_from_capture,
                 demo_mode,
+                #[cfg(windows)]
+                applied_capture_exclusion,
                 ..Self::default()
             };
         }
@@ -508,14 +512,6 @@ impl State {
                 } else {
                     item.label.as_str()
                 };
-                painter.text(
-                    pos2(rect.left() + 14.0, footer_y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(11.5),
-                    if visible.len() == 1 { ACCENT } else { MUTED },
-                );
-
                 let dismiss_rect =
                     Rect::from_min_size(pos2(rect.right() - 34.0, footer_y - 12.0), vec2(24.0, 24.0));
                 let lab_rect = Rect::from_min_size(
@@ -525,6 +521,17 @@ impl State {
                 let copy_rect = Rect::from_min_size(
                     pos2(lab_rect.left() - 56.0, footer_y - 12.0),
                     vec2(52.0, 24.0),
+                );
+                let label_clip = Rect::from_min_max(
+                    pos2(rect.left() + 14.0, controls_top),
+                    pos2((copy_rect.left() - 6.0).max(rect.left() + 14.0), row_bottom),
+                );
+                painter.with_clip_rect(label_clip).text(
+                    pos2(rect.left() + 14.0, footer_y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(11.5),
+                    if visible.len() == 1 { ACCENT } else { MUTED },
                 );
 
                 ui.push_id(item.id, |ui| {
@@ -2697,8 +2704,29 @@ mod tests {
                 assert_eq!(pref, DWMWCP_DONOTROUND);
             }
 
-            // 3. Toggling off restores WDA_NONE cleanly.
+            // 3. Toggling off alongside a generation bump (reused HWND via State::update)
+            //    must still reset WDA_NONE rather than leaving WDA_EXCLUDEFROMCAPTURE stuck.
+            let gen1 = Card {
+                generation: 1,
+                recording: false,
+                recovery: true,
+                caption: "",
+                text: "First",
+                status: "",
+            };
+            state.update(&gen1, 0.0, 0.0, false);
+            assert!(state.show_without_focus(&title, anchor, 1.0, false, true, 0.0, false, false));
+
             state.set_exclude_from_capture(false);
+            let gen2 = Card {
+                generation: 2,
+                recording: false,
+                recovery: true,
+                caption: "",
+                text: "Second",
+                status: "",
+            };
+            state.update(&gen2, 0.0, 0.0, false);
             assert!(state.show_without_focus(&title, anchor, 1.0, false, true, 0.0, false, false));
             if GetWindowDisplayAffinity(card.0, &mut affinity) != 0 {
                 assert_eq!(affinity, WDA_NONE);
