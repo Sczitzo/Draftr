@@ -10,6 +10,7 @@ mod command_mode;
 mod controller;
 mod dashboard_state;
 mod diagnostics;
+mod dictionary;
 mod engine;
 mod file_import;
 mod formatting;

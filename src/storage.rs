@@ -17,6 +17,65 @@ fn default_true() -> bool {
     true
 }
 
+fn default_local_ai_model_id() -> String {
+    "qwen2.5-1.5b".into()
+}
+
+fn default_local_ai_idle_unload_secs() -> u64 {
+    180
+}
+
+fn default_sound_pack() -> String {
+    "default".into()
+}
+
+/// Counts of deterministic and automated fixes applied to a single dictation.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct FixCounts {
+    pub fillers: u32,
+    pub corrections: u32,
+    pub dictionary: u32,
+    pub snippets: u32,
+}
+
+#[allow(dead_code)]
+impl FixCounts {
+    pub fn total(&self) -> u32 {
+        self.fillers
+            .saturating_add(self.corrections)
+            .saturating_add(self.dictionary)
+            .saturating_add(self.snippets)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.fillers == 0 && self.corrections == 0 && self.dictionary == 0 && self.snippets == 0
+    }
+}
+
+/// Preferred backend for local LLM cleanup, transforms, and meeting Q&A.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalAiBackend {
+    #[default]
+    Auto,
+    BuiltIn,
+    Ollama,
+}
+
+#[allow(dead_code)]
+impl LocalAiBackend {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::BuiltIn, Self::Ollama];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic (Built-in, then Ollama)",
+            Self::BuiltIn => "Built-in local AI",
+            Self::Ollama => "Ollama",
+        }
+    }
+}
+
 pub fn validate_claude_model(model: &str) -> Result<String, String> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -249,6 +308,43 @@ pub struct Settings {
     pub theme: ThemeId,
     pub layout: LayoutId,
     pub zoom: f32,
+
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub local_ai_backend: LocalAiBackend,
+    #[serde(default = "default_local_ai_model_id")]
+    pub local_ai_model_id: String,
+    #[serde(default = "default_local_ai_idle_unload_secs")]
+    pub local_ai_idle_unload_secs: u64,
+    #[serde(default)]
+    pub exclude_from_capture: bool,
+    #[serde(default = "default_true")]
+    pub call_auto_detect: bool,
+    #[serde(default = "default_true")]
+    pub vibe_coding_enabled: bool,
+    #[serde(default)]
+    pub vibe_coding_roots: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_learn_edits: bool,
+    #[serde(default)]
+    pub mcp_allow_writes: bool,
+    #[serde(default)]
+    pub deeplink_registered: bool,
+    #[serde(default)]
+    pub dismissed_banners: Vec<String>,
+    #[serde(default)]
+    pub checklist_completed: Vec<String>,
+    #[serde(default)]
+    pub checklist_skipped: Vec<String>,
+    #[serde(default)]
+    pub checklist_dismissed: bool,
+    #[serde(default)]
+    pub stacked_messages: bool,
+    #[serde(default)]
+    pub creator_mode: bool,
+    #[serde(default = "default_sound_pack")]
+    pub sound_pack: String,
 }
 
 pub const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
@@ -380,6 +476,24 @@ impl Default for Settings {
             theme: ThemeId::ClassicBlueprint,
             layout: LayoutId::Desk,
             zoom: 1.0,
+            sidebar_collapsed: false,
+            local_ai_backend: LocalAiBackend::Auto,
+            local_ai_model_id: default_local_ai_model_id(),
+            local_ai_idle_unload_secs: default_local_ai_idle_unload_secs(),
+            exclude_from_capture: false,
+            call_auto_detect: true,
+            vibe_coding_enabled: true,
+            vibe_coding_roots: Vec::new(),
+            auto_learn_edits: true,
+            mcp_allow_writes: false,
+            deeplink_registered: false,
+            dismissed_banners: Vec::new(),
+            checklist_completed: Vec::new(),
+            checklist_skipped: Vec::new(),
+            checklist_dismissed: false,
+            stacked_messages: false,
+            creator_mode: false,
+            sound_pack: default_sound_pack(),
         }
     }
 }
@@ -424,7 +538,7 @@ fn quarantine_corrupt_file(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-fn load_json_with_quarantine<T>(
+pub(crate) fn load_json_with_quarantine<T>(
     path: &Path,
     label: &str,
     parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
@@ -556,6 +670,8 @@ pub struct HistoryEntry {
     pub app_icon: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    #[serde(default, skip_serializing_if = "FixCounts::is_zero")]
+    pub fixes: FixCounts,
 }
 
 impl HistoryEntry {
@@ -1355,5 +1471,119 @@ mod tests {
         assert_eq!(unpriced_api_attempts_from(&attempts_path, "2026-11"), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fix_counts_local_ai_backend_and_legacy_deserialization() {
+        let zero = FixCounts::default();
+        assert!(zero.is_zero());
+        assert_eq!(zero.total(), 0);
+
+        let fixes = FixCounts {
+            fillers: 3,
+            corrections: 2,
+            dictionary: 4,
+            snippets: 1,
+        };
+        assert!(!fixes.is_zero());
+        assert_eq!(fixes.total(), 10);
+
+        // Saturating total prevents overflow.
+        let huge = FixCounts {
+            fillers: u32::MAX,
+            corrections: 5,
+            dictionary: 0,
+            snippets: 0,
+        };
+        assert_eq!(huge.total(), u32::MAX);
+
+        // LocalAiBackend lowercase serde values.
+        assert_eq!(serde_json::to_string(&LocalAiBackend::Auto).unwrap(), "\"auto\"");
+        assert_eq!(serde_json::to_string(&LocalAiBackend::BuiltIn).unwrap(), "\"builtin\"");
+        assert_eq!(serde_json::to_string(&LocalAiBackend::Ollama).unwrap(), "\"ollama\"");
+        assert_eq!(serde_json::from_str::<LocalAiBackend>("\"builtin\"").unwrap(), LocalAiBackend::BuiltIn);
+
+        // Legacy HistoryEntry JSON without `fixes` deserializes to zero and omits `fixes` when re-serialized.
+        let legacy_hist: HistoryEntry = serde_json::from_str(r#"{"raw":"hello world"}"#).unwrap();
+        assert!(legacy_hist.fixes.is_zero());
+        let hist_json = serde_json::to_string(&legacy_hist).unwrap();
+        assert!(!hist_json.contains("\"fixes\""), "zero FixCounts must be omitted: {hist_json}");
+
+        let with_fixes = HistoryEntry {
+            raw: "um hello".into(),
+            cleaned: "Hello.".into(),
+            fixes,
+            ..Default::default()
+        };
+        let with_fixes_json = serde_json::to_string(&with_fixes).unwrap();
+        assert!(with_fixes_json.contains("\"fixes\""));
+        let roundtrip: HistoryEntry = serde_json::from_str(&with_fixes_json).unwrap();
+        assert_eq!(roundtrip.fixes, fixes);
+
+        // Legacy Settings JSON missing all Wave 1 fields deserializes with exact expected defaults.
+        let legacy_settings: Settings =
+            serde_json::from_str(r#"{"schema_version":1,"hotkey":"RightCtrl"}"#).unwrap();
+        assert_eq!(legacy_settings.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(!legacy_settings.sidebar_collapsed);
+        assert_eq!(legacy_settings.local_ai_backend, LocalAiBackend::Auto);
+        assert_eq!(legacy_settings.local_ai_model_id, "qwen2.5-1.5b");
+        assert_eq!(legacy_settings.local_ai_idle_unload_secs, 180);
+        assert!(!legacy_settings.exclude_from_capture);
+        assert!(legacy_settings.call_auto_detect);
+        assert!(legacy_settings.vibe_coding_enabled);
+        assert!(legacy_settings.vibe_coding_roots.is_empty());
+        assert!(legacy_settings.auto_learn_edits);
+        assert!(!legacy_settings.mcp_allow_writes);
+        assert!(!legacy_settings.deeplink_registered);
+        assert!(legacy_settings.dismissed_banners.is_empty());
+        assert!(legacy_settings.checklist_completed.is_empty());
+        assert!(legacy_settings.checklist_skipped.is_empty());
+        assert!(!legacy_settings.checklist_dismissed);
+        assert!(!legacy_settings.stacked_messages);
+        assert!(!legacy_settings.creator_mode);
+        assert_eq!(legacy_settings.sound_pack, "default");
+
+        // Explicit overrides for true-default fields must take effect.
+        let overrides: Settings = serde_json::from_str(
+            r#"{
+                "sidebar_collapsed": true,
+                "local_ai_backend": "builtin",
+                "local_ai_model_id": "qwen3-4b",
+                "local_ai_idle_unload_secs": 300,
+                "exclude_from_capture": true,
+                "call_auto_detect": false,
+                "vibe_coding_enabled": false,
+                "vibe_coding_roots": ["G:\\Apps\\Listen"],
+                "auto_learn_edits": false,
+                "mcp_allow_writes": true,
+                "deeplink_registered": true,
+                "dismissed_banners": ["quiet_mode"],
+                "checklist_completed": ["mic_quiz"],
+                "checklist_skipped": ["ai_setup"],
+                "checklist_dismissed": true,
+                "stacked_messages": true,
+                "creator_mode": true,
+                "sound_pack": "studio"
+            }"#,
+        )
+        .unwrap();
+        assert!(overrides.sidebar_collapsed);
+        assert_eq!(overrides.local_ai_backend, LocalAiBackend::BuiltIn);
+        assert_eq!(overrides.local_ai_model_id, "qwen3-4b");
+        assert_eq!(overrides.local_ai_idle_unload_secs, 300);
+        assert!(overrides.exclude_from_capture);
+        assert!(!overrides.call_auto_detect);
+        assert!(!overrides.vibe_coding_enabled);
+        assert_eq!(overrides.vibe_coding_roots, vec!["G:\\Apps\\Listen"]);
+        assert!(!overrides.auto_learn_edits);
+        assert!(overrides.mcp_allow_writes);
+        assert!(overrides.deeplink_registered);
+        assert_eq!(overrides.dismissed_banners, vec!["quiet_mode"]);
+        assert_eq!(overrides.checklist_completed, vec!["mic_quiz"]);
+        assert_eq!(overrides.checklist_skipped, vec!["ai_setup"]);
+        assert!(overrides.checklist_dismissed);
+        assert!(overrides.stacked_messages);
+        assert!(overrides.creator_mode);
+        assert_eq!(overrides.sound_pack, "studio");
     }
 }

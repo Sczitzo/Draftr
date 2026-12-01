@@ -6451,10 +6451,12 @@ mod close_policy_tests {
             crate::snippets::Snippet {
                 trigger: "my email".into(),
                 expansion: "a@example.com".into(),
+                ..Default::default()
             },
             crate::snippets::Snippet {
                 trigger: "sign off".into(),
                 expansion: "Best,\nCam".into(),
+                ..Default::default()
             },
         ];
         // Renaming index 0 in-place updates without duplicating.
@@ -6496,6 +6498,7 @@ mod close_policy_tests {
             app_name: "Discord".into(),
             app_icon: None,
             kind: String::new(),
+            ..Default::default()
         });
         app.meeting_ui.notes.push(crate::meeting::MeetingNote {
             id: 1,

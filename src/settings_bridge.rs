@@ -1138,16 +1138,19 @@ mod tests {
             crate::snippets::Snippet {
                 trigger: "my  email".into(),
                 expansion: "old@example.com".into(),
+                ..Default::default()
             },
             crate::snippets::Snippet {
                 trigger: "café".into(),
                 expansion: "Old Café".into(),
+                ..Default::default()
             },
         ];
         for i in 2..MAX_SNIPPETS {
             initial.push(crate::snippets::Snippet {
                 trigger: format!("trigger {i}"),
                 expansion: format!("expansion {i}"),
+                ..Default::default()
             });
         }
         assert_eq!(initial.len(), MAX_SNIPPETS);
@@ -1192,6 +1195,7 @@ mod tests {
             .map(|i| crate::snippets::Snippet {
                 trigger: if i == 0 { "café  note".into() } else { format!("snip {i}") },
                 expansion: format!("exp {i}"),
+                ..Default::default()
             })
             .collect();
         assert!(upsert_snippet(&mut direct, "CAFÉ\tnote", "updated").is_ok());

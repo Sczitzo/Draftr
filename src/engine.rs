@@ -4756,6 +4756,7 @@ fn save_and_deliver_with_store(
         app_name,
         app_icon,
         kind: if is_command { "command".to_owned() } else { String::new() },
+        ..Default::default()
     };
     let text = entry.text().to_owned();
     if let Err(error) = append_history(&entry) {

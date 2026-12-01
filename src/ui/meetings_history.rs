@@ -2372,6 +2372,7 @@ mod tests {
             app_name: "Discord".into(),
             app_icon: None,
             kind: String::new(),
+            ..Default::default()
         };
         let settings = crate::storage::Settings::default();
         let snap = crate::app::Snap {

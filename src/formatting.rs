@@ -535,13 +535,13 @@ fn build_exact_vocab_pattern(term: &str) -> String {
     format!("(?i){}", pieces.join(r"[ \t]+"))
 }
 
-fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, bool) {
+fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || vocabulary.trim().is_empty() {
-        return (text.to_owned(), false);
+        return (text.to_owned(), 0);
     }
     let raw_entries = crate::storage::vocab_words(vocabulary);
     if raw_entries.is_empty() {
-        return (text.to_owned(), false);
+        return (text.to_owned(), 0);
     }
     let mut entries: Vec<String> = Vec::with_capacity(raw_entries.len());
     let mut seen = std::collections::HashSet::new();
@@ -623,7 +623,7 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, bool) {
     }
 
     if candidates.is_empty() {
-        return (text.to_owned(), false);
+        return (text.to_owned(), 0);
     }
 
     // Longest matched span first, then longest configured term, then exact over collapsed, then earliest.
@@ -646,17 +646,17 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, bool) {
 
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
-    let mut changed = false;
+    let mut count = 0u32;
     for (s, e, repl) in chosen {
         out.push_str(&text[pos..s]);
         if &text[s..e] != repl {
-            changed = true;
+            count = count.saturating_add(1);
         }
         out.push_str(repl);
         pos = e;
     }
     out.push_str(&text[pos..]);
-    (out, changed)
+    (out, count)
 }
 
 fn vocab_norm(s: &str) -> String {
@@ -2151,6 +2151,10 @@ pub struct PreparedDictation {
     pub locally_edited: bool,
     /// True when a spoken scratch/delete command discarded the entire utterance.
     pub discarded: bool,
+    /// True when [`spoken_list`] formatted an explicit spoken list.
+    pub list_formatted: bool,
+    /// Telemetry counts of deterministic fixes applied during preparation.
+    pub fixes: crate::storage::FixCounts,
     vocabulary: String,
 }
 
@@ -2209,6 +2213,19 @@ impl PreparedDictation {
             .as_deref()
             .or_else(|| self.locally_edited.then_some(self.corrected.as_str()))
     }
+
+    /// Computes combined [`crate::storage::FixCounts`] after cleanup or deterministic filler stripping
+    /// produced `final_text`, counting vocal fillers removed relative to [`Self::corrected`].
+    #[allow(dead_code)]
+    pub fn fixes_after_cleanup(&self, final_text: &str) -> crate::storage::FixCounts {
+        let mut out = self.fixes;
+        let (_, before_fillers) = strip_vocal_fillers_counted(&self.corrected, &self.vocabulary);
+        let (_, after_fillers) = strip_vocal_fillers_counted(final_text, &self.vocabulary);
+        out.fillers = out
+            .fillers
+            .saturating_add(before_fillers.saturating_sub(after_fillers));
+        out
+    }
 }
 
 fn strip_after_filler_punct(s: &str) -> &str {
@@ -2226,8 +2243,14 @@ fn strip_after_filler_punct(s: &str) -> &str {
 /// configured vocabulary entries, repairing surrounding punctuation, whitespace, and sentence
 /// capitalization. Returns `(text, changed)`.
 pub fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
+    let (out, count) = strip_vocal_fillers_counted(text, vocabulary);
+    (out, count > 0)
+}
+
+/// Same as [`strip_vocal_fillers`], returning `(text, removed_filler_count)` for fix telemetry.
+pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || !VOCAL_FILLER.is_match(text) {
-        return (text.to_owned(), false);
+        return (text.to_owned(), 0);
     }
 
     let vocab_entries = crate::storage::vocab_words(vocabulary);
@@ -2236,7 +2259,7 @@ pub fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
     };
 
     let mut current = text.to_owned();
-    let mut changed = false;
+    let mut removed = 0u32;
 
     for _ in 0..1024 {
         let mut backtick_ranges = inline_code_full_ranges(&current);
@@ -2423,20 +2446,20 @@ pub fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
             break;
         }
         current = next;
-        changed = true;
+        removed = removed.saturating_add(1);
     }
 
-    if !changed || !current.chars().any(char::is_alphanumeric) {
-        return (text.to_owned(), false);
+    if removed == 0 || !current.chars().any(char::is_alphanumeric) {
+        return (text.to_owned(), 0);
     }
-    (current, true)
+    (current, removed)
 }
 
 /// Runs deterministic spoken self-corrections, spoken commands, vocab post-pass, and explicit spoken-list formatting on `raw`.
 pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
-    let after_self = apply_self_corrections(raw);
-    let self_corrected = after_self != raw;
-    let (after_cmds, cmds_changed, discarded) = apply_spoken_commands(&after_self);
+    let (after_self, self_count) = apply_self_corrections_counted(raw);
+    let self_corrected = self_count > 0;
+    let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
     if discarded {
         return PreparedDictation {
             corrected: String::new(),
@@ -2444,18 +2467,36 @@ pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
             self_corrected,
             locally_edited: true,
             discarded: true,
+            list_formatted: false,
+            fixes: crate::storage::FixCounts {
+                fillers: 0,
+                corrections: self_count.saturating_add(cmd_count),
+                dictionary: 0,
+                snippets: 0,
+            },
             vocabulary: vocabulary.to_owned(),
         };
     }
-    let (corrected, vocab_changed) = apply_vocab_postpass(&after_cmds, vocabulary);
-    let locally_edited = self_corrected || cmds_changed || vocab_changed;
+    let (corrected, vocab_fixes) = apply_vocab_postpass(&after_cmds, vocabulary);
+    let locally_edited = self_corrected || cmds_changed || vocab_fixes > 0;
     let local_list = spoken_list(&corrected, vocabulary);
+    let list_formatted = local_list.is_some();
+    let fixes = crate::storage::FixCounts {
+        fillers: 0,
+        corrections: self_count
+            .saturating_add(cmd_count)
+            .saturating_add(u32::from(list_formatted)),
+        dictionary: vocab_fixes,
+        snippets: 0,
+    };
     PreparedDictation {
         corrected,
         local_list,
         self_corrected,
         locally_edited,
         discarded: false,
+        list_formatted,
+        fixes,
         vocabulary: vocabulary.to_owned(),
     }
 }
@@ -3582,17 +3623,12 @@ fn try_apply_one_self_correction(text: &str) -> Option<String> {
     None
 }
 
-/// Resolves natural mid-sentence spoken self-corrections deterministically using verified span matching.
-///
-/// Handles pivots such as `"actually make that"`, `"make that"`, `"no wait"`, `"no, wait"`,
-/// `"wait no"`, `"sorry,"`, `"I mean"`, and `"actually"` only when preceded by a matching target
-/// value/clause and followed by a clear replacement. Leaves sentence-initial pivots, normal adverb
-/// uses, apologies, and incomplete pivots untouched.
-pub fn apply_self_corrections(raw: &str) -> String {
+fn apply_self_corrections_counted(raw: &str) -> (String, u32) {
     if raw.is_empty() || raw.len() > 2_000_000 || !FAST_PIVOT_HINT.is_match(raw) {
-        return raw.to_owned();
+        return (raw.to_owned(), 0);
     }
     let mut current = raw.to_owned();
+    let mut count = 0u32;
     for _ in 0..16 {
         let Some(next) = try_apply_one_self_correction(&current) else {
             break;
@@ -3601,8 +3637,20 @@ pub fn apply_self_corrections(raw: &str) -> String {
             break;
         }
         current = next;
+        count = count.saturating_add(1);
     }
-    current
+    (current, count)
+}
+
+/// Resolves natural mid-sentence spoken self-corrections deterministically using verified span matching.
+///
+/// Handles pivots such as `"actually make that"`, `"make that"`, `"no wait"`, `"no, wait"`,
+/// `"wait no"`, `"sorry,"`, `"I mean"`, and `"actually"` only when preceded by a matching target
+/// value/clause and followed by a clear replacement. Leaves sentence-initial pivots, normal adverb
+/// uses, apologies, and incomplete pivots untouched.
+#[allow(dead_code)]
+pub fn apply_self_corrections(raw: &str) -> String {
+    apply_self_corrections_counted(raw).0
 }
 
 fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -> bool {
@@ -3972,11 +4020,12 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
     None
 }
 
-fn apply_spoken_commands(raw: &str) -> (String, bool, bool) {
+fn apply_spoken_commands(raw: &str) -> (String, bool, bool, u32) {
     if raw.is_empty() || raw.len() > 2_000_000 {
-        return (raw.to_owned(), false, false);
+        return (raw.to_owned(), false, false, 0);
     }
     let (mut current, mut changed) = apply_newline_commands(raw);
+    let mut count = u32::from(changed);
     let mut scratch_applied = false;
     for _ in 0..16 {
         let Some(next) = try_apply_one_scratch_command(&current) else {
@@ -3988,12 +4037,382 @@ fn apply_spoken_commands(raw: &str) -> (String, bool, bool) {
         current = next;
         changed = true;
         scratch_applied = true;
+        count = count.saturating_add(1);
         if current.trim().is_empty() {
-            return (String::new(), true, true);
+            return (String::new(), true, true, count);
         }
     }
     let discarded = scratch_applied && current.trim().is_empty();
-    (current, changed, discarded)
+    (current, changed, discarded, count)
+}
+
+static SPOKEN_CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?P<num>(?:\d+(?:,\d{3})*|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
+        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:[\s-]+(?:and[\s-]+)?",
+        r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|",
+        r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|",
+        r"eighty|ninety|hundred|thousand)){0,5}))",
+        r"\s+(?P<unit>dollars?|euros?)",
+        r"(?:\s+(?:and\s+)?(?P<cents>\d{1,2}|(?:one|two|three|four|five|six|seven|eight|nine|ten|",
+        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|",
+        r"five|six|seven|eight|nine))?)\s+cents?)?\b"
+    ))
+    .unwrap()
+});
+
+static SPOKEN_CENTS_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?P<cents>\d{1,2}|(?:one|two|three|four|five|six|seven|eight|nine|ten|",
+        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|",
+        r"five|six|seven|eight|nine))?)\s+cents?\b"
+    ))
+    .unwrap()
+});
+
+static SPOKEN_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?P<hour>1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)",
+        r"(?:\s+(?P<min>(?:oh|o)[\s-]+(?:one|two|three|four|five|six|seven|eight|nine|[1-9])|",
+        r"(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+        r"twenty|thirty|forty|fifty)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine))?|[0-5]\d))?",
+        r"\s+(?P<meridiem>a\.m\.|p\.m\.|(?:am|pm)\b)"
+    ))
+    .unwrap()
+});
+
+static SPOKEN_PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?P<num>(?:\d+(?:\.\d+)?|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
+        r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)(?:[\s-]+(?:and[\s-]+)?",
+        r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|",
+        r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|",
+        r"eighty|ninety|hundred)){0,4}))",
+        r"(?:\s+point\s+(?P<frac>\d+|(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)){0,3}))?",
+        r"\s+(?:percent|per\s+cent)\b"
+    ))
+    .unwrap()
+});
+
+fn parse_spoken_unit_word(w: &str) -> Option<u64> {
+    match w {
+        "zero" | "oh" | "o" => Some(0),
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        "forty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
+        _ => None,
+    }
+}
+
+fn parse_spoken_integer(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits_only = trimmed.replace(',', "");
+    if digits_only.bytes().all(|b| b.is_ascii_digit()) {
+        return digits_only.parse::<u64>().ok();
+    }
+    let mut total: u64 = 0;
+    let mut current: u64 = 0;
+    let mut saw_any = false;
+    for part in trimmed.split(|c: char| c.is_whitespace() || c == '-') {
+        let lower = part.to_ascii_lowercase();
+        if lower.is_empty() || lower == "and" {
+            continue;
+        }
+        saw_any = true;
+        if lower == "hundred" {
+            if current == 0 {
+                current = 1;
+            }
+            current = current.checked_mul(100)?;
+        } else if lower == "thousand" {
+            if current == 0 {
+                current = 1;
+            }
+            total = total.checked_add(current.checked_mul(1000)?)?;
+            current = 0;
+        } else {
+            let v = parse_spoken_unit_word(&lower)?;
+            current = current.checked_add(v)?;
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let result = total.checked_add(current)?;
+    (result <= 999_999).then_some(result)
+}
+
+fn parse_spoken_minute(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let m = trimmed.parse::<u32>().ok()?;
+        return (m < 60).then_some(m);
+    }
+    let parts: Vec<String> = trimmed
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    if parts.len() == 2 && matches!(parts[0].as_str(), "oh" | "o") {
+        let d = parts[1]
+            .parse::<u64>()
+            .ok()
+            .or_else(|| parse_spoken_unit_word(&parts[1]))?;
+        return (1..=9).contains(&d).then_some(d as u32);
+    }
+    let v = parse_spoken_integer(trimmed)?;
+    (v < 60).then_some(v as u32)
+}
+
+fn parse_spoken_frac_digits(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let mut out = String::new();
+    for part in trimmed.split_whitespace() {
+        let lower = part.to_ascii_lowercase();
+        let d = parse_spoken_unit_word(&lower)?;
+        if d > 9 {
+            return None;
+        }
+        out.push(char::from(b'0' + d as u8));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn format_grouped_u64(n: u64) -> String {
+    let s = n.to_string();
+    if s.len() <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = inline_code_full_ranges(text);
+    for m in FENCED_CODE.find_iter(text) {
+        ranges.push((m.start(), m.end()));
+    }
+    for m in URL_SPAN.find_iter(text) {
+        ranges.push((m.start(), m.end()));
+    }
+    for m in EMAIL_SPAN.find_iter(text) {
+        ranges.push((m.start(), m.end()));
+    }
+    for (s, e, val) in technical_literal_matches(text) {
+        if !is_standard_dot_abbrev_with_dot(text, e, val) {
+            ranges.push((s, e));
+        }
+    }
+    ranges
+}
+
+fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usize) -> bool {
+    is_inside_quotes_or_backticks(text, s, e)
+        || protected.iter().any(|&(rs, re)| s < re && e > rs)
+}
+
+/// Deterministically normalizes spoken currency (`"twenty five dollars"` -> `"$25"`,
+/// `"twelve dollars and fifty cents"` -> `"$12.50"`), spoken times (`"three thirty pm"` ->
+/// `"3:30 PM"`, `"three oh five am"` -> `"3:05 AM"`), and spoken percentages
+/// (`"fifty percent"` -> `"50%"`, `"two point five percent"` -> `"2.5%"`).
+///
+/// Strictly skips matches inside quotes, inline/fenced code, URLs, emails, and technical literals.
+/// Returns `(normalized_text, changed)`.
+#[allow(dead_code)]
+pub fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
+    if text.is_empty() || text.len() > 2_000_000 {
+        return (text.to_owned(), false);
+    }
+
+    let protected = collect_protected_ranges(text);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let overlaps_existing = |reps: &[(usize, usize, String)], s: usize, e: usize| {
+        reps.iter().any(|(rs, re, _)| s < *re && e > *rs)
+    };
+
+    // 1. Spoken currency ("twenty five dollars", "twelve dollars and fifty cents", "fifty euros").
+    for caps in SPOKEN_CURRENCY_RE.captures_iter(text) {
+        let Some(full) = caps.get(0) else { continue };
+        let (s, e) = (full.start(), full.end());
+        if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
+            continue;
+        }
+        let Some(amount) = caps.name("num").and_then(|m| parse_spoken_integer(m.as_str())) else {
+            continue;
+        };
+        let unit = caps
+            .name("unit")
+            .map_or("", |m| m.as_str())
+            .to_ascii_lowercase();
+        let sym = if unit.starts_with("euro") { "€" } else { "$" };
+        let cents = caps
+            .name("cents")
+            .and_then(|m| parse_spoken_integer(m.as_str()));
+        if let Some(c) = cents {
+            if c >= 100 {
+                continue;
+            }
+            replacements.push((s, e, format!("{sym}{}.{c:02}", format_grouped_u64(amount))));
+        } else {
+            replacements.push((s, e, format!("{sym}{}", format_grouped_u64(amount))));
+        }
+    }
+
+    // 2. Standalone spoken cents ("fifty cents" -> "$0.50").
+    for caps in SPOKEN_CENTS_ONLY_RE.captures_iter(text) {
+        let Some(full) = caps.get(0) else { continue };
+        let (s, e) = (full.start(), full.end());
+        if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
+            continue;
+        }
+        let Some(c) = caps
+            .name("cents")
+            .and_then(|m| parse_spoken_integer(m.as_str()))
+        else {
+            continue;
+        };
+        if !(1..=99).contains(&c) {
+            continue;
+        }
+        replacements.push((s, e, format!("$0.{c:02}")));
+    }
+
+    // 3. Spoken times ("three thirty pm" -> "3:30 PM", "three oh five am" -> "3:05 AM").
+    for caps in SPOKEN_TIME_RE.captures_iter(text) {
+        let Some(full) = caps.get(0) else { continue };
+        let (s, e) = (full.start(), full.end());
+        if text[e..].chars().next().is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
+            continue;
+        }
+        let Some(hour) = caps
+            .name("hour")
+            .and_then(|m| parse_spoken_integer(m.as_str()))
+            .filter(|&h| (1..=12).contains(&h))
+        else {
+            continue;
+        };
+        let meridiem_raw = caps.name("meridiem").map_or("", |m| m.as_str());
+        let meridiem = if meridiem_raw.to_ascii_lowercase().starts_with('a') {
+            "AM"
+        } else {
+            "PM"
+        };
+        // If original ended with `a.m.` / `p.m.` at the end of a sentence, keep one trailing period.
+        let keep_sentence_dot = meridiem_raw.ends_with('.') && {
+            let rest = text[e..].trim_start();
+            rest.is_empty() || rest.chars().next().is_some_and(char::is_uppercase)
+        };
+        let suffix = if keep_sentence_dot { "." } else { "" };
+        let formatted = if let Some(min_m) = caps.name("min") {
+            let Some(min) = parse_spoken_minute(min_m.as_str()) else {
+                continue;
+            };
+            format!("{hour}:{min:02} {meridiem}{suffix}")
+        } else {
+            format!("{hour} {meridiem}{suffix}")
+        };
+        if formatted != &text[s..e] {
+            replacements.push((s, e, formatted));
+        }
+    }
+
+    // 4. Spoken percentages ("fifty percent" -> "50%", "two point five percent" -> "2.5%").
+    for caps in SPOKEN_PERCENT_RE.captures_iter(text) {
+        let Some(full) = caps.get(0) else { continue };
+        let (s, e) = (full.start(), full.end());
+        if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
+            continue;
+        }
+        let Some(num_str) = caps.name("num").map(|m| m.as_str()) else {
+            continue;
+        };
+        let formatted = if num_str.contains('.') {
+            format!("{num_str}%")
+        } else {
+            let Some(whole) = parse_spoken_integer(num_str) else {
+                continue;
+            };
+            if let Some(frac_m) = caps.name("frac") {
+                let Some(frac) = parse_spoken_frac_digits(frac_m.as_str()) else {
+                    continue;
+                };
+                format!("{whole}.{frac}%")
+            } else {
+                format!("{whole}%")
+            }
+        };
+        if formatted != &text[s..e] {
+            replacements.push((s, e, formatted));
+        }
+    }
+
+    if replacements.is_empty() {
+        return (text.to_owned(), false);
+    }
+
+    replacements.sort_by_key(|&(s, _, _)| s);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    for (s, e, repl) in replacements {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..s]);
+        if &text[s..e] != repl.as_str() {
+            changed = true;
+        }
+        out.push_str(&repl);
+        cursor = e;
+    }
+    out.push_str(&text[cursor..]);
+    (out, changed)
 }
 
 #[cfg(test)]
@@ -4843,5 +5262,70 @@ mod tests {
         );
         assert_eq!(strip_vocal_fillers("Um!", ""), ("Um!".into(), false));
         assert_eq!(strip_vocal_fillers("um's", ""), ("um's".into(), false));
+    }
+
+    #[test]
+    fn fix_counts_telemetry_tracks_fillers_corrections_dictionary_and_lists() {
+        let (stripped, filler_count) =
+            strip_vocal_fillers_counted("Um, let's uh check erm the logs.", "");
+        assert_eq!(stripped, "Let's check the logs.");
+        assert_eq!(filler_count, 3);
+
+        // Self-correction + vocab + list formatting telemetry.
+        let prep = prepare_dictation(
+            "Make a grocery list: apples, pears, sorry, peaches.",
+            "",
+        );
+        assert!(prep.self_corrected);
+        assert!(prep.list_formatted);
+        assert_eq!(prep.fixes.corrections, 2); // 1 self-correction + 1 list format
+        assert_eq!(prep.fixes.dictionary, 0);
+
+        let vocab_prep = prepare_dictation("um run ollama and open code locally", "Ollama, OpenCode");
+        assert_eq!(vocab_prep.corrected, "um run Ollama and OpenCode locally");
+        assert_eq!(vocab_prep.fixes.dictionary, 2);
+        assert!(!vocab_prep.list_formatted);
+
+        // fixes_after_cleanup counts vocal fillers removed by cleanup or strip_vocal_fillers.
+        let after_fixes = vocab_prep.fixes_after_cleanup("Run Ollama and OpenCode locally.");
+        assert_eq!(after_fixes.fillers, 1);
+        assert_eq!(after_fixes.dictionary, 2);
+        assert_eq!(after_fixes.total(), 3);
+    }
+
+    #[test]
+    fn normalize_spoken_numbers_and_currency_formats_safely() {
+        for (raw, expected) in [
+            ("It costs twenty five dollars.", "It costs $25."),
+            ("Total is twelve dollars and fifty cents today.", "Total is $12.50 today."),
+            ("Budget is two thousand five hundred dollars.", "Budget is $2,500."),
+            ("Only fifty cents left.", "Only $0.50 left."),
+            ("Pay twenty euros please.", "Pay €20 please."),
+            ("Meet at three thirty pm tomorrow.", "Meet at 3:30 PM tomorrow."),
+            ("Wake up at three oh five am.", "Wake up at 3:05 AM."),
+            ("Call at three thirty p.m.", "Call at 3:30 PM."),
+            ("Call at three thirty p.m. tomorrow.", "Call at 3:30 PM tomorrow."),
+            ("Save fifty percent right now.", "Save 50% right now."),
+            ("Rate rose two point five percent.", "Rate rose 2.5%."),
+            ("Give one hundred percent effort.", "Give 100% effort."),
+        ] {
+            let (out, changed) = normalize_spoken_numbers_and_currency(raw);
+            assert!(changed, "expected change for: {raw}");
+            assert_eq!(out, expected, "raw={raw}");
+        }
+
+        // Protected spans and ambiguous phrases must stay untouched.
+        for untouched in [
+            r#"She wrote "twenty five dollars" in quotes."#,
+            "Run `fifty percent` in code.",
+            "It weighs fifty pounds.",
+            "Bet a dollar on it.",
+            "Section three thirty has details.",
+            "Already $25 and 3:30 PM and 50%.",
+        ] {
+            let (out, changed) = normalize_spoken_numbers_and_currency(untouched);
+            assert!(!changed, "must not modify: {untouched} -> {out}");
+            assert_eq!(out, untouched);
+        }
     }
 }
