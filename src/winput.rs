@@ -68,11 +68,95 @@ pub(crate) fn copy_for_manual_paste(
     false
 }
 
+/// Virtual-key codes for supported ergonomic mouse-button dictation triggers.
+pub const VK_MBUTTON: i32 = 0x04;
+pub const VK_XBUTTON1: i32 = 0x05;
+pub const VK_XBUTTON2: i32 = 0x06;
+
+/// Metadata for supported mouse-button hotkeys: `(setting_id, human_label, virtual_key)`.
+#[allow(dead_code)]
+pub const MOUSE_BUTTON_BINDINGS: &[(&str, &str, i32)] = &[
+    ("mouse_back", "Mouse Back", VK_XBUTTON1),
+    ("mouse_forward", "Mouse Forward", VK_XBUTTON2),
+    ("mouse_middle", "Mouse Middle", VK_MBUTTON),
+];
+
+/// Maps a mouse-button hotkey ID (`mouse_back`, `mouse_forward`, `mouse_middle`) to its Win32 VK code.
+pub fn mouse_button_binding(name: &str) -> Option<i32> {
+    MOUSE_BUTTON_BINDINGS
+        .iter()
+        .find(|&&(id, _, _)| id == name)
+        .map(|&(_, _, vk)| vk)
+}
+
+/// Formats any supported hotkey identifier (legacy key, mouse button, controller button,
+/// or registered chord) into a human-readable UI label.
+#[allow(dead_code)]
+pub fn hotkey_label(value: &str) -> String {
+    if let Some(hk) = crate::settings_bridge::parse_hotkey(value) {
+        return hk.label().to_owned();
+    }
+    if let Some(&(_, label, _)) = MOUSE_BUTTON_BINDINGS.iter().find(|&&(id, _, _)| id == value) {
+        return label.to_owned();
+    }
+    if let Some(rest) = value.strip_prefix("controller_") {
+        let pretty = rest
+            .split('_')
+            .filter(|part| !part.is_empty())
+            .map(|part| match part {
+                "dpad" => "D-Pad".to_owned(),
+                "a" | "b" | "x" | "y" => part.to_ascii_uppercase(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !pretty.is_empty() {
+            return format!("Controller {pretty}");
+        }
+    }
+    value
+        .split('+')
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "ctrl" => "Ctrl".into(),
+            "alt" => "Alt".into(),
+            "shift" => "Shift".into(),
+            "arrow_right" => "Right Arrow".into(),
+            "arrow_left" => "Left Arrow".into(),
+            "arrow_up" => "Up Arrow".into(),
+            "arrow_down" => "Down Arrow".into(),
+            "page_up" => "Page Up".into(),
+            "page_down" => "Page Down".into(),
+            "space" => "Space".into(),
+            "enter" => "Enter".into(),
+            "backspace" => "Backspace".into(),
+            "insert" => "Insert".into(),
+            "delete" => "Delete".into(),
+            "home" => "Home".into(),
+            "end" => "End".into(),
+            other => other.to_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Returns `true` when `value` parses as any supported dictation hotkey binding.
+#[allow(dead_code)]
+pub fn is_valid_hotkey_binding(value: &str) -> bool {
+    binding(value).is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binding {
     Legacy(Hotkey),
     Registered { modifiers: u32, key: u32 },
     Controller(u16),
+    MouseButton(i32),
 }
 
 fn binding(value: &str) -> Option<Binding> {
@@ -81,6 +165,9 @@ fn binding(value: &str) -> Option<Binding> {
     }
     if let Some(button) = crate::controller::binding(value) {
         return Some(Binding::Controller(button));
+    }
+    if let Some(vk) = mouse_button_binding(value) {
+        return Some(Binding::MouseButton(vk));
     }
     if value.len() > 32 || matches!(value, "alt+f4" | "ctrl+alt+delete") {
         return None;
@@ -125,6 +212,9 @@ type Assessment = (&'static str, &'static str);
 fn usage_check(value: &str, parsed: Binding) -> Assessment {
     if matches!(parsed, Binding::Controller(_)) {
         return ("warning", "Other apps still receive this button. Use a button they do not need.");
+    }
+    if matches!(parsed, Binding::MouseButton(_)) {
+        return ("warning", "Other apps may still see this mouse button. Use a button they do not need.");
     }
     let Binding::Registered { modifiers, key } = parsed else { return ("clear", "") };
     if matches!(value, "ctrl+1" | "ctrl+2" | "ctrl+3" | "ctrl+4" | "ctrl+k" | "ctrl+s" | "ctrl+enter") {
@@ -393,7 +483,7 @@ mod imp {
                     proposed.assistant_hotkey = None;
                 }
             }
-            Binding::Registered { .. } | Binding::Controller(_) => {
+            Binding::Registered { .. } | Binding::Controller(_) | Binding::MouseButton(_) => {
                 proposed.registered_hotkey = Some(choice.into());
                 if proposed.command_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
                     proposed.command_hotkey = None;
@@ -463,6 +553,7 @@ mod imp {
             Binding::Legacy(key) => !down(vk(key)),
             Binding::Registered { key, .. } => !down(key as i32),
             Binding::Controller(button) => !crate::controller::read().into_iter().flatten().any(|pad| pad & button != 0),
+            Binding::MouseButton(vk) => !down(vk),
         } && !modifiers_down();
         if (check.0 == "warning" && !allow_warning) || !ready || !write_hotkey(core, &request.choice, parsed) {
             let failed = proposed.is_some_and(|registration| !registration.release());
@@ -832,7 +923,7 @@ mod imp {
                         OBSERVED_PRESS.set(None);
                         OBSERVED_DOWN.set(false);
                     }
-                    let (hot, registered, required_modifiers, pad_button, cmd_hot, asst_hot) = {
+                    let (hot, registered, required_modifiers, pad_button, mouse_button, cmd_hot, asst_hot) = {
                         let settings = core.settings.lock().unwrap();
                         let cmd_hot = resolve_command_hotkey(
                             settings.command_hotkey,
@@ -851,7 +942,7 @@ mod imp {
                         .unwrap_or(0);
                         match active {
                             Some(Binding::Registered { modifiers, key }) => {
-                                (key as i32, true, modifiers, None, cmd_hot, asst_hot)
+                                (key as i32, true, modifiers, None, None, cmd_hot, asst_hot)
                             }
                             _ => {
                                 let hot = (settings.registered_hotkey.is_none())
@@ -861,7 +952,11 @@ mod imp {
                                     .registered_hotkey
                                     .as_deref()
                                     .and_then(crate::controller::binding);
-                                (hot, false, 0, button, cmd_hot, asst_hot)
+                                let mouse = settings
+                                    .registered_hotkey
+                                    .as_deref()
+                                    .and_then(super::mouse_button_binding);
+                                (hot, false, 0, button, mouse, cmd_hot, asst_hot)
                             }
                         }
                     };
@@ -889,7 +984,8 @@ mod imp {
                         }
                         st = St::WaitRelease;
                     }
-                    let trigger_down = controller_down || (hot != 0 && down(hot));
+                    let mouse_down = mouse_button.is_some_and(down);
+                    let trigger_down = controller_down || mouse_down || (hot != 0 && down(hot));
                     let held_modifiers = [(1, 0x12), (2, 0x11), (4, 0x10)].iter()
                         .any(|(flag, key)| required_modifiers & flag != 0 && down(*key));
                     let is_down = trigger_down || held_modifiers;
@@ -943,7 +1039,7 @@ mod imp {
                                         trigger_up: (!trigger_down).then(Instant::now),
                                         announced: false,
                                         target: if registered { message_edge.flatten() } else { capture_target() },
-                                        before: if pad_button.is_some() { [false; 256] } else { other_keys(hot) },
+                                        before: if pad_button.is_some() || mouse_button.is_some() { [false; 256] } else { other_keys(hot) },
                                     },
                                     Phase::Recording => St::Finishing,
                                     Phase::Working => St::WaitRelease,
@@ -961,8 +1057,10 @@ mod imp {
                             } else if trigger_up.is_none() {
                                 trigger_up = Some(Instant::now());
                             }
-                            let shortcut = pad_button.is_none() && other_keys(hot).iter().enumerate()
-                                .any(|(key, &pressed)| pressed && !before[key] && key != VK_ESCAPE as usize);
+                            let shortcut = pad_button.is_none()
+                                && mouse_button.is_none()
+                                && other_keys(hot).iter().enumerate()
+                                    .any(|(key, &pressed)| pressed && !before[key] && key != VK_ESCAPE as usize);
                             let held = trigger_up.unwrap_or_else(Instant::now).duration_since(at).as_secs_f32();
                             if shortcut || down(VK_ESCAPE) {
                                 if announced {
@@ -1217,6 +1315,57 @@ mod imp {
         }
         Err("Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr.".into())
     }
+
+    #[allow(dead_code)]
+    pub fn paste_rich_html_and_restore(
+        plain_text: &str,
+        html_fragment: &str,
+        target: Option<Target>,
+        allow_ctrl_v: bool,
+        restore_clipboard: bool,
+    ) -> Result<Delivery, DeliveryError> {
+        let target = target.ok_or("No verified destination. Your text was kept in Draftr.")?;
+        let count = plain_text.encode_utf16().count();
+        if count == 0
+            || count > MAX_CLIPBOARD_UNITS
+            || plain_text.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+            })
+        {
+            return Err("This text needs manual paste. It was kept in Draftr.".into());
+        }
+        if !allow_ctrl_v {
+            return Err(
+                "Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr."
+                    .into(),
+            );
+        }
+        let started = Instant::now();
+        loop {
+            let (foreground, modifiers) = (capture_target(), modifiers_down());
+            admit_delivery(target, foreground, false)?;
+            if !modifiers || started.elapsed() >= Duration::from_millis(1500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let ready = || {
+            let (foreground, modifiers) = (capture_target(), modifiers_down());
+            admit_delivery(target, foreground, modifiers).map_err(DeliveryError::from)
+        };
+        ready()?;
+        super::clipboard_paste::paste_rich_html_and_restore(
+            plain_text,
+            html_fragment,
+            target,
+            restore_clipboard,
+            ready,
+        )
+    }
+
+    #[allow(unused_imports)]
+    pub use super::clipboard_paste::{format_cf_html, spawn_post_paste_edit_observer};
 
     pub(crate) fn delivery_status() -> serde_json::Value {
         super::clipboard_paste::pending_status()
@@ -1531,6 +1680,20 @@ mod imp {
         hwnd != 0 && unsafe { IsWindowVisible(hwnd as HWND) != 0 } && !is_parked()
     }
 
+    /// Hides or reveals a top-level Draftr HWND from screen capture/sharing via
+    /// Win32 `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` / `WDA_NONE`).
+    /// Gracefully returns `false` on older Windows builds or invalid handles.
+    pub fn set_window_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+        if hwnd == 0 {
+            return false;
+        }
+        let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        unsafe { SetWindowDisplayAffinity(hwnd as HWND, affinity) != 0 }
+    }
+
     pub(crate) fn show_quit_error(hwnd: isize) {
         use windows_sys::w;
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -1606,6 +1769,30 @@ mod imp {
     }
     pub fn window_visible(_hwnd: isize) -> bool {
         true
+    }
+    #[allow(dead_code)]
+    pub fn set_window_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn paste_rich_html_and_restore(
+        _plain_text: &str,
+        _html_fragment: &str,
+        _target: Option<Target>,
+        _allow_ctrl_v: bool,
+        _restore_clipboard: bool,
+    ) -> Result<Delivery, DeliveryError> {
+        Err("typing into other apps only works on Windows".into())
+    }
+    #[allow(dead_code)]
+    pub fn spawn_post_paste_edit_observer<F>(
+        _target: Target,
+        _pasted_text: String,
+        _existing_entries: Vec<crate::dictionary::DictionaryEntry>,
+        _on_candidates: F,
+    ) where
+        F: FnOnce(Vec<(String, String)>) + Send + 'static,
+    {
     }
 }
 
@@ -1814,5 +2001,107 @@ mod tests {
             focus: empty_hwnd as isize,
         };
         assert_eq!(empty_target.browser_tone_title(), None);
+    }
+
+    #[test]
+    fn mouse_button_bindings_parse_label_and_warn_ergonomically() {
+        assert_eq!(mouse_button_binding("mouse_back"), Some(VK_XBUTTON1));
+        assert_eq!(mouse_button_binding("mouse_forward"), Some(VK_XBUTTON2));
+        assert_eq!(mouse_button_binding("mouse_middle"), Some(VK_MBUTTON));
+        assert_eq!(mouse_button_binding("mouse_left"), None);
+        assert_eq!(mouse_button_binding("mouse_right"), None);
+
+        assert_eq!(binding("mouse_back"), Some(Binding::MouseButton(0x05)));
+        assert_eq!(binding("mouse_forward"), Some(Binding::MouseButton(0x06)));
+        assert_eq!(binding("mouse_middle"), Some(Binding::MouseButton(0x04)));
+        assert!(is_valid_hotkey_binding("mouse_back"));
+        assert!(!is_valid_hotkey_binding("mouse_left"));
+
+        assert_eq!(hotkey_label("mouse_back"), "Mouse Back");
+        assert_eq!(hotkey_label("mouse_forward"), "Mouse Forward");
+        assert_eq!(hotkey_label("mouse_middle"), "Mouse Middle");
+        assert_eq!(hotkey_label("ctrl+shift+f8"), "Ctrl + Shift + F8");
+        assert_eq!(hotkey_label("controller_left_bumper"), "Controller Left Bumper");
+
+        for id in ["mouse_back", "mouse_forward", "mouse_middle"] {
+            let parsed = binding(id).unwrap();
+            let (level, msg) = usage_check(id, parsed);
+            assert_eq!(level, "warning");
+            assert!(msg.contains("mouse button"), "unexpected message: {msg}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mouse_button_hotkey_saves_with_warning_acknowledgement() {
+        use std::sync::atomic::Ordering;
+        let (core, _) = crate::engine::Core::new(crate::storage::Settings::default(), true);
+        core.capture_paused.store(true, Ordering::Release);
+        assert_eq!(check_hotkey(&core, "mouse_back").0, "warning");
+        assert!(!save_hotkey(&core, "mouse_back", false));
+        assert!(save_hotkey(&core, "mouse_back", true));
+        assert_eq!(
+            core.settings.lock().unwrap().registered_hotkey.as_deref(),
+            Some("mouse_back")
+        );
+        assert!(save_hotkey(&core, "mouse_forward", true));
+        assert_eq!(
+            core.settings.lock().unwrap().registered_hotkey.as_deref(),
+            Some("mouse_forward")
+        );
+        assert!(save_hotkey(&core, "mouse_middle", true));
+        assert_eq!(
+            core.settings.lock().unwrap().registered_hotkey.as_deref(),
+            Some("mouse_middle")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclude_from_capture_handles_zero_and_toggles_on_test_window() {
+        use windows_sys::w;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+            WDA_NONE, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+        assert!(!set_window_exclude_from_capture(0, true));
+        assert!(!set_window_exclude_from_capture(0, false));
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DestroyWindow(self.0) };
+                }
+            }
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Draftr Display Affinity Test"),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                120,
+                40,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let _guard = TestWindow(hwnd);
+        if set_window_exclude_from_capture(hwnd as isize, true) {
+            let mut affinity = 0u32;
+            assert_ne!(unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }, 0);
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+
+            assert!(set_window_exclude_from_capture(hwnd as isize, false));
+            assert_ne!(unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }, 0);
+            assert_eq!(affinity, WDA_NONE);
+        }
     }
 }

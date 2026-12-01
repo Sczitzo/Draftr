@@ -92,6 +92,7 @@ struct ActiveDelivery {
     utf16: Vec<u8>,
     ansi: Vec<u8>,
     oem: Vec<u8>,
+    html: Option<(u32, Vec<u8>)>,
     target_window: isize,
     target_pid: u32,
     focus_pid: u32,
@@ -105,6 +106,11 @@ struct ActiveDelivery {
 
 impl ActiveDelivery {
     fn format_bytes(&self, format: u32) -> Option<&[u8]> {
+        if let Some((html_fmt, ref bytes)) = self.html {
+            if format == html_fmt {
+                return Some(bytes);
+            }
+        }
         match format {
             CF_UNICODETEXT => Some(&self.utf16),
             CF_TEXT => Some(&self.ansi),
@@ -139,6 +145,52 @@ static ACTIVE: Mutex<Option<ActiveDelivery>> = Mutex::new(None);
 static PENDING: Mutex<Option<PendingRecovery>> = Mutex::new(None);
 static OWNER: Mutex<Option<OwnerState>> = Mutex::new(None);
 static PRIVACY_FORMATS: OnceLock<Option<[u32; 3]>> = OnceLock::new();
+static CF_HTML_FORMAT: OnceLock<Option<u32>> = OnceLock::new();
+#[allow(dead_code)]
+static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cf_html_format() -> Option<u32> {
+    *CF_HTML_FORMAT.get_or_init(|| {
+        let w = wide("HTML Format");
+        let id = unsafe { RegisterClipboardFormatW(w.as_ptr()) };
+        (id != 0).then_some(id)
+    })
+}
+
+/// Builds a spec-compliant Windows `CF_HTML` (`HTML Format`) payload with exact 10-digit
+/// UTF-8 byte offsets for `StartHTML`, `EndHTML`, `StartFragment`, and `EndFragment`.
+pub fn format_cf_html(fragment: &str) -> String {
+    const HEADER_TEMPLATE: &str = "Version:0.9\r\n\
+StartHTML:0000000000\r\n\
+EndHTML:0000000000\r\n\
+StartFragment:0000000000\r\n\
+EndFragment:0000000000\r\n";
+    const HTML_PREFIX: &str = "<html><body>\r\n<!--StartFragment-->";
+    const HTML_SUFFIX: &str = "<!--EndFragment-->\r\n</body></html>";
+
+    let clean = if fragment.contains('\0') {
+        std::borrow::Cow::Owned(fragment.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(fragment)
+    };
+    let start_html = HEADER_TEMPLATE.len();
+    let start_fragment = start_html + HTML_PREFIX.len();
+    let end_fragment = start_fragment + clean.len();
+    let end_html = end_fragment + HTML_SUFFIX.len();
+
+    let mut out = String::with_capacity(end_html);
+    out.push_str(&format!(
+        "Version:0.9\r\n\
+StartHTML:{start_html:010}\r\n\
+EndHTML:{end_html:010}\r\n\
+StartFragment:{start_fragment:010}\r\n\
+EndFragment:{end_fragment:010}\r\n"
+    ));
+    out.push_str(HTML_PREFIX);
+    out.push_str(&clean);
+    out.push_str(HTML_SUFFIX);
+    out
+}
 
 fn should_trigger_manual_restore(manual_restore: bool, reader_pid: u32, own_pid: u32) -> bool {
     manual_restore && (reader_pid == 0 || reader_pid != own_pid)
@@ -419,14 +471,23 @@ unsafe extern "system" fn owner_wnd_proc(
             }
             let payload = {
                 let guard = ACTIVE.lock().unwrap();
-                guard.as_ref().map(|d| (d.utf16.clone(), d.ansi.clone(), d.oem.clone()))
+                guard
+                    .as_ref()
+                    .map(|d| (d.utf16.clone(), d.ansi.clone(), d.oem.clone(), d.html.clone()))
             };
-            if let Some((utf16, ansi, oem)) = payload {
+            if let Some((utf16, ansi, oem, html)) = payload {
                 if unsafe { OpenClipboard(hwnd) } != 0 {
                     if unsafe { GetClipboardOwner() } == hwnd {
                         for (fmt, bytes) in [(CF_UNICODETEXT, &utf16), (CF_TEXT, &ansi), (CF_OEMTEXT, &oem)] {
                             if let Some(mem) = alloc_global(bytes) {
                                 if unsafe { SetClipboardData(fmt, mem) }.is_null() {
+                                    unsafe { GlobalFree(mem) };
+                                }
+                            }
+                        }
+                        if let Some((html_fmt, ref bytes)) = html {
+                            if let Some(mem) = alloc_global(bytes) {
+                                if unsafe { SetClipboardData(html_fmt, mem) }.is_null() {
                                     unsafe { GlobalFree(mem) };
                                 }
                             }
@@ -642,14 +703,31 @@ fn materialize_if_owned(owner: HWND, delivery: &ActiveDelivery) -> Option<u32> {
             return None;
         }
     }
+    if let Some((html_fmt, ref bytes)) = delivery.html {
+        let mem = alloc_global(bytes)?;
+        if unsafe { SetClipboardData(html_fmt, mem) }.is_null() {
+            unsafe { GlobalFree(mem) };
+            return None;
+        }
+    }
     Some(unsafe { GetClipboardSequenceNumber() })
 }
 
+#[cfg(test)]
 fn build_active(text: &str, target: Target) -> ActiveDelivery {
-    build_active_with_manual(text, target, false)
+    build_active_full(text, None, target, false)
 }
 
 fn build_active_with_manual(text: &str, target: Target, manual_restore: bool) -> ActiveDelivery {
+    build_active_full(text, None, target, manual_restore)
+}
+
+fn build_active_full(
+    text: &str,
+    html_fragment: Option<&str>,
+    target: Target,
+    manual_restore: bool,
+) -> ActiveDelivery {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
     let wide_units: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
     let mut utf16 = Vec::with_capacity(wide_units.len() * 2);
@@ -658,10 +736,20 @@ fn build_active_with_manual(text: &str, target: Target, manual_restore: bool) ->
     }
     let ansi = encode_multibyte(CP_ACP, &wide_units);
     let oem = encode_multibyte(CP_OEMCP, &wide_units);
+    let html = html_fragment
+        .filter(|frag| !frag.is_empty())
+        .and_then(|frag| {
+            let fmt = cf_html_format()?;
+            let cf = format_cf_html(frag);
+            let mut bytes = cf.into_bytes();
+            bytes.push(0);
+            Some((fmt, bytes))
+        });
     ActiveDelivery {
         utf16,
         ansi,
         oem,
+        html,
         target_window: target.window,
         target_pid: target.pid,
         focus_pid: target.focus_pid,
@@ -840,6 +928,7 @@ fn publish_delayed_clipboard_open(
         rollback_open_clipboard(owner, saved.clone());
         return Err(());
     }
+    let html_fmt = active.html.as_ref().map(|&(fmt, _)| fmt);
     // Set ACTIVE after EmptyClipboard() inside write_snapshot_open_clipboard() so a
     // synchronous WM_DESTROYCLIPBOARD from replacing our own prior ownership cannot wipe it.
     *ACTIVE.lock().unwrap() = Some(active);
@@ -850,6 +939,15 @@ fn publish_delayed_clipboard_open(
         if unsafe { GetLastError() } != 0 {
             publish_ok = false;
             break;
+        }
+    }
+    if publish_ok {
+        if let Some(fmt) = html_fmt {
+            unsafe { SetLastError(0) };
+            let _ = unsafe { SetClipboardData(fmt, null_mut()) };
+            if unsafe { GetLastError() } != 0 {
+                publish_ok = false;
+            }
         }
     }
     if !publish_ok {
@@ -973,6 +1071,29 @@ pub(super) fn deliver(
     restore_clipboard: bool,
     ready: impl Fn() -> Result<(), DeliveryError>,
 ) -> Result<Delivery, DeliveryError> {
+    deliver_with_html(text, None, target, restore_clipboard, ready)
+}
+
+/// Perform one verified Ctrl+V paste publishing both Windows `CF_HTML` (`HTML Format`) and
+/// `CF_UNICODETEXT`/`CF_TEXT`/`CF_OEMTEXT` via delayed rendering, preserving automatic
+/// clipboard snapshot and restore safety.
+pub(super) fn paste_rich_html_and_restore(
+    plain_text: &str,
+    html_fragment: &str,
+    target: Target,
+    restore_clipboard: bool,
+    ready: impl Fn() -> Result<(), DeliveryError>,
+) -> Result<Delivery, DeliveryError> {
+    deliver_with_html(plain_text, Some(html_fragment), target, restore_clipboard, ready)
+}
+
+fn deliver_with_html(
+    text: &str,
+    html_fragment: Option<&str>,
+    target: Target,
+    restore_clipboard: bool,
+    ready: impl Fn() -> Result<(), DeliveryError>,
+) -> Result<Delivery, DeliveryError> {
     let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
     *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
     if PENDING.lock().unwrap().is_some() {
@@ -988,7 +1109,7 @@ pub(super) fn deliver(
     })?;
 
     ready()?;
-    let active = build_active(text, target);
+    let active = build_active_full(text, html_fragment, target, false);
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
@@ -1495,6 +1616,303 @@ pub(crate) fn discard_pending(confirmed: bool) -> serde_json::Value {
 
 pub(crate) fn prewarm_owner() {
     let _ = ensure_owner();
+}
+
+/// Fail-closed check: returns `true` if `pid` is elevated (admin) or cannot be inspected.
+#[allow(dead_code)]
+fn is_target_elevated_or_unreadable(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return true;
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return true;
+        }
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(proc, TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            CloseHandle(proc);
+            return true;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 1 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        CloseHandle(proc);
+        ok == 0 || elevation.TokenIsElevated != 0
+    }
+}
+
+#[allow(dead_code)]
+fn is_foreground_still_target(target: Target) -> bool {
+    if target.window == 0 {
+        return false;
+    }
+    let hwnd = target.window as HWND;
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return false;
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    thread == target.thread && pid == target.pid
+}
+
+/// Read-only Windows UI Automation text probe on the currently focused element.
+/// Fail-closed: returns `None` if `CurrentIsPassword` is true or errors, or if the
+/// focused element does not belong to `target.pid` / `target.focus_pid`.
+#[allow(dead_code)]
+fn read_focused_uia_text(target: Target) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
+        UIA_TextPatternId, UIA_ValuePatternId,
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let elem = unsafe { uia.GetFocusedElement() }.ok()?;
+
+    // Strictly abort on password controls (or when password status cannot be verified).
+    if unsafe { elem.CurrentIsPassword() }.map_or(true, |b| b.as_bool()) {
+        return None;
+    }
+
+    if let Ok(elem_pid) = unsafe { elem.CurrentProcessId() } {
+        let elem_pid = elem_pid as u32;
+        if elem_pid != 0 && elem_pid != target.pid && elem_pid != target.focus_pid {
+            return None;
+        }
+    }
+
+    if let Ok(val_pat) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+    {
+        if let Ok(bstr) = unsafe { val_pat.CurrentValue() } {
+            let s = bstr.to_string();
+            if !s.trim().is_empty() {
+                return Some(s);
+            }
+        }
+    }
+
+    if let Ok(txt_pat) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    {
+        if let Ok(range) = unsafe { txt_pat.DocumentRange() } {
+            if let Ok(bstr) = unsafe { range.GetText(4096) } {
+                let s = bstr.to_string();
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extracts a bounded slice from `field_text` aligned around `pasted` so post-paste
+/// edit diffing works cleanly even inside multi-paragraph editors.
+#[allow(dead_code)]
+fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String> {
+    let pasted_trim = pasted.trim();
+    let field_trim = field_text.trim();
+    if pasted_trim.is_empty() || field_trim.is_empty() || pasted_trim == field_trim {
+        return None;
+    }
+
+    let pasted_words: Vec<&str> = pasted_trim.split_whitespace().collect();
+    if pasted_words.is_empty() {
+        return None;
+    }
+    let field_words: Vec<&str> = field_trim.split_whitespace().take(4_000).collect();
+    if field_words.is_empty() {
+        return None;
+    }
+
+    let pasted_lower: Vec<String> = pasted_words
+        .iter()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if pasted_lower.is_empty() {
+        return None;
+    }
+    let field_lower: Vec<String> = field_words
+        .iter()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+
+    if field_trim.chars().count() <= 4_000
+        && field_words.len() <= 160
+        && field_words.len() <= pasted_words.len().saturating_add(6)
+    {
+        if pasted_lower.len() <= 1 && field_lower.len() <= 2 {
+            return Some(field_trim.to_owned());
+        }
+        let shared = pasted_lower
+            .iter()
+            .filter(|pw| field_lower.iter().any(|fw| fw == *pw))
+            .count();
+        return (shared > 0).then(|| field_trim.to_owned());
+    }
+
+    let win_len = pasted_words.len().min(field_words.len());
+    let mut best_score = 0usize;
+    let mut best_start = 0usize;
+    let max_start = field_words.len().saturating_sub(win_len);
+    for start in 0..=max_start {
+        let mut score = 0usize;
+        for (offset, pw) in pasted_lower.iter().enumerate() {
+            if let Some(fw) = field_lower.get(start + offset) {
+                if fw == pw {
+                    score += 2;
+                }
+            }
+        }
+        // Check unordered overlap for minor insertions/deletions within the window.
+        let window_slice = &field_lower[start..start + win_len];
+        for pw in &pasted_lower {
+            if window_slice.iter().any(|fw| fw == pw) {
+                score += 1;
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+    }
+
+    // Require meaningful token overlap so we never diff unrelated paragraphs.
+    let min_required = if pasted_lower.len() <= 2 { 1 } else { pasted_lower.len() };
+    if best_score < min_required {
+        return None;
+    }
+
+    let slice = field_words[best_start..(best_start + win_len).min(field_words.len())].join(" ");
+    if slice.trim() == pasted_trim || slice.chars().count() > 4_000 {
+        return None;
+    }
+    Some(slice)
+}
+
+/// Opt-in, strictly read-only Windows UI Automation post-paste edit observer.
+///
+/// After a confirmed paste into an external non-elevated, non-password window, spawns a
+/// short-lived background thread that probes the focused UIA element at `t + 6s` and
+/// `t + 12s`, aborts immediately if focus changes or the control is password/elevated,
+/// and invokes `on_candidates` with any `dictionary::extract_edit_candidates` matches.
+#[allow(dead_code)]
+pub fn spawn_post_paste_edit_observer<F>(
+    target: Target,
+    pasted_text: String,
+    existing_entries: Vec<crate::dictionary::DictionaryEntry>,
+    on_candidates: F,
+) where
+    F: FnOnce(Vec<(String, String)>) + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+
+    if target.window == 0
+        || target.is_ours()
+        || pasted_text.trim().is_empty()
+        || pasted_text.chars().count() > 4_000
+    {
+        return;
+    }
+
+    let my_gen = OBSERVER_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _ = std::thread::Builder::new()
+        .name("uia-edit-observer".into())
+        .spawn(move || {
+            if !is_foreground_still_target(target)
+                || is_target_elevated_or_unreadable(target.pid)
+            {
+                return;
+            }
+
+            let wait_until = |deadline: Instant| -> bool {
+                while Instant::now() < deadline {
+                    if OBSERVER_GEN.load(Ordering::Acquire) != my_gen
+                        || !is_foreground_still_target(target)
+                    {
+                        return false;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(250)));
+                }
+                OBSERVER_GEN.load(Ordering::Acquire) == my_gen
+                    && is_foreground_still_target(target)
+            };
+
+            let start = Instant::now();
+            if !wait_until(start + Duration::from_secs(6)) {
+                return;
+            }
+            let cands_6s = read_focused_uia_text(target)
+                .and_then(|field| extract_relevant_edit_window(&pasted_text, &field))
+                .map(|win| {
+                    crate::dictionary::extract_edit_candidates(&pasted_text, &win, &existing_entries)
+                })
+                .unwrap_or_default();
+
+            if !wait_until(start + Duration::from_secs(12)) {
+                if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
+                    on_candidates(cands_6s);
+                }
+                return;
+            }
+            let cands_12s = read_focused_uia_text(target)
+                .and_then(|field| extract_relevant_edit_window(&pasted_text, &field))
+                .map(|win| {
+                    crate::dictionary::extract_edit_candidates(&pasted_text, &win, &existing_entries)
+                })
+                .unwrap_or_default();
+
+            let best = if !cands_12s.is_empty() {
+                cands_12s
+            } else {
+                cands_6s
+            };
+            if !best.is_empty() {
+                on_candidates(best);
+            }
+        });
 }
 
 pub(crate) fn shutdown() {
@@ -2066,5 +2484,123 @@ mod tests {
         let item = pending.as_ref().expect("prev must be preserved in PENDING");
         assert_eq!(item.saved, prev);
         assert_eq!(item.delivery_seq, 51);
+    }
+
+    fn parse_cf_html_header(cf: &str) -> (usize, usize, usize, usize) {
+        let mut start_html = None;
+        let mut end_html = None;
+        let mut start_frag = None;
+        let mut end_frag = None;
+        for line in cf.split("\r\n") {
+            if let Some(v) = line.strip_prefix("StartHTML:") {
+                start_html = v.parse().ok();
+            } else if let Some(v) = line.strip_prefix("EndHTML:") {
+                end_html = v.parse().ok();
+            } else if let Some(v) = line.strip_prefix("StartFragment:") {
+                start_frag = v.parse().ok();
+            } else if let Some(v) = line.strip_prefix("EndFragment:") {
+                end_frag = v.parse().ok();
+            } else if line.starts_with("<html>") {
+                break;
+            }
+        }
+        (
+            start_html.expect("StartHTML header"),
+            end_html.expect("EndHTML header"),
+            start_frag.expect("StartFragment header"),
+            end_frag.expect("EndFragment header"),
+        )
+    }
+
+    #[test]
+    fn format_cf_html_computes_exact_utf8_byte_offsets_for_ascii_and_multibyte() {
+        for fragment in [
+            "",
+            "<p>Hello <strong>world</strong>!</p>",
+            "<p>Café résumé — 日本語テスト 🚀🎉 <a href=\"https://example.com\">link</a></p>",
+            "<ul><li>Item 1 — naïve</li><li>Item 2 🧠</li></ul>",
+        ] {
+            let cf = format_cf_html(fragment);
+            assert!(cf.starts_with("Version:0.9\r\n"));
+            let (sh, eh, sf, ef) = parse_cf_html_header(&cf);
+            let bytes = cf.as_bytes();
+            assert_eq!(eh, bytes.len(), "EndHTML must equal total UTF-8 byte length");
+            assert!(sh < sf && sf <= ef && ef < eh);
+            let html_slice = std::str::from_utf8(&bytes[sh..eh]).unwrap();
+            assert!(html_slice.starts_with("<html><body>\r\n<!--StartFragment-->"));
+            assert!(html_slice.ends_with("<!--EndFragment-->\r\n</body></html>"));
+            let frag_slice = std::str::from_utf8(&bytes[sf..ef]).unwrap();
+            assert_eq!(frag_slice, fragment);
+        }
+
+        // Embedded NUL bytes are stripped while keeping offsets exact.
+        let cleaned = format_cf_html("<p>hi\0there</p>");
+        let (_, eh, sf, ef) = parse_cf_html_header(&cleaned);
+        assert_eq!(eh, cleaned.len());
+        assert_eq!(&cleaned[sf..ef], "<p>hithere</p>");
+    }
+
+    #[test]
+    fn active_delivery_with_rich_html_serves_cf_html_alongside_unicode_text() {
+        let target = Target::fixture();
+        let active = build_active_full(
+            "Bold text 🚀",
+            Some("<p><strong>Bold</strong> text 🚀</p>"),
+            target,
+            false,
+        );
+        let (html_fmt, _) = active.html.as_ref().expect("CF_HTML format should be registered");
+        assert!(*html_fmt >= 0xC000);
+        let served = active.format_bytes(*html_fmt).expect("format_bytes serves CF_HTML");
+        assert_eq!(served.last(), Some(&0), "CF_HTML clipboard payload must be NUL-terminated");
+        let without_nul = std::str::from_utf8(&served[..served.len() - 1]).unwrap();
+        let (_, eh, sf, ef) = parse_cf_html_header(without_nul);
+        assert_eq!(eh, without_nul.len());
+        assert_eq!(&without_nul[sf..ef], "<p><strong>Bold</strong> text 🚀</p>");
+        assert!(active.format_bytes(CF_UNICODETEXT).is_some());
+        assert!(active.format_bytes(CF_TEXT).is_some());
+        assert!(active.format_bytes(CF_OEMTEXT).is_some());
+    }
+
+    #[test]
+    fn post_paste_edit_window_aligns_inside_long_documents_and_feeds_dictionary_candidates() {
+        // Unchanged text returns None.
+        assert_eq!(extract_relevant_edit_window("hello world", "hello world"), None);
+
+        // Short edited field returns the edited text and extracts proper-noun correction.
+        let win = extract_relevant_edit_window(
+            "I tried wispr today",
+            "I tried Wispr today",
+        )
+        .expect("should detect edit");
+        let cands = crate::dictionary::extract_edit_candidates("I tried wispr today", &win, &[]);
+        assert_eq!(cands, vec![("wispr".to_owned(), "Wispr".to_owned())]);
+
+        // Long multi-paragraph document locates only the pasted span.
+        let mut long_doc = "Earlier paragraph with completely different context. ".repeat(40);
+        long_doc.push_str("Please review the Parakeet model notes tomorrow. ");
+        long_doc.push_str(&"Trailing signature text and footer details. ".repeat(30));
+        let pasted = "Please review the parakeet model notes tomorrow.";
+        let aligned = extract_relevant_edit_window(pasted, &long_doc)
+            .expect("should locate aligned window inside long document");
+        let cands = crate::dictionary::extract_edit_candidates(pasted, &aligned, &[]);
+        assert_eq!(cands, vec![("parakeet".to_owned(), "Parakeet".to_owned())]);
+
+        // Unrelated text returns None.
+        assert_eq!(
+            extract_relevant_edit_window(
+                "ship the release tonight",
+                "completely unrelated banana elephant giraffe"
+            ),
+            None
+        );
+
+        // Guardrails: own PID and empty text never spawn an observer or invoke callback.
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&called);
+        spawn_post_paste_edit_observer(Target::our_fixture(), "hello".into(), Vec::new(), move |_| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

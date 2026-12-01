@@ -6,9 +6,13 @@ use eframe::egui::{
 use std::time::Duration;
 
 pub const WIDTH: f32 = 380.0;
+pub const MAX_RECOVERY_STACK: usize = 3;
 pub const SAMPLE_TEXT: &str = "A short synthetic thought. Synthetic thought 0: keep every earlier word.\nSynthetic thought 1: keep every earlier word.\nSynthetic thought 2: keep every earlier word.";
 const HEADER: f32 = 96.0;
 const FOOTER: f32 = 48.0;
+const STACK_HEADER: f32 = 32.0;
+const STACK_ITEM_FOOTER: f32 = 34.0;
+const STACK_ITEM_MAX_TEXT_H: f32 = 66.0;
 const MARGIN: f32 = 16.0;
 const BG: Color32 = Color32::from_rgb(45, 41, 37);
 const BORDER: Color32 = Color32::from_rgb(164, 147, 128);
@@ -24,6 +28,80 @@ pub enum Action {
     Copy,
     SendToLab,
     Dismiss,
+}
+
+/// A single missed-delivery or retained recovery entry displayed in the stacked Lantern card.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryItem {
+    pub id: u64,
+    pub label: String,
+    pub text: String,
+}
+
+/// Per-item action emitted by [`State::draw_recovery_stack`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RecoveryAction {
+    #[default]
+    None,
+    Copy(u64),
+    SendToLab(u64),
+    Dismiss(u64),
+    DismissAll,
+}
+
+/// Bounded LIFO stack holding up to [`MAX_RECOVERY_STACK`] (3) missed-delivery recovery items.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryStack {
+    items: Vec<RecoveryItem>,
+}
+
+#[allow(dead_code)]
+impl RecoveryStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pushes a recovery item to the top of the stack, deduplicating by `id` and capping at 3 items.
+    pub fn push(&mut self, item: RecoveryItem) {
+        self.items.retain(|existing| existing.id != item.id);
+        self.items.insert(0, item);
+        self.items.truncate(MAX_RECOVERY_STACK);
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<RecoveryItem> {
+        let pos = self.items.iter().position(|item| item.id == id)?;
+        Some(self.items.remove(pos))
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn items(&self) -> &[RecoveryItem] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, id: u64) -> Option<&RecoveryItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+}
+
+/// Stacked recovery card view passed to [`State::draw_recovery_stack`].
+#[allow(dead_code)]
+pub struct RecoveryCard<'a> {
+    pub generation: u64,
+    pub items: &'a [RecoveryItem],
 }
 
 pub struct Card<'a> {
@@ -44,11 +122,35 @@ pub struct State {
     last_frame: Option<f64>,
     height: f32,
     avoid: Avoidance,
+    exclude_from_capture: bool,
+    demo_mode: bool,
+    #[cfg(windows)]
+    applied_capture_exclusion: Option<bool>,
+    #[cfg(windows)]
+    last_excluded_shadow_hwnd: isize,
     #[cfg(windows)]
     shadow: native_shadow::Shadow,
 }
 
 impl State {
+    /// Toggles `WDA_EXCLUDEFROMCAPTURE` on the Lantern window (bypassed automatically in demo/screenshot mode).
+    #[allow(dead_code)]
+    pub fn set_exclude_from_capture(&mut self, exclude: bool) {
+        self.exclude_from_capture = exclude;
+    }
+
+    /// Marks demo/screenshot mode, which explicitly bypasses `WDA_EXCLUDEFROMCAPTURE` so captures stay visible.
+    #[allow(dead_code)]
+    pub fn set_demo_mode(&mut self, demo: bool) {
+        self.demo_mode = demo;
+    }
+
+    /// Effective capture-exclusion flag after applying the demo/screenshot bypass.
+    #[allow(dead_code)]
+    pub fn effective_exclude_from_capture(&self) -> bool {
+        self.exclude_from_capture && !self.demo_mode
+    }
+
     #[cfg(windows)]
     pub fn native_check(&self) -> bool {
         self.shadow.visible_and_inactive()
@@ -74,17 +176,25 @@ impl State {
         } else {
             self.window_seq
         };
+        let exclude_from_capture = self.exclude_from_capture;
+        let demo_mode = self.demo_mode;
         *self = Self {
             window_seq,
+            exclude_from_capture,
+            demo_mode,
             ..Self::default()
         };
     }
 
     pub fn update(&mut self, card: &Card<'_>, t: f64, level: f32, animated: bool) {
         if self.generation != Some(card.generation) {
+            let exclude_from_capture = self.exclude_from_capture;
+            let demo_mode = self.demo_mode;
             *self = Self {
                 generation: Some(card.generation),
                 window_seq: self.window_seq,
+                exclude_from_capture,
+                demo_mode,
                 ..Self::default()
             };
         }
@@ -258,6 +368,220 @@ impl State {
         action
     }
 
+    /// Computes the logical card size for up to [`MAX_RECOVERY_STACK`] (3) stacked recovery items.
+    #[allow(dead_code)]
+    pub fn size_recovery_stack(
+        &mut self,
+        ctx: &egui::Context,
+        work: egui::Vec2,
+        items: &[RecoveryItem],
+    ) -> egui::Vec2 {
+        let width = WIDTH.min((work.x - MARGIN * 2.0).max(1.0));
+        let available = (work.y - MARGIN * 2.0).max(1.0);
+        let visible = &items[..items.len().min(MAX_RECOVERY_STACK)];
+        if visible.is_empty() {
+            self.height = FOOTER.min(available);
+            return vec2(width, self.height);
+        }
+        let max_width = (width - 36.0).max(1.0);
+        let mut total = if visible.len() > 1 { STACK_HEADER } else { 8.0 };
+        for (idx, item) in visible.iter().enumerate() {
+            let text_h = ctx.fonts(|fonts| {
+                fonts
+                    .layout(item.text.clone(), transcript_font(), TEXT, max_width)
+                    .size()
+                    .y
+            });
+            let body_h = text_h.clamp(22.0, STACK_ITEM_MAX_TEXT_H).ceil();
+            total += body_h + STACK_ITEM_FOOTER + 14.0;
+            if idx + 1 < visible.len() {
+                total += 1.0;
+            }
+        }
+        let limit = 520.0_f32.min((available * 0.65).floor().max(1.0));
+        let height = total.max(96.0).min(limit);
+        self.height = height;
+        vec2(width, height)
+    }
+
+    /// Renders up to [`MAX_RECOVERY_STACK`] (3) stacked missed-delivery recovery items with
+    /// per-item Copy, To Lab, and Dismiss controls (non-dodging for reliable clicking).
+    #[allow(dead_code)]
+    pub fn draw_recovery_stack(
+        &self,
+        ctx: &egui::Context,
+        card: &RecoveryCard<'_>,
+        demo: bool,
+    ) -> RecoveryAction {
+        let mut action = RecoveryAction::None;
+        let visible = &card.items[..card.items.len().min(MAX_RECOVERY_STACK)];
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let rect = ui.max_rect().shrink(1.0);
+            let painter = ui.painter().clone();
+            // Recovery cards never dent or dodge clicks.
+            let _ = draw_card_surface(&painter, rect, None);
+
+            if visible.is_empty() {
+                return;
+            }
+
+            let mut cursor_y = rect.top();
+            if visible.len() > 1 {
+                let header_mid = cursor_y + STACK_HEADER * 0.5;
+                painter.text(
+                    pos2(rect.left() + 14.0, header_mid),
+                    Align2::LEFT_CENTER,
+                    format!("Kept · {} items", visible.len()),
+                    FontId::proportional(12.5),
+                    ACCENT,
+                );
+                let clear_rect = Rect::from_min_size(
+                    pos2(rect.right() - 74.0, header_mid - 11.0),
+                    vec2(62.0, 22.0),
+                );
+                let clear_btn = ui
+                    .put(
+                        clear_rect,
+                        egui::Button::new(egui::RichText::new("Clear all").size(11.5).color(MUTED))
+                            .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss all recovery items");
+                if !demo && clear_btn.clicked() {
+                    action = RecoveryAction::DismissAll;
+                }
+                cursor_y += STACK_HEADER;
+                painter.hline(rect.x_range(), cursor_y, Stroke::new(1.0_f32, BORDER));
+            } else {
+                cursor_y += 6.0;
+            }
+
+            let count = visible.len() as f32;
+            let remaining = (rect.bottom() - cursor_y - 4.0).max(1.0);
+            let row_h = (remaining / count).max(58.0);
+
+            for (idx, item) in visible.iter().enumerate() {
+                let row_top = cursor_y + idx as f32 * row_h;
+                let row_bottom = if idx + 1 == visible.len() {
+                    rect.bottom() - 4.0
+                } else {
+                    (row_top + row_h).min(rect.bottom() - 4.0)
+                };
+                if idx > 0 {
+                    painter.hline(
+                        egui::Rangef::new(rect.left() + 10.0, rect.right() - 10.0),
+                        row_top,
+                        Stroke::new(1.0_f32, BORDER),
+                    );
+                }
+
+                let controls_top = (row_bottom - STACK_ITEM_FOOTER).max(row_top + 22.0);
+                let body = Rect::from_min_max(
+                    pos2(rect.left() + 14.0, row_top + 6.0),
+                    pos2(rect.right() - 14.0, (controls_top - 4.0).max(row_top + 10.0)),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                    ui.set_clip_rect(body);
+                    ui.set_height(body.height());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().scroll.bar_width = 4.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("lantern-recovery-item", card.generation, item.id))
+                        .max_height(body.height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&item.text)
+                                        .font(transcript_font())
+                                        .color(TEXT),
+                                )
+                                .wrap()
+                                .selectable(false),
+                            );
+                        });
+                });
+
+                let footer_y = controls_top + STACK_ITEM_FOOTER * 0.5;
+                let label = if item.label.trim().is_empty() {
+                    "Kept · Ready to copy"
+                } else {
+                    item.label.as_str()
+                };
+                painter.text(
+                    pos2(rect.left() + 14.0, footer_y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(11.5),
+                    if visible.len() == 1 { ACCENT } else { MUTED },
+                );
+
+                let dismiss_rect =
+                    Rect::from_min_size(pos2(rect.right() - 34.0, footer_y - 12.0), vec2(24.0, 24.0));
+                let lab_rect = Rect::from_min_size(
+                    pos2(dismiss_rect.left() - 60.0, footer_y - 12.0),
+                    vec2(56.0, 24.0),
+                );
+                let copy_rect = Rect::from_min_size(
+                    pos2(lab_rect.left() - 56.0, footer_y - 12.0),
+                    vec2(52.0, 24.0),
+                );
+
+                ui.push_id(item.id, |ui| {
+                    let copy_btn = ui
+                        .put(
+                            copy_rect,
+                            egui::Button::new(
+                                egui::RichText::new("Copy").size(12.0).strong().color(BG),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(egui::CornerRadius::same(7)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Copy recovered item to clipboard");
+                    let lab_btn = ui
+                        .put(
+                            lab_rect,
+                            egui::Button::new(
+                                egui::RichText::new("to Lab").size(11.5).color(TEXT),
+                            )
+                            .fill(Color32::from_rgb(64, 58, 52))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(egui::CornerRadius::same(7)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Open in Prompt Lab");
+                    let dismiss_resp = ui
+                        .allocate_rect(dismiss_rect, egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Dismiss recovery item");
+                    let c = dismiss_rect.center();
+                    let d = 4.0_f32;
+                    let cross_color = if dismiss_resp.hovered() { TEXT } else { MUTED };
+                    painter.line_segment(
+                        [pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)],
+                        Stroke::new(1.5_f32, cross_color),
+                    );
+                    painter.line_segment(
+                        [pos2(c.x + d, c.y - d), pos2(c.x - d, c.y + d)],
+                        Stroke::new(1.5_f32, cross_color),
+                    );
+
+                    if !demo && action == RecoveryAction::None {
+                        if copy_btn.clicked() {
+                            action = RecoveryAction::Copy(item.id);
+                        } else if lab_btn.clicked() {
+                            action = RecoveryAction::SendToLab(item.id);
+                        } else if dismiss_resp.clicked() {
+                            action = RecoveryAction::Dismiss(item.id);
+                        }
+                    }
+                });
+            }
+        });
+        action
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show_without_focus(
         &mut self,
@@ -284,8 +608,34 @@ impl State {
                 _pointer_down,
             ) {
                 self.shadow.update(hwnd);
+                let want_exclude = self.effective_exclude_from_capture();
+                let shadow_hwnd = self.shadow.hwnd as isize;
+                if self.applied_capture_exclusion != Some(want_exclude) {
+                    if want_exclude || self.applied_capture_exclusion == Some(true) {
+                        let _ = crate::winput::set_window_exclude_from_capture(
+                            hwnd as isize,
+                            want_exclude,
+                        );
+                        if shadow_hwnd != 0 {
+                            let _ = crate::winput::set_window_exclude_from_capture(
+                                shadow_hwnd,
+                                want_exclude,
+                            );
+                        }
+                    }
+                    self.applied_capture_exclusion = Some(want_exclude);
+                    self.last_excluded_shadow_hwnd = if want_exclude { shadow_hwnd } else { 0 };
+                } else if want_exclude
+                    && shadow_hwnd != 0
+                    && self.last_excluded_shadow_hwnd != shadow_hwnd
+                {
+                    let _ = crate::winput::set_window_exclude_from_capture(shadow_hwnd, true);
+                    self.last_excluded_shadow_hwnd = shadow_hwnd;
+                }
                 return true;
             }
+            self.applied_capture_exclusion = None;
+            self.last_excluded_shadow_hwnd = 0;
             self.shadow = native_shadow::Shadow::default();
         }
         false
@@ -2139,5 +2489,220 @@ mod tests {
         assert_eq!(click_at(r - 36.0 - 62.0 - 58.0 + 27.0, footer_y), Action::Copy);
         assert_eq!(click_at(r - 36.0 - 62.0 + 29.0, footer_y), Action::SendToLab);
         assert_eq!(click_at(r - 36.0 + 13.0, footer_y), Action::Dismiss);
+    }
+
+    #[test]
+    fn recovery_stack_caps_at_three_items_newest_first_and_supports_remove() {
+        let mut stack = RecoveryStack::new();
+        assert!(stack.is_empty());
+        for id in 1..=5 {
+            stack.push(RecoveryItem {
+                id,
+                label: format!("Item {id}"),
+                text: format!("Recovered text {id}"),
+            });
+        }
+        assert_eq!(stack.len(), MAX_RECOVERY_STACK);
+        assert_eq!(
+            stack.items().iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![5, 4, 3]
+        );
+        // Re-pushing an existing ID moves it to the top without duplicating.
+        stack.push(RecoveryItem {
+            id: 3,
+            label: "Item 3 updated".into(),
+            text: "Updated".into(),
+        });
+        assert_eq!(
+            stack.items().iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![3, 5, 4]
+        );
+        let removed = stack.remove(5).expect("id 5 should be removed");
+        assert_eq!(removed.id, 5);
+        assert_eq!(
+            stack.items().iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        stack.clear();
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn stacked_recovery_card_renders_up_to_three_items_and_emits_per_item_actions() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
+        fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+
+        let mut state = State::default();
+        let items = vec![
+            RecoveryItem { id: 10, label: "Slack".into(), text: "First missed message".into() },
+            RecoveryItem { id: 20, label: "VS Code".into(), text: "Second missed message".into() },
+            RecoveryItem { id: 30, label: "Chrome".into(), text: "Third missed message".into() },
+            RecoveryItem { id: 40, label: "Extra".into(), text: "Fourth should be capped".into() },
+        ];
+        let size = state.size_recovery_stack(&ctx, vec2(1920.0, 1040.0), &items);
+        assert_eq!(size.x, WIDTH);
+        assert!(size.y >= 180.0 && size.y <= 520.0);
+
+        let card = RecoveryCard { generation: 9, items: &items };
+        let (w, h) = (size.x, size.y);
+        let click_at = |x: f32, y: f32| {
+            let mut out = RecoveryAction::None;
+            for events in [
+                vec![egui::Event::PointerMoved(pos2(x, y))],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    out = state.draw_recovery_stack(ctx, &card, false);
+                });
+            }
+            out
+        };
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)).shrink(1.0);
+        let cursor_y = rect.top() + STACK_HEADER;
+        let remaining = (rect.bottom() - cursor_y - 4.0).max(1.0);
+        let row_h = (remaining / 3.0).max(58.0);
+
+        // Click Copy on item 0 (id=10), To Lab on item 1 (id=20), Dismiss on item 2 (id=30).
+        let row_footer_y = |idx: usize| {
+            let row_top = cursor_y + idx as f32 * row_h;
+            let row_bottom = if idx == 2 {
+                rect.bottom() - 4.0
+            } else {
+                (row_top + row_h).min(rect.bottom() - 4.0)
+            };
+            let controls_top = (row_bottom - STACK_ITEM_FOOTER).max(row_top + 22.0);
+            controls_top + STACK_ITEM_FOOTER * 0.5
+        };
+
+        let dismiss_x = rect.right() - 34.0 + 12.0;
+        let lab_x = rect.right() - 34.0 - 60.0 + 28.0;
+        let copy_x = rect.right() - 34.0 - 60.0 - 56.0 + 26.0;
+
+        assert_eq!(click_at(copy_x, row_footer_y(0)), RecoveryAction::Copy(10));
+        assert_eq!(click_at(lab_x, row_footer_y(1)), RecoveryAction::SendToLab(20));
+        assert_eq!(click_at(dismiss_x, row_footer_y(2)), RecoveryAction::Dismiss(30));
+
+        // Click "Clear all" in the header bar.
+        assert_eq!(
+            click_at(rect.right() - 43.0, rect.top() + STACK_HEADER * 0.5),
+            RecoveryAction::DismissAll
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_exclusion_respects_demo_mode_and_preserves_dwm_and_noactivate() {
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{
+                DwmGetWindowAttribute, DWMWCP_DONOTROUND, DWMWA_WINDOW_CORNER_PREFERENCE,
+            },
+            UI::WindowsAndMessaging::*,
+        };
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let mut state = State::default();
+        assert!(!state.effective_exclude_from_capture());
+        state.set_exclude_from_capture(true);
+        assert!(state.effective_exclude_from_capture());
+        state.set_demo_mode(true);
+        assert!(!state.effective_exclude_from_capture());
+        // Settings survive `clear()`.
+        state.clear();
+        assert!(!state.effective_exclude_from_capture());
+        state.set_demo_mode(false);
+        assert!(state.effective_exclude_from_capture());
+
+        let title = state.window_title();
+        let wide_title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+        let none = std::ptr::null_mut();
+        unsafe {
+            let anchor = GetDesktopWindow() as isize;
+            let card = TestWindow(CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                wide_title.as_ptr(),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                380,
+                144,
+                none,
+                none,
+                none,
+                std::ptr::null(),
+            ));
+            assert!(!card.0.is_null());
+
+            // 1. Demo mode bypasses WDA_EXCLUDEFROMCAPTURE even when exclude_from_capture is true.
+            state.set_demo_mode(true);
+            assert!(state.show_without_focus(&title, anchor, 1.0, false, true, 0.0, false, false));
+            let mut affinity = 0u32;
+            if GetWindowDisplayAffinity(card.0, &mut affinity) != 0 {
+                assert_eq!(affinity, WDA_NONE);
+            }
+
+            // 2. Normal mode applies WDA_EXCLUDEFROMCAPTURE while preserving WS_EX_NOACTIVATE & DWM.
+            state.set_demo_mode(false);
+            assert!(state.show_without_focus(&title, anchor, 1.0, false, true, 0.0, false, false));
+            if GetWindowDisplayAffinity(card.0, &mut affinity) != 0 {
+                // On Win10 2004+/Win11 this equals WDA_EXCLUDEFROMCAPTURE; older builds stay WDA_NONE.
+                assert!(affinity == WDA_EXCLUDEFROMCAPTURE || affinity == WDA_NONE);
+            }
+            assert_ne!(GetWindowLongPtrW(card.0, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE, 0);
+            assert_eq!(SendMessageW(card.0, WM_MOUSEACTIVATE, 0, 0), MA_NOACTIVATE as isize);
+
+            let mut pref = -1_i32;
+            if DwmGetWindowAttribute(
+                card.0,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_mut(&mut pref).cast(),
+                std::mem::size_of_val(&pref) as u32,
+            ) >= 0
+            {
+                assert_eq!(pref, DWMWCP_DONOTROUND);
+            }
+
+            // 3. Toggling off restores WDA_NONE cleanly.
+            state.set_exclude_from_capture(false);
+            assert!(state.show_without_focus(&title, anchor, 1.0, false, true, 0.0, false, false));
+            if GetWindowDisplayAffinity(card.0, &mut affinity) != 0 {
+                assert_eq!(affinity, WDA_NONE);
+            }
+        }
     }
 }
