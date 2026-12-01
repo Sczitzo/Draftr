@@ -1,0 +1,2020 @@
+//! Shared pure-Rust headless automation core for Draftr (`Draftr.exe mcp` and `draftr-cli.exe`).
+//!
+//! Reads and writes `%APPDATA%\Draftr` directly so every tool works even when the Draftr GUI is
+//! closed. Mutating operations are gated by `settings.mcp_allow_writes` (default `false`),
+//! serialized across processes via the named Win32 mutex `Local\DraftrDataWriteLock` (3 s timeout),
+//! persisted via atomic temp+rename writes, and announced to any running Draftr GUI window via
+//! `RegisterWindowMessageW("DraftrDataChanged")`.
+//!
+//! Safety invariants:
+//! - Read-only by default; write actions return an actionable error until opted in.
+//! - Zero destructive delete-all, microphone capture, or screen capture tools.
+
+#![allow(dead_code)]
+
+use crate::cleanup;
+use crate::dictionary::{self, DictSource};
+use crate::insights::{self, FixesOverride, MeetingStats};
+use crate::meeting::{self, MeetingNote};
+use crate::meeting_qa;
+use crate::scratchpad::{self, FolderStore, ScratchpadStore};
+use crate::snippets::{self, SnippetFormat};
+use crate::storage::{self, HistoryEntry, LocalAiBackend, Settings};
+use crate::tasks::{self, TaskPriority, TaskSource, TaskStore};
+use crate::transforms::{self, TransformTier};
+use crate::voice_profile;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// Named session-local Win32 mutex guarding all mutating writes to `%APPDATA%\Draftr`.
+pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
+/// Timeout waiting to acquire `Local\DraftrDataWriteLock`.
+pub const DATA_WRITE_LOCK_TIMEOUT_MS: u32 = 3_000;
+/// Registered Win32 window message name broadcast to running Draftr windows after any write.
+pub const DATA_CHANGED_MESSAGE_NAME: &str = "DraftrDataChanged";
+
+const DEFAULT_LIST_LIMIT: usize = 20;
+const MAX_LIST_LIMIT: usize = 100;
+const LOCAL_AI_AUTOMATION_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCAL_AI_MAX_TOKENS: u32 = 600;
+
+static PENDING_DEEPLINK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn pending_deeplink_cell() -> &'static Mutex<Option<String>> {
+    PENDING_DEEPLINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Store a validated raw `draftr://` URI captured at process startup for the UI shell to consume.
+pub fn set_pending_deeplink(uri: Option<String>) {
+    *pending_deeplink_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = uri;
+}
+
+/// Take any pending startup `draftr://` URI once.
+pub fn take_pending_deeplink() -> Option<String> {
+    pending_deeplink_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Execution context controlling data directory, write policy, local AI access, and GUI reload
+/// broadcasts.
+#[derive(Clone, Debug)]
+pub struct AutomationContext {
+    pub data_dir: PathBuf,
+    /// `Some(true)` explicitly enables writes (e.g. CLI `--allow-writes`); `Some(false)` forces
+    /// read-only; `None` honors `settings.mcp_allow_writes` from `<data_dir>/settings.json`.
+    pub allow_writes_override: Option<bool>,
+    /// Allow calling Tier-1 local AI (`llama-server.exe` or local Ollama) when installed.
+    pub allow_local_llm: bool,
+    /// Broadcast `DraftrDataChanged` to running Draftr windows after mutating writes.
+    pub notify_gui: bool,
+    /// Origin label written to newly created Scratchpad notes (`"mcp"` or `"cli"`).
+    pub caller_source: String,
+}
+
+impl AutomationContext {
+    /// Default context for `Draftr.exe mcp` (honors `settings.mcp_allow_writes`).
+    pub fn default_mcp() -> Self {
+        Self {
+            data_dir: storage::data_dir(),
+            allow_writes_override: None,
+            allow_local_llm: true,
+            notify_gui: true,
+            caller_source: "mcp".into(),
+        }
+    }
+
+    /// Default context for `draftr-cli.exe` (`--allow-writes` explicitly unlocks writes; otherwise
+    /// honors `settings.mcp_allow_writes`).
+    pub fn default_cli(allow_writes: bool, data_dir: Option<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.unwrap_or_else(storage::data_dir),
+            allow_writes_override: if allow_writes { Some(true) } else { None },
+            allow_local_llm: true,
+            notify_gui: true,
+            caller_source: "cli".into(),
+        }
+    }
+
+    /// Isolated headless context targeting a custom directory (deterministic offline mode, no GUI
+    /// broadcasts).
+    pub fn for_dir(data_dir: PathBuf, allow_writes_override: Option<bool>) -> Self {
+        Self {
+            data_dir,
+            allow_writes_override,
+            allow_local_llm: false,
+            notify_gui: false,
+            caller_source: "cli".into(),
+        }
+    }
+}
+
+/// Structured error classification separating protocol parameter validation from runtime errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolError {
+    UnknownTool(String),
+    InvalidParams(String),
+    Execution(String),
+}
+
+impl ToolError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::UnknownTool(m) | Self::InvalidParams(m) | Self::Execution(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process Win32 Write Lock & GUI Reload Notification
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
+pub struct DataWriteLock {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl DataWriteLock {
+    /// Acquire `Local\DraftrDataWriteLock` with a 3-second timeout.
+    pub fn acquire() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            };
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+            let name = to_wide_null(DATA_WRITE_LOCK_NAME);
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err("Could not open Draftr cross-process data write lock.".into());
+            }
+            let wait = unsafe { WaitForSingleObject(handle, DATA_WRITE_LOCK_TIMEOUT_MS) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Ok(Self { handle })
+            } else {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if wait == WAIT_TIMEOUT {
+                    Err(
+                        "Timed out waiting 3s for Draftr data write lock (Local\\DraftrDataWriteLock). Please retry."
+                            .into(),
+                    )
+                } else {
+                    Err(format!(
+                        "Failed to acquire Draftr data write lock (WaitForSingleObject status {wait})."
+                    ))
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let guard = LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Ok(Self { _guard: guard })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DataWriteLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        if !self.handle.is_null() {
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Returns the registered Win32 message ID for `"DraftrDataChanged"` (`0` on non-Windows).
+pub fn data_changed_window_message() -> u32 {
+    #[cfg(windows)]
+    {
+        static MSG_ID: OnceLock<u32> = OnceLock::new();
+        *MSG_ID.get_or_init(|| {
+            let wide = to_wide_null(DATA_CHANGED_MESSAGE_NAME);
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(wide.as_ptr()) }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Posts `DraftrDataChanged` (non-blocking `PostMessageW`) to any running top-level `Draftr`
+/// window so the GUI refreshes its in-memory state after an external MCP/CLI write.
+pub fn notify_draftr_data_changed() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, PostMessageW,
+        };
+
+        let msg = data_changed_window_message();
+        if msg == 0 {
+            return;
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let msg_id = lparam as u32;
+            let mut title = [0u16; 64];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            if len > 0 {
+                let text = String::from_utf16_lossy(&title[..len as usize]);
+                if text == "Draftr" || text == "Draftr Trial" {
+                    let _ = PostMessageW(hwnd, msg_id, 0, 0);
+                }
+            }
+            1
+        }
+
+        unsafe {
+            EnumWindows(Some(enum_proc), msg as LPARAM);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Storage Helpers (Explicit `data_dir` Path Support)
+// ---------------------------------------------------------------------------
+
+fn ensure_dir(dir: &Path) -> Result<(), ToolError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| ToolError::Execution(format!("Could not create Draftr data directory: {e}")))
+}
+
+fn load_settings_in(dir: &Path) -> Settings {
+    let path = dir.join("settings.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<Settings>(&raw).unwrap_or_default()
+        }
+        _ => Settings::default(),
+    }
+}
+
+fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), ToolError> {
+    ensure_dir(dir)?;
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|e| ToolError::Execution(format!("Failed to serialize settings: {e}")))?;
+    storage::atomic_write(&dir.join("settings.json"), &bytes)
+        .map_err(|e| ToolError::Execution(format!("Failed to save settings.json: {e}")))
+}
+
+fn read_jsonl_file(path: &Path) -> Vec<HistoryEntry> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|row| serde_json::from_slice::<HistoryEntry>(row).ok())
+        .collect()
+}
+
+fn load_history_in(dir: &Path) -> Vec<HistoryEntry> {
+    let mut rows = read_jsonl_file(&dir.join("history.1.jsonl"));
+    rows.extend(read_jsonl_file(&dir.join("history.jsonl")));
+    rows
+}
+
+fn load_meetings_in(dir: &Path) -> Vec<MeetingNote> {
+    meeting::load_meetings_from(&dir.join("meetings.json"))
+}
+
+fn save_meetings_in(dir: &Path, notes: &[MeetingNote]) -> Result<(), ToolError> {
+    ensure_dir(dir)?;
+    meeting::save_meetings_to(&dir.join("meetings.json"), notes)
+        .map_err(|e| ToolError::Execution(format!("Failed to save meetings.json: {e}")))
+}
+
+fn load_folders_in(dir: &Path) -> FolderStore {
+    scratchpad::load_folders_from(&dir.join("folders.json"))
+}
+
+fn load_scratchpad_in(dir: &Path) -> ScratchpadStore {
+    scratchpad::load_scratchpad_from(&dir.join("scratchpad.json"))
+}
+
+fn save_scratchpad_in(dir: &Path, store: &ScratchpadStore) -> Result<(), ToolError> {
+    ensure_dir(dir)?;
+    scratchpad::save_scratchpad_to(&dir.join("scratchpad.json"), store)
+        .map_err(|e| ToolError::Execution(format!("Failed to save scratchpad.json: {e}")))
+}
+
+fn load_tasks_in(dir: &Path) -> TaskStore {
+    tasks::load_tasks_from(&dir.join("tasks.json"))
+}
+
+fn save_tasks_in(dir: &Path, store: &TaskStore) -> Result<(), ToolError> {
+    ensure_dir(dir)?;
+    tasks::save_tasks_to(&dir.join("tasks.json"), store)
+        .map_err(|e| ToolError::Execution(format!("Failed to save tasks.json: {e}")))
+}
+
+fn load_dictionary_in(dir: &Path) -> dictionary::DictionaryStore {
+    let path = dir.join("dictionary.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => dictionary::DictionaryStore::default(),
+    }
+}
+
+fn save_dictionary_in(dir: &Path, store: &dictionary::DictionaryStore) -> Result<(), ToolError> {
+    ensure_dir(dir)?;
+    dictionary::save_to(&dir.join("dictionary.json"), store)
+        .map_err(|e| ToolError::Execution(format!("Failed to save dictionary.json: {e}")))
+}
+
+fn load_transforms_in(dir: &Path) -> transforms::TransformStore {
+    transforms::load_transforms_from(&dir.join("transforms.json"))
+}
+
+fn require_writes_allowed(ctx: &AutomationContext) -> Result<(), ToolError> {
+    let allowed = match ctx.allow_writes_override {
+        Some(v) => v,
+        None => load_settings_in(&ctx.data_dir).mcp_allow_writes,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ToolError::Execution(
+            "Writes are disabled (read-only mode). Enable \"Allow MCP/CLI writes\" in Draftr Settings -> Integrations, or pass --allow-writes in draftr-cli.".into(),
+        ))
+    }
+}
+
+fn maybe_notify_gui(ctx: &AutomationContext) {
+    if ctx.notify_gui {
+        notify_draftr_data_changed();
+    }
+}
+
+fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<String> {
+    let prefer_builtin = !matches!(settings.local_ai_backend, LocalAiBackend::Ollama);
+    let model_id = if prefer_builtin {
+        settings.local_ai_model_id.as_str()
+    } else {
+        settings.local_model.as_str()
+    };
+    let resolved = cleanup::resolve_local_endpoint(
+        prefer_builtin,
+        &settings.ollama_url,
+        model_id,
+        settings.local_ai_idle_unload_secs,
+    );
+    match resolved {
+        cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. } => None,
+        _ => cleanup::run_resolved_local_chat(
+            &resolved,
+            system,
+            user,
+            LOCAL_AI_AUTOMATION_TIMEOUT,
+            LOCAL_AI_MAX_TOKENS,
+            None,
+            false,
+            None,
+            None,
+        )
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact MCP Tool Schema Catalog (< 1,000 tokens total across all 10 tools)
+// ---------------------------------------------------------------------------
+
+/// Returns the 10 compact MCP tool definitions (`name`, `description`, `inputSchema`).
+pub fn mcp_tools_list() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "search_dictations",
+            "description": "Search local Draftr dictation history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "app": {"type": "string"},
+                    "days": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                }
+            }
+        }),
+        json!({
+            "name": "get_last_dictation",
+            "description": "Get the most recent local dictation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "raw": {"type": "boolean"}
+                }
+            }
+        }),
+        json!({
+            "name": "list_meetings",
+            "description": "List saved local meeting notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                }
+            }
+        }),
+        json!({
+            "name": "get_meeting",
+            "description": "Get meeting summary, action items, and optional transcript.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "minimum": 0},
+                    "include_transcript": {"type": "boolean"}
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "ask_meetings",
+            "description": "Ask a question across meetings with [MM:SS] citations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "id": {"type": "integer", "minimum": 0}
+                },
+                "required": ["question"]
+            }
+        }),
+        json!({
+            "name": "list_tasks",
+            "description": "List unified tasks from manual, scratchpad, and meetings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["open", "done", "all"]},
+                    "source": {"type": "string", "enum": ["all", "manual", "meeting", "scratch"]},
+                    "query": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "manage_task",
+            "description": "Add a manual task or toggle any task by key (write-gated).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "toggle"]},
+                    "text": {"type": "string"},
+                    "task_key": {"type": "string"},
+                    "priority": {"type": "string", "enum": ["low", "normal", "high"]},
+                    "due_date": {"type": "string"}
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "scratchpad",
+            "description": "List, read, or add local Scratchpad notes (add is write-gated).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "get", "add"]},
+                    "id": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "folder_id": {"type": "string"},
+                    "query": {"type": "string"}
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "get_insights",
+            "description": "Get local dictation Insights KPIs, streaks, and optional Voice Profile.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": {"type": "integer", "minimum": 1},
+                    "include_profile": {"type": "boolean"}
+                }
+            }
+        }),
+        json!({
+            "name": "manage_personalization",
+            "description": "List/add dictionary or snippets, or list/run transforms (adds write-gated).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list_dict",
+                            "add_dict",
+                            "list_snippets",
+                            "add_snippet",
+                            "list_transforms",
+                            "run_transform"
+                        ]
+                    },
+                    "wrong": {"type": "string"},
+                    "right": {"type": "string"},
+                    "case_sensitive": {"type": "boolean"},
+                    "trigger": {"type": "string"},
+                    "expansion": {"type": "string"},
+                    "category": {"type": "string"},
+                    "format": {"type": "string", "enum": ["plain", "markdown", "rich_html"]},
+                    "recipe_id": {"type": "string"},
+                    "text": {"type": "string"}
+                },
+                "required": ["action"]
+            }
+        }),
+    ]
+}
+
+/// Dispatch any of the 10 automation tools by name with a JSON object of arguments.
+pub fn execute_tool(
+    ctx: &AutomationContext,
+    name: &str,
+    args: &Value,
+) -> Result<Value, ToolError> {
+    if !args.is_object() && !args.is_null() {
+        return Err(ToolError::InvalidParams(
+            "Tool arguments must be a JSON object.".into(),
+        ));
+    }
+    match name {
+        "search_dictations" => tool_search_dictations(ctx, args),
+        "get_last_dictation" => tool_get_last_dictation(ctx, args),
+        "list_meetings" => tool_list_meetings(ctx, args),
+        "get_meeting" => tool_get_meeting(ctx, args),
+        "ask_meetings" => tool_ask_meetings(ctx, args),
+        "list_tasks" => tool_list_tasks(ctx, args),
+        "manage_task" => tool_manage_task(ctx, args),
+        "scratchpad" => tool_scratchpad(ctx, args),
+        "get_insights" => tool_get_insights(ctx, args),
+        "manage_personalization" => tool_manage_personalization(ctx, args),
+        other => Err(ToolError::UnknownTool(format!("Unknown tool: {other}"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument Parsing Helpers
+// ---------------------------------------------------------------------------
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "Parameter '{key}' must be a string."
+        ))),
+    }
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    let val = opt_str(args, key)?.ok_or_else(|| {
+        ToolError::InvalidParams(format!("Missing required string parameter '{key}'."))
+    })?;
+    if val.trim().is_empty() {
+        return Err(ToolError::InvalidParams(format!(
+            "Parameter '{key}' cannot be empty."
+        )));
+    }
+    Ok(val)
+}
+
+fn opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "Parameter '{key}' must be a boolean."
+        ))),
+    }
+}
+
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| {
+                ToolError::InvalidParams(format!("Parameter '{key}' must be a non-negative integer."))
+            })
+            .map(Some),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "Parameter '{key}' must be an integer."
+        ))),
+    }
+}
+
+fn req_u64(args: &Value, key: &str) -> Result<u64, ToolError> {
+    opt_u64(args, key)?.ok_or_else(|| {
+        ToolError::InvalidParams(format!("Missing required integer parameter '{key}'."))
+    })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{}...", prefix.trim_end())
+}
+
+fn resolve_folder_id(folders: &FolderStore, folder_query: &str) -> String {
+    let q = folder_query.trim();
+    if let Some(f) = folders
+        .folders
+        .iter()
+        .find(|f| f.id.eq_ignore_ascii_case(q) || f.name.eq_ignore_ascii_case(q))
+    {
+        f.id.clone()
+    } else {
+        q.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 1: search_dictations
+// ---------------------------------------------------------------------------
+
+fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let query = opt_str(args, "query")?.unwrap_or("").trim();
+    let app_filter = opt_str(args, "app")?.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let days = opt_u64(args, "days")?;
+    let limit = opt_u64(args, "limit")?
+        .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
+        .unwrap_or(DEFAULT_LIST_LIMIT);
+
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let (_, now_unix) = storage::now_stamp();
+    let cutoff_unix = days
+        .filter(|&d| d > 0)
+        .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
+
+    let history = load_history_in(&ctx.data_dir);
+    let mut matches: Vec<&HistoryEntry> = history
+        .iter()
+        .rev()
+        .filter(|entry| {
+            if let Some(cutoff) = cutoff_unix {
+                if entry.unix > 0 && entry.unix < cutoff {
+                    return false;
+                }
+            }
+            if let Some(ref app_q) = app_filter {
+                if !entry.app_name.to_lowercase().contains(app_q) {
+                    return false;
+                }
+            }
+            if !tokens.is_empty() {
+                let text_l = entry.text().to_lowercase();
+                let raw_l = entry.raw.to_lowercase();
+                if !tokens
+                    .iter()
+                    .all(|tok| text_l.contains(tok) || raw_l.contains(tok))
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total_matches = matches.len();
+    matches.truncate(limit);
+
+    let rows: Vec<Value> = matches
+        .into_iter()
+        .map(|e| {
+            json!({
+                "when": e.when,
+                "unix": e.unix,
+                "text": e.text(),
+                "raw": e.raw,
+                "app": e.app_name,
+                "kind": if e.kind.is_empty() { "dictation" } else { e.kind.as_str() },
+                "seconds": e.seconds,
+                "outcome": e.outcome,
+                "fixes": {
+                    "fillers": e.fixes.fillers,
+                    "corrections": e.fixes.corrections,
+                    "dictionary": e.fixes.dictionary,
+                    "snippets": e.fixes.snippets,
+                    "total": e.fixes.total(),
+                }
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "total_matches": total_matches,
+        "returned": rows.len(),
+        "entries": rows,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tool 2: get_last_dictation
+// ---------------------------------------------------------------------------
+
+fn tool_get_last_dictation(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let want_raw = opt_bool(args, "raw", false)?;
+    let history = load_history_in(&ctx.data_dir);
+    let Some(last) = history.last() else {
+        return Ok(json!({
+            "found": false,
+            "entry": Value::Null,
+        }));
+    };
+
+    let primary_text = if want_raw {
+        last.raw.as_str()
+    } else {
+        last.text()
+    };
+
+    Ok(json!({
+        "found": true,
+        "when": last.when,
+        "unix": last.unix,
+        "text": primary_text,
+        "raw": last.raw,
+        "cleaned": last.cleaned,
+        "app": last.app_name,
+        "kind": if last.kind.is_empty() { "dictation" } else { last.kind.as_str() },
+        "seconds": last.seconds,
+        "outcome": last.outcome,
+        "fixes": {
+            "fillers": last.fixes.fillers,
+            "corrections": last.fixes.corrections,
+            "dictionary": last.fixes.dictionary,
+            "snippets": last.fixes.snippets,
+            "total": last.fixes.total(),
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tool 3: list_meetings
+// ---------------------------------------------------------------------------
+
+fn tool_list_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let folder_param = opt_str(args, "folder")?.map(str::trim).filter(|s| !s.is_empty());
+    let query = opt_str(args, "query")?.unwrap_or("").trim();
+    let limit = opt_u64(args, "limit")?
+        .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
+        .unwrap_or(DEFAULT_LIST_LIMIT);
+
+    let folders = load_folders_in(&ctx.data_dir);
+    let resolved_folder = folder_param.map(|f| resolve_folder_id(&folders, f));
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let meetings = load_meetings_in(&ctx.data_dir);
+    let mut filtered: Vec<&MeetingNote> = meetings
+        .iter()
+        .filter(|m| {
+            if let Some(ref fid) = resolved_folder {
+                let matches_id = m
+                    .folder_id
+                    .as_deref()
+                    .is_some_and(|mf| mf.eq_ignore_ascii_case(fid));
+                if !matches_id {
+                    return false;
+                }
+            }
+            if !tokens.is_empty() {
+                let title_l = m.title.to_lowercase();
+                let summary_l = m.summary.to_lowercase();
+                let transcript_l = m.transcript.to_lowercase();
+                let notes_l = m.my_notes.to_lowercase();
+                let items_l = m.action_items.join(" ").to_lowercase();
+                let all_hit = tokens.iter().all(|tok| {
+                    title_l.contains(tok)
+                        || summary_l.contains(tok)
+                        || transcript_l.contains(tok)
+                        || notes_l.contains(tok)
+                        || items_l.contains(tok)
+                });
+                if !all_hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total_matches = filtered.len();
+    filtered.truncate(limit);
+
+    let rows: Vec<Value> = filtered
+        .into_iter()
+        .map(|m| {
+            let folder_name = m
+                .folder_id
+                .as_deref()
+                .and_then(|fid| folders.find(fid))
+                .map(|f| f.name.as_str());
+            let open_actions = m
+                .action_items
+                .iter()
+                .enumerate()
+                .filter(|(idx, item)| !item.trim().is_empty() && !m.is_action_item_completed(*idx))
+                .count();
+            json!({
+                "id": m.id,
+                "ts": m.ts,
+                "title": m.title,
+                "duration_secs": m.duration_secs,
+                "folder_id": m.folder_id,
+                "folder_name": folder_name,
+                "template_id": m.template_id,
+                "summary_snippet": truncate_chars(&m.summary, 220),
+                "action_items_count": m.action_items.len(),
+                "open_action_items_count": open_actions,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "total_matches": total_matches,
+        "returned": rows.len(),
+        "meetings": rows,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tool 4: get_meeting
+// ---------------------------------------------------------------------------
+
+fn tool_get_meeting(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let id = req_u64(args, "id")?;
+    let include_transcript = opt_bool(args, "include_transcript", false)?;
+
+    let meetings = load_meetings_in(&ctx.data_dir);
+    let folders = load_folders_in(&ctx.data_dir);
+    let task_store = load_tasks_in(&ctx.data_dir);
+
+    let note = meetings
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| ToolError::Execution(format!("Meeting #{id} not found.")))?;
+
+    let folder_name = note
+        .folder_id
+        .as_deref()
+        .and_then(|fid| folders.find(fid))
+        .map(|f| f.name.as_str());
+
+    let action_items: Vec<Value> = note
+        .action_items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.trim().is_empty())
+        .map(|(idx, text)| {
+            let done = note
+                .completed_action_items
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| task_store.is_meeting_item_done(note.id, idx));
+            json!({
+                "index": idx,
+                "task_key": format!("meeting:{}:{idx}", note.id),
+                "text": text,
+                "done": done,
+            })
+        })
+        .collect();
+
+    let mut obj = json!({
+        "id": note.id,
+        "ts": note.ts,
+        "title": note.title,
+        "duration_secs": note.duration_secs,
+        "folder_id": note.folder_id,
+        "folder_name": folder_name,
+        "template_id": note.template_id,
+        "summary": note.summary,
+        "my_notes": note.my_notes,
+        "action_items": action_items,
+    });
+
+    if include_transcript {
+        let formatted_transcript = if !note.segments.is_empty() {
+            meeting::coalesce_transcript_turns(&note.segments)
+                .into_iter()
+                .map(|turn| {
+                    let ts = meeting_qa::format_timestamp(turn.start_ms / 1000);
+                    let speaker = turn.display_label_with_names(&note.speaker_names);
+                    format!("[{ts}] {speaker}: {}", turn.text)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            note.transcript.clone()
+        };
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("transcript".into(), Value::String(formatted_transcript));
+        }
+    }
+
+    Ok(obj)
+}
+
+// ---------------------------------------------------------------------------
+// Tool 5: ask_meetings
+// ---------------------------------------------------------------------------
+
+fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let question = req_str(args, "question")?.trim();
+    let meeting_id = opt_u64(args, "id")?;
+
+    let meetings = load_meetings_in(&ctx.data_dir);
+    let scoped: Vec<MeetingNote> = if let Some(id) = meeting_id {
+        let note = meetings
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| ToolError::Execution(format!("Meeting #{id} not found.")))?;
+        vec![note]
+    } else {
+        meetings
+    };
+
+    let passages = meeting_qa::retrieve_passages(&scoped, question, 6);
+    let (answer, mode) = if passages.is_empty() {
+        (
+            meeting_qa::extractive_fallback_answer(question, &passages),
+            "extractive",
+        )
+    } else if ctx.allow_local_llm {
+        let settings = load_settings_in(&ctx.data_dir);
+        let qa = meeting_qa::build_qa_prompt(question, &passages);
+        if let Some(synth) = try_local_ai_chat(&settings, &qa.system, &qa.user) {
+            (synth, "local_llm")
+        } else {
+            (
+                meeting_qa::extractive_fallback_answer(question, &passages),
+                "extractive",
+            )
+        }
+    } else {
+        (
+            meeting_qa::extractive_fallback_answer(question, &passages),
+            "extractive",
+        )
+    };
+
+    let citations: Vec<Value> = meeting_qa::parse_timestamp_citations(&answer)
+        .into_iter()
+        .map(|c| {
+            json!({
+                "raw": c.raw,
+                "seconds": c.seconds,
+            })
+        })
+        .collect();
+
+    let passage_rows: Vec<Value> = passages
+        .iter()
+        .map(|p| {
+            json!({
+                "meeting_id": p.meeting_id,
+                "meeting_title": p.meeting_title,
+                "timestamp": meeting_qa::format_timestamp(p.timestamp_secs),
+                "timestamp_secs": p.timestamp_secs,
+                "speaker": p.speaker,
+                "score": p.score,
+                "text": p.text,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "question": question,
+        "scope_meeting_id": meeting_id,
+        "mode": mode,
+        "answer": answer,
+        "citations": citations,
+        "passages": passage_rows,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tool 6: list_tasks
+// ---------------------------------------------------------------------------
+
+fn tool_list_tasks(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let status = opt_str(args, "status")?.unwrap_or("open").trim().to_ascii_lowercase();
+    let source = opt_str(args, "source")?.unwrap_or("all").trim().to_ascii_lowercase();
+    let query = opt_str(args, "query")?.unwrap_or("").trim();
+
+    if !matches!(status.as_str(), "open" | "done" | "all") {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid status '{status}' (expected open, done, or all)."
+        )));
+    }
+    if !matches!(
+        source.as_str(),
+        "all" | "manual" | "meeting" | "meetings" | "scratch" | "scratchpad"
+    ) {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid source '{source}' (expected all, manual, meeting, or scratch)."
+        )));
+    }
+
+    let task_store = load_tasks_in(&ctx.data_dir);
+    let scratch = load_scratchpad_in(&ctx.data_dir);
+    let meetings = load_meetings_in(&ctx.data_dir);
+
+    let all_tasks = tasks::aggregate_tasks(&task_store, &scratch.notes, &meetings);
+    let open_count = tasks::count_open_tasks(&all_tasks);
+    let total_count = all_tasks.len();
+
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let filtered: Vec<&tasks::UnifiedTask> = all_tasks
+        .iter()
+        .filter(|t| {
+            let status_ok = match status.as_str() {
+                "open" => !t.done,
+                "done" => t.done,
+                _ => true,
+            };
+            let source_ok = match source.as_str() {
+                "manual" => matches!(t.source, TaskSource::Manual),
+                "meeting" | "meetings" => matches!(t.source, TaskSource::Meeting { .. }),
+                "scratch" | "scratchpad" => matches!(t.source, TaskSource::Scratchpad { .. }),
+                _ => true,
+            };
+            if !status_ok || !source_ok {
+                return false;
+            }
+            if tokens.is_empty() {
+                return true;
+            }
+            let text_l = t.text.to_lowercase();
+            let src_l = t.source_label.to_lowercase();
+            tokens
+                .iter()
+                .all(|tok| text_l.contains(tok) || src_l.contains(tok))
+        })
+        .collect();
+
+    let rows: Vec<Value> = filtered
+        .into_iter()
+        .map(|t| {
+            json!({
+                "key": t.key,
+                "text": t.text,
+                "done": t.done,
+                "priority": t.priority,
+                "due_date": t.due_date,
+                "source": t.source,
+                "source_label": t.source_label,
+                "created_unix": t.created_unix,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "open_count": open_count,
+        "total_count": total_count,
+        "returned": rows.len(),
+        "tasks": rows,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tool 7: manage_task (Write-gated)
+// ---------------------------------------------------------------------------
+
+fn parse_priority(raw: Option<&str>) -> Result<TaskPriority, ToolError> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("normal") => Ok(TaskPriority::Normal),
+        Some("low") => Ok(TaskPriority::Low),
+        Some("high") => Ok(TaskPriority::High),
+        Some(other) => Err(ToolError::InvalidParams(format!(
+            "Invalid priority '{other}' (expected low, normal, or high)."
+        ))),
+    }
+}
+
+fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "add" | "toggle") {
+        return Err(ToolError::InvalidParams(format!(
+            "Unsupported manage_task action '{action}' (expected add or toggle)."
+        )));
+    }
+    require_writes_allowed(ctx)?;
+
+    let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+    let (_, now_unix) = storage::now_stamp();
+
+    match action.as_str() {
+        "add" => {
+            let text = req_str(args, "text")?;
+            let priority = parse_priority(opt_str(args, "priority")?)?;
+            let due_date = opt_str(args, "due_date")?.map(ToOwned::to_owned);
+
+            let mut store = load_tasks_in(&ctx.data_dir);
+            let added = store
+                .add_task(text, priority, due_date, now_unix)
+                .map_err(ToolError::InvalidParams)?
+                .clone();
+            save_tasks_in(&ctx.data_dir, &store)?;
+            maybe_notify_gui(ctx);
+
+            Ok(json!({
+                "action": "add",
+                "key": format!("manual:{}", added.id),
+                "task": added,
+            }))
+        }
+        "toggle" => {
+            let task_key = req_str(args, "task_key")?.trim();
+            let normalized_key = if task_key.bytes().all(|b| b.is_ascii_digit()) {
+                format!("manual:{task_key}")
+            } else {
+                task_key.to_owned()
+            };
+
+            let mut store = load_tasks_in(&ctx.data_dir);
+            let mut scratch = load_scratchpad_in(&ctx.data_dir);
+            let mut meetings = load_meetings_in(&ctx.data_dir);
+
+            let new_done = tasks::toggle_task_by_key(
+                &normalized_key,
+                &mut store,
+                &mut scratch,
+                &mut meetings,
+                now_unix,
+            )
+            .ok_or_else(|| {
+                ToolError::Execution(format!(
+                    "Task '{normalized_key}' not found (expected manual:<id>, scratch:<note_id>:<line>, or meeting:<meeting_id>:<item_index>)."
+                ))
+            })?;
+
+            if normalized_key.starts_with("manual:") {
+                save_tasks_in(&ctx.data_dir, &store)?;
+            } else if normalized_key.starts_with("scratch:") {
+                save_scratchpad_in(&ctx.data_dir, &scratch)?;
+            } else if normalized_key.starts_with("meeting:") {
+                save_meetings_in(&ctx.data_dir, &meetings)?;
+                save_tasks_in(&ctx.data_dir, &store)?;
+            }
+            maybe_notify_gui(ctx);
+
+            Ok(json!({
+                "action": "toggle",
+                "task_key": normalized_key,
+                "done": new_done,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 8: scratchpad (Read: list|get, Write-gated: add)
+// ---------------------------------------------------------------------------
+
+fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "list" => {
+            let folder_param = opt_str(args, "folder_id")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let query = opt_str(args, "query")?.unwrap_or("").trim();
+
+            let folders = load_folders_in(&ctx.data_dir);
+            let resolved_folder = folder_param.map(|f| resolve_folder_id(&folders, f));
+            let store = load_scratchpad_in(&ctx.data_dir);
+            let notes = store.sorted_notes(resolved_folder.as_deref(), query);
+
+            let rows: Vec<Value> = notes
+                .into_iter()
+                .map(|n| {
+                    let folder_name = n
+                        .folder_id
+                        .as_deref()
+                        .and_then(|fid| folders.find(fid))
+                        .map(|f| f.name.as_str());
+                    let checklist = scratchpad::extract_checklist_lines(&n.body);
+                    json!({
+                        "id": n.id,
+                        "title": n.title,
+                        "folder_id": n.folder_id,
+                        "folder_name": folder_name,
+                        "pinned": n.pinned,
+                        "source": n.source,
+                        "created_unix": n.created_unix,
+                        "updated_unix": n.updated_unix,
+                        "preview": truncate_chars(&n.body, 180),
+                        "checklist_count": checklist.len(),
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "action": "list",
+                "count": rows.len(),
+                "notes": rows,
+            }))
+        }
+        "get" => {
+            let id = req_u64(args, "id")?;
+            let store = load_scratchpad_in(&ctx.data_dir);
+            let folders = load_folders_in(&ctx.data_dir);
+            let note = store
+                .get(id)
+                .ok_or_else(|| ToolError::Execution(format!("Scratchpad note #{id} not found.")))?;
+            let folder_name = note
+                .folder_id
+                .as_deref()
+                .and_then(|fid| folders.find(fid))
+                .map(|f| f.name.as_str());
+            let checklist = scratchpad::extract_checklist_lines(&note.body);
+            Ok(json!({
+                "action": "get",
+                "id": note.id,
+                "title": note.title,
+                "body": note.body,
+                "folder_id": note.folder_id,
+                "folder_name": folder_name,
+                "pinned": note.pinned,
+                "source": note.source,
+                "created_unix": note.created_unix,
+                "updated_unix": note.updated_unix,
+                "checklist": checklist,
+            }))
+        }
+        "add" => {
+            require_writes_allowed(ctx)?;
+            let title = opt_str(args, "title")?.unwrap_or("").trim();
+            let body = opt_str(args, "body")?.unwrap_or("");
+            if title.is_empty() && body.trim().is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "Provide a non-empty 'title' or 'body' when adding a Scratchpad note.".into(),
+                ));
+            }
+            let folder_param = opt_str(args, "folder_id")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+            let folders = load_folders_in(&ctx.data_dir);
+            let folder_id = folder_param.map(|f| resolve_folder_id(&folders, f));
+            let (_, now_unix) = storage::now_stamp();
+
+            let mut store = load_scratchpad_in(&ctx.data_dir);
+            let note = store
+                .create_note(title, body, folder_id, &ctx.caller_source, now_unix)
+                .clone();
+            save_scratchpad_in(&ctx.data_dir, &store)?;
+            maybe_notify_gui(ctx);
+
+            Ok(json!({
+                "action": "add",
+                "id": note.id,
+                "note": note,
+            }))
+        }
+        other => Err(ToolError::InvalidParams(format!(
+            "Unsupported scratchpad action '{other}' (expected list, get, or add)."
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 9: get_insights
+// ---------------------------------------------------------------------------
+
+fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let days = opt_u64(args, "days")?;
+    let include_profile = opt_bool(args, "include_profile", false)?;
+
+    let (now_when, now_unix) = storage::now_stamp();
+    let all_history = load_history_in(&ctx.data_dir);
+    let cutoff_unix = days
+        .filter(|&d| d > 0)
+        .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
+
+    let scoped_history: Vec<HistoryEntry> = match cutoff_unix {
+        Some(cutoff) => all_history
+            .into_iter()
+            .filter(|e| e.unix == 0 || e.unix >= cutoff)
+            .collect(),
+        None => all_history,
+    };
+
+    let meetings = load_meetings_in(&ctx.data_dir);
+    let dict = load_dictionary_in(&ctx.data_dir);
+    let total_dict_hits: u64 = dict.entries.iter().map(|e| u64::from(e.hits)).sum();
+    let fixes_override = FixesOverride {
+        per_entry: Vec::new(),
+        total_dictionary_hits: total_dict_hits,
+    };
+
+    let snap = insights::compute_insights(
+        &scoped_history,
+        MeetingStats::from_notes(&meetings),
+        Some(&fixes_override),
+        &now_when,
+        now_unix,
+    );
+
+    let active_heatmap_days: Vec<Value> = snap
+        .heatmap_16w
+        .iter()
+        .filter(|c| c.words > 0 || c.dictations > 0)
+        .map(|c| {
+            json!({
+                "date": c.date,
+                "words": c.words,
+                "dictations": c.dictations,
+                "level": c.level,
+            })
+        })
+        .collect();
+
+    let mut out = json!({
+        "days_window": days,
+        "total_words": snap.total_words,
+        "total_dictations": snap.total_dictations,
+        "avg_wpm": (snap.avg_wpm * 10.0).round() / 10.0,
+        "speaking_minutes": (snap.speaking_minutes * 10.0).round() / 10.0,
+        "time_saved_minutes": (snap.time_saved_minutes * 10.0).round() / 10.0,
+        "wpm_tier": snap.wpm_tier.label(),
+        "personal_wpm_percentile": snap.personal_wpm_percentile,
+        "current_streak_days": snap.current_streak_days,
+        "longest_streak_days": snap.longest_streak_days,
+        "active_days_last_30": snap.active_days_last_30,
+        "total_apps_used": snap.total_apps_used,
+        "words_corrected": snap.words_corrected,
+        "dictionary_fixes": snap.dictionary_fixes,
+        "meeting_count": snap.meeting_count,
+        "meeting_minutes": (snap.meeting_minutes * 10.0).round() / 10.0,
+        "app_categories": snap.app_categories,
+        "active_heatmap_days": active_heatmap_days,
+    });
+
+    if include_profile {
+        let dict_pairs: Vec<(String, String, u32)> = dict
+            .entries
+            .iter()
+            .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
+            .collect();
+        let profile = voice_profile::compute_voice_profile(&scoped_history, &dict_pairs);
+        let cache =
+            voice_profile::load_cache_from(&ctx.data_dir.join("voice-profile-cache.json"));
+        let cached_narrative = if cache.narrative.trim().is_empty() {
+            Value::Null
+        } else {
+            Value::String(cache.narrative)
+        };
+        if let Some(map) = out.as_object_mut() {
+            map.insert(
+                "voice_profile".into(),
+                json!({
+                    "archetype": profile.archetype.label(),
+                    "archetype_id": profile.archetype.id(),
+                    "tagline": profile.archetype.tagline(),
+                    "peak_label": profile.peak_label,
+                    "peak_app": profile.peak_app,
+                    "avg_words_per_dictation": (profile.avg_words_per_dictation * 10.0).round() / 10.0,
+                    "catchphrases": profile.catchphrases,
+                    "most_used_words": profile.most_used_words,
+                    "most_corrected_words": profile.most_corrected_words,
+                    "evidence": profile.evidence,
+                    "milestone": profile.milestone,
+                    "cached_narrative": cached_narrative,
+                }),
+            );
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tool 10: manage_personalization
+// ---------------------------------------------------------------------------
+
+fn parse_snippet_format(raw: Option<&str>) -> Result<SnippetFormat, ToolError> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("plain") => Ok(SnippetFormat::Plain),
+        Some("markdown") | Some("md") => Ok(SnippetFormat::Markdown),
+        Some("rich_html") | Some("rich-html") | Some("html") => Ok(SnippetFormat::RichHtml),
+        Some(other) => Err(ToolError::InvalidParams(format!(
+            "Invalid snippet format '{other}' (expected plain, markdown, or rich_html)."
+        ))),
+    }
+}
+
+fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
+    let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "list_dict" => {
+            let store = load_dictionary_in(&ctx.data_dir);
+            Ok(json!({
+                "action": "list_dict",
+                "count": store.entries.len(),
+                "pending_suggestions_count": store.suggestions.len(),
+                "entries": store.entries,
+            }))
+        }
+        "add_dict" => {
+            require_writes_allowed(ctx)?;
+            let wrong = opt_str(args, "wrong")?.unwrap_or("");
+            let right = req_str(args, "right")?;
+            let case_sensitive = opt_bool(args, "case_sensitive", false)?;
+
+            let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+            let mut store = load_dictionary_in(&ctx.data_dir);
+            let id = store
+                .add_entry(wrong, right, case_sensitive, DictSource::Manual)
+                .map_err(ToolError::InvalidParams)?;
+            let entry = store.entries.iter().find(|e| e.id == id).cloned();
+            save_dictionary_in(&ctx.data_dir, &store)?;
+            maybe_notify_gui(ctx);
+
+            Ok(json!({
+                "action": "add_dict",
+                "id": id,
+                "entry": entry,
+            }))
+        }
+        "list_snippets" => {
+            let settings = load_settings_in(&ctx.data_dir);
+            Ok(json!({
+                "action": "list_snippets",
+                "count": settings.snippets.len(),
+                "snippets": settings.snippets,
+            }))
+        }
+        "add_snippet" => {
+            require_writes_allowed(ctx)?;
+            let trigger = req_str(args, "trigger")?;
+            let expansion = req_str(args, "expansion")?;
+            let category = opt_str(args, "category")?.unwrap_or("").trim().to_owned();
+            let format = parse_snippet_format(opt_str(args, "format")?)?;
+
+            let mut snippet = snippets::validate_snippet(trigger, expansion)
+                .map_err(ToolError::InvalidParams)?;
+            snippet.category = category;
+            snippet.format = format;
+
+            let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+            let mut settings = load_settings_in(&ctx.data_dir);
+            if settings
+                .snippets
+                .iter()
+                .any(|existing| snippets::triggers_equal(&existing.trigger, &snippet.trigger))
+            {
+                return Err(ToolError::Execution(format!(
+                    "A snippet with trigger '{}' already exists.",
+                    snippet.trigger
+                )));
+            }
+            settings.snippets.push(snippet.clone());
+            save_settings_in(&ctx.data_dir, &settings)?;
+            maybe_notify_gui(ctx);
+
+            Ok(json!({
+                "action": "add_snippet",
+                "snippet": snippet,
+            }))
+        }
+        "list_transforms" => {
+            let store = load_transforms_in(&ctx.data_dir);
+            let rows: Vec<Value> = store
+                .recipes
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "description": r.description,
+                        "builtin": r.builtin,
+                        "favorite": r.favorite,
+                        "auto_apply_apps": r.auto_apply_apps,
+                        "hotkey_slot": r.hotkey_slot,
+                        "use_count": r.use_count,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "action": "list_transforms",
+                "count": rows.len(),
+                "recipes": rows,
+            }))
+        }
+        "run_transform" => {
+            let recipe_ref = opt_str(args, "recipe_id")?
+                .or(opt_str(args, "id")?)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolError::InvalidParams(
+                        "Missing required string parameter 'recipe_id'.".into(),
+                    )
+                })?;
+            let text = req_str(args, "text")?;
+
+            let store = load_transforms_in(&ctx.data_dir);
+            let recipe = store
+                .recipes
+                .iter()
+                .find(|r| {
+                    r.id.eq_ignore_ascii_case(recipe_ref) || r.name.eq_ignore_ascii_case(recipe_ref)
+                })
+                .ok_or_else(|| {
+                    ToolError::Execution(format!("Transform recipe '{recipe_ref}' not found."))
+                })?;
+
+            let settings = load_settings_in(&ctx.data_dir);
+            let result = if ctx.allow_local_llm {
+                let (sys, usr) = transforms::build_transform_prompt(recipe, text);
+                if let Some(output) = try_local_ai_chat(&settings, &sys, &usr) {
+                    transforms::TransformResult {
+                        output,
+                        tier: TransformTier::Tier1Llm,
+                        note: None,
+                    }
+                } else {
+                    transforms::run_tier0_fallback(recipe, text, &settings.vocab)
+                }
+            } else {
+                transforms::run_tier0_fallback(recipe, text, &settings.vocab)
+            };
+
+            Ok(json!({
+                "action": "run_transform",
+                "recipe_id": recipe.id,
+                "recipe_name": recipe.name,
+                "output": result.output,
+                "tier": result.tier,
+                "note": result.note,
+            }))
+        }
+        other => Err(ToolError::InvalidParams(format!(
+            "Unsupported manage_personalization action '{other}' (expected list_dict, add_dict, list_snippets, add_snippet, list_transforms, or run_transform)."
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-Click MCP Client Configuration JSON Generator
+// ---------------------------------------------------------------------------
+
+/// Normalize a client alias into one of the 4 canonical client keys:
+/// `"claude-desktop"`, `"cursor"`, `"antigravity"`, or `"vscode"`.
+pub fn normalize_mcp_client(client: &str) -> Option<&'static str> {
+    match client.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-desktop" | "claudedesktop" => Some("claude-desktop"),
+        "cursor" => Some("cursor"),
+        "antigravity" | "agy" => Some("antigravity"),
+        "vscode" | "vs-code" | "code" => Some("vscode"),
+        _ => None,
+    }
+}
+
+/// Generate ready-to-paste MCP client configuration JSON pointing at `exe_path` (`Draftr.exe mcp`)
+/// for `claude-desktop`, `cursor`, `antigravity`, and `vscode`.
+pub fn mcp_client_config_json(client: &str, exe_path: &Path) -> String {
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let canonical = normalize_mcp_client(client).unwrap_or("claude-desktop");
+    let config = match canonical {
+        "vscode" => json!({
+            "servers": {
+                "draftr": {
+                    "type": "stdio",
+                    "command": exe_str,
+                    "args": ["mcp"]
+                }
+            }
+        }),
+        // claude-desktop, cursor, and antigravity all use the standard `mcpServers` map.
+        _ => json!({
+            "mcpServers": {
+                "draftr": {
+                    "command": exe_str,
+                    "args": ["mcp"]
+                }
+            }
+        }),
+    };
+    serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meeting::{Speaker, TranscriptSegment};
+    use crate::storage::FixCounts;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-automation-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_jsonl(path: &Path, entries: &[HistoryEntry]) {
+        let mut buf = Vec::new();
+        for e in entries {
+            serde_json::to_writer(&mut buf, e).unwrap();
+            buf.push(b'\n');
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn mcp_tool_schemas_are_compact_and_cover_all_ten_tools() {
+        let tools = mcp_tools_list();
+        assert_eq!(tools.len(), 10);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "search_dictations",
+                "get_last_dictation",
+                "list_meetings",
+                "get_meeting",
+                "ask_meetings",
+                "list_tasks",
+                "manage_task",
+                "scratchpad",
+                "get_insights",
+                "manage_personalization",
+            ]
+        );
+        // Compact schema budget: < 1,000 tokens (~4 chars/token -> keep well under 4,000 chars).
+        let serialized = serde_json::to_string(&tools).unwrap();
+        assert!(
+            serialized.len() < 3_800,
+            "MCP tool schemas too large ({} bytes)",
+            serialized.len()
+        );
+    }
+
+    #[test]
+    fn read_only_by_default_blocks_all_write_actions_and_allows_reads() {
+        let dir = temp_data_dir("readonly");
+        // Default settings.json has mcp_allow_writes = false.
+        let ctx = AutomationContext::for_dir(dir.clone(), None);
+
+        // Read operations succeed even on empty dir.
+        assert!(execute_tool(&ctx, "search_dictations", &json!({})).is_ok());
+        assert!(execute_tool(&ctx, "get_last_dictation", &json!({})).is_ok());
+        assert!(execute_tool(&ctx, "list_meetings", &json!({})).is_ok());
+        assert!(execute_tool(&ctx, "list_tasks", &json!({})).is_ok());
+        assert!(execute_tool(&ctx, "scratchpad", &json!({"action": "list"})).is_ok());
+        assert!(execute_tool(&ctx, "get_insights", &json!({})).is_ok());
+        assert!(execute_tool(&ctx, "manage_personalization", &json!({"action": "list_dict"})).is_ok());
+        assert!(execute_tool(&ctx, "manage_personalization", &json!({"action": "list_snippets"})).is_ok());
+        assert!(execute_tool(&ctx, "manage_personalization", &json!({"action": "list_transforms"})).is_ok());
+        assert!(execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "run_transform", "recipe_id": "make-concise", "text": "um basically ship it"})
+        )
+        .is_ok());
+
+        // Write operations must be rejected cleanly with actionable guidance.
+        for (tool, args) in [
+            ("manage_task", json!({"action": "add", "text": "Ship release"})),
+            ("manage_task", json!({"action": "toggle", "task_key": "manual:1"})),
+            ("scratchpad", json!({"action": "add", "title": "Note", "body": "Body"})),
+            ("manage_personalization", json!({"action": "add_dict", "wrong": "wispr", "right": "Wispr"})),
+            ("manage_personalization", json!({"action": "add_snippet", "trigger": "sig", "expansion": "Best, Cam"})),
+        ] {
+            let err = execute_tool(&ctx, tool, &args).unwrap_err();
+            assert!(
+                matches!(err, ToolError::Execution(ref m) if m.contains("Writes are disabled")),
+                "expected read-only error for {tool}/{args}, got {err:?}"
+            );
+        }
+
+        // Enabling settings.mcp_allow_writes = true unlocks writes without override.
+        let settings = Settings {
+            mcp_allow_writes: true,
+            ..Default::default()
+        };
+        save_settings_in(&dir, &settings).unwrap();
+        let added = execute_tool(&ctx, "manage_task", &json!({"action": "add", "text": "Allowed task"}))
+            .unwrap();
+        assert_eq!(added["key"], "manual:1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_dictations_meetings_ask_tasks_scratchpad_insights_and_personalization_roundtrip() {
+        let dir = temp_data_dir("full");
+        let (_, now_unix) = storage::now_stamp();
+
+        // Seed rotated history.1.jsonl + active history.jsonl
+        write_jsonl(
+            &dir.join("history.1.jsonl"),
+            &[HistoryEntry {
+                when: "2026-11-20 09:00".into(),
+                unix: now_unix.saturating_sub(10 * 86_400),
+                raw: "um deploy vulkan backend to cursor".into(),
+                cleaned: "Deploy Vulkan backend to Cursor.".into(),
+                seconds: 4.0,
+                app_name: "Cursor".into(),
+                fixes: FixCounts { fillers: 1, corrections: 0, dictionary: 1, snippets: 0 },
+                ..Default::default()
+            }],
+        );
+        write_jsonl(
+            &dir.join("history.jsonl"),
+            &[HistoryEntry {
+                when: "2026-12-01 10:00".into(),
+                unix: now_unix.saturating_sub(60),
+                raw: "uh finalize ed25519 release checklist".into(),
+                cleaned: "Finalize Ed25519 release checklist.".into(),
+                seconds: 3.0,
+                app_name: "Slack".into(),
+                outcome: "paste confirmed".into(),
+                fixes: FixCounts { fillers: 1, corrections: 1, dictionary: 0, snippets: 0 },
+                ..Default::default()
+            }],
+        );
+
+        // Seed folders + meetings
+        let mut folders = FolderStore::default();
+        let eng_id = folders
+            .create_folder("Engineering", scratchpad::FolderScope::Shared, 1)
+            .unwrap()
+            .id
+            .clone();
+        scratchpad::save_folders_to(&dir.join("folders.json"), &folders).unwrap();
+
+        let meeting_note = MeetingNote {
+            id: 42,
+            ts: "2026-12-01 09:30".into(),
+            title: "GPU Architecture Sync".into(),
+            duration_secs: 600,
+            folder_id: Some(eng_id.clone()),
+            summary: "Agreed on 180s idle GPU unload and Friday release.".into(),
+            action_items: vec!["Run Ed25519 signature checks".into()],
+            segments: vec![
+                TranscriptSegment {
+                    speaker: Speaker::Microphone,
+                    speaker_id: None,
+                    start_ms: 125_000,
+                    end_ms: 150_000,
+                    text: "Unloading llama-server after 180 seconds frees 100 percent of VRAM.".into(),
+                },
+                TranscriptSegment {
+                    speaker: Speaker::SystemAudio,
+                    speaker_id: Some(1),
+                    start_ms: 252_000,
+                    end_ms: 270_000,
+                    text: "We will run Ed25519 signature checks before shipping Friday.".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        save_meetings_in(&dir, &[meeting_note]).unwrap();
+
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // 1. search_dictations reads both rotated + active JSONL and filters by app/days/query
+        let all_search = execute_tool(&ctx, "search_dictations", &json!({})).unwrap();
+        assert_eq!(all_search["total_matches"], 2);
+        let cursor_hits = execute_tool(
+            &ctx,
+            "search_dictations",
+            &json!({"query": "vulkan", "app": "cursor"}),
+        )
+        .unwrap();
+        assert_eq!(cursor_hits["total_matches"], 1);
+        let recent_hits = execute_tool(&ctx, "search_dictations", &json!({"days": 2})).unwrap();
+        assert_eq!(recent_hits["total_matches"], 1);
+
+        // 2. get_last_dictation respects `raw` flag
+        let last_clean = execute_tool(&ctx, "get_last_dictation", &json!({"raw": false})).unwrap();
+        assert_eq!(last_clean["text"], "Finalize Ed25519 release checklist.");
+        let last_raw = execute_tool(&ctx, "get_last_dictation", &json!({"raw": true})).unwrap();
+        assert_eq!(last_raw["text"], "uh finalize ed25519 release checklist");
+
+        // 3. list_meetings filters by folder name or id + query
+        let m_list = execute_tool(
+            &ctx,
+            "list_meetings",
+            &json!({"folder": "Engineering", "query": "GPU"}),
+        )
+        .unwrap();
+        assert_eq!(m_list["total_matches"], 1);
+        assert_eq!(m_list["meetings"][0]["id"], 42);
+        assert_eq!(m_list["meetings"][0]["folder_name"], "Engineering");
+
+        // 4. get_meeting with and without transcript
+        let m_short = execute_tool(&ctx, "get_meeting", &json!({"id": 42})).unwrap();
+        assert!(m_short.get("transcript").is_none());
+        assert_eq!(m_short["action_items"][0]["task_key"], "meeting:42:0");
+        let m_full = execute_tool(
+            &ctx,
+            "get_meeting",
+            &json!({"id": 42, "include_transcript": true}),
+        )
+        .unwrap();
+        assert!(m_full["transcript"].as_str().unwrap().contains("[02:05] You:"));
+
+        // 5. ask_meetings returns BM25 extractive fallback with [MM:SS] citations
+        let qa = execute_tool(
+            &ctx,
+            "ask_meetings",
+            &json!({"question": "How long until llama-server unloads VRAM?", "id": 42}),
+        )
+        .unwrap();
+        assert_eq!(qa["mode"], "extractive");
+        assert!(qa["answer"].as_str().unwrap().contains("[02:05]"));
+        assert!(!qa["citations"].as_array().unwrap().is_empty());
+
+        // 6 & 7 & 8. scratchpad add + list + get, tasks add + list + toggle across all 3 sources
+        let added_note = execute_tool(
+            &ctx,
+            "scratchpad",
+            &json!({
+                "action": "add",
+                "title": "Release Plan",
+                "body": "- [ ] Verify CLI exit codes\n- [x] Build MCP server",
+                "folder_id": "Engineering"
+            }),
+        )
+        .unwrap();
+        let note_id = added_note["id"].as_u64().unwrap();
+        let got_note = execute_tool(&ctx, "scratchpad", &json!({"action": "get", "id": note_id})).unwrap();
+        assert_eq!(got_note["folder_id"], eng_id);
+        assert_eq!(got_note["checklist"].as_array().unwrap().len(), 2);
+
+        let added_task = execute_tool(
+            &ctx,
+            "manage_task",
+            &json!({"action": "add", "text": "Tag v1.5.0", "priority": "high"}),
+        )
+        .unwrap();
+        let manual_key = added_task["key"].as_str().unwrap().to_owned();
+
+        let open_tasks = execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap();
+        assert_eq!(open_tasks["open_count"], 3); // 1 manual + 1 scratchpad + 1 meeting
+
+        // Toggle all 3 task sources and verify persistence
+        assert_eq!(
+            execute_tool(&ctx, "manage_task", &json!({"action": "toggle", "task_key": manual_key}))
+                .unwrap()["done"],
+            true
+        );
+        assert_eq!(
+            execute_tool(
+                &ctx,
+                "manage_task",
+                &json!({"action": "toggle", "task_key": format!("scratch:{note_id}:0")})
+            )
+            .unwrap()["done"],
+            true
+        );
+        assert_eq!(
+            execute_tool(&ctx, "manage_task", &json!({"action": "toggle", "task_key": "meeting:42:0"}))
+                .unwrap()["done"],
+            true
+        );
+
+        let open_after = execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap();
+        assert_eq!(open_after["open_count"], 0);
+
+        // 9. get_insights with include_profile
+        let ins = execute_tool(&ctx, "get_insights", &json!({"include_profile": true})).unwrap();
+        assert_eq!(ins["total_dictations"], 2);
+        assert_eq!(ins["meeting_count"], 1);
+        assert!(ins["voice_profile"]["archetype"].is_string());
+
+        // 10. manage_personalization (dict, snippets, transforms)
+        let dict_add = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "draftrr", "right": "Draftr"}),
+        )
+        .unwrap();
+        assert_eq!(dict_add["id"], 1);
+        let dict_list = execute_tool(&ctx, "manage_personalization", &json!({"action": "list_dict"})).unwrap();
+        assert_eq!(dict_list["count"], 1);
+
+        let snip_add = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_snippet", "trigger": "my sig", "expansion": "Best, Cam", "format": "plain"}),
+        )
+        .unwrap();
+        assert_eq!(snip_add["snippet"]["trigger"], "my sig");
+        let snip_list =
+            execute_tool(&ctx, "manage_personalization", &json!({"action": "list_snippets"})).unwrap();
+        assert_eq!(snip_list["count"], 1);
+
+        let t_list =
+            execute_tool(&ctx, "manage_personalization", &json!({"action": "list_transforms"})).unwrap();
+        assert_eq!(t_list["count"], 8);
+
+        let t_run = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "make-concise",
+                "text": "um basically we should actually ship this today"
+            }),
+        )
+        .unwrap();
+        assert_eq!(t_run["output"], "We should ship this today.");
+        assert_eq!(t_run["tier"], "tier0_fallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_client_config_generator_produces_valid_json_for_all_clients() {
+        let exe = Path::new(r"C:\Program Files\Draftr\Draftr.exe");
+        for client in ["claude-desktop", "claude", "cursor", "antigravity"] {
+            let raw = mcp_client_config_json(client, exe);
+            let parsed: Value = serde_json::from_str(&raw).expect("valid JSON");
+            assert_eq!(
+                parsed["mcpServers"]["draftr"]["command"],
+                r"C:\Program Files\Draftr\Draftr.exe"
+            );
+            assert_eq!(parsed["mcpServers"]["draftr"]["args"], json!(["mcp"]));
+        }
+
+        let vscode_raw = mcp_client_config_json("vscode", exe);
+        let vscode: Value = serde_json::from_str(&vscode_raw).expect("valid JSON");
+        assert_eq!(vscode["servers"]["draftr"]["type"], "stdio");
+        assert_eq!(
+            vscode["servers"]["draftr"]["command"],
+            r"C:\Program Files\Draftr\Draftr.exe"
+        );
+        assert_eq!(vscode["servers"]["draftr"]["args"], json!(["mcp"]));
+    }
+}

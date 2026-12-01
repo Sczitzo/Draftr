@@ -5,6 +5,7 @@
 mod app;
 mod app_tone;
 mod audio;
+mod automation;
 mod cleanup;
 mod command_mode;
 mod controller;
@@ -21,6 +22,7 @@ mod insights;
 mod lantern;
 mod local_llm;
 mod mark;
+mod mcp;
 mod mechanics;
 mod media_duck;
 mod meeting;
@@ -54,17 +56,66 @@ fn icon(size: u32) -> egui::IconData {
     egui::IconData { rgba: mark::icon_rgba(size), width: size, height: size }
 }
 
+fn sanitize_deeplink_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("draftr://") {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn apply_cold_start_deeplink(uri: &str, opts: &mut LaunchOptions) {
+    automation::set_pending_deeplink(Some(uri.to_owned()));
+    let rest = &uri["draftr://".len()..];
+    let mut parts = rest.split('/').filter(|s| !s.is_empty());
+    match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("page") => {
+            if let Some(key) = parts.next() {
+                if let Some(page) = Page::from_key(key) {
+                    opts.page = Some(page);
+                }
+            }
+        }
+        Some("settings") => {
+            opts.page = Some(Page::Settings);
+            if let Some(sec) = parts.next() {
+                opts.settings_section = Some(sec.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn main() -> eframe::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--speech-worker") {
+    let first_arg = std::env::args().nth(1);
+    if first_arg.as_deref() == Some("--speech-worker") {
         std::process::exit(speech::run_worker_main());
+    }
+    if first_arg.as_deref() == Some("mcp") {
+        std::process::exit(mcp::run_stdio_server());
     }
     let mut opts = LaunchOptions::default();
     let mut after_update_pid: Option<u32> = None;
+    let mut deeplink_uri: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--after-update" => {
                 after_update_pid = args.next().and_then(|v| v.parse::<u32>().ok());
+            }
+            "--deeplink" => {
+                if let Some(raw) = args.next() {
+                    if let Some(clean) = sanitize_deeplink_uri(&raw) {
+                        deeplink_uri = Some(clean);
+                    }
+                }
             }
             "--measure-mechanics" => {
                 let result = args.next().ok_or_else(|| "--measure-mechanics needs a new output path".to_owned())
@@ -119,8 +170,17 @@ fn main() -> eframe::Result<()> {
             "--settings-section" => opts.settings_section = args.next(),
             "--demo-recording" => opts.demo_recording = true,
             "--demo-score-tooltip" => opts.demo_score_tooltip = true,
-            _ => {}
+            other => {
+                if deeplink_uri.is_none() {
+                    if let Some(clean) = sanitize_deeplink_uri(other) {
+                        deeplink_uri = Some(clean);
+                    }
+                }
+            }
         }
+    }
+    if let Some(uri) = deeplink_uri {
+        apply_cold_start_deeplink(&uri, &mut opts);
     }
     let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
     if !preview {
@@ -198,4 +258,30 @@ fn main() -> eframe::Result<()> {
         diagnostics::error_at(&report_profile, "Draftr could not start or run the desktop window.");
     }
     result
+}
+
+#[cfg(test)]
+mod main_cli_tests {
+    use super::*;
+
+    #[test]
+    fn deeplink_sanitization_and_cold_start_routing() {
+        assert_eq!(
+            sanitize_deeplink_uri("  draftr://page/meetings  ").as_deref(),
+            Some("draftr://page/meetings")
+        );
+        assert!(sanitize_deeplink_uri("https://example.com").is_none());
+        assert!(sanitize_deeplink_uri("draftr://page/bad\nline").is_none());
+        assert!(sanitize_deeplink_uri(&format!("draftr://{}", "a".repeat(600))).is_none());
+
+        let mut opts = LaunchOptions::default();
+        apply_cold_start_deeplink("draftr://settings/integrations", &mut opts);
+        assert_eq!(opts.page, Some(Page::Settings));
+        assert_eq!(opts.settings_section.as_deref(), Some("integrations"));
+        assert_eq!(
+            automation::take_pending_deeplink().as_deref(),
+            Some("draftr://settings/integrations")
+        );
+        assert!(automation::take_pending_deeplink().is_none());
+    }
 }
