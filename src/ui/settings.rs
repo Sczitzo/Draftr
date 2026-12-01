@@ -1,12 +1,18 @@
 //! Pure-Rust native egui Settings page (Power Workbench with border-inline titled panels)
 //! and interactive Hotkey Picker modal.
 
+use crate::app::Page;
 use crate::app_tone::TonePreset;
+use crate::automation;
+use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
-use crate::storage::{Destination, Hotkey, PromptProvider, PromptTarget, SpeechChoice, Style};
+use crate::storage::{
+    Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice, Style,
+};
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use crate::ui::widgets;
 use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
+use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, Event, FontFamily, FontId,
     Frame, Id, Key, Layout, Margin, Modifiers, Order, ProgressBar, RichText, Sense, Slider,
@@ -15,6 +21,23 @@ use eframe::egui::{
 
 const WORKBENCH_TWO_COL_MIN_W: f32 = 680.0;
 const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
+const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
+    ("default", "Default"),
+    ("soft", "Soft"),
+    ("crisp", "Crisp"),
+    ("minimal", "Minimal"),
+];
+const MCP_CLIENT_BUTTONS: &[(&str, &str)] = &[
+    ("claude-desktop", "Claude Desktop"),
+    ("cursor", "Cursor"),
+    ("antigravity", "Antigravity"),
+    ("vscode", "VS Code"),
+];
+const CLI_EXAMPLE_COMMANDS: &[(&str, &str)] = &[
+    ("List recent meetings (JSON)", "draftr-cli meetings list --json"),
+    ("List unified open tasks (JSON)", "draftr-cli tasks list --json"),
+    ("Export Insights & Voice Profile", "draftr-cli insights --profile --json"),
+];
 pub const SNIPPET_TRIGGER_ID: &str = "settings_snippet_trigger";
 pub const SNIPPET_EXPANSION_ID: &str = "settings_snippet_expansion";
 
@@ -64,8 +87,8 @@ pub fn render_settings(
 
     ui.add_space(10.0);
 
-    // Row 2: 6-tab switcher (horizontal hardware rocker on Desk, balanced 3x2 grid on Compact)
-    if avail_w >= 560.0 {
+    // Row 2: 7-tab switcher (horizontal hardware rocker on Desk, balanced 4x2 / 3x3 grid on Compact)
+    if avail_w >= 640.0 {
         Frame::default()
             .fill(p.bg)
             .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -97,11 +120,17 @@ pub fn render_settings(
             });
     } else {
         let gap = 6.0_f32;
-        let col_w = ((avail_w - gap * 2.0) / 3.0).floor().max(64.0);
-        for row in SettingsSection::ALL.chunks(3) {
+        let cols = if avail_w >= 380.0 { 4 } else { 3 };
+        let rows: Vec<&[SettingsSection]> = SettingsSection::ALL.chunks(cols).collect();
+        for (r_idx, row) in rows.iter().enumerate() {
+            if r_idx > 0 {
+                ui.add_space(gap);
+            }
+            let row_cols = row.len().max(1) as f32;
+            let col_w = ((avail_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for &sec in row {
+                for &sec in *row {
                     let is_match = query.is_empty() || matching.contains(&sec);
                     let is_active = state.section == sec && !matching.is_empty();
                     if render_workbench_tab(
@@ -117,7 +146,6 @@ pub fn render_settings(
                     }
                 }
             });
-            ui.add_space(gap);
         }
     }
 
@@ -231,11 +259,18 @@ fn render_workbench_tab(
         p.muted
     };
 
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let font_size = if width < 88.0 { 12.2 } else { 13.0 };
+    let max_text_w = (width - 14.0).max(32.0);
+    let gal = widgets::layout_clipped_legend(
+        painter,
         section.label(),
-        FontId::proportional(13.0),
+        FontId::proportional(font_size),
+        text_col,
+        max_text_w,
+    );
+    painter.galley(
+        pos2(rect.center().x - gal.size().x * 0.5, rect.center().y - gal.size().y * 0.5),
+        gal,
         text_col,
     );
 
@@ -276,6 +311,12 @@ fn render_setup_strip(
         });
     let cleanup_val = if !view.settings.cleanup {
         "Off"
+    } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn)
+        || (matches!(view.settings.local_ai_backend, LocalAiBackend::Auto)
+            && view.installed_local_llm_ids.contains(&view.settings.local_ai_model_id))
+    {
+        local_llm::find_catalog_entry(&view.settings.local_ai_model_id)
+            .map_or("Built-in AI", |e| e.name)
     } else if view.settings.local_model.trim().is_empty() {
         "Ollama default"
     } else {
@@ -388,45 +429,609 @@ fn render_section_content(
         SettingsSection::Appearance => render_appearance(ui, p, view, actions),
         SettingsSection::PromptLab => render_prompt_lab(ui, p, view, state, actions),
         SettingsSection::System => render_system(ui, p, view, state, actions),
-        SettingsSection::Integrations => render_integrations_fallback(ui, p, view, actions),
+        SettingsSection::Integrations => render_integrations(ui, p, view, state, actions),
     }
 }
 
-fn render_integrations_fallback(
+fn resolve_draftr_exe_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Program Files\Draftr\Draftr.exe"))
+}
+
+fn resolve_cli_exe_path() -> String {
+    let cli_name = if cfg!(windows) { "draftr-cli.exe" } else { "draftr-cli" };
+    if let Some(dir) = crate::storage::exe_dir() {
+        return dir.join(cli_name).to_string_lossy().into_owned();
+    }
+    format!(r"C:\Program Files\Draftr\{cli_name}")
+}
+
+fn render_integrations(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let avail_w = ui.available_width();
+    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+        let gap = 14.0_f32;
+        let col_w = ((avail_w - gap) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_integrations_mcp_card(ui, p, view, state, actions);
+                ui.add_space(12.0);
+                render_integrations_cli_card(ui, p, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_integrations_deeplink_card(ui, p, view, actions);
+                ui.add_space(12.0);
+                render_integrations_call_detect_card(ui, p, view, actions);
+                ui.add_space(12.0);
+                render_integrations_vibe_coding_card(ui, p, view, state, actions);
+            });
+        });
+    } else {
+        render_integrations_mcp_card(ui, p, view, state, actions);
+        ui.add_space(12.0);
+        render_integrations_cli_card(ui, p, actions);
+        ui.add_space(12.0);
+        render_integrations_deeplink_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_integrations_call_detect_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_integrations_vibe_coding_card(ui, p, view, state, actions);
+    }
+}
+
+fn render_integrations_mcp_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let (mode_badge, mode_tint) = if view.settings.mcp_allow_writes {
+        ("Write tools enabled", Some(p.amber))
+    } else {
+        ("Read-only default", Some(p.green))
+    };
+
+    let scope = ui.scope(|ui| {
+        widgets::frame_titled_badge(
+            ui,
+            p,
+            "Local MCP Server (Draftr.exe mcp)",
+            mode_badge,
+            mode_tint,
+            false,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Connect AI coding agents and desktop assistants to your local dictations, meetings, tasks, Scratchpad, Insights, and transforms over stdio MCP — works even when the GUI is closed.",
+                        )
+                        .size(12.5)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                section_overline(ui, p, "1-click Copy Config JSON");
+                ui.add_space(6.0);
+                if state.mcp_client_tab.trim().is_empty() {
+                    state.mcp_client_tab = "claude-desktop".into();
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for &(client_id, client_label) in MCP_CLIENT_BUTTONS {
+                        let is_selected = state.mcp_client_tab == client_id;
+                        let fill = if is_selected {
+                            blend(p.surface, p.accent, 0.18)
+                        } else {
+                            p.surface2
+                        };
+                        let stroke = if is_selected {
+                            Stroke::new(1.2_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.line)
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(format!("Copy {client_label}"))
+                                .size(12.5)
+                                .color(p.fg),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(0.0, 30.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Copy MCP JSON config for {client_label}"))
+                            .clicked()
+                        {
+                            state.mcp_client_tab = client_id.to_owned();
+                            actions.push(UiAction::CopyMcpConfig(client_id.to_owned()));
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // Collapsible JSON preview using Painter icon (zero Unicode triangles)
+                let preview_id = Id::new("settings_mcp_json_preview_open");
+                let mut preview_open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(preview_id).unwrap_or(false));
+                ui.horizontal(|ui| {
+                    let (chev_r, chev_resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                    let chev_col = if chev_resp.hovered() { p.accent } else { p.muted };
+                    if preview_open {
+                        widgets::draw_icon(ui.painter(), chev_r, widgets::Icon::ChevronDown, chev_col);
+                    } else {
+                        let c = chev_r.center();
+                        let st = Stroke::new(1.5_f32, chev_col);
+                        ui.painter().add(egui::Shape::line(
+                            vec![
+                                pos2(c.x - 2.0, c.y - 4.0),
+                                pos2(c.x + 2.5, c.y),
+                                pos2(c.x - 2.0, c.y + 4.0),
+                            ],
+                            st,
+                        ));
+                    }
+                    let lbl_text = if preview_open {
+                        "Hide JSON config preview"
+                    } else {
+                        "Preview JSON config"
+                    };
+                    let lbl_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(lbl_text).size(12.5).strong().color(p.muted),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if chev_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        || lbl_resp.clicked()
+                    {
+                        preview_open = !preview_open;
+                        ui.ctx().data_mut(|d| d.insert_temp(preview_id, preview_open));
+                    }
+                });
+
+                if preview_open {
+                    ui.add_space(6.0);
+                    let active_client = if state.mcp_client_tab.trim().is_empty() {
+                        "claude-desktop".to_owned()
+                    } else {
+                        state.mcp_client_tab.clone()
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        for &(cid, clabel) in MCP_CLIENT_BUTTONS {
+                            let selected = active_client == cid;
+                            let btn = egui::Button::new(
+                                RichText::new(clabel)
+                                    .size(11.5)
+                                    .color(if selected { p.fg } else { p.muted }),
+                            )
+                            .fill(if selected { p.surface2 } else { Color32::TRANSPARENT })
+                            .stroke(if selected {
+                                Stroke::new(1.0_f32, p.accent)
+                            } else {
+                                Stroke::new(1.0_f32, p.line_soft())
+                            })
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(0.0, 24.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.mcp_client_tab = cid.to_owned();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let exe_path = resolve_draftr_exe_path();
+                    let preview_json =
+                        automation::mcp_client_config_json(&state.mcp_client_tab, &exe_path);
+                    Frame::default()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(preview_json)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
+                widgets::hline_soft(ui, p);
+                ui.add_space(10.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
+                        actions.push(UiAction::TestMcpHandshake);
+                    }
+                    if let Some(status) = &state.mcp_test_status {
+                        match status {
+                            Ok(msg) => {
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                                widgets::draw_icon(
+                                    ui.painter(),
+                                    ic_r,
+                                    widgets::Icon::Check,
+                                    p.green,
+                                );
+                                widgets::badge(ui, p, msg, Some(p.green));
+                            }
+                            Err(err) => {
+                                widgets::badge(ui, p, err, Some(p.rec));
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                widgets::hline_soft(ui, p);
+                ui.add_space(10.0);
+
+                let mut allow_writes = view.settings.mcp_allow_writes;
+                if setting_toggle_row(
+                    ui,
+                    p,
+                    "Allow MCP write tools",
+                    Some(
+                        "Read-only by default — enable only if you want AI tools to add tasks, notes, or dictionary entries.",
+                    ),
+                    &mut allow_writes,
+                ) {
+                    actions.push(UiAction::SetMcpAllowWrites(allow_writes));
+                }
+            },
+        );
+    });
+    view.tour_registry.track("settings.integrations", &scope.response);
+}
+
+fn render_integrations_cli_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+    widgets::frame_titled(ui, p, "Local CLI (draftr-cli.exe)", None, false, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Script your local Draftr data directly from PowerShell or terminal pipelines with JSON output.",
+                )
+                .size(12.5)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+
+        section_overline(ui, p, "CLI executable path");
+        ui.add_space(4.0);
+        let cli_path = resolve_cli_exe_path();
+        Frame::default()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_faint()))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let path_w = (ui.available_width() - 64.0).max(100.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(path_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cli_path)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.fg),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::ghost_btn(ui, p, "Copy", true).clicked() {
+                            actions.push(UiAction::CopyText(
+                                cli_path.clone(),
+                                "Copied draftr-cli.exe path",
+                            ));
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(10.0);
+        section_overline(ui, p, "Example PowerShell commands");
+        ui.add_space(6.0);
+
+        for (idx, &(desc, cmd)) in CLI_EXAMPLE_COMMANDS.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(6.0);
+            }
+            Frame::default()
+                .fill(p.bg)
+                .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let cmd_w = (ui.available_width() - 64.0).max(110.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(cmd_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.label(RichText::new(desc).size(11.5).color(p.muted));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(cmd)
+                                            .size(12.0)
+                                            .monospace()
+                                            .color(p.fg),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::ghost_btn(ui, p, "Copy", true).clicked() {
+                                actions.push(UiAction::CopyText(
+                                    cmd.to_owned(),
+                                    "Copied CLI command",
+                                ));
+                            }
+                        });
+                    });
+                });
+        }
+    });
+}
+
+fn render_integrations_deeplink_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let scope = ui.scope(|ui| {
-        widgets::frame_titled(ui, p, "Integrations (MCP, CLI & Deep Links)", None, false, |ui| {
+    let registered = view.deeplink_os_registered;
+    let (status_lbl, status_tint) = if registered {
+        ("Registered (HKCU)", Some(p.green))
+    } else {
+        ("Not registered", None)
+    };
+    widgets::frame_titled_badge(
+        ui,
+        p,
+        "Deep Links (draftr://)",
+        status_lbl,
+        status_tint,
+        false,
+        |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Connect AI agents via local MCP stdio, register draftr:// links, configure Vibe Coding roots, Call Auto-Detect, and screen-share exclusion.",
+                        "Opt in to handle allowlisted draftr:// links from docs, scripts, and bookmarks. Per-user HKCU only — zero admin elevation required.",
                     )
-                    .size(13.0)
+                    .size(12.5)
                     .color(p.muted),
                 )
                 .wrap(),
             );
             ui.add_space(10.0);
+
             ui.horizontal_wrapped(|ui| {
-                if widgets::secondary_btn(ui, p, "Copy Claude MCP Config", true).clicked() {
-                    actions.push(UiAction::CopyMcpConfig("claude-desktop".into()));
+                if registered {
+                    if widgets::secondary_btn(ui, p, "Unregister draftr:// protocol", true)
+                        .clicked()
+                    {
+                        actions.push(UiAction::SetDeeplinkRegistered(false));
+                    }
+                } else if widgets::primary_btn(ui, p, "Register draftr:// protocol", true)
+                    .clicked()
+                {
+                    actions.push(UiAction::SetDeeplinkRegistered(true));
                 }
-                if widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
-                    actions.push(UiAction::TestMcpHandshake);
-                }
-                let mut hide = view.settings.exclude_from_capture;
-                if widgets::pill_toggle(ui, p, &mut hide).changed() {
-                    actions.push(UiAction::SetExcludeFromCapture(hide));
-                }
-                ui.label(RichText::new("Hide from screen share").size(13.0).color(p.fg));
             });
-        });
+
+            ui.add_space(10.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+
+            section_overline(ui, p, "Test allowlisted links");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                if widgets::secondary_btn(ui, p, "draftr://page/insights", true)
+                    .on_hover_text("Jump straight to Insights & Voice Profile")
+                    .clicked()
+                {
+                    actions.push(UiAction::GoPage(Page::Insights));
+                }
+                if widgets::secondary_btn(ui, p, "draftr://tour/start", true)
+                    .on_hover_text("Launch the 2-minute Spotlight Tour")
+                    .clicked()
+                {
+                    actions.push(UiAction::TourStart);
+                }
+            });
+        },
+    );
+}
+
+fn render_integrations_call_detect_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let badge_info = view
+        .active_call
+        .map(|call| (format!("Live: {}", call.app_name), Some(p.green)));
+    let (badge_lbl, badge_tint) = match &badge_info {
+        Some((lbl, tint)) => (lbl.as_str(), *tint),
+        None if view.settings.call_auto_detect => ("Watching", Some(p.accent)),
+        None => ("Off", None),
+    };
+    widgets::frame_titled_badge(ui, p, "Call Auto-Detect", badge_lbl, badge_tint, false, |ui| {
+        let mut enabled = view.settings.call_auto_detect;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Detect active video calls",
+            Some(
+                "5s read-only WASAPI session check (Zoom, Teams, Meet, Discord) — never records audio until you click Record.",
+            ),
+            &mut enabled,
+        ) {
+            actions.push(UiAction::SetCallAutoDetect(enabled));
+        }
     });
-    view.tour_registry.track("settings.integrations", &scope.response);
+}
+
+fn render_integrations_vibe_coding_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let stats = view.vibe_stats;
+    let stats_badge = if stats.files_count > 0 || stats.symbols_count > 0 {
+        format!("{} files · {} symbols", stats.files_count, stats.symbols_count)
+    } else if view.settings.vibe_coding_roots.is_empty() {
+        "No folders".to_owned()
+    } else {
+        "Ready to index".to_owned()
+    };
+    widgets::frame_titled(
+        ui,
+        p,
+        "Vibe Coding (@file & variables)",
+        Some(&stats_badge),
+        false,
+        |ui| {
+            let mut enabled = view.settings.vibe_coding_enabled;
+            if setting_toggle_row(
+                ui,
+                p,
+                "Format @file paths and code symbols",
+                Some(
+                    "Deterministically rewrites spoken filenames (@src/main.rs) and identifier casing in code editors (0 MB VRAM).",
+                ),
+                &mut enabled,
+            ) {
+                actions.push(UiAction::SetVibeCodingEnabled(enabled));
+            }
+
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+
+            section_overline(ui, p, "Workspace root folders");
+            ui.add_space(6.0);
+
+            let mut submit_root = false;
+            ui.horizontal_wrapped(|ui| {
+                let input_w = (ui.available_width() - 108.0).clamp(140.0, 320.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut state.vibe_root_input)
+                        .hint_text(r"e.g. C:\dev\my-project")
+                        .desired_width(input_w),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_root = true;
+                }
+                if widgets::primary_btn(ui, p, "Add folder", true).clicked() {
+                    submit_root = true;
+                }
+            });
+            if submit_root {
+                actions.push(UiAction::AddVibeCodingRoot(state.vibe_root_input.clone()));
+            }
+            if let Some(err) = state.vibe_root_error.as_deref().filter(|s| !s.is_empty()) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(12.0).color(p.rec));
+            }
+
+            ui.add_space(8.0);
+            if view.settings.vibe_coding_roots.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Add one or more project folders so Draftr can match @file mentions and symbol names while coding.",
+                    )
+                    .size(12.0)
+                    .color(p.muted),
+                );
+            } else {
+                for (idx, root) in view.settings.vibe_coding_roots.iter().enumerate() {
+                    if idx > 0 {
+                        widgets::hline_soft(ui, p);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let path_w = (ui.available_width() - 78.0).max(100.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(path_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(root)
+                                            .size(12.0)
+                                            .monospace()
+                                            .color(p.fg),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::ghost_btn(ui, p, "Remove", true).clicked() {
+                                actions.push(UiAction::RemoveVibeCodingRoot(idx));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let can_reindex = !view.settings.vibe_coding_roots.is_empty();
+                if widgets::secondary_btn(ui, p, "Re-index workspaces", can_reindex).clicked() {
+                    actions.push(UiAction::RefreshVibeIndex);
+                }
+                if stats.truncated {
+                    widgets::badge(ui, p, "Index capped at 10,000 files", Some(p.amber));
+                }
+            });
+        },
+    );
 }
 
 fn section_overline(ui: &mut Ui, p: &Palette, text: &str) {
@@ -768,6 +1373,51 @@ fn render_general_behavior_card(
             actions.push(UiAction::SetSounds(sounds));
         }
         ui.add_space(6.0);
+
+        Frame::default()
+            .inner_margin(Margin {
+                left: 16,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.add_enabled_ui(sounds, |ui| {
+                    setting_row(
+                        ui,
+                        p,
+                        "Sound pack",
+                        Some("Chime profile (default, soft, crisp, or minimal)."),
+                        |ui| {
+                            let pack_mem_id = Id::new("settings_sound_pack_preview");
+                            let saved_pack = view.settings.sound_pack.trim();
+                            let initial_pack = SOUND_PACK_OPTIONS
+                                .iter()
+                                .find(|&&(id, _)| id.eq_ignore_ascii_case(saved_pack))
+                                .map_or("default", |&(id, _)| id);
+                            let mut selected_pack = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<&'static str>(pack_mem_id))
+                                .unwrap_or(initial_pack);
+                            let sel_lbl = SOUND_PACK_OPTIONS
+                                .iter()
+                                .find_map(|&(id, lbl)| (id == selected_pack).then_some(lbl))
+                                .unwrap_or("Default");
+                            if widgets::styled_combo(
+                                ui,
+                                "settings_sound_pack",
+                                &mut selected_pack,
+                                sel_lbl,
+                                145.0,
+                                SOUND_PACK_OPTIONS,
+                            ) {
+                                ui.ctx().data_mut(|d| d.insert_temp(pack_mem_id, selected_pack));
+                            }
+                        },
+                    );
+                });
+            });
+        ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
@@ -828,6 +1478,45 @@ fn render_general_behavior_card(
                     }
                 });
             });
+
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
+
+        let mut stacked_messages = view.settings.stacked_messages;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Stacked Messages (rapid dictation queue)",
+            Some("Start a new dictation immediately while the previous clip finishes transcribing and pastes in order."),
+            &mut stacked_messages,
+        ) {
+            actions.push(UiAction::SetStackedMessages(stacked_messages));
+        }
+        if view.stacked_in_flight > 0 {
+            ui.add_space(4.0);
+            widgets::badge(
+                ui,
+                p,
+                &format!("{} queued in flight", view.stacked_in_flight),
+                Some(p.accent),
+            );
+        }
+
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
+
+        let mut auto_learn = view.settings.auto_learn_edits;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Auto-learn dictionary edits",
+            Some("Read-only post-paste check proposes recurring word corrections for your Dictionary (skips password fields)."),
+            &mut auto_learn,
+        ) {
+            actions.push(UiAction::SetAutoLearnEdits(auto_learn));
+        }
     });
 }
 
@@ -1119,6 +1808,9 @@ fn render_voice_ai(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    render_voice_local_ai_card(ui, p, view, actions);
+    ui.add_space(12.0);
+
     let avail_w = ui.available_width();
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
         let gap = 14.0_f32;
@@ -1143,6 +1835,289 @@ fn render_voice_ai(
         ui.add_space(12.0);
         render_voice_tone_card(ui, p, view, state, actions);
     }
+}
+
+fn format_local_ai_status_pill(view: &UiView<'_>, p: &Palette) -> (String, Option<Color32>) {
+    let st = view.local_llm_status;
+    if !st.running {
+        return ("Unloaded · 0 MB VRAM".to_owned(), Some(p.green));
+    }
+    if st.cpu_fallback {
+        return ("CPU fallback · 0 MB VRAM".to_owned(), Some(p.amber));
+    }
+    let est_mb = st
+        .model_id
+        .as_deref()
+        .and_then(local_llm::find_catalog_entry)
+        .map(|e| e.est_vram_mb)
+        .unwrap_or(1550);
+    (format!("Active · ~{est_mb} MB VRAM"), Some(p.accent))
+}
+
+fn render_voice_local_ai_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let (status_lbl, status_tint) = format_local_ai_status_pill(view, p);
+    let ms = view.model_status;
+    let st = view.local_llm_status;
+
+    let scope = ui.scope(|ui| {
+        widgets::frame_titled_badge(
+            ui,
+            p,
+            "Zero-Setup Built-in Local AI (llama-server.exe, MIT)",
+            &status_lbl,
+            status_tint,
+            false,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Isolated local Vulkan/CPU inference for dictation cleanup, Transforms, Prompt Lab, and Ask-a-Meeting — zero Ollama setup required. Strictly MIT runtime + Apache-2.0 GGUF weights.",
+                        )
+                        .size(12.5)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                // Backend selector (Auto | Built-in | Ollama) + Unload GPU now button
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(RichText::new("Backend").size(13.0).strong().color(p.fg));
+                    for (backend, short_lbl) in [
+                        (LocalAiBackend::Auto, "Auto"),
+                        (LocalAiBackend::BuiltIn, "Built-in"),
+                        (LocalAiBackend::Ollama, "Ollama"),
+                    ] {
+                        let selected = view.settings.local_ai_backend == backend;
+                        let btn = egui::Button::new(
+                            RichText::new(short_lbl)
+                                .size(12.5)
+                                .strong()
+                                .color(if selected { p.fg } else { p.muted }),
+                        )
+                        .fill(if selected {
+                            blend(p.surface, p.accent, 0.20)
+                        } else {
+                            p.surface2
+                        })
+                        .stroke(if selected {
+                            Stroke::new(1.2_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.line)
+                        })
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(68.0, 28.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(backend.label())
+                            .clicked()
+                            && !selected
+                        {
+                            actions.push(UiAction::SetLocalAiBackend(backend));
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    let mut unload_btn =
+                        widgets::secondary_btn(ui, p, "Unload GPU now", st.running);
+                    if !st.running {
+                        unload_btn = unload_btn
+                            .on_hover_text("Already unloaded at 0 MB VRAM");
+                    } else {
+                        unload_btn = unload_btn
+                            .on_hover_text("Terminate llama-server.exe immediately to free 100% of VRAM");
+                    }
+                    if unload_btn.clicked() {
+                        actions.push(UiAction::UnloadLocalAiNow);
+                    }
+                });
+
+                ui.add_space(6.0);
+                let runtime_note = if st.runtime_installed {
+                    "Runtime ready: llama-server.exe (MIT) installed in %LOCALAPPDATA%\\Draftr\\runtimes."
+                } else {
+                    "Runtime auto-installs llama-server.exe (MIT, SHA-256 verified) automatically on your first model install."
+                };
+                ui.label(RichText::new(runtime_note).size(11.5).color(p.faint));
+
+                if let Some(err) = st.last_error.as_deref().filter(|s| !s.is_empty()) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                }
+
+                // Active built-in local LLM install progress
+                if ms.install_active && ms.install_kind == "local_llm" {
+                    ui.add_space(8.0);
+                    Frame::default()
+                        .fill(blend(p.surface, p.accent, 0.08))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let target_name = local_llm::find_catalog_entry(&ms.install_target_id)
+                                .map_or(ms.install_target_id.as_str(), |e| e.name);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Installing {target_name}"))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.fg),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
+                                        actions.push(UiAction::CancelModelInstall);
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                ProgressBar::new(ms.install_progress.clamp(0.0, 1.0))
+                                    .show_percentage()
+                                    .animate(true),
+                            );
+                            if !ms.install_stage.is_empty() {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(&ms.install_stage).size(11.5).color(p.muted),
+                                );
+                            }
+                        });
+                }
+
+                if let Some(err) = ms
+                    .install_error
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && ms.install_kind == "local_llm")
+                {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).size(12.5).color(p.rec));
+                }
+
+                ui.add_space(10.0);
+                widgets::hline_soft(ui, p);
+                ui.add_space(8.0);
+                section_overline(ui, p, "Apache-2.0 GGUF model catalog");
+                ui.add_space(6.0);
+
+                for (idx, entry) in LOCAL_LLM_CATALOG.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                        widgets::hline_soft(ui, p);
+                        ui.add_space(6.0);
+                    }
+                    let installed = view.installed_local_llm_ids.contains(entry.id);
+                    let selected = view.settings.local_ai_model_id == entry.id;
+                    let running_this =
+                        st.running && st.model_id.as_deref() == Some(entry.id);
+                    let installing_this = ms.install_active
+                        && ms.install_kind == "local_llm"
+                        && ms.install_target_id == entry.id;
+
+                    let tier_tag = match entry.id {
+                        "qwen2.5-1.5b" => "Fast",
+                        "qwen3-4b" => "Balanced",
+                        "qwen2.5-7b" => "Heavy",
+                        _ => "Local",
+                    };
+                    let disk_gb = (entry.disk_mb as f32) / 1000.0;
+                    let vram_gb = (entry.est_vram_mb as f32) / 1000.0;
+                    let spec_line = format!(
+                        "{tier_tag} · {disk_gb:.1} GB disk · ~{vram_gb:.1} GB VRAM · {}",
+                        entry.license
+                    );
+
+                    ui.horizontal(|ui| {
+                        let info_w = (ui.available_width() - 148.0).max(140.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(info_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(entry.name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(p.fg),
+                                    );
+                                    widgets::badge(ui, p, tier_tag, None);
+                                    widgets::badge(ui, p, entry.license, Some(p.green));
+                                });
+                                ui.label(RichText::new(spec_line).size(11.5).color(p.faint));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(entry.note).size(12.0).color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if installing_this {
+                                widgets::badge(ui, p, "Installing…", Some(p.amber));
+                            } else if running_this {
+                                widgets::badge(ui, p, "Loaded", Some(p.green));
+                            } else if installed && selected {
+                                widgets::badge(ui, p, "Selected", Some(p.green));
+                            } else if installed {
+                                if widgets::secondary_btn(ui, p, "Select", !ms.install_active)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SetLocalAiModelId(entry.id.to_owned()));
+                                }
+                                widgets::badge(ui, p, "Installed", Some(p.accent));
+                            } else if widgets::primary_btn(ui, p, "Install", !ms.install_active)
+                                .clicked()
+                            {
+                                actions.push(UiAction::InstallLocalLlm(entry.id.to_owned()));
+                            }
+                        });
+                    });
+                }
+
+                ui.add_space(10.0);
+                widgets::hline_soft(ui, p);
+                ui.add_space(8.0);
+
+                // Idle Auto-Unload slider (60s-600s, default 180s)
+                setting_row(
+                    ui,
+                    p,
+                    "Idle Auto-Unload",
+                    Some(
+                        "Automatically unloads to 0 MB VRAM after idle timeout, or immediately when a fullscreen 3D game launches.",
+                    ),
+                    |ui| {
+                        let mut idle_secs = view
+                            .settings
+                            .local_ai_idle_unload_secs
+                            .clamp(60, 600);
+                        let slider = Slider::new(&mut idle_secs, 60..=600)
+                            .step_by(30.0)
+                            .custom_formatter(|v, _| {
+                                let s = v.round() as u64;
+                                if s % 60 == 0 {
+                                    format!("{s}s ({}m)", s / 60)
+                                } else {
+                                    format!("{s}s")
+                                }
+                            });
+                        if ui.add(slider).changed() {
+                            actions.push(UiAction::SetLocalAiIdleUnloadSecs(idle_secs));
+                        }
+                    },
+                );
+            },
+        );
+    });
+    view.tour_registry.track("settings.local_ai", &scope.response);
 }
 
 fn render_voice_speech_card(
@@ -1186,7 +2161,8 @@ fn render_voice_speech_card(
         ui.add_space(6.0);
 
         let ms = view.model_status;
-        if ms.install_active && ms.install_kind != "cleanup" {
+        let is_speech_install = ms.install_kind != "cleanup" && ms.install_kind != "local_llm";
+        if ms.install_active && is_speech_install {
             Frame::default()
                 .fill(blend(p.surface, p.accent, 0.08))
                 .corner_radius(CornerRadius::same(8))
@@ -1225,7 +2201,7 @@ fn render_voice_speech_card(
         if let Some(err) = ms
             .install_error
             .as_deref()
-            .filter(|s| !s.is_empty() && ms.install_kind != "cleanup")
+            .filter(|s| !s.is_empty() && is_speech_install)
         {
             ui.label(RichText::new(err).size(12.5).color(p.rec));
             ui.add_space(6.0);
@@ -1697,6 +2673,29 @@ fn render_snippets(
         state.editing_snippet_idx = None;
     }
 
+    // Prominent 1-click studio CTA linking to full Dictionary & Snippets workspace
+    widgets::frame_titled(ui, p, "Dictionary & Snippets Studio", None, false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ic_r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            widgets::draw_icon(ui.painter(), ic_r, widgets::Icon::Dictionary, p.accent);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Manage custom spellings, auto-learned edits, snippet categories, rich HTML/Markdown formats, and dynamic variables.",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(8.0);
+        if widgets::primary_btn(ui, p, "Open full Dictionary & Snippets studio ->", true).clicked() {
+            actions.push(UiAction::GoPage(Page::Dictionary));
+        }
+    });
+    ui.add_space(12.0);
+
     let avail_w = ui.available_width();
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
         let gap = 14.0_f32;
@@ -2009,8 +3008,8 @@ fn render_appearance(
 
     ui.add_space(12.0);
 
-    // Text size / Zoom compact row
-    widgets::frame_titled(ui, p, "Display", None, false, |ui| {
+    // Text size / Zoom + Screen-share privacy, Creator Mode & Sidebar default
+    widgets::frame_titled(ui, p, "Display & Privacy", None, false, |ui| {
         setting_row(
             ui,
             p,
@@ -2031,6 +3030,51 @@ fn render_appearance(
                 }
             },
         );
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let mut exclude = view.settings.exclude_from_capture;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Hide Draftr & Lantern in screen shares (WDA_EXCLUDEFROMCAPTURE)",
+            Some("Excludes the main window and floating Lantern pill from OBS, Zoom, Teams, and Meet screen captures."),
+            &mut exclude,
+        ) {
+            actions.push(UiAction::SetExcludeFromCapture(exclude));
+        }
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let mut creator_mode = view.settings.creator_mode;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Creator Mode",
+            Some("Presentation-friendly defaults for live demos, streams, and walkthrough recordings."),
+            &mut creator_mode,
+        ) {
+            actions.push(UiAction::SetCreatorMode(creator_mode));
+        }
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let mut sidebar_collapsed = view.settings.sidebar_collapsed;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Default Sidebar collapsed",
+            Some("Keep the left navigation rail in compact icon mode to maximize canvas width (toggle anytime with Ctrl+B)."),
+            &mut sidebar_collapsed,
+        ) {
+            actions.push(UiAction::ToggleSidebarCollapsed);
+        }
     });
 }
 
@@ -2752,7 +3796,7 @@ pub fn render_hotkey_modal(
 
             ui.label(
                 RichText::new(
-                    "Press a keyboard shortcut, pick a preset key, or bind a game controller button.",
+                    "Press a keyboard shortcut, pick a preset key or mouse button, or bind a game controller button.",
                 )
                 .size(13.0)
                 .color(p.muted),
@@ -2860,6 +3904,51 @@ pub fn render_hotkey_modal(
                     }
                 }
             });
+
+            ui.add_space(10.0);
+            section_overline(ui, p, "Mouse buttons");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for &(id, label, _) in winput::MOUSE_BUTTON_BINDINGS {
+                    let selected = state.captured_value == id;
+                    let fill = if selected {
+                        blend(p.surface, p.accent, 0.2)
+                    } else {
+                        p.surface2
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.2_f32, p.accent)
+                    } else {
+                        Stroke::new(1.0_f32, p.line)
+                    };
+                    let btn = egui::Button::new(RichText::new(label).size(12.5).color(p.fg))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(0.0, 28.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        state.controller_mode = false;
+                        state.listening = false;
+                        actions.push(UiAction::HotkeyModalCaptureKey(id.to_owned()));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Non-consuming ergonomic polling: your mouse button still passes through normally to browsers and apps.",
+                    )
+                    .size(11.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
 
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
@@ -3394,5 +4483,245 @@ mod tests {
             assert!(joined.contains("Live model"), "w={w} h={h} got:\n{joined}");
             assert!(!joined.contains("Spoken voice"), "w={w} h={h} got:\n{joined}");
         }
+    }
+
+    #[test]
+    fn settings_integrations_search_matching_covers_mcp_cli_deeplinks_vibe_and_calls() {
+        for query in [
+            "integrations",
+            "mcp",
+            "claude desktop",
+            "cursor",
+            "antigravity",
+            "vscode",
+            "cli",
+            "deep links",
+            "hkcu",
+            "vibe coding",
+            "call auto detect",
+        ] {
+            assert!(
+                section_matches(SettingsSection::Integrations, query),
+                "SettingsSection::Integrations must match search query {query:?}"
+            );
+        }
+        assert!(section_matches(SettingsSection::VoiceAi, "llama server"));
+        assert!(section_matches(SettingsSection::VoiceAi, "vram unload"));
+        assert!(section_matches(SettingsSection::General, "mouse button"));
+        assert!(section_matches(SettingsSection::General, "stacked messages"));
+        assert!(section_matches(SettingsSection::Appearance, "screen share"));
+        assert!(section_matches(SettingsSection::Appearance, "creator mode"));
+    }
+
+    #[test]
+    fn settings_local_ai_integrations_and_hotkey_modal_render_and_register_tour_anchors() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::Obsidian.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let settings = crate::storage::Settings {
+            vibe_coding_roots: vec![r"C:\dev\draftr".into()],
+            ..Default::default()
+        };
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let stores = crate::ui::test_stores();
+        let view = UiView {
+            page: crate::app::Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+
+        // 1. Voice & AI registers `settings.local_ai` and renders Apache-2.0 catalog
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        for (w, h) in [(900.0, 1400.0), (480.0, 1800.0)] {
+            tour_registry.begin_frame();
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+            assert!(
+                tour_registry.rect_of("settings.local_ai").is_some(),
+                "Voice & AI must register settings.local_ai TourRegistry anchor at {w}x{h}"
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
+            let joined = texts.join("\n");
+            assert!(joined.contains("Zero-Setup Built-in Local AI"));
+            assert!(joined.contains("Unloaded · 0 MB VRAM"));
+            assert!(joined.contains("Qwen 2.5 1.5B Instruct (Q4_K_M)"));
+            assert!(joined.contains("Qwen 3 4B (Q4_K_M)"));
+            assert!(joined.contains("Qwen 2.5 7B Instruct (Q4_K_M)"));
+            assert!(joined.contains("Idle Auto-Unload"));
+        }
+
+        // 2. Integrations registers `settings.integrations` and renders all 5 workbench cards
+        ui_state.section = SettingsSection::Integrations;
+        for (w, h) in [(900.0, 1400.0), (480.0, 2200.0)] {
+            tour_registry.begin_frame();
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+            assert!(
+                tour_registry.rect_of("settings.integrations").is_some(),
+                "Integrations must register settings.integrations TourRegistry anchor at {w}x{h}"
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
+            let joined = texts.join("\n");
+            assert!(joined.contains("Local MCP Server (Draftr.exe mcp)"));
+            assert!(joined.contains("Copy Claude Desktop"));
+            assert!(joined.contains("Copy Cursor"));
+            assert!(joined.contains("Copy Antigravity"));
+            assert!(joined.contains("Copy VS Code"));
+            assert!(joined.contains("Test MCP Handshake"));
+            assert!(joined.contains("Allow MCP write tools"));
+            assert!(joined.contains("Local CLI (draftr-cli.exe)"));
+            assert!(joined.contains("draftr-cli meetings list --json"));
+            assert!(joined.contains("Deep Links (draftr://)"));
+            assert!(joined.contains("Call Auto-Detect"));
+            assert!(joined.contains("Vibe Coding (@file & variables)"));
+            assert!(joined.contains("Re-index workspaces"));
+        }
+
+        // 3. Hotkey modal renders mouse-button quick bindings with non-consuming advisory
+        let mut hk_state = HotkeyModalState {
+            open: true,
+            listening: true,
+            captured_value: "ctrl_r".into(),
+            captured_label: "Right Ctrl".into(),
+            ..Default::default()
+        };
+        let mut hk_actions = Vec::new();
+        let mut hk_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            hk_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    render_hotkey_modal(ctx, &p, &mut hk_state, &mut hk_actions);
+                },
+            );
+        }
+        let mut hk_texts = Vec::new();
+        hk_out
+            .shapes
+            .iter()
+            .for_each(|c| collect(&c.shape, &mut hk_texts));
+        let hk_joined = hk_texts.join("\n");
+        assert!(hk_joined.contains("Mouse Back"));
+        assert!(hk_joined.contains("Mouse Forward"));
+        assert!(hk_joined.contains("Mouse Middle"));
+        assert!(hk_joined.contains("Non-consuming"));
     }
 }

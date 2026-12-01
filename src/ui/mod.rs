@@ -8,6 +8,7 @@
 //! - `settings`: Direction A filterable split-pane Settings + interactive Hotkey Picker modal
 
 pub mod dictate_lab;
+pub mod help;
 pub mod insights_view;
 pub mod meetings_history;
 pub mod personalize;
