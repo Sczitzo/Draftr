@@ -40,6 +40,7 @@ mod tray;
 mod tts;
 mod ui;
 mod updater;
+mod vibe_code;
 mod voice_profile;
 mod winput;
 mod workspace;

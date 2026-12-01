@@ -4,9 +4,10 @@
 use crate::audio::{self, Cue, Recorder};
 use crate::cleanup;
 use crate::speech::{self, Speech};
-use crate::storage::{self, Destination, HistoryEntry, Settings};
+use crate::storage::{self, Destination, FixCounts, HistoryEntry, LocalAiBackend, Settings};
 use crate::winput::Target;
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -48,6 +49,31 @@ pub struct AssistantReply {
     pub streaming: bool,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransformRunState {
+    pub version: u64,
+    pub running: bool,
+    pub recipe_id: String,
+    pub input: String,
+    pub result: Option<Result<crate::transforms::TransformResult, String>>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeetingQaState {
+    pub version: u64,
+    pub running: bool,
+    pub meeting_id: Option<u64>,
+    pub question: String,
+    pub answer: String,
+    pub citations: Vec<crate::meeting_qa::TimestampCitation>,
+    pub passages: Vec<crate::meeting_qa::RetrievedPassage>,
+    pub used_llm: bool,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
 pub enum Cmd {
     /// `target` records the original window and its focused child at shortcut activation.
     Start { target: Option<Target>, hands_free: bool },
@@ -66,6 +92,16 @@ pub enum Cmd {
     Deliver { text: String, target: Option<Target> },
     ReloadEngine,
     RefreshModels,
+    /// Unload the managed local AI runtime immediately to drop VRAM to 0 MB.
+    UnloadLocalAi,
+    /// Run a Transform recipe asynchronously and publish the result in `Core::transform_snapshot()`.
+    RunTransform { recipe_id: String, text: String },
+    /// Ask a grounded Q&A question over one meeting (`Some(id)`) or all meetings (`None`).
+    AskMeeting { meeting_id: Option<u64>, question: String },
+    /// Rebuild the bounded Vibe Coding workspace file & symbol index asynchronously.
+    RefreshVibeIndex,
+    /// Record post-paste edit `(wrong, right)` candidates into the Dictionary auto-learn inbox.
+    AddAutoLearnCandidates(Vec<(String, String)>),
 }
 
 pub enum UiEvent {
@@ -245,6 +281,97 @@ impl Default for FileImportState {
     }
 }
 
+struct OrderedDeliveryInner<T> {
+    next_seq: u64,
+    next_deliver_seq: u64,
+    in_flight: usize,
+    ready: BTreeMap<u64, Option<T>>,
+}
+
+/// Chronological FIFO delivery queue for Stacked Messages / rapid back-to-back dictation.
+///
+/// Each queued utterance receives a monotonically increasing `seq_id`. Workers may finish
+/// transcription and AI cleanup in any order, but deliveries ALWAYS execute strictly in
+/// `seq_id` order (`1, 2, 3, ...`). Silent/discarded/failed utterances submit `None` (enforced
+/// via RAII guard) so an earlier failure never stalls later utterances.
+struct OrderedDeliveryQueue<T> {
+    inner: Mutex<OrderedDeliveryInner<T>>,
+    deliver_lock: Mutex<()>,
+}
+
+impl<T> OrderedDeliveryQueue<T> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(OrderedDeliveryInner {
+                next_seq: 1,
+                next_deliver_seq: 1,
+                in_flight: 0,
+                ready: BTreeMap::new(),
+            }),
+            deliver_lock: Mutex::new(()),
+        }
+    }
+
+    fn enqueue(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap();
+        let seq = g.next_seq;
+        g.next_seq = g.next_seq.saturating_add(1);
+        g.in_flight = g.in_flight.saturating_add(1);
+        seq
+    }
+
+    fn in_flight(&self) -> usize {
+        self.inner.lock().unwrap().in_flight
+    }
+
+    /// Marks `seq` as completed (`Some(payload)` to deliver or `None` if skipped/discarded)
+    /// and drains all contiguous ready items starting at `next_deliver_seq` in strict FIFO order.
+    /// Returns the number of still-in-flight items after draining.
+    fn complete_and_drain<F>(&self, seq: u64, payload: Option<T>, mut deliver: F) -> usize
+    where
+        F: FnMut(u64, T),
+    {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.ready.insert(seq, payload);
+        }
+        let _delivery_guard = self.deliver_lock.lock().unwrap();
+        loop {
+            let next_item = {
+                let mut g = self.inner.lock().unwrap();
+                let next_seq = g.next_deliver_seq;
+                if let Some(item) = g.ready.remove(&next_seq) {
+                    g.next_deliver_seq = next_seq.saturating_add(1);
+                    Some((next_seq, item))
+                } else {
+                    return g.in_flight;
+                }
+            };
+            if let Some((delivered_seq, maybe_payload)) = next_item {
+                if let Some(val) = maybe_payload {
+                    deliver(delivered_seq, val);
+                }
+                let mut g = self.inner.lock().unwrap();
+                g.in_flight = g.in_flight.saturating_sub(1);
+            }
+        }
+    }
+}
+
+struct QueuedDelivery {
+    raw: String,
+    outcome: PipelineOutcome,
+    secs: f32,
+    speech_secs: f32,
+    total_secs: f32,
+    target: Option<Target>,
+    clipboard: Option<u32>,
+    restore_clipboard: bool,
+    allow_ctrl_v: bool,
+    destination: Destination,
+    captured_draft: Option<(u64, u64)>,
+}
+
 pub struct Core {
     pub shared: Mutex<Shared>,
     pub settings: Mutex<Settings>,
@@ -256,6 +383,10 @@ pub struct Core {
     pub(crate) meetings_io: Mutex<()>,
     /// Serializes all `meeting-draft.json` disk reads/writes/clears. Lock ordering: ALWAYS acquire OUTSIDE `meeting`.
     pub(crate) draft_io: Mutex<()>,
+    /// Serializes read-modify-write updates to `dictionary.json`.
+    pub(crate) dictionary_io: Mutex<()>,
+    /// Serializes read-modify-write updates to `transforms.json`.
+    pub(crate) transforms_io: Mutex<()>,
     live_cache: (Mutex<LiveCache>, Condvar),
     pub preview: bool,
     pub capture_paused: std::sync::atomic::AtomicBool,
@@ -267,6 +398,11 @@ pub struct Core {
     pub tts: crate::tts::TtsSpeaker,
     pub live: crate::gemini_live::LiveManager,
     assistant_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    vibe_index: Mutex<Arc<crate::vibe_code::WorkspaceCodeIndex>>,
+    vibe_indexing: AtomicBool,
+    transform_state: Mutex<TransformRunState>,
+    meeting_qa_state: Mutex<MeetingQaState>,
+    stacked_queue: Arc<OrderedDeliveryQueue<QueuedDelivery>>,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
@@ -330,6 +466,8 @@ impl Core {
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
+            dictionary_io: Mutex::new(()),
+            transforms_io: Mutex::new(()),
             file_import: Mutex::new(FileImportState::default()),
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview,
@@ -354,6 +492,11 @@ impl Core {
                 crate::gemini_live::LiveManager::new()
             },
             assistant_cancel: Mutex::new(None),
+            vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
+            vibe_indexing: AtomicBool::new(false),
+            transform_state: Mutex::new(TransformRunState::default()),
+            meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -1147,6 +1290,58 @@ impl Core {
         drop(sh);
         self.repaint();
     }
+
+    #[allow(dead_code)]
+    pub fn unload_local_ai(&self) {
+        self.send(Cmd::UnloadLocalAi);
+    }
+
+    #[allow(dead_code)]
+    pub fn run_transform(&self, recipe_id: String, text: String) {
+        self.send(Cmd::RunTransform { recipe_id, text });
+    }
+
+    #[allow(dead_code)]
+    pub fn transform_snapshot(&self) -> TransformRunState {
+        self.transform_state.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn ask_meeting(&self, meeting_id: Option<u64>, question: String) {
+        self.send(Cmd::AskMeeting { meeting_id, question });
+    }
+
+    #[allow(dead_code)]
+    pub fn meeting_qa_snapshot(&self) -> MeetingQaState {
+        self.meeting_qa_state.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn refresh_vibe_index(&self) {
+        self.send(Cmd::RefreshVibeIndex);
+    }
+
+    #[allow(dead_code)]
+    pub fn vibe_index(&self) -> Arc<crate::vibe_code::WorkspaceCodeIndex> {
+        Arc::clone(&self.vibe_index.lock().unwrap())
+    }
+
+    #[allow(dead_code)]
+    pub fn vibe_index_stats(&self) -> crate::vibe_code::VibeIndexStats {
+        self.vibe_index.lock().unwrap().stats()
+    }
+
+    #[allow(dead_code)]
+    pub fn add_auto_learn_candidates(&self, candidates: Vec<(String, String)>) {
+        if !candidates.is_empty() {
+            self.send(Cmd::AddAutoLearnCandidates(candidates));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn stacked_in_flight(&self) -> usize {
+        self.stacked_queue.in_flight()
+    }
 }
 
 impl Drop for Core {
@@ -1283,8 +1478,18 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
     let _guard = PrecleanGuard { core: core.clone(), gen };
 
     // Verify the local model and warm Ollama while the user speaks so Finish pays 0 ms cold load
-    // and 0 ms `/api/show` overhead.
-    cleanup::prepare_local_model(&settings.ollama_url, &settings.local_model);
+    // and 0 ms `/api/show` overhead (skip Ollama warming when Built-in local AI is active).
+    let use_builtin = match settings.local_ai_backend {
+        LocalAiBackend::BuiltIn => true,
+        LocalAiBackend::Ollama => false,
+        LocalAiBackend::Auto => {
+            crate::local_llm::is_installed(&settings.local_ai_model_id)
+                || crate::local_llm::any_installed_model_id().is_some()
+        }
+    };
+    if !use_builtin {
+        cleanup::prepare_local_model(&settings.ollama_url, &settings.local_model);
+    }
     if !settings.live_preview {
         return;
     }
@@ -1320,7 +1525,7 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
             PieceClean::Skipped
         } else {
             match clean_transcript_outcome(&settings, &raw, tone, |text| {
-                cleanup::clean_dictation_with_tone(&settings, text, tone)
+                clean_dictation_resolved(&settings, text, tone, None, &settings.vocab)
             }) {
                 TranscriptResult::Discarded => PieceClean::Skipped,
                 TranscriptResult::Deliver { cleaned, note } if note.is_empty() => {
@@ -1935,6 +2140,7 @@ fn resolve_target_tone(settings: &Settings, target: Option<Target>) -> crate::ap
     )
 }
 
+#[cfg(test)]
 fn standalone_snippet_expansion(raw: &str, snippets: &[crate::snippets::Snippet]) -> Option<String> {
     if snippets.is_empty() {
         return None;
@@ -2638,10 +2844,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
         let c = core.clone();
         std::thread::spawn(move || {
             let has_models = record_ollama_models_probe(&c, cleanup::ollama_models(&s.ollama_url));
-            if s.cleanup && has_models {
+            if s.cleanup && has_models && s.local_ai_backend != LocalAiBackend::BuiltIn {
                 cleanup::ollama_warm(&s.ollama_url, &s.local_model);
             }
         });
+        if s.vibe_coding_enabled && !s.vibe_coding_roots.is_empty() {
+            spawn_vibe_index_refresh(&core);
+        }
     }
     let recorder = Recorder::spawn(core.level.clone());
     let meeting_recorder = Arc::new(Mutex::new(audio::MeetingRecorder::spawn(core.level.clone())));
@@ -2653,8 +2862,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     for cmd in rx {
         match cmd {
             Cmd::Start { target, hands_free } => {
-                if core.phase() != Phase::Idle || core.capture_paused.load(Ordering::Acquire)
-                    || core.draft_delivery_pending.load(Ordering::Acquire) {
+                let phase = core.phase();
+                let allow_stacked_start =
+                    phase == Phase::Working && core.settings.lock().unwrap().stacked_messages;
+                if (phase != Phase::Idle && !allow_stacked_start)
+                    || core.capture_paused.load(Ordering::Acquire)
+                    || core.draft_delivery_pending.load(Ordering::Acquire)
+                {
                     continue;
                 }
                 if core.meeting_active() {
@@ -3050,31 +3264,134 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if core.phase() != Phase::Recording {
                     continue;
                 }
-                let (held, target, gen) = {
+                let (held, target, gen, captured_draft) = {
                     let mut state = core.shared.lock().unwrap();
                     let held = state.started.map(|started| started.elapsed()).unwrap_or_default();
                     let target = state.last_target;
                     let gen = state.rec_gen;
+                    let captured_draft = state.captured_draft;
                     // Transition to Working BEFORE stopping the mic so live_preview won't start
                     // another transcription pass while audio is flushing.
                     state.phase = Phase::Working;
-                    (held, target, gen)
+                    (held, target, gen, captured_draft)
                 };
                 core.repaint();
                 let samples = recorder.stop();
-                let auto_resume = core.settings.lock().unwrap().auto_resume_media;
+                let (auto_resume, stacked_messages, snippets_for_clip) = {
+                    let s = core.settings.lock().unwrap();
+                    (s.auto_resume_media, s.stacked_messages, s.snippets.clone())
+                };
                 core.media_duck.resume(gen, auto_resume);
                 core.cue(Cue::Stop);
                 if let Some(cmd_ctx) = active_command.take() {
                     process_command(&core, samples, held, target, recording_clipboard.take(), cmd_ctx);
+                    core.shared.lock().unwrap().live_text.clear();
+                    if core.stacked_queue.in_flight() == 0 {
+                        core.set_phase(Phase::Idle);
+                    }
                 } else if let Some(asst_ctx) = active_assistant.take() {
                     recording_clipboard = None;
                     process_assistant(&core, samples, held, asst_ctx);
+                    core.shared.lock().unwrap().live_text.clear();
+                    if core.stacked_queue.in_flight() == 0 {
+                        core.set_phase(Phase::Idle);
+                    }
+                } else if stacked_messages && !core.preview {
+                    let clip_seq = recording_clipboard.take();
+                    let clip_text = read_clipboard_text_for_snippets(&snippets_for_clip);
+                    let seq = core.stacked_queue.enqueue();
+                    let worker_core = core.clone();
+                    let spawn_res = std::thread::Builder::new()
+                        .name(format!("dictation-stacked-{seq}"))
+                        .spawn(move || {
+                            struct StackedSeqGuard {
+                                core: Arc<Core>,
+                                seq: u64,
+                                completed: bool,
+                            }
+                            impl StackedSeqGuard {
+                                fn finish(mut self, payload: Option<QueuedDelivery>) {
+                                    self.completed = true;
+                                    let c = &self.core;
+                                    let remaining = c.stacked_queue.complete_and_drain(
+                                        self.seq,
+                                        payload,
+                                        |_delivered_seq, job| deliver_queued_dictation(c, job),
+                                    );
+                                    if remaining == 0 {
+                                        let mut sh = c.shared.lock().unwrap();
+                                        if sh.phase == Phase::Working
+                                            && c.stacked_queue.in_flight() == 0
+                                        {
+                                            sh.live_text.clear();
+                                            sh.phase = Phase::Idle;
+                                            sh.started = None;
+                                            drop(sh);
+                                            c.repaint();
+                                        }
+                                    }
+                                }
+                            }
+                            impl Drop for StackedSeqGuard {
+                                fn drop(&mut self) {
+                                    if !self.completed {
+                                        let c = &self.core;
+                                        let remaining = c.stacked_queue.complete_and_drain(
+                                            self.seq,
+                                            None,
+                                            |_delivered_seq, job| deliver_queued_dictation(c, job),
+                                        );
+                                        if remaining == 0 {
+                                            let mut sh = c.shared.lock().unwrap();
+                                            if sh.phase == Phase::Working
+                                                && c.stacked_queue.in_flight() == 0
+                                            {
+                                                sh.live_text.clear();
+                                                sh.phase = Phase::Idle;
+                                                sh.started = None;
+                                                drop(sh);
+                                                c.repaint();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let guard = StackedSeqGuard {
+                                core: worker_core.clone(),
+                                seq,
+                                completed: false,
+                            };
+                            let delivery = process_dictation_into_delivery(
+                                &worker_core,
+                                gen,
+                                samples,
+                                held,
+                                target,
+                                clip_seq,
+                                clip_text,
+                                captured_draft,
+                            );
+                            guard.finish(delivery);
+                        });
+                    if spawn_res.is_err() {
+                        let remaining = core.stacked_queue.complete_and_drain(
+                            seq,
+                            None,
+                            |_delivered_seq, job| deliver_queued_dictation(&core, job),
+                        );
+                        recording_failed(&core, "Couldn't start dictation worker thread.".into());
+                        if remaining == 0 {
+                            core.shared.lock().unwrap().live_text.clear();
+                            core.set_phase(Phase::Idle);
+                        }
+                    }
                 } else {
                     process(&core, samples, held, target, recording_clipboard.take());
+                    core.shared.lock().unwrap().live_text.clear();
+                    if core.stacked_queue.in_flight() == 0 {
+                        core.set_phase(Phase::Idle);
+                    }
                 }
-                core.shared.lock().unwrap().live_text.clear();
-                core.set_phase(Phase::Idle);
             }
             action @ (Cmd::Cancel | Cmd::CancelLantern { .. }) => {
                 let (may_cancel, gen) = {
@@ -3103,7 +3420,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         cvar.notify_all();
                     }
                     core.shared.lock().unwrap().live_text.clear();
-                    core.set_phase(Phase::Idle);
+                    let next_phase = if core.stacked_queue.in_flight() > 0 {
+                        Phase::Working
+                    } else {
+                        Phase::Idle
+                    };
+                    core.set_phase(next_phase);
                     core.set_status("Recording discarded.");
                     core.set_outcome("Recording discarded", 1.5);
                     core.cue(Cue::Cancel);
@@ -3615,9 +3937,198 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 });
             }
+            Cmd::UnloadLocalAi => {
+                crate::local_llm::supervisor().unload_now();
+                core.set_status("Local AI unloaded (0 MB VRAM).");
+                core.repaint();
+            }
+            Cmd::RunTransform { recipe_id, text } => {
+                let c = core.clone();
+                let s = core.settings();
+                {
+                    let mut st = c.transform_state.lock().unwrap();
+                    st.version = st.version.wrapping_add(1);
+                    st.running = true;
+                    st.recipe_id = recipe_id.clone();
+                    st.input = text.clone();
+                    st.result = None;
+                }
+                c.repaint();
+                let _ = std::thread::Builder::new()
+                    .name("run-transform".into())
+                    .spawn(move || {
+                        let store = crate::transforms::load_transforms();
+                        let res = match store.get(&recipe_id).cloned() {
+                            Some(recipe) => {
+                                let out = run_transform_resolved(&s, &recipe, &text, &s.vocab);
+                                if !c.preview {
+                                    let _io = c.transforms_io.lock().unwrap();
+                                    let mut fresh = crate::transforms::load_transforms();
+                                    if fresh.record_use(&recipe_id) {
+                                        let _ = crate::transforms::save_transforms(&fresh);
+                                    }
+                                }
+                                Ok(out)
+                            }
+                            None => Err(format!("Transform recipe “{recipe_id}” was not found.")),
+                        };
+                        {
+                            let mut st = c.transform_state.lock().unwrap();
+                            st.version = st.version.wrapping_add(1);
+                            st.running = false;
+                            st.result = Some(res);
+                        }
+                        c.repaint();
+                    });
+            }
+            Cmd::AskMeeting { meeting_id, question } => {
+                let c = core.clone();
+                let s = core.settings();
+                {
+                    let mut st = c.meeting_qa_state.lock().unwrap();
+                    st.version = st.version.wrapping_add(1);
+                    st.running = true;
+                    st.meeting_id = meeting_id;
+                    st.question = question.clone();
+                    st.answer.clear();
+                    st.citations.clear();
+                    st.passages.clear();
+                    st.used_llm = false;
+                    st.error = None;
+                }
+                c.repaint();
+                let _ = std::thread::Builder::new()
+                    .name("ask-meeting".into())
+                    .spawn(move || {
+                        let target_notes: Vec<crate::meeting::MeetingNote> = {
+                            let m = c.meeting.lock().unwrap();
+                            match meeting_id {
+                                Some(id) => m.notes.iter().filter(|n| n.id == id).cloned().collect(),
+                                None => m.notes.clone(),
+                            }
+                        };
+                        let passages = crate::meeting_qa::retrieve_passages(&target_notes, &question, 6);
+                        let (answer, used_llm) = if passages.is_empty() {
+                            (
+                                crate::meeting_qa::extractive_fallback_answer(&question, &passages),
+                                false,
+                            )
+                        } else {
+                            let resolved = resolve_local_endpoint_for_settings(&s);
+                            if !matches!(
+                                resolved,
+                                cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }
+                            ) {
+                                let qa_prompt = crate::meeting_qa::build_qa_prompt(&question, &passages);
+                                match cleanup::run_resolved_local_chat(
+                                    &resolved,
+                                    &qa_prompt.system,
+                                    &qa_prompt.user,
+                                    cleanup::LAB_TIMEOUT,
+                                    1024,
+                                    None,
+                                    false,
+                                    None,
+                                    None,
+                                ) {
+                                    Ok(raw_ans) => {
+                                        let cleaned = cleanup::strip_think(&raw_ans).trim().to_owned();
+                                        if cleaned.is_empty() {
+                                            (
+                                                crate::meeting_qa::extractive_fallback_answer(
+                                                    &question,
+                                                    &passages,
+                                                ),
+                                                false,
+                                            )
+                                        } else {
+                                            (cleaned, true)
+                                        }
+                                    }
+                                    Err(_) => (
+                                        crate::meeting_qa::extractive_fallback_answer(
+                                            &question,
+                                            &passages,
+                                        ),
+                                        false,
+                                    ),
+                                }
+                            } else {
+                                (
+                                    crate::meeting_qa::extractive_fallback_answer(&question, &passages),
+                                    false,
+                                )
+                            }
+                        };
+                        let citations = crate::meeting_qa::parse_timestamp_citations(&answer);
+                        {
+                            let mut st = c.meeting_qa_state.lock().unwrap();
+                            st.version = st.version.wrapping_add(1);
+                            st.running = false;
+                            st.answer = answer;
+                            st.citations = citations;
+                            st.passages = passages;
+                            st.used_llm = used_llm;
+                            st.error = None;
+                        }
+                        c.repaint();
+                    });
+            }
+            Cmd::RefreshVibeIndex => {
+                spawn_vibe_index_refresh(&core);
+            }
+            Cmd::AddAutoLearnCandidates(candidates) => {
+                if !core.preview && !candidates.is_empty() && core.settings().auto_learn_edits {
+                    let app_name = core
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .last_target
+                        .filter(|t| !t.is_ours())
+                        .and_then(Target::app_name)
+                        .unwrap_or_default();
+                    let (_, now_unix) = storage::now_stamp();
+                    let _io = core.dictionary_io.lock().unwrap();
+                    let (mut store, _) = crate::dictionary::load();
+                    for (wrong, right) in candidates {
+                        store.record_suggestion(&wrong, &right, &app_name, now_unix);
+                    }
+                    let _ = crate::dictionary::save(&store);
+                    core.repaint();
+                }
+            }
         }
     }
     core.media_duck.shutdown();
+}
+
+fn spawn_vibe_index_refresh(core: &Arc<Core>) {
+    if core
+        .vibe_indexing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let c = core.clone();
+    let roots = core.settings().vibe_coding_roots;
+    let spawn_res = std::thread::Builder::new()
+        .name("vibe-code-index".into())
+        .spawn(move || {
+            struct Guard(Arc<Core>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.vibe_indexing.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard(c.clone());
+            let built = crate::vibe_code::WorkspaceCodeIndex::build_from_strings(&roots);
+            *c.vibe_index.lock().unwrap() = Arc::new(built);
+            c.repaint();
+        });
+    if spawn_res.is_err() {
+        core.vibe_indexing.store(false, Ordering::Release);
+    }
 }
 
 /// Conservative fast-skip for already-clean short dictations under `Style::Clean`.
@@ -3718,6 +4229,405 @@ fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
 enum TranscriptResult {
     Discarded,
     Deliver { cleaned: String, note: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PipelineOutcome {
+    Discarded,
+    Deliver {
+        cleaned: String,
+        note: String,
+        fixes: FixCounts,
+        /// Safe HTML generated when any expanded snippet uses `SnippetFormat::RichHtml`
+        /// (propagated for downstream `CF_HTML` clipboard delivery).
+        rich_html: Option<String>,
+        matched_dict_ids: Vec<u64>,
+        matched_snippet_indices: Vec<usize>,
+        matched_transform_id: Option<String>,
+    },
+}
+
+fn resolve_local_endpoint_for_settings(s: &Settings) -> cleanup::ResolvedLocalEndpoint {
+    match s.local_ai_backend {
+        LocalAiBackend::BuiltIn => cleanup::resolve_local_endpoint(
+            true,
+            "",
+            &s.local_ai_model_id,
+            s.local_ai_idle_unload_secs,
+        ),
+        LocalAiBackend::Ollama => cleanup::resolve_local_endpoint(
+            false,
+            &s.ollama_url,
+            &s.local_model,
+            s.local_ai_idle_unload_secs,
+        ),
+        LocalAiBackend::Auto => {
+            if crate::local_llm::is_installed(&s.local_ai_model_id)
+                || crate::local_llm::any_installed_model_id().is_some()
+            {
+                let built = cleanup::resolve_local_endpoint(
+                    true,
+                    "",
+                    &s.local_ai_model_id,
+                    s.local_ai_idle_unload_secs,
+                );
+                if matches!(built, cleanup::ResolvedLocalEndpoint::BuiltIn(_)) {
+                    return built;
+                }
+            }
+            cleanup::resolve_local_endpoint(
+                false,
+                &s.ollama_url,
+                &s.local_model,
+                s.local_ai_idle_unload_secs,
+            )
+        }
+    }
+}
+
+fn clean_dictation_resolved(
+    s: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    style_prompt_block: Option<&str>,
+    effective_vocab: &str,
+) -> Result<String, String> {
+    let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
+    if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
+        system.push('\n');
+        system.push_str(block);
+    }
+    let prompt = cleanup::wrap_untrusted_xml("transcript", raw);
+    let resolved = resolve_local_endpoint_for_settings(s);
+    let out = cleanup::run_resolved_local_chat(
+        &resolved,
+        &system,
+        &prompt,
+        cleanup::CLEANUP_TIMEOUT,
+        1024,
+        None,
+        false,
+        None,
+        None,
+    )?;
+    let cleaned = cleanup::strip_think(&out).trim().to_owned();
+    if cleaned.is_empty() {
+        Err("the model returned nothing".into())
+    } else {
+        Ok(cleaned)
+    }
+}
+
+fn run_transform_resolved(
+    s: &Settings,
+    recipe: &crate::transforms::TransformRecipe,
+    input: &str,
+    vocab: &str,
+) -> crate::transforms::TransformResult {
+    let resolved = resolve_local_endpoint_for_settings(s);
+    if !matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }) {
+        let (system, user) = crate::transforms::build_transform_prompt(recipe, input);
+        if let Ok(raw_out) = cleanup::run_resolved_local_chat(
+            &resolved,
+            &system,
+            &user,
+            cleanup::CLEANUP_TIMEOUT,
+            2048,
+            None,
+            false,
+            None,
+            None,
+        ) {
+            let cleaned = cleanup::strip_think(&raw_out).trim().to_owned();
+            if !cleaned.is_empty() {
+                return crate::transforms::TransformResult {
+                    output: cleaned,
+                    tier: crate::transforms::TransformTier::Tier1Llm,
+                    note: None,
+                };
+            }
+        }
+    }
+    crate::transforms::run_tier0_fallback(recipe, input, vocab)
+}
+
+fn read_clipboard_text_for_snippets(snippets: &[crate::snippets::Snippet]) -> Option<String> {
+    if !snippets
+        .iter()
+        .any(|sn| sn.enabled && sn.expansion.contains("{{clipboard}}"))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let _clip = clipboard_win::Clipboard::new_attempts(2).ok()?;
+        let mut bytes = Vec::new();
+        clipboard_win::raw::get_string(&mut bytes).ok()?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if text.len() > 16 * 1024 {
+            let mut end = 16 * 1024;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Some(text)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn merge_effective_vocab(base_vocab: &str, dict_entries: &[crate::dictionary::DictionaryEntry]) -> String {
+    if dict_entries.is_empty() {
+        return base_vocab.to_owned();
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut terms: Vec<String> = Vec::new();
+    for w in storage::vocab_words(base_vocab) {
+        if seen.insert(w.to_lowercase()) {
+            terms.push(w);
+        }
+    }
+    for entry in dict_entries {
+        let term = entry.right.trim();
+        if !term.is_empty() && seen.insert(term.to_lowercase()) {
+            terms.push(term.to_owned());
+        }
+    }
+    terms.join(", ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dictation_pipeline(
+    settings: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    app_name: Option<&str>,
+    browser_title: Option<&str>,
+    to_workspace: bool,
+    dict_entries: &[crate::dictionary::DictionaryEntry],
+    style_store: Option<&crate::style_profile::StyleProfileStore>,
+    transform_store: Option<&crate::transforms::TransformStore>,
+    vibe_index: Option<&crate::vibe_code::WorkspaceCodeIndex>,
+    snippet_ctx: Option<&crate::snippets::SnippetContext>,
+    precleaned: Option<(String, String)>,
+    clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
+    run_auto_transform: impl FnOnce(&crate::transforms::TransformRecipe, &str, &str) -> crate::transforms::TransformResult,
+) -> PipelineOutcome {
+    // 1. Standalone snippet fast-path (supports dynamic variables + RichHtml + use_count).
+    if !settings.snippets.is_empty() {
+        let standalone_res = crate::snippets::expand_with_stats(raw, &settings.snippets, snippet_ctx);
+        if standalone_res.standalone {
+            return PipelineOutcome::Deliver {
+                cleaned: standalone_res.text,
+                note: String::new(),
+                fixes: FixCounts {
+                    snippets: standalone_res.count,
+                    ..Default::default()
+                },
+                rich_html: standalone_res.html,
+                matched_dict_ids: Vec::new(),
+                matched_snippet_indices: standalone_res.matched_indices,
+                matched_transform_id: None,
+            };
+        }
+    }
+
+    // 2. Deterministic dictionary replacement postpass (runs before preparation & LLM cleanup).
+    let (after_dict, matched_dict_ids, dict_count) =
+        crate::dictionary::apply_replacements(raw, dict_entries);
+    let effective_vocab = merge_effective_vocab(&settings.vocab, dict_entries);
+
+    // 3. Prepare dictation (self-corrections, spoken commands, spoken lists).
+    let prepared = crate::formatting::prepare_dictation(&after_dict, &effective_vocab);
+    if prepared.discarded {
+        return PipelineOutcome::Discarded;
+    }
+
+    let mut current_text: String;
+    let mut note = String::new();
+    let mut matched_transform_id: Option<String> = None;
+
+    // 4. Auto-Apply Transform rule matching target app (when delivering to an external app).
+    let auto_recipe = (!to_workspace)
+        .then_some(app_name)
+        .flatten()
+        .and_then(|app| transform_store.and_then(|store| store.match_auto_apply(app)));
+
+    if let Some(recipe) = auto_recipe {
+        let tr = run_auto_transform(recipe, prepared.model_input(), &effective_vocab);
+        current_text = if tr.output.trim().is_empty() {
+            prepared.model_input().to_owned()
+        } else {
+            tr.output
+        };
+        if let Some(tr_note) = tr.note {
+            note = format!(" {tr_note}");
+        }
+        matched_transform_id = Some(recipe.id.clone());
+    } else {
+        // 5. Normal cleanup + per-app Style Profile integration.
+        let style_category = (!to_workspace)
+            .then_some(app_name)
+            .flatten()
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| crate::style_profile::StyleCategory::from_app(a, browser_title));
+
+        let style_prompt_block = if settings.cleanup {
+            style_store.zip(style_category).and_then(|(store, cat)| {
+                let has_samples = !store.samples_for(cat).is_empty();
+                let cfg = store.config_for(cat);
+                let non_default_other =
+                    cfg != crate::style_profile::CategoryStyleConfig::default_for(crate::style_profile::StyleCategory::Other);
+                (has_samples || non_default_other).then(|| store.build_style_prompt_block(cat))
+            })
+        } else {
+            None
+        };
+
+        let mut used_llm = false;
+        if let Some((pc_cleaned, pc_note)) =
+            precleaned.filter(|_| dict_count == 0 && style_prompt_block.is_none())
+        {
+            current_text = if pc_cleaned.is_empty() {
+                prepared.corrected.clone()
+            } else {
+                pc_cleaned
+            };
+            note = pc_note;
+            used_llm = true;
+        } else if !settings.cleanup {
+            current_text = prepared.corrected.clone();
+        } else if tone == crate::app_tone::TonePreset::Default
+            && style_prompt_block.is_none()
+            && is_already_clean_short(settings, &prepared.corrected)
+        {
+            current_text = prepared
+                .local_fallback()
+                .unwrap_or(&prepared.corrected)
+                .to_owned();
+        } else {
+            let input = prepared.model_input();
+            let preserved_triggers = matched_snippet_triggers(input, &settings.snippets);
+            match clean(input, style_prompt_block.as_deref(), &effective_vocab) {
+                Ok(text)
+                    if prepared.is_safe_output_for_style(
+                        &text,
+                        settings.style,
+                        &preserved_triggers,
+                    ) =>
+                {
+                    let (stripped, did_strip) =
+                        crate::formatting::strip_vocal_fillers(&text, &effective_vocab);
+                    current_text = if did_strip
+                        && prepared.is_safe_output_for_style(
+                            &stripped,
+                            settings.style,
+                            &preserved_triggers,
+                        ) {
+                        stripped
+                    } else {
+                        text
+                    };
+                    used_llm = true;
+                }
+                Ok(_) => {
+                    let fallback_note =
+                        " Formatting changed too much, so your exact words were used.".to_owned();
+                    let fallback_base = prepared.local_fallback().unwrap_or(&prepared.corrected);
+                    let (stripped, did_strip) =
+                        crate::formatting::strip_vocal_fillers(fallback_base, &effective_vocab);
+                    current_text = if did_strip {
+                        stripped
+                    } else {
+                        fallback_base.to_owned()
+                    };
+                    note = if prepared.local_list.is_some() {
+                        " List formatted on this computer.".into()
+                    } else {
+                        fallback_note
+                    };
+                }
+                Err(error) => {
+                    let fallback_note = format!(" Formatting skipped ({error}).");
+                    let fallback_base = prepared.local_fallback().unwrap_or(&prepared.corrected);
+                    let (stripped, did_strip) =
+                        crate::formatting::strip_vocal_fillers(fallback_base, &effective_vocab);
+                    current_text = if did_strip {
+                        stripped
+                    } else {
+                        fallback_base.to_owned()
+                    };
+                    note = if prepared.local_list.is_some() {
+                        " List formatted on this computer.".into()
+                    } else {
+                        fallback_note
+                    };
+                }
+            }
+        }
+
+        // Apply deterministic Tier-0 style profile when LLM cleanup is off or fell back.
+        if !used_llm {
+            if let (Some(store), Some(cat)) = (style_store, style_category) {
+                let cfg = store.config_for(cat);
+                let styled = crate::style_profile::apply_deterministic_style(&current_text, &cfg);
+                if !styled.is_empty() {
+                    current_text = styled;
+                }
+            }
+        }
+    }
+
+    // 6. Compute accurate FixCounts (fillers + self-corrections + dictionary hits).
+    let mut fixes = prepared.fixes_after_cleanup(&current_text);
+    fixes.dictionary = fixes.dictionary.saturating_add(dict_count);
+
+    // 7. Vibe Coding postpass when enabled and target is a coding app.
+    if settings.vibe_coding_enabled
+        && !to_workspace
+        && app_name.is_some_and(crate::vibe_code::is_coding_app_context)
+    {
+        if let Some(index) = vibe_index.filter(|idx| !idx.is_empty()) {
+            let (vibe_text, vibe_count) = crate::vibe_code::apply_vibe_coding(&current_text, index);
+            if vibe_count > 0 {
+                current_text = vibe_text;
+                fixes.dictionary = fixes.dictionary.saturating_add(vibe_count);
+            }
+        }
+    }
+
+    // 8. Inline snippet expansion with live SnippetContext (app_name + pre-paste clipboard).
+    let mut rich_html: Option<String> = None;
+    let mut matched_snippet_indices: Vec<usize> = Vec::new();
+    if !settings.snippets.is_empty() {
+        let snip_res =
+            crate::snippets::expand_with_stats(&current_text, &settings.snippets, snippet_ctx);
+        if snip_res.matched {
+            current_text = snip_res.text;
+            fixes.snippets = fixes.snippets.saturating_add(snip_res.count);
+            rich_html = snip_res.html;
+            matched_snippet_indices = snip_res.matched_indices;
+        }
+    }
+
+    let cleaned = if current_text == raw {
+        String::new()
+    } else {
+        current_text
+    };
+
+    PipelineOutcome::Deliver {
+        cleaned,
+        note,
+        fixes,
+        rich_html,
+        matched_dict_ids,
+        matched_snippet_indices,
+        matched_transform_id,
+    }
 }
 
 #[cfg(test)]
@@ -3830,6 +4740,7 @@ fn clean_transcript_outcome(
     }
 }
 
+#[cfg(test)]
 fn resolve_dictation_outcome(
     settings: &Settings,
     raw: &str,
@@ -3864,6 +4775,7 @@ fn resolve_dictation_outcome(
     TranscriptResult::Deliver { cleaned, note }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_dictation_outcome(
     core: &Core,
@@ -3879,14 +4791,74 @@ fn apply_dictation_outcome(
     ) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
     copy_fallback: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
-    let TranscriptResult::Deliver { cleaned, note } = outcome else {
+    let pipeline = match outcome {
+        TranscriptResult::Discarded => PipelineOutcome::Discarded,
+        TranscriptResult::Deliver { cleaned, note } => PipelineOutcome::Deliver {
+            cleaned,
+            note,
+            fixes: FixCounts::default(),
+            rich_html: None,
+            matched_dict_ids: Vec::new(),
+            matched_snippet_indices: Vec::new(),
+            matched_transform_id: None,
+        },
+    };
+    apply_pipeline_outcome(
+        core,
+        raw,
+        pipeline,
+        secs,
+        speech_secs,
+        total_secs,
+        target,
+        None,
+        |text, _rich_html, tgt| deliver(text, tgt),
+        copy_fallback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pipeline_outcome(
+    core: &Core,
+    raw: String,
+    outcome: PipelineOutcome,
+    secs: f32,
+    speech_secs: f32,
+    total_secs: f32,
+    target: Option<Target>,
+    captured_draft_override: Option<Option<(u64, u64)>>,
+    deliver: impl FnOnce(
+        &str,
+        Option<&str>,
+        Option<Target>,
+    ) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
+    copy_fallback: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let PipelineOutcome::Deliver {
+        cleaned,
+        note,
+        fixes,
+        rich_html,
+        ..
+    } = outcome
+    else {
         core.set_status("Dictation discarded.");
         core.set_outcome("Discarded", 2.0);
         core.cue(Cue::Cancel);
         return None;
     };
-    let delivered = save_and_deliver_using(
-        core, raw, cleaned, secs, total_secs, target, deliver, copy_fallback,
+    let delivered = save_and_deliver_inner_with_fixes(
+        core,
+        raw,
+        cleaned,
+        secs,
+        total_secs,
+        target,
+        false,
+        fixes,
+        captured_draft_override,
+        |text, tgt| deliver(text, rich_html.as_deref(), tgt),
+        copy_fallback,
     )?;
     let restore_note = if delivered == "copied to clipboard" && core.settings.lock().unwrap().restore_clipboard {
         " Previous clipboard will restore after you paste."
@@ -4454,8 +5426,98 @@ fn process_assistant_streaming(
     }
 }
 
-fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<Target>, clipboard: Option<u32>) {
-    let gen = core.shared.lock().unwrap().rec_gen;
+fn record_pipeline_side_effects(core: &Core, outcome: &PipelineOutcome) {
+    let PipelineOutcome::Deliver {
+        matched_dict_ids,
+        matched_snippet_indices,
+        matched_transform_id,
+        ..
+    } = outcome
+    else {
+        return;
+    };
+
+    if !matched_snippet_indices.is_empty() {
+        let mut s = core.settings.lock().unwrap();
+        for &idx in matched_snippet_indices {
+            if let Some(sn) = s.snippets.get_mut(idx) {
+                sn.use_count = sn.use_count.saturating_add(1);
+            }
+        }
+    }
+
+    if core.preview {
+        return;
+    }
+
+    if !matched_dict_ids.is_empty() {
+        let _io = core.dictionary_io.lock().unwrap();
+        let (mut store, _) = crate::dictionary::load();
+        store.record_hits(matched_dict_ids);
+        let _ = crate::dictionary::save(&store);
+    }
+
+    if let Some(recipe_id) = matched_transform_id.as_deref() {
+        let _io = core.transforms_io.lock().unwrap();
+        let mut store = crate::transforms::load_transforms();
+        if store.record_use(recipe_id) {
+            let _ = crate::transforms::save_transforms(&store);
+        }
+    }
+}
+
+fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
+    let restore_clipboard = job.restore_clipboard;
+    let clipboard = job.clipboard;
+    let copy = |text: &str| {
+        !core.preview
+            && !crate::winput::clipboard_recovery_pending()
+            && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
+    };
+    let allow_ctrl_v = job.allow_ctrl_v;
+    let final_target = if matches!(job.outcome, PipelineOutcome::Discarded)
+        || core.preview
+        || job.destination == Destination::Workspace
+    {
+        job.target
+    } else {
+        resolve_delivery_target(job.target, crate::winput::capture_target())
+    };
+    apply_pipeline_outcome(
+        core,
+        job.raw,
+        job.outcome,
+        job.secs,
+        job.speech_secs,
+        job.total_secs,
+        final_target,
+        Some(job.captured_draft),
+        |text, _rich_html, target| {
+            // Trailing space on single-line dictation keeps back-to-back dictations separated,
+            // matching original Draftr (`dictate.py`), while History and clipboard recovery keep
+            // the clean trimmed transcript.
+            let spoken = if !text.contains(['\r', '\n']) && !text.ends_with(char::is_whitespace) {
+                format!("{text} ")
+            } else {
+                text.to_owned()
+            };
+            crate::winput::deliver_dictation(&spoken, target, allow_ctrl_v, restore_clipboard)
+        },
+        copy,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_dictation_into_delivery(
+    core: &Arc<Core>,
+    gen: u64,
+    samples: Vec<f32>,
+    held: Duration,
+    target: Option<Target>,
+    clipboard: Option<u32>,
+    clipboard_text: Option<String>,
+    captured_draft: Option<(u64, u64)>,
+) -> Option<QueuedDelivery> {
     struct ProcessCacheGuard<'a> {
         core: &'a Core,
         gen: u64,
@@ -4469,7 +5531,7 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
 
     if samples.is_empty() && held > Duration::from_millis(500) {
         recording_failed(core, "No audio arrived from the microphone.".into());
-        return;
+        return None;
     }
     let s = core.settings();
     let silence_rms = audio::silence_rms(s.quiet_mode);
@@ -4477,7 +5539,7 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
         core.set_status("Nothing heard — the recording was silent.");
         core.set_outcome("No speech heard", 3.0);
-        return;
+        return None;
     }
     core.set_status(format!("Recognising {secs:.1} s of speech…"));
     core.shared.lock().unwrap().live_note = "Finishing".into();
@@ -4531,145 +5593,196 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
         Ok(t) => t,
         Err(e) => {
             recording_failed(core, format!("Recognition failed: {e}."));
-            return;
+            return None;
         }
     };
     let raw = transcript.raw;
     if raw.is_empty() {
         core.set_status("No words were recognised.");
         core.set_outcome("No speech heard", 3.0);
-        return;
+        return None;
     }
     core.shared.lock().unwrap().live_text = raw.clone();
 
-    let tone = resolve_target_tone(&s, target);
-    let outcome = if let Some(expanded) = standalone_snippet_expansion(&raw, &s.snippets) {
-        abandon_live_cache(core, gen);
-        TranscriptResult::Deliver {
-            cleaned: expanded,
-            note: String::new(),
-        }
+    let to_workspace = s.destination == Destination::Workspace
+        || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
+    let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
+    let browser_title = if !to_workspace
+        && app_name
+            .as_deref()
+            .is_some_and(crate::app_tone::is_browser_app)
+    {
+        target.and_then(Target::browser_tone_title)
     } else {
-        let prepared = crate::formatting::prepare_dictation(&raw, &s.vocab);
-        if prepared.discarded {
-            abandon_live_cache(core, gen);
-            TranscriptResult::Discarded
-        } else {
-            let mut precleaned_result = None;
-            if s.cleanup
-                && transcript.preclean_eligible
-                && transcript.committed_count > 0
-                && !prepared.self_corrected
-                && prepared.local_list.is_none()
-                && !has_cross_chunk_command(&raw)
-            {
-                let committed_pieces = {
-                    let (lock, cvar) = &core.live_cache;
-                    let mut cache = lock.lock().unwrap();
-                    let same_cleanup = cache.gen == gen
-                        && cache.cleanup == s.cleanup
-                        && cache.style == s.style
-                        && cache.tone == tone
-                        && cache.quiet_mode == s.quiet_mode
-                        && cache.local_model == s.local_model
-                        && cache.ollama_url == s.ollama_url
-                        && cache.vocab == s.vocab;
-                    if same_cleanup {
-                        let deadline = Instant::now() + cleanup::CLEANUP_TIMEOUT;
-                        while cache.gen == gen
-                            && cache.preclean_active
-                            && !cache.abandoned
-                            && cache.committed.len() >= transcript.committed_count
-                            && cache.committed[..transcript.committed_count]
-                                .iter()
-                                .any(|p| p.cleaned == PieceClean::Pending)
-                        {
-                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                                break;
-                            };
-                            let (guard, timeout) = cvar.wait_timeout(cache, rem).unwrap();
-                            cache = guard;
-                            if timeout.timed_out() {
-                                break;
-                            }
-                        }
-                        if cache.gen == gen && cache.committed.len() >= transcript.committed_count {
-                            Some(cache.committed[..transcript.committed_count].to_vec())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+        None
+    };
+    let tone = resolve_target_tone(&s, target);
+
+    let (dict_store, style_store, transform_store) = if core.preview {
+        (
+            crate::dictionary::DictionaryStore::default(),
+            None,
+            None,
+        )
+    } else {
+        let (ds, _) = {
+            let _io = core.dictionary_io.lock().unwrap();
+            crate::dictionary::load()
+        };
+        let ss = crate::style_profile::load_style_profile();
+        let ts = crate::transforms::load_transforms();
+        (ds, Some(ss), Some(ts))
+    };
+
+    let vibe_index = if s.vibe_coding_enabled {
+        Some(core.vibe_index())
+    } else {
+        None
+    };
+
+    let snippet_ctx = crate::snippets::SnippetContext {
+        clipboard: clipboard_text,
+        app_name: app_name.clone(),
+        now_local: None,
+    };
+
+    let mut precleaned_result = None;
+    let dict_has_rules = dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
+    let prepared_check = crate::formatting::prepare_dictation(&raw, &s.vocab);
+    if !prepared_check.discarded
+        && !dict_has_rules
+        && s.cleanup
+        && transcript.preclean_eligible
+        && transcript.committed_count > 0
+        && !prepared_check.self_corrected
+        && prepared_check.local_list.is_none()
+        && !has_cross_chunk_command(&raw)
+    {
+        let committed_pieces = {
+            let (lock, cvar) = &core.live_cache;
+            let mut cache = lock.lock().unwrap();
+            let same_cleanup = cache.gen == gen
+                && cache.cleanup == s.cleanup
+                && cache.style == s.style
+                && cache.tone == tone
+                && cache.quiet_mode == s.quiet_mode
+                && cache.local_model == s.local_model
+                && cache.ollama_url == s.ollama_url
+                && cache.vocab == s.vocab;
+            if same_cleanup {
+                let deadline = Instant::now() + cleanup::CLEANUP_TIMEOUT;
+                while cache.gen == gen
+                    && cache.preclean_active
+                    && !cache.abandoned
+                    && cache.committed.len() >= transcript.committed_count
+                    && cache.committed[..transcript.committed_count]
+                        .iter()
+                        .any(|p| p.cleaned == PieceClean::Pending)
+                {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, timeout) = cvar.wait_timeout(cache, rem).unwrap();
+                    cache = guard;
+                    if timeout.timed_out() {
+                        break;
                     }
-                };
-                // Stop `preclean_worker` before running any tail or fallback Ollama call so it never
-                // contends with Finish on the GPU.
-                abandon_live_cache(core, gen);
-                if let Some(pieces) = committed_pieces {
-                    precleaned_result = assemble_precleaned_with_tone(
-                        &s,
-                        &raw,
-                        &pieces,
-                        &transcript.tail_raw,
-                        tone,
-                        |text| {
-                            core.set_status("Formatting…");
-                            core.shared.lock().unwrap().live_note = "Formatting".into();
-                            core.repaint();
-                            cleanup::clean_dictation_with_tone(&s, text, tone)
-                        },
-                    );
+                }
+                if cache.gen == gen && cache.committed.len() >= transcript.committed_count {
+                    Some(cache.committed[..transcript.committed_count].to_vec())
+                } else {
+                    None
                 }
             } else {
-                abandon_live_cache(core, gen);
+                None
             }
-            resolve_dictation_outcome(&s, &raw, tone, precleaned_result, |text| {
-                core.set_status("Formatting…");
-                core.shared.lock().unwrap().live_note = "Formatting".into();
-                core.repaint();
-                cleanup::clean_dictation_with_tone(&s, text, tone)
-            })
+        };
+        abandon_live_cache(core, gen);
+        if let Some(pieces) = committed_pieces {
+            precleaned_result = assemble_precleaned_with_tone(
+                &s,
+                &raw,
+                &pieces,
+                &transcript.tail_raw,
+                tone,
+                |text| {
+                    core.set_status("Formatting…");
+                    core.shared.lock().unwrap().live_note = "Formatting".into();
+                    core.repaint();
+                    clean_dictation_resolved(&s, text, tone, None, &s.vocab)
+                },
+            );
         }
-    };
-    let restore_clipboard = s.restore_clipboard;
-    let copy = |text: &str| {
-        !core.preview
-            && !crate::winput::clipboard_recovery_pending()
-            && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
-    };
-    let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
-    // Deliver to whichever external text box has focus when processing finishes (unless Destination is Workspace).
-    // If the user clicked Draftr's own window after starting in an external app, preserve the external start target
-    // so delivery detects focus loss and falls back to clipboard instead of hijacking into Prompt Lab.
-    let final_target = if matches!(outcome, TranscriptResult::Discarded)
-        || core.preview
-        || s.destination == Destination::Workspace
-    {
-        target
     } else {
-        resolve_delivery_target(target, crate::winput::capture_target())
-    };
-    apply_dictation_outcome(
-        core,
+        abandon_live_cache(core, gen);
+    }
+
+    let outcome = run_dictation_pipeline(
+        &s,
+        &raw,
+        tone,
+        app_name.as_deref(),
+        browser_title.as_deref(),
+        to_workspace,
+        &dict_store.entries,
+        style_store.as_ref(),
+        transform_store.as_ref(),
+        vibe_index.as_deref(),
+        Some(&snippet_ctx),
+        precleaned_result,
+        |text, style_block, eff_vocab| {
+            core.set_status("Formatting…");
+            core.shared.lock().unwrap().live_note = "Formatting".into();
+            core.repaint();
+            clean_dictation_resolved(&s, text, tone, style_block, eff_vocab)
+        },
+        |recipe, text, eff_vocab| {
+            core.set_status(format!("Applying {}…", recipe.name));
+            core.shared.lock().unwrap().live_note = recipe.name.clone();
+            core.repaint();
+            run_transform_resolved(&s, recipe, text, eff_vocab)
+        },
+    );
+
+    record_pipeline_side_effects(core, &outcome);
+
+    Some(QueuedDelivery {
         raw,
         outcome,
         secs,
         speech_secs,
-        t0.elapsed().as_secs_f32(),
-        final_target,
-        |text, target| {
-            // Trailing space on single-line dictation keeps back-to-back dictations separated,
-            // matching original Draftr (`dictate.py`), while History and clipboard recovery keep
-            // the clean trimmed transcript.
-            let spoken = if !text.contains(['\r', '\n']) && !text.ends_with(char::is_whitespace) {
-                format!("{text} ")
-            } else {
-                text.to_owned()
-            };
-            crate::winput::deliver_dictation(&spoken, target, allow_ctrl_v, restore_clipboard)
-        },
-        copy,
-    );
+        total_secs: t0.elapsed().as_secs_f32(),
+        target,
+        clipboard,
+        restore_clipboard: s.restore_clipboard,
+        allow_ctrl_v: s.registered_hotkey.as_deref() != Some("ctrl+v"),
+        destination: s.destination,
+        captured_draft,
+    })
+}
+
+fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<Target>, clipboard: Option<u32>) {
+    let (gen, captured_draft) = {
+        let sh = core.shared.lock().unwrap();
+        (sh.rec_gen, sh.captured_draft)
+    };
+    let clipboard_text = if core.preview {
+        None
+    } else {
+        read_clipboard_text_for_snippets(&core.settings().snippets)
+    };
+    if let Some(job) = process_dictation_into_delivery(
+        core,
+        gen,
+        samples,
+        held,
+        target,
+        clipboard,
+        clipboard_text,
+        captured_draft,
+    ) {
+        deliver_queued_dictation(core, job);
+    }
 }
 
 fn save_and_deliver_command(
@@ -4708,7 +5821,7 @@ fn save_and_deliver_inner(
     deliver: impl FnOnce(&str, Option<Target>) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
     copy_fallback: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
-    save_and_deliver_with_store(
+    save_and_deliver_inner_with_fixes(
         core,
         raw,
         cleaned,
@@ -4716,6 +5829,37 @@ fn save_and_deliver_inner(
         processing_secs,
         target,
         is_command,
+        FixCounts::default(),
+        None,
+        deliver,
+        copy_fallback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_and_deliver_inner_with_fixes(
+    core: &Core,
+    raw: String,
+    cleaned: String,
+    secs: f32,
+    processing_secs: f32,
+    target: Option<Target>,
+    is_command: bool,
+    fixes: FixCounts,
+    captured_draft_override: Option<Option<(u64, u64)>>,
+    deliver: impl FnOnce(&str, Option<Target>) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
+    copy_fallback: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    save_and_deliver_with_store_and_fixes(
+        core,
+        raw,
+        cleaned,
+        secs,
+        processing_secs,
+        target,
+        is_command,
+        fixes,
+        captured_draft_override,
         deliver,
         copy_fallback,
         storage::append_history,
@@ -4732,10 +5876,44 @@ fn save_and_deliver_inner(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn save_and_deliver_with_store(
     core: &Core, raw: String, cleaned: String, secs: f32, processing_secs: f32, target: Option<Target>,
     is_command: bool,
+    deliver: impl FnOnce(&str, Option<Target>) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
+    copy_fallback: impl FnOnce(&str) -> bool,
+    append_history: impl FnOnce(&HistoryEntry) -> std::io::Result<()>,
+    update_history_outcome: impl FnOnce(&HistoryEntry, &str),
+) -> Option<String> {
+    save_and_deliver_with_store_and_fixes(
+        core,
+        raw,
+        cleaned,
+        secs,
+        processing_secs,
+        target,
+        is_command,
+        FixCounts::default(),
+        None,
+        deliver,
+        copy_fallback,
+        append_history,
+        update_history_outcome,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_and_deliver_with_store_and_fixes(
+    core: &Core,
+    raw: String,
+    cleaned: String,
+    secs: f32,
+    processing_secs: f32,
+    target: Option<Target>,
+    is_command: bool,
+    fixes: FixCounts,
+    captured_draft_override: Option<Option<(u64, u64)>>,
     deliver: impl FnOnce(&str, Option<Target>) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
     copy_fallback: impl FnOnce(&str) -> bool,
     append_history: impl FnOnce(&HistoryEntry) -> std::io::Result<()>,
@@ -4760,7 +5938,7 @@ fn save_and_deliver_with_store(
         app_name,
         app_icon,
         kind: if is_command { "command".to_owned() } else { String::new() },
-        ..Default::default()
+        fixes,
     };
     let text = entry.text().to_owned();
     if let Err(error) = append_history(&entry) {
@@ -4771,7 +5949,7 @@ fn save_and_deliver_with_store(
         return None;
     }
     let outcome = if to_workspace {
-        let draft = core.shared.lock().unwrap().captured_draft;
+        let draft = captured_draft_override.unwrap_or_else(|| core.shared.lock().unwrap().captured_draft);
         let target_is_ours = target.is_some_and(Target::is_ours);
         let app_label = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
         core.emit(UiEvent::ToWorkspace {
@@ -6429,6 +7607,8 @@ mod tests {
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
+            dictionary_io: Mutex::new(()),
+            transforms_io: Mutex::new(()),
             file_import: Mutex::new(FileImportState::default()),
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
@@ -6441,6 +7621,11 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
+            vibe_indexing: AtomicBool::new(false),
+            transform_state: Mutex::new(TransformRunState::default()),
+            meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -6715,6 +7900,8 @@ mod tests {
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
+            dictionary_io: Mutex::new(()),
+            transforms_io: Mutex::new(()),
             file_import: Mutex::new(FileImportState::default()),
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
@@ -6727,6 +7914,11 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
+            vibe_indexing: AtomicBool::new(false),
+            transform_state: Mutex::new(TransformRunState::default()),
+            meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -6827,6 +8019,8 @@ mod tests {
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
+            dictionary_io: Mutex::new(()),
+            transforms_io: Mutex::new(()),
             file_import: Mutex::new(FileImportState::default()),
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
@@ -6839,6 +8033,11 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
+            vibe_indexing: AtomicBool::new(false),
+            transform_state: Mutex::new(TransformRunState::default()),
+            meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -7009,5 +8208,373 @@ mod tests {
         assert_eq!(mono_calls, 1);
         assert!(mono_res.segments.is_empty());
         assert_eq!(mono_res.parts, vec!["mono transcript"]);
+    }
+
+    #[test]
+    fn dictation_pipeline_wires_dictionary_snippets_vibe_coding_and_fix_counts() {
+        let mut dict_store = crate::dictionary::DictionaryStore::default();
+        let wispr_id = dict_store
+            .add_entry("wispr", "Wispr", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+
+        let mut rich_snippet =
+            crate::snippets::validate_snippet("my link", "**[Docs](https://example.com)** on {{app}} ({{clipboard}})")
+                .unwrap();
+        rich_snippet.format = crate::snippets::SnippetFormat::RichHtml;
+
+        let settings = Settings {
+            cleanup: true,
+            vibe_coding_enabled: true,
+            snippets: vec![rich_snippet],
+            ..Settings::default()
+        };
+
+        let vibe_index = crate::vibe_code::WorkspaceCodeIndex::from_entries(
+            vec!["src/main.rs".into(), "src/cleanup.rs".into()],
+            vec!["DraftrApp".into(), "clean_dictation".into(), "FixCounts".into()],
+        );
+        let snippet_ctx = crate::snippets::SnippetContext {
+            app_name: Some("Cursor".into()),
+            clipboard: Some("v2".into()),
+            now_local: None,
+        };
+
+        // 1. Coding app: Dictionary + Filler strip + Vibe Coding (@file + symbol) + RichHtml Snippet
+        let outcome = run_dictation_pipeline(
+            &settings,
+            "Um check wispr at main dot rs for fix counts and my link.",
+            crate::app_tone::TonePreset::Default,
+            Some("Cursor.exe"),
+            None,
+            false,
+            &dict_store.entries,
+            None,
+            None,
+            Some(&vibe_index),
+            Some(&snippet_ctx),
+            None,
+            // Simulate Tier-1 unavailable -> deterministic Tier-0 strip_vocal_fillers fallback
+            |_input, _style_block, _vocab| Err("offline".into()),
+            crate::transforms::run_tier0_fallback,
+        );
+
+        match outcome {
+            PipelineOutcome::Deliver {
+                cleaned,
+                fixes,
+                rich_html,
+                matched_dict_ids,
+                matched_snippet_indices,
+                ..
+            } => {
+                assert_eq!(
+                    cleaned,
+                    "Check Wispr @src/main.rs for FixCounts and **[Docs](https://example.com)** on Cursor (v2)."
+                );
+                assert_eq!(matched_dict_ids, vec![wispr_id]);
+                assert_eq!(matched_snippet_indices, vec![0]);
+                assert_eq!(fixes.fillers, 1, "expected 1 vocal filler removed");
+                assert_eq!(fixes.dictionary, 3, "1 dictionary + 2 vibe-code fixes");
+                assert_eq!(fixes.snippets, 1, "expected 1 snippet expanded");
+                assert!(
+                    rich_html
+                        .as_deref()
+                        .is_some_and(|h| h.contains("<a href=\"https://example.com\">Docs</a>")),
+                    "RichHtml flag/payload must propagate for downstream delivery: {rich_html:?}"
+                );
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 2. Non-coding app: Vibe Coding must NOT fire on Slack
+        let slack_outcome = run_dictation_pipeline(
+            &settings,
+            "Check at main dot rs for fix counts",
+            crate::app_tone::TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &dict_store.entries,
+            None,
+            None,
+            Some(&vibe_index),
+            Some(&snippet_ctx),
+            None,
+            |input, _, _| Ok(input.to_owned()),
+            crate::transforms::run_tier0_fallback,
+        );
+        match slack_outcome {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert!(
+                    cleaned.is_empty() || cleaned == "Check at main dot rs for fix counts",
+                    "Vibe coding must not rewrite prose in non-coding apps: {cleaned:?}"
+                );
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 3. Standalone RichHtml snippet fast-path preserves FixCounts.snippets and HTML payload
+        let standalone = run_dictation_pipeline(
+            &settings,
+            "my link.",
+            crate::app_tone::TonePreset::Default,
+            Some("Cursor.exe"),
+            None,
+            false,
+            &dict_store.entries,
+            None,
+            None,
+            Some(&vibe_index),
+            Some(&snippet_ctx),
+            None,
+            |_, _, _| panic!("standalone snippet should bypass LLM cleanup"),
+            |_, _, _| panic!("standalone snippet should bypass auto-transform"),
+        );
+        match standalone {
+            PipelineOutcome::Deliver {
+                cleaned,
+                fixes,
+                rich_html,
+                ..
+            } => {
+                assert_eq!(cleaned, "**[Docs](https://example.com)** on Cursor (v2)");
+                assert_eq!(fixes.snippets, 1);
+                assert!(rich_html.is_some());
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn dictation_pipeline_applies_style_profile_and_auto_apply_transforms() {
+        let mut style_store = crate::style_profile::StyleProfileStore::default();
+        style_store
+            .add_sample(
+                crate::style_profile::StyleCategory::WorkMessages,
+                "quick heads up — tests look green",
+                100,
+            )
+            .unwrap();
+
+        // 1. Cleanup OFF -> deterministic Style Profile shapes PersonalMessages (drops trailing period)
+        let s_off = Settings {
+            cleanup: false,
+            ..Settings::default()
+        };
+        let styled_off = run_dictation_pipeline(
+            &s_off,
+            "Sounds good to me.",
+            crate::app_tone::TonePreset::Default,
+            Some("Discord.exe"),
+            None,
+            false,
+            &[],
+            Some(&style_store),
+            None,
+            None,
+            None,
+            None,
+            |_, _, _| panic!("cleanup is off"),
+            |_, _, _| panic!("no transforms"),
+        );
+        match styled_off {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "Sounds good to me");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 2. Cleanup ON -> `<writing_style_examples>` block is passed into LLM cleanup prompt
+        let s_on = Settings {
+            cleanup: true,
+            ..Settings::default()
+        };
+        let mut saw_style_examples = false;
+        let _ = run_dictation_pipeline(
+            &s_on,
+            "Um let me check the deployment status now.",
+            crate::app_tone::TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&style_store),
+            None,
+            None,
+            None,
+            None,
+            |input, style_block, _| {
+                if style_block.is_some_and(|b| b.contains("<writing_style_examples>")) {
+                    saw_style_examples = true;
+                }
+                Ok(input.replace("Um ", ""))
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        assert!(
+            saw_style_examples,
+            "LLM cleanup must receive <writing_style_examples> context when category has samples"
+        );
+
+        // 3. Auto-Apply Transform rule matching target app runs automatically
+        let mut transform_store = crate::transforms::TransformStore::default();
+        transform_store
+            .get_mut("make-concise")
+            .unwrap()
+            .auto_apply_apps
+            .push("Slack".into());
+        let transformed = run_dictation_pipeline(
+            &s_on,
+            "um basically we should actually ship this today",
+            crate::app_tone::TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&style_store),
+            Some(&transform_store),
+            None,
+            None,
+            None,
+            |_, _, _| panic!("auto-apply transform should run instead of default cleanup"),
+            crate::transforms::run_tier0_fallback,
+        );
+        match transformed {
+            PipelineOutcome::Deliver {
+                cleaned,
+                matched_transform_id,
+                ..
+            } => {
+                assert_eq!(cleaned, "We should ship this today.");
+                assert_eq!(matched_transform_id.as_deref(), Some("make-concise"));
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn history_entry_persists_fix_counts_end_to_end() {
+        let (core, ui_rx) = Core::new(
+            Settings {
+                destination: Destination::LastApp,
+                sounds: false,
+                ..Settings::default()
+            },
+            true,
+        );
+        let expected_fixes = FixCounts {
+            fillers: 2,
+            corrections: 1,
+            dictionary: 3,
+            snippets: 1,
+        };
+        let mut persisted_json = String::new();
+        let outcome = save_and_deliver_with_store_and_fixes(
+            &core,
+            "um raw dictation".into(),
+            "Clean dictation".into(),
+            2.5,
+            0.4,
+            Some(Target::fixture()),
+            false,
+            expected_fixes,
+            None,
+            |_, _| Ok(crate::winput::Delivery::Confirmed),
+            |_| false,
+            |entry| {
+                persisted_json = serde_json::to_string(entry).unwrap();
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("paste confirmed"));
+
+        // Verify JSONL serialization round-trips exact FixCounts.
+        let reloaded: HistoryEntry = serde_json::from_str(&persisted_json).unwrap();
+        assert_eq!(reloaded.fixes, expected_fixes);
+
+        // Verify UiEvent::History also carries exact FixCounts.
+        let mut saw_history = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let UiEvent::History(entry) = ev {
+                assert_eq!(entry.fixes, expected_fixes);
+                saw_history = true;
+            }
+        }
+        assert!(saw_history);
+    }
+
+    #[test]
+    fn stacked_ordered_delivery_queue_delivers_strictly_in_fifo_seq_order() {
+        let queue = Arc::new(OrderedDeliveryQueue::<&'static str>::new());
+        let s1 = queue.enqueue();
+        let s2 = queue.enqueue();
+        let s3 = queue.enqueue();
+        assert_eq!((s1, s2, s3), (1, 2, 3));
+        assert_eq!(queue.in_flight(), 3);
+
+        let delivered = Arc::new(Mutex::new(Vec::<(u64, &'static str)>::new()));
+
+        // Complete out of order across concurrent threads: seq 3 finishes first, then seq 2, then seq 1.
+        let mut handles = Vec::new();
+        for (seq, delay_ms, text) in [(s3, 5, "third"), (s2, 20, "second"), (s1, 45, "first")] {
+            let q = Arc::clone(&queue);
+            let log = Arc::clone(&delivered);
+            handles.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                q.complete_and_drain(seq, Some(text), |dseq, val| {
+                    log.lock().unwrap().push((dseq, val));
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(queue.in_flight(), 0);
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![(1, "first"), (2, "second"), (3, "third")],
+            "deliveries must execute strictly in chronological seq_id order"
+        );
+
+        // Skipping an earlier utterance (e.g. silent/discarded seq 4) must immediately release seq 5.
+        let s4 = queue.enqueue();
+        let s5 = queue.enqueue();
+        let log2 = Arc::new(Mutex::new(Vec::<(u64, &'static str)>::new()));
+        let rem_after_5 = queue.complete_and_drain(s5, Some("fifth"), |dseq, val| {
+            log2.lock().unwrap().push((dseq, val));
+        });
+        assert_eq!(rem_after_5, 2, "seq 5 must wait for seq 4 before delivering");
+        assert!(log2.lock().unwrap().is_empty());
+
+        let rem_after_4 = queue.complete_and_drain(s4, None, |dseq, val| {
+            log2.lock().unwrap().push((dseq, val));
+        });
+        assert_eq!(rem_after_4, 0);
+        assert_eq!(*log2.lock().unwrap(), vec![(5, "fifth")]);
+    }
+
+    #[test]
+    fn resolve_local_endpoint_for_settings_falls_back_gracefully_across_backends() {
+        for backend in [LocalAiBackend::Auto, LocalAiBackend::BuiltIn, LocalAiBackend::Ollama] {
+            let s = Settings {
+                local_ai_backend: backend,
+                ollama_url: "http://127.0.0.1:1".into(),
+                local_model: "missing-model".into(),
+                local_ai_model_id: "nonexistent-model-id".into(),
+                local_ai_idle_unload_secs: 180,
+                ..Settings::default()
+            };
+            let resolved = resolve_local_endpoint_for_settings(&s);
+            // If Built-in AI isn't installed on this test host, all backends fall back cleanly without panicking.
+            if matches!(backend, LocalAiBackend::Ollama)
+                || !crate::local_llm::runtime_installed()
+            {
+                assert!(
+                    matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }),
+                    "expected deterministic fallback for {backend:?}, got {resolved:?}"
+                );
+            }
+        }
     }
 }
