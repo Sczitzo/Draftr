@@ -1,0 +1,524 @@
+//! On-demand, zero-disk, pure-Rust Win32 screen capture for Screen Assistant.
+//!
+//! Captures the active window (or full monitor) strictly when triggered, converts to downscaled
+//! RGB PNG bytes in RAM, and releases all GDI handles deterministically via RAII guards.
+
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+
+pub(crate) const MAX_CAPTURE_EDGE: u32 = 1280;
+pub(crate) const FALLBACK_CAPTURE_EDGE: u32 = 960;
+pub(crate) const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct CapturedScreen {
+    pub png_bytes: Vec<u8>,
+    #[allow(dead_code)]
+    pub width: u32,
+    #[allow(dead_code)]
+    pub height: u32,
+    pub scope_label: String,
+}
+
+/// Compute aspect-ratio-preserving dimensions bounded by `max_edge`, returning `(w, h)` unchanged
+/// when both sides are already `<= max_edge`. Clamps each output dimension to at least `1`.
+pub(crate) fn compute_scaled_size(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let max_edge = max_edge.max(1);
+    let longest = w.max(h);
+    if longest <= max_edge {
+        return (w, h);
+    }
+    let scale = max_edge as f64 / longest as f64;
+    let new_w = ((w as f64 * scale).round() as u32).clamp(1, max_edge);
+    let new_h = ((h as f64 * scale).round() as u32).clamp(1, max_edge);
+    (new_w, new_h)
+}
+
+/// Convert a tight 32-bit BGRA buffer (`[B, G, R, X]`) to 24-bit RGB (`[R, G, B]`).
+pub(crate) fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
+    let pixel_count = bgra.len() / 4;
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in bgra.chunks_exact(4) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    rgb
+}
+
+/// Sample up to 256 evenly spaced RGB pixels and return `true` when every sampled pixel is pure
+/// black (`0, 0, 0`), indicating a blank GPU-rendered `PrintWindow` capture that needs fallback.
+pub(crate) fn is_mostly_black_rgb(rgb: &[u8]) -> bool {
+    let pixel_count = rgb.len() / 3;
+    if pixel_count == 0 {
+        return true;
+    }
+    let samples = pixel_count.min(256);
+    let step = (pixel_count / samples).max(1);
+    for idx in (0..pixel_count).step_by(step).take(samples) {
+        let base = idx * 3;
+        if rgb[base] != 0 || rgb[base + 1] != 0 || rgb[base + 2] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn encode_rgb_png(img: &image::RgbImage) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    PngEncoder::new(&mut buf)
+        .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgb8)
+        .map_err(|e| format!("Failed to encode screenshot PNG: {e}"))?;
+    Ok(buf)
+}
+
+/// Crop a tight 24-bit RGB buffer (`src_w × src_h`) to `(x, y, dst_w, dst_h)`. Returns `None` if
+/// the requested sub-rectangle is empty or exceeds the source bounds.
+pub(crate) fn crop_rgb_subrect(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    x: u32,
+    y: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let end_x = x.checked_add(dst_w)?;
+    let end_y = y.checked_add(dst_h)?;
+    if end_x > src_w || end_y > src_h {
+        return None;
+    }
+    let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(3)?;
+    if rgb.len() < expected {
+        return None;
+    }
+    if x == 0 && y == 0 && dst_w == src_w && dst_h == src_h {
+        return Some(rgb[..expected].to_vec());
+    }
+    let src_stride = (src_w as usize) * 3;
+    let dst_stride = (dst_w as usize) * 3;
+    let x_byte = (x as usize) * 3;
+    let mut out = Vec::with_capacity(dst_stride * (dst_h as usize));
+    for row in 0..(dst_h as usize) {
+        let start = ((y as usize) + row) * src_stride + x_byte;
+        out.extend_from_slice(&rgb[start..start + dst_stride]);
+    }
+    Some(out)
+}
+
+/// Resize raw RGB pixels if above `MAX_CAPTURE_EDGE`, encode as PNG, and fall back to
+/// `FALLBACK_CAPTURE_EDGE` once if the encoded PNG exceeds `MAX_PNG_BYTES`.
+pub(crate) fn encode_rgb_to_png_capped(
+    rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| "Screenshot buffer size did not match captured dimensions.".to_owned())?;
+    let (target_w, target_h) = compute_scaled_size(width, height, MAX_CAPTURE_EDGE);
+    let resized = if target_w != width || target_h != height {
+        Some(image::imageops::resize(
+            &img,
+            target_w,
+            target_h,
+            image::imageops::FilterType::Triangle,
+        ))
+    } else {
+        None
+    };
+    let active = resized.as_ref().unwrap_or(&img);
+    let png = encode_rgb_png(active)?;
+    if png.len() <= MAX_PNG_BYTES {
+        return Ok((png, active.width(), active.height()));
+    }
+
+    let (fb_w, fb_h) = compute_scaled_size(active.width(), active.height(), FALLBACK_CAPTURE_EDGE);
+    let fb_img = if fb_w != active.width() || fb_h != active.height() {
+        image::imageops::resize(active, fb_w, fb_h, image::imageops::FilterType::Triangle)
+    } else {
+        active.clone()
+    };
+    let fb_png = encode_rgb_png(&fb_img)?;
+    if fb_png.len() > MAX_PNG_BYTES {
+        return Err(format!(
+            "Captured screenshot PNG exceeded the {} MB limit ({:.1} MB).",
+            MAX_PNG_BYTES / (1024 * 1024),
+            fb_png.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok((fb_png, fb_img.width(), fb_img.height()))
+}
+
+/// Capture either `target_hwnd` (when `full_monitor == false` and a valid non-minimized window
+/// handle is provided) or the monitor containing `target_hwnd` / primary monitor.
+pub fn capture_screen_png(target_hwnd: Option<isize>, full_monitor: bool) -> Result<CapturedScreen, String> {
+    #[cfg(windows)]
+    {
+        imp::capture_screen_png(target_hwnd, full_monitor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target_hwnd, full_monitor);
+        Err("Screen capture is only supported on Windows.".into())
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{bgra_to_rgb, encode_rgb_to_png_capped, is_mostly_black_rgb, CapturedScreen};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+        MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGBQUAD, SRCCOPY,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    const PW_RENDERFULLCONTENT: u32 = 2;
+
+    struct ScreenDcGuard {
+        hdc: HDC,
+    }
+
+    impl ScreenDcGuard {
+        fn screen() -> Result<Self, String> {
+            let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+            if hdc.is_null() {
+                return Err("Windows could not acquire a screen device context.".into());
+            }
+            Ok(Self { hdc })
+        }
+    }
+
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                unsafe {
+                    ReleaseDC(std::ptr::null_mut(), self.hdc);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard {
+        hdc: HDC,
+    }
+
+    impl MemDcGuard {
+        fn compatible(screen: HDC) -> Result<Self, String> {
+            let hdc = unsafe { CreateCompatibleDC(screen) };
+            if hdc.is_null() {
+                return Err("Windows could not create a compatible memory DC for capture.".into());
+            }
+            Ok(Self { hdc })
+        }
+    }
+
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                unsafe {
+                    DeleteDC(self.hdc);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard {
+        hbmp: HBITMAP,
+    }
+
+    impl BitmapGuard {
+        fn compatible(screen: HDC, width: i32, height: i32) -> Result<Self, String> {
+            let hbmp = unsafe { CreateCompatibleBitmap(screen, width, height) };
+            if hbmp.is_null() {
+                return Err("Windows could not allocate a bitmap for screen capture.".into());
+            }
+            Ok(Self { hbmp })
+        }
+    }
+
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.hbmp.is_null() {
+                unsafe {
+                    DeleteObject(self.hbmp as HGDIOBJ);
+                }
+            }
+        }
+    }
+
+    struct SelectedBitmapGuard {
+        mem_dc: HDC,
+        prev_obj: HGDIOBJ,
+    }
+
+    impl SelectedBitmapGuard {
+        fn select(mem_dc: HDC, hbmp: HBITMAP) -> Result<Self, String> {
+            let prev_obj = unsafe { SelectObject(mem_dc, hbmp as HGDIOBJ) };
+            if prev_obj.is_null() {
+                return Err("Windows could not select capture bitmap into memory DC.".into());
+            }
+            Ok(Self { mem_dc, prev_obj })
+        }
+    }
+
+    impl Drop for SelectedBitmapGuard {
+        fn drop(&mut self) {
+            if !self.mem_dc.is_null() && !self.prev_obj.is_null() {
+                unsafe {
+                    SelectObject(self.mem_dc, self.prev_obj);
+                }
+            }
+        }
+    }
+
+    fn read_dib_rgb(screen_dc: HDC, hbmp: HBITMAP, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // negative height for top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbReserved: 0,
+            }; 1],
+        };
+        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let copied = unsafe {
+            GetDIBits(
+                screen_dc,
+                hbmp,
+                0,
+                height,
+                bgra.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if copied == 0 {
+            return Err("Windows could not read pixels from the captured bitmap.".into());
+        }
+        Ok(bgra_to_rgb(&bgra))
+    }
+
+    fn window_rects(hwnd: HWND) -> Option<(RECT, RECT)> {
+        let mut win_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let win_ok = unsafe { GetWindowRect(hwnd, &mut win_rect) } != 0
+            && (win_rect.right - win_rect.left) >= 32
+            && (win_rect.bottom - win_rect.top) >= 32;
+        let mut ext_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut ext_rect as *mut RECT) as *mut c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        let ext_ok = hr == 0
+            && (ext_rect.right - ext_rect.left) >= 32
+            && (ext_rect.bottom - ext_rect.top) >= 32;
+        match (ext_ok, win_ok) {
+            (true, true) => Some((ext_rect, win_rect)),
+            (true, false) => Some((ext_rect, ext_rect)),
+            (false, true) => Some((win_rect, win_rect)),
+            (false, false) => None,
+        }
+    }
+
+    fn monitor_rect(hwnd: HWND) -> RECT {
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+        if !hmon.is_null() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                dwFlags: 0,
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                let w = mi.rcMonitor.right - mi.rcMonitor.left;
+                let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                if w > 0 && h > 0 {
+                    return mi.rcMonitor;
+                }
+            }
+        }
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+        RECT { left: 0, top: 0, right: w, bottom: h }
+    }
+
+    pub(super) fn capture_screen_png(
+        target_hwnd: Option<isize>,
+        full_monitor: bool,
+    ) -> Result<CapturedScreen, String> {
+        let hwnd: HWND = target_hwnd
+            .filter(|&h| h != 0)
+            .map(|h| h as HWND)
+            .unwrap_or(std::ptr::null_mut());
+        let valid_window = !full_monitor
+            && !hwnd.is_null()
+            && unsafe { IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 };
+
+        let win_pair = if valid_window { window_rects(hwnd) } else { None };
+        let (rect, pw_rect, scope_label, try_print_window) = if let Some((ext_rect, full_rect)) = win_pair {
+            (ext_rect, full_rect, "Active window".to_owned(), true)
+        } else {
+            let mon = monitor_rect(hwnd);
+            (mon, mon, "Full monitor".to_owned(), false)
+        };
+
+        let width = (rect.right - rect.left).max(1) as u32;
+        let height = (rect.bottom - rect.top).max(1) as u32;
+
+        let screen = ScreenDcGuard::screen()?;
+        let mem = MemDcGuard::compatible(screen.hdc)?;
+        let mut captured_rgb: Option<Vec<u8>> = None;
+
+        if try_print_window {
+            let pw_w = (pw_rect.right - pw_rect.left).max(1) as u32;
+            let pw_h = (pw_rect.bottom - pw_rect.top).max(1) as u32;
+            let pw_bmp = BitmapGuard::compatible(screen.hdc, pw_w as i32, pw_h as i32)?;
+            let printed = {
+                let _selected = SelectedBitmapGuard::select(mem.hdc, pw_bmp.hbmp)?;
+                unsafe { PrintWindow(hwnd, mem.hdc, PW_RENDERFULLCONTENT) }
+            };
+            // `pw_bmp.hbmp` is deselected before calling `GetDIBits` (`read_dib_rgb`).
+            if printed != 0 {
+                if let Ok(full_rgb) = read_dib_rgb(screen.hdc, pw_bmp.hbmp, pw_w, pw_h) {
+                    if !is_mostly_black_rgb(&full_rgb) {
+                        if pw_w == width && pw_h == height {
+                            captured_rgb = Some(full_rgb);
+                        } else if rect.left >= pw_rect.left && rect.top >= pw_rect.top {
+                            let dx = (rect.left - pw_rect.left) as u32;
+                            let dy = (rect.top - pw_rect.top) as u32;
+                            captured_rgb = super::crop_rgb_subrect(
+                                &full_rgb, pw_w, pw_h, dx, dy, width, height,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let rgb = match captured_rgb {
+            Some(rgb) => rgb,
+            None => {
+                let bmp = BitmapGuard::compatible(screen.hdc, width as i32, height as i32)?;
+                let blt_ok = {
+                    let _selected = SelectedBitmapGuard::select(mem.hdc, bmp.hbmp)?;
+                    unsafe {
+                        BitBlt(
+                            mem.hdc,
+                            0,
+                            0,
+                            width as i32,
+                            height as i32,
+                            screen.hdc,
+                            rect.left,
+                            rect.top,
+                            SRCCOPY | CAPTUREBLT,
+                        )
+                    }
+                };
+                if blt_ok == 0 {
+                    return Err("Windows could not copy pixels from the screen.".into());
+                }
+                // `bmp.hbmp` is deselected before calling `GetDIBits` (`read_dib_rgb`).
+                read_dib_rgb(screen.hdc, bmp.hbmp, width, height)?
+            }
+        };
+
+        let (png_bytes, out_w, out_h) = encode_rgb_to_png_capped(rgb, width, height)?;
+        Ok(CapturedScreen {
+            png_bytes,
+            width: out_w,
+            height: out_h,
+            scope_label,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_scaled_size_preserves_aspect_ratio_and_bounds() {
+        assert_eq!(compute_scaled_size(800, 600, 1280), (800, 600));
+        assert_eq!(compute_scaled_size(1280, 720, 1280), (1280, 720));
+        assert_eq!(compute_scaled_size(2560, 1440, 1280), (1280, 720));
+        assert_eq!(compute_scaled_size(1080, 2160, 1280), (640, 1280));
+        assert_eq!(compute_scaled_size(0, 0, 1280), (1, 1));
+    }
+
+    #[test]
+    fn bgra_to_rgb_swaps_channels_cleanly() {
+        let bgra = [10u8, 20, 30, 255, 1, 2, 3, 0];
+        assert_eq!(bgra_to_rgb(&bgra), vec![30, 20, 10, 3, 2, 1]);
+    }
+
+    #[test]
+    fn is_mostly_black_rgb_detects_blank_buffers() {
+        assert!(is_mostly_black_rgb(&[]));
+        assert!(is_mostly_black_rgb(&vec![0u8; 300 * 3]));
+        let mut partial = vec![0u8; 300 * 3];
+        partial[450] = 24;
+        assert!(!is_mostly_black_rgb(&partial));
+    }
+
+    #[test]
+    fn encode_rgb_to_png_capped_downscales_and_outputs_valid_png() {
+        let w = 2560u32;
+        let h = 1440u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for (idx, chunk) in rgb.chunks_exact_mut(3).enumerate() {
+            chunk[0] = (idx % 251) as u8;
+            chunk[1] = 64;
+            chunk[2] = 128;
+        }
+        let (png, out_w, out_h) = encode_rgb_to_png_capped(rgb, w, h).expect("png encoding");
+        assert!(out_w <= MAX_CAPTURE_EDGE && out_h <= MAX_CAPTURE_EDGE);
+        assert_eq!((out_w, out_h), (1280, 720));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() <= MAX_PNG_BYTES);
+    }
+
+    #[test]
+    fn crop_rgb_subrect_extracts_exact_region_and_guards_bounds() {
+        // 4x3 RGB image where each pixel stores [x, y, 255]
+        let mut src = Vec::with_capacity(4 * 3 * 3);
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                src.extend_from_slice(&[x, y, 255]);
+            }
+        }
+        let cropped = crop_rgb_subrect(&src, 4, 3, 1, 1, 2, 2).expect("valid crop");
+        assert_eq!(cropped, vec![1, 1, 255, 2, 1, 255, 1, 2, 255, 2, 2, 255]);
+        assert!(crop_rgb_subrect(&src, 4, 3, 3, 0, 2, 1).is_none());
+        assert!(crop_rgb_subrect(&src, 4, 3, 0, 0, 0, 1).is_none());
+    }
+}

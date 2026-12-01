@@ -17,34 +17,76 @@ const MAX_APP_TONE_RULES: usize = 100;
 
 pub use crate::storage::validate_claude_model;
 
-pub fn validate_command_hotkey(hotkey: &str, dict_hotkey: &str) -> Result<String, String> {
+fn validate_optional_hotkey_against(
+    candidate: Option<Hotkey>,
+    dict_hotkey: &str,
+    other_hotkey: Option<Hotkey>,
+    self_label: &str,
+    other_label: &str,
+) -> Result<Option<Hotkey>, String> {
+    let Some(key) = candidate else {
+        return Ok(None);
+    };
+    let clean = validate_secondary_hotkey(hotkey_id(key), dict_hotkey, self_label)?;
+    let parsed = parse_hotkey(&clean);
+    if parsed.is_some() && parsed == other_hotkey {
+        return Err(format!("{self_label} hotkey cannot match the {other_label} hotkey."));
+    }
+    Ok(parsed)
+}
+
+fn validate_secondary_hotkey(hotkey: &str, dict_hotkey: &str, role_label: &str) -> Result<String, String> {
     let trimmed = hotkey.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     let Some(key) = parse_hotkey(trimmed) else {
-        return Err("Choose a supported Command Mode hotkey.".into());
+        return Err(format!("Choose a supported {role_label} hotkey."));
     };
     let dict_trimmed = dict_hotkey.trim();
     if trimmed.eq_ignore_ascii_case(dict_trimmed) || parse_hotkey(dict_trimmed) == Some(key) {
-        return Err("Command Mode hotkey cannot match the dictation hotkey.".into());
+        return Err(format!("{role_label} hotkey cannot match the dictation hotkey."));
     }
     Ok(hotkey_id(key).to_owned())
+}
+
+#[cfg(test)]
+pub fn validate_command_hotkey(hotkey: &str, dict_hotkey: &str) -> Result<String, String> {
+    validate_secondary_hotkey(hotkey, dict_hotkey, "Command Mode")
 }
 
 pub fn validate_command_hotkey_choice(
     command_hotkey: Option<Hotkey>,
     settings: &Settings,
 ) -> Result<Option<Hotkey>, String> {
-    let Some(key) = command_hotkey else {
-        return Ok(None);
-    };
     let dict_hk = settings
         .registered_hotkey
         .as_deref()
         .unwrap_or_else(|| hotkey_id(settings.hotkey));
-    let clean = validate_command_hotkey(hotkey_id(key), dict_hk)?;
-    Ok(parse_hotkey(&clean))
+    validate_optional_hotkey_against(
+        command_hotkey,
+        dict_hk,
+        settings.assistant_hotkey,
+        "Command Mode",
+        "Screen Assistant",
+    )
+}
+
+pub fn validate_assistant_hotkey_choice(
+    assistant_hotkey: Option<Hotkey>,
+    settings: &Settings,
+) -> Result<Option<Hotkey>, String> {
+    let dict_hk = settings
+        .registered_hotkey
+        .as_deref()
+        .unwrap_or_else(|| hotkey_id(settings.hotkey));
+    validate_optional_hotkey_against(
+        assistant_hotkey,
+        dict_hk,
+        settings.command_hotkey,
+        "Screen Assistant",
+        "Command Mode",
+    )
 }
 
 pub(crate) fn hotkey_id(hotkey: Hotkey) -> &'static str {
@@ -86,6 +128,12 @@ fn settings_view(settings: &Settings) -> Value {
     json!({
         "hotkey": settings.registered_hotkey.as_deref().unwrap_or_else(|| hotkey_id(settings.hotkey)),
         "command_hotkey": settings.command_hotkey.map(hotkey_id).unwrap_or(""),
+        "assistant_hotkey": settings.assistant_hotkey.map(hotkey_id).unwrap_or(""),
+        "assistant_provider": settings.assistant_provider.id(),
+        "assistant_local_model": settings.assistant_local_model,
+        "assistant_capture_full_screen": settings.assistant_capture_full_screen,
+        "assistant_speak_reply": settings.assistant_speak_reply,
+        "assistant_use_elevenlabs": settings.assistant_use_elevenlabs,
         "microphone": (!settings.microphone.is_empty()).then_some(&settings.microphone),
         "destination": destination_id(settings.destination),
         "live_preview": settings.live_preview,
@@ -233,8 +281,10 @@ fn local_models(preview: bool, url: &str) -> Result<Vec<String>, String> {
 
 fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
     let string = value.as_str();
-    if matches!(key, "hotkey" | "command_hotkey" | "microphone" | "speech_model")
-        && core.phase() != Phase::Idle
+    if matches!(
+        key,
+        "hotkey" | "command_hotkey" | "assistant_hotkey" | "microphone" | "speech_model"
+    ) && core.phase() != Phase::Idle
     {
         return false;
     }
@@ -256,7 +306,7 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 .values()
                 .any(|model| model == value)
         }
-        "local_model" | "engine_local_model" | "judge_local_model" => {
+        "local_model" | "engine_local_model" | "judge_local_model" | "assistant_local_model" => {
             let url = core.settings.lock().unwrap().ollama_url.clone();
             string.is_some_and(|model| {
                 (model.is_empty() && key != "local_model") ||
@@ -287,6 +337,14 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("local_model", Some(model), _) => s.local_model = model.into(),
             ("engine_local_model", Some(model), _) => s.engine_local_model = model.into(),
             ("judge_local_model", Some(model), _) => s.judge_local_model = model.into(),
+            ("assistant_local_model", Some(model), _) => s.assistant_local_model = model.into(),
+            ("assistant_capture_full_screen", _, Some(on)) => s.assistant_capture_full_screen = on,
+            ("assistant_speak_reply", _, Some(on)) => s.assistant_speak_reply = on,
+            ("assistant_use_elevenlabs", _, Some(on)) => s.assistant_use_elevenlabs = on,
+            ("assistant_provider", Some(id), _) => {
+                let Some(provider) = PromptProvider::ALL.into_iter().find(|route| route.id() == id) else { return false };
+                s.assistant_provider = provider;
+            }
             ("live_preview", _, Some(on)) => s.live_preview = on,
             ("floating_card", _, Some(on)) => s.floating_card = on,
             ("sounds", _, Some(on)) => s.sounds = on,
@@ -296,18 +354,32 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("auto_resume_media", _, Some(on)) => s.auto_resume_media = on,
             ("auto_app_tone", _, Some(on)) => s.auto_app_tone = on,
             ("command_hotkey", Some(id), _) => {
-                let dict_hk = s
-                    .registered_hotkey
-                    .as_deref()
-                    .unwrap_or_else(|| hotkey_id(s.hotkey));
-                let Ok(clean) = validate_command_hotkey(id, dict_hk) else {
-                    return false;
-                };
-                s.command_hotkey = if clean.is_empty() {
+                let candidate = if id.trim().is_empty() {
                     None
                 } else {
-                    parse_hotkey(&clean)
+                    let Some(hk) = parse_hotkey(id.trim()) else {
+                        return false;
+                    };
+                    Some(hk)
                 };
+                let Ok(clean) = validate_command_hotkey_choice(candidate, s) else {
+                    return false;
+                };
+                s.command_hotkey = clean;
+            }
+            ("assistant_hotkey", Some(id), _) => {
+                let candidate = if id.trim().is_empty() {
+                    None
+                } else {
+                    let Some(hk) = parse_hotkey(id.trim()) else {
+                        return false;
+                    };
+                    Some(hk)
+                };
+                let Ok(clean) = validate_assistant_hotkey_choice(candidate, s) else {
+                    return false;
+                };
+                s.assistant_hotkey = clean;
             }
             ("destination", Some("last_app"), _) => s.destination = Destination::LastApp,
             ("destination", Some("workspace"), _) => s.destination = Destination::Workspace,
@@ -1267,6 +1339,23 @@ mod tests {
             validate_command_hotkey_choice(None, &default_dict).unwrap(),
             None
         );
+
+        // Screen Assistant and Command Mode hotkeys must stay mutually exclusive.
+        let with_asst = Settings {
+            assistant_hotkey: Some(Hotkey::ScrollLock),
+            ..Default::default()
+        };
+        assert!(validate_command_hotkey_choice(Some(Hotkey::ScrollLock), &with_asst).is_err());
+        assert!(validate_assistant_hotkey_choice(Some(Hotkey::RightCtrl), &with_asst).is_err());
+        assert_eq!(
+            validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_asst).unwrap(),
+            Some(Hotkey::Pause)
+        );
+        let with_cmd = Settings {
+            command_hotkey: Some(Hotkey::Pause),
+            ..Default::default()
+        };
+        assert!(validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_cmd).is_err());
 
         // Bridge set_setting uses the exact same validators.
         let (core, _) = Core::new(Settings::default(), true);

@@ -199,6 +199,8 @@ enum PCmd {
     Start,
     Finish,
     Cancel,
+    StartAssistant,
+    StopAssistantSpeech,
     PasteDraft,
     NewLabDraft,
     ToggleMeeting,
@@ -248,6 +250,8 @@ pub struct ListenApp {
     cached_model_status: Option<ModelStatusSnapshot>,
     last_cleanup_install_run_id: u64,
     cached_api_keys: (bool, bool, bool),
+    cached_elevenlabs_key: bool,
+    assistant_reply: Option<crate::engine::AssistantReply>,
     was_window_focused: bool,
     cached_diagnostics_summary: Option<String>,
     file_import: FileImportSnapshot,
@@ -464,6 +468,7 @@ impl ListenApp {
                 .and_then(winput::Target::app_name)
         };
         let cached_api_keys = compute_api_keys_present(preview);
+        let cached_elevenlabs_key = if preview { false } else { crate::tts::has_elevenlabs_key() };
 
         let updater = Arc::new(updater::UpdateManager::new());
         updater.set_ctx(cc.egui_ctx.clone());
@@ -511,6 +516,8 @@ impl ListenApp {
             cached_model_status: None,
             last_cleanup_install_run_id: 0,
             cached_api_keys,
+            cached_elevenlabs_key,
+            assistant_reply: None,
             was_window_focused: true,
             cached_diagnostics_summary: None,
             file_import: FileImportSnapshot::default(),
@@ -974,6 +981,68 @@ impl ListenApp {
 
     fn refresh_api_keys(&mut self) {
         self.cached_api_keys = compute_api_keys_present(self.preview());
+        self.cached_elevenlabs_key = if self.preview() {
+            false
+        } else {
+            crate::tts::has_elevenlabs_key()
+        };
+    }
+
+    fn send_text_to_lab(
+        &mut self,
+        text: String,
+        success_toast: &'static str,
+        read_only_msg: &'static str,
+        save_err_msg: &'static str,
+        archive_err_msg: &'static str,
+    ) -> bool {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.workspace.is_read_only() {
+            self.workspace.retain_text(&trimmed, read_only_msg);
+            self.lab_ui.show_recovery = true;
+            self.sync_lab_ui();
+            self.switch_page(Page::Lab);
+            self.toast("Prompt Lab is read-only · saved to Recovery");
+            return false;
+        }
+        self.cancel_active_lab_job();
+        self.flush_lab_edits();
+        if self.lab_draft_save_error.is_some() {
+            self.workspace.retain_text(&trimmed, save_err_msg);
+            self.lab_ui.show_recovery = true;
+            self.sync_lab_ui();
+            self.switch_page(Page::Lab);
+            self.toast("Could not save current draft · saved to Recovery");
+            return false;
+        }
+        if !self.lab_ui.draft.trim().is_empty()
+            && self.workspace.call("new_draft", &[]) != Some(json!(true))
+        {
+            self.workspace.retain_text(&trimmed, archive_err_msg);
+            self.lab_ui.show_recovery = true;
+            self.sync_lab_ui();
+            self.switch_page(Page::Lab);
+            self.toast("Could not archive current draft · saved to Recovery");
+            return false;
+        }
+        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+        self.lab_app_context = None;
+        self.clear_lab_unsaved_guards();
+        self.lab_ui.draft = trimmed.clone();
+        self.lab_ui.gaps_signature.clear();
+        self.lab_ui.custom_annotations.clear();
+        self.lab_ui.annotation_draft.clear();
+        self.lab_ui.expanded_annotations.clear();
+        self.lab_ui.floating_annotation = None;
+        self.lab_ui.draft_selection = None;
+        let _ = self.save_lab_text(&trimmed);
+        self.sync_lab_ui();
+        self.switch_page(Page::Lab);
+        self.toast(success_toast);
+        true
     }
 
     fn push_storage_warning(&mut self, msg: String) {
@@ -1430,6 +1499,49 @@ impl ListenApp {
                 }
                 UiAction::FinishDictation => self.core.send(Cmd::Finish),
                 UiAction::CancelDictation => self.core.send(Cmd::Cancel),
+                UiAction::StartScreenAssistant => {
+                    self.core.send(Cmd::StartAssistant { target: winput::capture_target(), hands_free: true });
+                }
+                UiAction::StopAssistantSpeech => self.core.stop_tts(),
+                UiAction::ReplayAssistantSpeech => {
+                    if let Some(ans) = self
+                        .assistant_reply
+                        .as_ref()
+                        .map(|r| r.answer.clone())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let c = self.core.clone();
+                        self.core.tts.speak(
+                            &ans,
+                            self.settings.assistant_use_elevenlabs,
+                            self.settings.cloud_enabled,
+                            move || c.repaint(),
+                        );
+                    }
+                }
+                UiAction::SendAssistantToLab => {
+                    if let Some(ans) = self
+                        .assistant_reply
+                        .as_ref()
+                        .map(|r| r.answer.clone())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let _ = self.send_text_to_lab(
+                            ans,
+                            "Sent Screen Assistant answer to Prompt Lab",
+                            "Prompt Lab is read-only. Copy the Screen Assistant answer from recovery.",
+                            "Could not save your current Prompt Lab draft; copy the Screen Assistant answer from recovery.",
+                            "Could not archive your current Prompt Lab draft; copy the Screen Assistant answer from recovery.",
+                        );
+                    }
+                }
+                UiAction::DismissAssistantReply => {
+                    self.core.stop_tts();
+                    self.assistant_reply = None;
+                    if self.snap.outcome.as_deref() == Some("Screen Assistant") {
+                        self.core.shared.lock().unwrap().outcome = None;
+                    }
+                }
                 UiAction::ClearDictateSandbox => {
                     self.dictate_ui.sandbox_text.clear();
                 }
@@ -1489,58 +1601,14 @@ impl ListenApp {
                     }
                 }
                 UiAction::SendAudioImportToLab => {
-                    let text = self.file_import.transcript.trim().to_owned();
-                    if !text.is_empty() {
-                        if self.workspace.is_read_only() {
-                            self.workspace.retain_text(
-                                &text,
-                                "Prompt Lab is read-only. Copy your transcript from recovery.",
-                            );
-                            self.lab_ui.show_recovery = true;
-                            self.sync_lab_ui();
-                            self.switch_page(Page::Lab);
-                            self.toast("Prompt Lab is read-only · saved to Recovery");
-                        } else {
-                            self.cancel_active_lab_job();
-                            self.flush_lab_edits();
-                            if self.lab_draft_save_error.is_some() {
-                                self.workspace.retain_text(
-                                    &text,
-                                    "Could not save your current Prompt Lab draft; copy the imported transcript from recovery.",
-                                );
-                                self.lab_ui.show_recovery = true;
-                                self.sync_lab_ui();
-                                self.switch_page(Page::Lab);
-                                self.toast("Could not save current draft · transcript saved to Recovery");
-                            } else if !self.lab_ui.draft.trim().is_empty()
-                                && self.workspace.call("new_draft", &[]) != Some(json!(true))
-                            {
-                                self.workspace.retain_text(
-                                    &text,
-                                    "Could not archive your current Prompt Lab draft; copy the imported transcript from recovery.",
-                                );
-                                self.lab_ui.show_recovery = true;
-                                self.sync_lab_ui();
-                                self.switch_page(Page::Lab);
-                                self.toast("Could not archive current draft · transcript saved to Recovery");
-                            } else {
-                                self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                                self.lab_app_context = None;
-                                self.clear_lab_unsaved_guards();
-                                self.lab_ui.draft = text.clone();
-                                self.lab_ui.gaps_signature.clear();
-                                self.lab_ui.custom_annotations.clear();
-                                self.lab_ui.annotation_draft.clear();
-                                self.lab_ui.expanded_annotations.clear();
-                                self.lab_ui.floating_annotation = None;
-                                self.lab_ui.draft_selection = None;
-                                let _ = self.save_lab_text(&text);
-                                self.sync_lab_ui();
-                                self.switch_page(Page::Lab);
-                                self.toast("Sent transcript to Prompt Lab");
-                            }
-                        }
-                    }
+                    let text = self.file_import.transcript.clone();
+                    let _ = self.send_text_to_lab(
+                        text,
+                        "Sent transcript to Prompt Lab",
+                        "Prompt Lab is read-only. Copy your transcript from recovery.",
+                        "Could not save your current Prompt Lab draft; copy the imported transcript from recovery.",
+                        "Could not archive your current Prompt Lab draft; copy the imported transcript from recovery.",
+                    );
                 }
                 UiAction::SaveAudioImportToMeetings => {
                     let text = self.file_import.transcript.trim().to_owned();
@@ -1975,6 +2043,32 @@ impl ListenApp {
                         Ok(clean) => self.settings.command_hotkey = clean,
                         Err(msg) => self.toast(msg),
                     }
+                }
+                UiAction::SetAssistantHotkey(hk) => {
+                    match crate::settings_bridge::validate_assistant_hotkey_choice(hk, &self.settings) {
+                        Ok(clean) => self.settings.assistant_hotkey = clean,
+                        Err(msg) => self.toast(msg),
+                    }
+                }
+                UiAction::SetAssistantProvider(p) => {
+                    self.settings.assistant_provider = p;
+                    self.refresh_api_keys();
+                }
+                UiAction::SetAssistantLocalModel(m) => {
+                    self.settings.assistant_local_model = m;
+                }
+                UiAction::SetAssistantCaptureFullScreen(v) => {
+                    self.settings.assistant_capture_full_screen = v;
+                }
+                UiAction::SetAssistantSpeakReply(v) => {
+                    self.settings.assistant_speak_reply = v;
+                    if !v {
+                        self.core.stop_tts();
+                    }
+                }
+                UiAction::SetAssistantUseElevenLabs(v) => {
+                    self.settings.assistant_use_elevenlabs = v;
+                    self.refresh_api_keys();
                 }
                 UiAction::SetMicrophone(mic) => self.settings.microphone = mic,
                 UiAction::SetDestination(d) => self.settings.destination = d,
@@ -2508,6 +2602,9 @@ impl ListenApp {
                     self.ollama_available = available;
                     self.models = models;
                     self.invalidate_model_cache();
+                }
+                UiEvent::AssistantReply(reply) => {
+                    self.assistant_reply = Some(reply);
                 }
             }
         }
@@ -3282,12 +3379,15 @@ impl ListenApp {
             model_status,
             update_status: &update_status,
             api_keys_present,
+            elevenlabs_key_present: self.cached_elevenlabs_key,
             hotkey_display: &hotkey_display,
             hotkey_parts: &hotkey_parts,
             demo_recording: self.demo_recording,
             demo_score_tooltip: self.demo_score_tooltip,
             retained: &combined_retained,
             clipboard_recovery: !self.preview() && winput::clipboard_recovery_pending(),
+            assistant_reply: self.assistant_reply.as_ref(),
+            assistant_speaking: self.core.tts_speaking(),
             meeting_active: self.meeting_ui.active || self.meeting_ui.summarizing,
             file_import: &self.file_import,
             toast: toast_str,
@@ -3584,6 +3684,7 @@ impl ListenApp {
                 PCmd::ToggleMeeting,
             ),
             ("Action", "Start dictation".into(), PCmd::Start),
+            ("Action", "Ask Screen Assistant".into(), PCmd::StartAssistant),
             ("Action", "Finish recording".into(), PCmd::Finish),
             ("Action", "Cancel recording".into(), PCmd::Cancel),
             ("Action", "Paste draft into last app".into(), PCmd::PasteDraft),
@@ -3593,6 +3694,13 @@ impl ListenApp {
             ("Action", "Reload speech engine".into(), PCmd::ReloadEngine),
             ("Action", "Check for updates".into(), PCmd::CheckUpdates),
         ];
+        if self.core.tts_speaking() {
+            cmds.push((
+                "Action",
+                "Stop Screen Assistant speech".into(),
+                PCmd::StopAssistantSpeech,
+            ));
+        }
         for sec in SettingsSection::ALL {
             cmds.push((
                 "Settings",
@@ -3780,6 +3888,8 @@ impl ListenApp {
                     };
                 }
                 PCmd::Start => self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true }),
+                PCmd::StartAssistant => self.core.send(Cmd::StartAssistant { target: winput::capture_target(), hands_free: true }),
+                PCmd::StopAssistantSpeech => self.core.stop_tts(),
                 PCmd::Finish => self.core.send(Cmd::Finish),
                 PCmd::Cancel => self.core.send(Cmd::Cancel),
                 PCmd::PasteDraft => self.paste_draft(ctx),
@@ -3980,14 +4090,23 @@ impl ListenApp {
             .outcome
             .as_deref()
             .filter(|o| !matches!(*o, "Text typed" | "Text pasted"));
-        let retained_src = if !recording {
+        let recovery_src = if !recording && retained_outcome.is_some_and(is_missed_delivery_outcome) {
             self.latest_retained_source()
         } else {
             None
         };
-        let recovery = !recording
-            && retained_outcome.is_some_and(is_missed_delivery_outcome)
-            && retained_src.is_some();
+        let recovery = recovery_src.is_some();
+        let assistant_answer = (!recording
+            && !recovery
+            && snap.outcome.as_deref() == Some("Screen Assistant"))
+        .then(|| {
+            self.assistant_reply
+                .as_ref()
+                .filter(|r| !r.answer.trim().is_empty())
+                .map(|r| r.answer.clone())
+        })
+        .flatten();
+        let show_reply_card = recovery || assistant_answer.is_some();
         if self.preview()
             || !self.settings.floating_card
             || (snap.phase == Phase::Idle && retained_outcome.is_none())
@@ -3995,27 +4114,32 @@ impl ListenApp {
             self.lantern.clear();
             return;
         }
-        let caption = if self.settings.live_preview {
+        let caption = if snap.live_note == "Screen Assistant" {
+            "Screen Assistant"
+        } else if self.settings.live_preview {
             if snap.live_note == "Preview paused" { "Preview paused" } else { "Live preview" }
         } else {
             "Recording"
         };
         let status = match (&snap.engine, snap.phase) {
             (_, Phase::Recording) => "Listening",
+            (_, Phase::Working) if snap.live_note == "Thinking…" => "Thinking…",
             (_, Phase::Working) => "Working…",
             _ => snap.outcome.as_deref().unwrap_or("Ready"),
         };
         let body_text = if recording && self.settings.live_preview {
             snap.live_text.as_str()
-        } else if recovery {
-            retained_src.as_ref().map(|(_, t)| t.as_str()).unwrap_or("")
+        } else if let Some((_, text)) = recovery_src.as_ref() {
+            text.as_str()
+        } else if let Some(ans) = assistant_answer.as_deref() {
+            ans
         } else {
             ""
         };
         let card = lantern::Card {
             generation: snap.generation,
             recording,
-            recovery,
+            recovery: show_reply_card,
             caption,
             text: body_text,
             status,
@@ -4044,7 +4168,7 @@ impl ListenApp {
                         snap.anchor,
                         ctx.pixels_per_point(),
                         recording,
-                        recovery,
+                        show_reply_card,
                         t,
                         self.lantern_animation,
                         pointer_down,
@@ -4058,16 +4182,26 @@ impl ListenApp {
             },
         );
         ctx.request_repaint_after(self.lantern.repaint_delay(recording));
+        self.handle_lantern_action(action, card.generation, recovery_src, assistant_answer);
+    }
+
+    fn handle_lantern_action(
+        &mut self,
+        action: lantern::Action,
+        generation: u64,
+        recovery_src: Option<(RetainedSource, String)>,
+        assistant_answer: Option<String>,
+    ) {
         match action {
             lantern::Action::None => {}
             lantern::Action::Cancel => {
-                self.core.send(Cmd::CancelLantern { generation: card.generation });
+                self.core.send(Cmd::CancelLantern { generation });
             }
             lantern::Action::Copy => {
                 if winput::clipboard_recovery_pending() {
                     winput::show_window(self.hwnd);
                     self.toast("Resolve clipboard recovery in Keywick first.");
-                } else if let Some((src, text)) = retained_src {
+                } else if let Some((src, text)) = recovery_src {
                     if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
                         match src {
                             RetainedSource::App(idx) if idx < self.retained.len() => {
@@ -4085,10 +4219,18 @@ impl ListenApp {
                     } else {
                         self.toast("Could not reach the clipboard.");
                     }
+                } else if let Some(ans) = assistant_answer {
+                    if arboard::Clipboard::new().and_then(|mut c| c.set_text(ans)).is_ok() {
+                        self.core.cue(audio::Cue::Copied);
+                        self.core.shared.lock().unwrap().outcome = None;
+                        self.toast("Copied answer");
+                    } else {
+                        self.toast("Could not reach the clipboard.");
+                    }
                 }
             }
             lantern::Action::SendToLab => {
-                if let Some((src, text)) = retained_src {
+                if let Some((src, text)) = recovery_src {
                     if self.workspace.is_read_only() {
                         self.lab_ui.show_recovery = true;
                         self.switch_page(Page::Lab);
@@ -4127,10 +4269,21 @@ impl ListenApp {
                         self.core.shared.lock().unwrap().outcome = None;
                         self.toast("Sent to Prompt Lab");
                     }
+                } else if let Some(ans) = assistant_answer {
+                    let _ = self.send_text_to_lab(
+                        ans,
+                        "Sent Screen Assistant answer to Prompt Lab",
+                        "Prompt Lab is read-only. Copy the Screen Assistant answer from recovery.",
+                        "Could not save your current Prompt Lab draft; copy the Screen Assistant answer from recovery.",
+                        "Could not archive your current Prompt Lab draft; copy the Screen Assistant answer from recovery.",
+                    );
+                    winput::show_window(self.hwnd);
+                    self.core.shared.lock().unwrap().outcome = None;
                 }
             }
             lantern::Action::Dismiss => {
-                if let Some((src, _)) = retained_src {
+                self.core.stop_tts();
+                if let Some((src, _)) = recovery_src {
                     match src {
                         RetainedSource::App(idx) if idx < self.retained.len() => {
                             self.retained.remove(idx);
@@ -4246,6 +4399,12 @@ impl eframe::App for ListenApp {
             .store(self.benchmarker.is_active(), Ordering::Relaxed);
         self.refresh_snap();
         self.drain_events();
+        if let Some(note) = self.core.tts.take_note() {
+            if let Some(reply) = self.assistant_reply.as_mut() {
+                reply.tts_note = Some(note.clone());
+            }
+            self.toast(note);
+        }
         self.sync_meetings_ui();
         self.close_step(ctx);
         self.maybe_flush_debounced(ctx);
@@ -4294,6 +4453,7 @@ impl eframe::App for ListenApp {
             || self.installer.is_active()
             || self.benchmarker.is_active()
             || self.updater.is_busy()
+            || self.core.tts_speaking()
             || matches!(self.snap.engine, EngineState::Loading);
         if busy {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -5231,6 +5391,8 @@ mod close_policy_tests {
             cached_model_status: None,
             last_cleanup_install_run_id: 0,
             cached_api_keys: (false, false, false),
+            cached_elevenlabs_key: false,
+            assistant_reply: None,
             was_window_focused: true,
             cached_diagnostics_summary: None,
             file_import: crate::engine::FileImportSnapshot::default(),
@@ -5714,12 +5876,15 @@ mod close_policy_tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &file_import,
             toast: None,
@@ -5835,12 +6000,15 @@ mod close_policy_tests {
                     model_status: &model_status,
                     update_status: &update_status,
                     api_keys_present: (false, false, false),
+                    elevenlabs_key_present: false,
                     hotkey_display: "",
                     hotkey_parts: &[],
                     demo_recording: false,
                     demo_score_tooltip: false,
                     retained: &[],
                     clipboard_recovery: false,
+                    assistant_reply: None,
+                    assistant_speaking: false,
                     meeting_active: false,
                     file_import: &file_import,
                     toast: None,
@@ -5892,12 +6060,15 @@ mod close_policy_tests {
                     model_status: &model_status,
                     update_status: &update_status,
                     api_keys_present: (false, false, false),
+                    elevenlabs_key_present: false,
                     hotkey_display: "",
                     hotkey_parts: &[],
                     demo_recording: false,
                     demo_score_tooltip: false,
                     retained: &[],
                     clipboard_recovery: false,
+                    assistant_reply: None,
+                    assistant_speaking: false,
                     meeting_active: false,
                     file_import: &file_import,
                     toast: None,
@@ -6665,9 +6836,9 @@ mod close_policy_tests {
             "Desk General Settings must render 'Auto-resume when recording stops'"
         );
 
-        // Render Settings -> General at 480x760 Compact and scroll down to Behavior card.
+        // Render Settings -> General at 480x760 Compact and scroll through Behavior and Screen Assistant cards.
         app.settings.layout = crate::theme::LayoutId::Compact;
-        let mut out = eframe::egui::FullOutput::default();
+        let mut seen_texts = Vec::new();
         for frame_idx in 0..8 {
             let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(240.0, 400.0))];
             if frame_idx >= 1 && frame_idx <= 4 {
@@ -6677,7 +6848,7 @@ mod close_policy_tests {
                     modifiers: eframe::egui::Modifiers::NONE,
                 });
             }
-            out = ctx.run(
+            let out = ctx.run(
                 eframe::egui::RawInput {
                     screen_rect: Some(eframe::egui::Rect::from_min_size(
                         eframe::egui::Pos2::ZERO,
@@ -6691,12 +6862,11 @@ mod close_policy_tests {
                     let _ = app.render_shell(ctx, &p);
                 },
             );
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut seen_texts);
+            }
         }
-
-        let mut texts = Vec::new();
-        for clipped in &out.shapes {
-            collect_texts(&clipped.shape, &mut texts);
-        }
+        let texts = seen_texts;
         for (_, txt) in &texts {
             assert!(
                 !txt.contains('\u{2713}') && !txt.contains('\u{25be}'),
@@ -6730,6 +6900,71 @@ mod close_policy_tests {
         let core_s = app.core.settings.lock().unwrap().clone();
         assert!(core_s.auto_pause_media);
         assert!(!core_s.auto_resume_media);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn screen_assistant_event_preserves_lab_and_sends_safely_when_requested() {
+        let path = test_profile("screen-assistant-isolation");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        app.lab_ui.draft = "Original Prompt Lab draft".into();
+        let _ = app.save_lab_text("Original Prompt Lab draft");
+        app.core.emit(crate::engine::UiEvent::AssistantReply(crate::engine::AssistantReply {
+            question: "What is failing in the terminal?".into(),
+            answer: "Port 8080 is already bound by another process.".into(),
+            app_name: Some("Windows Terminal".into()),
+            scope_label: "Active window".into(),
+            provider_label: "Gemini (gemini-3.5-flash-lite)".into(),
+            tts_note: None,
+            error: None,
+        }));
+        app.drain_events();
+
+        // Delivering an assistant reply must NEVER alter Prompt Lab or retained recovery.
+        assert_eq!(app.lab_ui.draft, "Original Prompt Lab draft");
+        assert!(app.retained.is_empty());
+        assert_eq!(
+            app.assistant_reply.as_ref().map(|r| r.answer.as_str()),
+            Some("Port 8080 is already bound by another process.")
+        );
+
+        // Sending explicitly to Prompt Lab archives the old draft rather than overwriting it.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAssistantToLab]);
+        assert_eq!(app.page, super::Page::Lab);
+        assert_eq!(app.lab_ui.draft, "Port 8080 is already bound by another process.");
+        assert!(
+            app.lab_ui
+                .archived
+                .iter()
+                .any(|item| item.text.contains("Original Prompt Lab draft")),
+            "Previous Prompt Lab draft should be archived safely"
+        );
+
+        // Dismiss removes the Screen Assistant card cleanly.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DismissAssistantReply]);
+        assert!(app.assistant_reply.is_none());
+
+        // Lantern SendToLab/Dismiss on a Screen Assistant reply must never hijack unrelated `retained`.
+        app.retained.push(("Unrelated missed dictation".into(), "Missed target".into()));
+        app.handle_lantern_action(
+            crate::lantern::Action::SendToLab,
+            1,
+            None,
+            Some("New assistant answer".into()),
+        );
+        assert_eq!(app.lab_ui.draft, "New assistant answer");
+        assert_eq!(app.retained.len(), 1);
+        assert_eq!(app.retained[0].0, "Unrelated missed dictation");
+        app.handle_lantern_action(
+            crate::lantern::Action::Dismiss,
+            1,
+            None,
+            Some("New assistant answer".into()),
+        );
+        assert_eq!(app.retained.len(), 1);
 
         remove_test_profile(&path);
     }

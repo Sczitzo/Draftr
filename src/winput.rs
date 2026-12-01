@@ -230,6 +230,20 @@ fn resolve_command_hotkey(
     })
 }
 
+fn resolve_assistant_hotkey(
+    assistant_hotkey: Option<Hotkey>,
+    command_hotkey: Option<Hotkey>,
+    primary_hotkey: Hotkey,
+    registered_hotkey: Option<&str>,
+) -> Option<Hotkey> {
+    let resolved_cmd = resolve_command_hotkey(command_hotkey, primary_hotkey, registered_hotkey);
+    assistant_hotkey.filter(|&ah| {
+        registered_hotkey != Some(crate::settings_bridge::hotkey_id(ah))
+            && (registered_hotkey.is_some() || ah != primary_hotkey)
+            && Some(ah) != resolved_cmd
+    })
+}
+
 fn should_poll_cmd_other_keys(announced: bool, injecting_copy: bool) -> bool {
     !announced && !injecting_copy
 }
@@ -274,8 +288,9 @@ pub use multiline::check_native as check_multiline;
 #[cfg(windows)]
 mod imp {
     use super::{
-        admit_delivery, binding, resolve_command_hotkey, should_poll_cmd_other_keys, usage_check,
-        Assessment, Binding, Delivery, DeliveryError, Hotkey, Target,
+        admit_delivery, binding, resolve_assistant_hotkey, resolve_command_hotkey,
+        should_poll_cmd_other_keys, usage_check, Assessment, Binding, Delivery, DeliveryError,
+        Hotkey, Target,
     };
     use crate::engine::{Cmd, Core, Phase};
     use super::{exceeds_recording_limit, locks_recording, starts_recording};
@@ -374,11 +389,17 @@ mod imp {
                 if proposed.command_hotkey == Some(key) {
                     proposed.command_hotkey = None;
                 }
+                if proposed.assistant_hotkey == Some(key) {
+                    proposed.assistant_hotkey = None;
+                }
             }
             Binding::Registered { .. } | Binding::Controller(_) => {
                 proposed.registered_hotkey = Some(choice.into());
                 if proposed.command_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
                     proposed.command_hotkey = None;
+                }
+                if proposed.assistant_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
+                    proposed.assistant_hotkey = None;
                 }
             }
         }
@@ -666,6 +687,105 @@ mod imp {
         WaitRelease,
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn step_secondary_hotkey(
+        st: St,
+        hotkey: i32,
+        key_down: bool,
+        key_edge: bool,
+        other_busy: bool,
+        phase: Phase,
+        core: &Core,
+        injecting_copy: bool,
+        make_start: impl FnOnce(Option<Target>, bool) -> Cmd,
+    ) -> St {
+        match st {
+            St::Idle => {
+                if key_edge && !other_busy {
+                    match phase {
+                        Phase::Idle => St::Pressed {
+                            at: Instant::now(),
+                            trigger_up: (!key_down).then(Instant::now),
+                            announced: false,
+                            target: capture_target(),
+                            before: other_keys(hotkey),
+                        },
+                        Phase::Recording => St::Finishing,
+                        Phase::Working => St::WaitRelease,
+                    }
+                } else {
+                    St::Idle
+                }
+            }
+            St::Pressed { at, mut trigger_up, mut announced, target, before } => {
+                if key_down {
+                    trigger_up = None;
+                } else if trigger_up.is_none() {
+                    trigger_up = Some(Instant::now());
+                }
+                let shortcut = should_poll_cmd_other_keys(announced, injecting_copy)
+                    && other_keys(hotkey).iter().enumerate().any(|(key, &pressed)| {
+                        pressed && !before[key] && key != VK_ESCAPE as usize
+                    });
+                let held = trigger_up.unwrap_or_else(Instant::now).duration_since(at).as_secs_f32();
+                if shortcut || down(VK_ESCAPE) {
+                    if announced {
+                        core.send(Cmd::Cancel);
+                    }
+                    St::WaitRelease
+                } else if !key_down {
+                    if locks_recording(held) {
+                        if !announced {
+                            core.send(make_start(target, true));
+                        } else {
+                            core.send(Cmd::MarkHandsFree);
+                        }
+                        St::Locked { since: Instant::now() }
+                    } else {
+                        core.send(Cmd::Finish);
+                        St::Idle
+                    }
+                } else {
+                    if trigger_up.is_none() && !announced && starts_recording(held) {
+                        core.send(make_start(target, false));
+                        announced = true;
+                    }
+                    St::Pressed { at, trigger_up, announced, target, before }
+                }
+            }
+            St::Locked { since } => {
+                if phase == Phase::Idle && since.elapsed().as_secs_f32() > 0.6 {
+                    St::Idle
+                } else if down(VK_ESCAPE) {
+                    core.send(Cmd::Cancel);
+                    St::Idle
+                } else if key_edge {
+                    St::Finishing
+                } else {
+                    St::Locked { since }
+                }
+            }
+            St::Finishing => {
+                if down(VK_ESCAPE) {
+                    core.send(Cmd::Cancel);
+                    St::WaitRelease
+                } else if key_down {
+                    St::Finishing
+                } else {
+                    core.send(Cmd::Finish);
+                    St::Idle
+                }
+            }
+            St::WaitRelease => {
+                if key_down {
+                    St::WaitRelease
+                } else {
+                    St::Idle
+                }
+            }
+        }
+    }
+
     pub fn spawn_hotkey_thread(core: Arc<Core>) {
         let (control, requests) = mpsc::sync_channel::<Control>(1);
         if HOTKEY_CONTROL.set(control).is_err() {
@@ -690,6 +810,9 @@ mod imp {
                 let mut was_down = false;
                 let mut cmd_st = St::WaitRelease;
                 let mut cmd_was_down = false;
+                let mut asst_st = St::WaitRelease;
+                let mut asst_was_down = false;
+                let mut esc_was_down = false;
                 let mut pad = crate::controller::Gesture::default();
                 loop {
                     std::thread::sleep(Duration::from_millis(8));
@@ -709,7 +832,7 @@ mod imp {
                         OBSERVED_PRESS.set(None);
                         OBSERVED_DOWN.set(false);
                     }
-                    let (hot, registered, required_modifiers, pad_button, cmd_hot) = {
+                    let (hot, registered, required_modifiers, pad_button, cmd_hot, asst_hot) = {
                         let settings = core.settings.lock().unwrap();
                         let cmd_hot = resolve_command_hotkey(
                             settings.command_hotkey,
@@ -718,9 +841,17 @@ mod imp {
                         )
                         .map(vk)
                         .unwrap_or(0);
+                        let asst_hot = resolve_assistant_hotkey(
+                            settings.assistant_hotkey,
+                            settings.command_hotkey,
+                            settings.hotkey,
+                            settings.registered_hotkey.as_deref(),
+                        )
+                        .map(vk)
+                        .unwrap_or(0);
                         match active {
                             Some(Binding::Registered { modifiers, key }) => {
-                                (key as i32, true, modifiers, None, cmd_hot)
+                                (key as i32, true, modifiers, None, cmd_hot, asst_hot)
                             }
                             _ => {
                                 let hot = (settings.registered_hotkey.is_none())
@@ -730,7 +861,7 @@ mod imp {
                                     .registered_hotkey
                                     .as_deref()
                                     .and_then(crate::controller::binding);
-                                (hot, false, 0, button, cmd_hot)
+                                (hot, false, 0, button, cmd_hot, asst_hot)
                             }
                         }
                     };
@@ -741,9 +872,12 @@ mod imp {
                         }
                         st = St::WaitRelease;
                         cmd_st = St::WaitRelease;
+                        asst_st = St::WaitRelease;
                         pad = crate::controller::Gesture::default();
                         was_down = true;
                         cmd_was_down = true;
+                        asst_was_down = true;
+                        esc_was_down = down(VK_ESCAPE);
                         continue;
                     }
                     let (controller_down, cancel_controller) = pad_button.map_or((false, false), |button| {
@@ -769,7 +903,21 @@ mod imp {
                         cmd_st = St::Idle;
                     }
 
+                    let asst_down = asst_hot != 0 && down(asst_hot);
+                    let asst_edge = asst_down && !asst_was_down;
+                    asst_was_down = asst_down;
+                    if asst_hot == 0 {
+                        asst_st = St::Idle;
+                    }
+
+                    let esc_now = down(VK_ESCAPE);
+                    let esc_edge = esc_now && !esc_was_down;
+                    esc_was_down = esc_now;
+
                     let phase = core.phase();
+                    if phase == Phase::Idle && esc_edge && core.tts_speaking() {
+                        core.stop_tts();
+                    }
 
                     // Safety limit, whichever way recording started.
                     if phase == Phase::Recording {
@@ -778,14 +926,17 @@ mod imp {
                             core.send(Cmd::Finish);
                             st = St::Idle;
                             cmd_st = St::Idle;
+                            asst_st = St::Idle;
                             continue;
                         }
                     }
 
                     let cmd_busy = !matches!(cmd_st, St::Idle);
+                    let asst_busy = !matches!(asst_st, St::Idle);
+                    let secondary_busy = cmd_busy || asst_busy;
                     st = match st {
                         St::Idle => {
-                            if edge && !cmd_busy {
+                            if edge && !secondary_busy {
                                 match phase {
                                     Phase::Idle => St::Pressed {
                                         at: Instant::now(),
@@ -798,7 +949,7 @@ mod imp {
                                     Phase::Working => St::WaitRelease,
                                 }
                             } else {
-                                if !cmd_busy && phase == Phase::Recording && down(VK_ESCAPE) {
+                                if !secondary_busy && phase == Phase::Recording && down(VK_ESCAPE) {
                                     core.send(Cmd::Cancel);
                                 }
                                 St::Idle
@@ -870,105 +1021,37 @@ mod imp {
                         }
                     };
 
+                    let dictate_busy = !matches!(st, St::Idle);
                     if cmd_hot != 0 {
-                        let dictate_busy = !matches!(st, St::Idle);
-                        cmd_st = match cmd_st {
-                            St::Idle => {
-                                if cmd_edge && !dictate_busy {
-                                    match phase {
-                                        Phase::Idle => St::Pressed {
-                                            at: Instant::now(),
-                                            trigger_up: (!cmd_down).then(Instant::now),
-                                            announced: false,
-                                            target: capture_target(),
-                                            before: other_keys(cmd_hot),
-                                        },
-                                        Phase::Recording => St::Finishing,
-                                        Phase::Working => St::WaitRelease,
-                                    }
-                                } else {
-                                    St::Idle
-                                }
-                            }
-                            St::Pressed { at, mut trigger_up, mut announced, target, before } => {
-                                if cmd_down {
-                                    trigger_up = None;
-                                } else if trigger_up.is_none() {
-                                    trigger_up = Some(Instant::now());
-                                }
-                                let shortcut = should_poll_cmd_other_keys(
-                                    announced,
-                                    crate::command_mode::is_injecting_copy(),
-                                ) && other_keys(cmd_hot).iter().enumerate().any(
-                                    |(key, &pressed)| {
-                                        pressed && !before[key] && key != VK_ESCAPE as usize
-                                    },
-                                );
-                                let held = trigger_up.unwrap_or_else(Instant::now).duration_since(at).as_secs_f32();
-                                if shortcut || down(VK_ESCAPE) {
-                                    if announced {
-                                        core.send(Cmd::Cancel);
-                                    }
-                                    St::WaitRelease
-                                } else if !cmd_down {
-                                    if locks_recording(held) {
-                                        if !announced {
-                                            core.send(Cmd::StartCommand {
-                                                target,
-                                                selected_text: None,
-                                                hands_free: true,
-                                            });
-                                        } else {
-                                            core.send(Cmd::MarkHandsFree);
-                                        }
-                                        St::Locked { since: Instant::now() }
-                                    } else {
-                                        core.send(Cmd::Finish);
-                                        St::Idle
-                                    }
-                                } else {
-                                    if trigger_up.is_none() && !announced && starts_recording(held) {
-                                        core.send(Cmd::StartCommand {
-                                            target,
-                                            selected_text: None,
-                                            hands_free: false,
-                                        });
-                                        announced = true;
-                                    }
-                                    St::Pressed { at, trigger_up, announced, target, before }
-                                }
-                            }
-                            St::Locked { since } => {
-                                if phase == Phase::Idle && since.elapsed().as_secs_f32() > 0.6 {
-                                    St::Idle
-                                } else if down(VK_ESCAPE) {
-                                    core.send(Cmd::Cancel);
-                                    St::Idle
-                                } else if cmd_edge {
-                                    St::Finishing
-                                } else {
-                                    St::Locked { since }
-                                }
-                            }
-                            St::Finishing => {
-                                if down(VK_ESCAPE) {
-                                    core.send(Cmd::Cancel);
-                                    St::WaitRelease
-                                } else if cmd_down {
-                                    St::Finishing
-                                } else {
-                                    core.send(Cmd::Finish);
-                                    St::Idle
-                                }
-                            }
-                            St::WaitRelease => {
-                                if cmd_down {
-                                    St::WaitRelease
-                                } else {
-                                    St::Idle
-                                }
-                            }
-                        };
+                        cmd_st = step_secondary_hotkey(
+                            cmd_st,
+                            cmd_hot,
+                            cmd_down,
+                            cmd_edge,
+                            dictate_busy || asst_busy,
+                            phase,
+                            &core,
+                            crate::command_mode::is_injecting_copy(),
+                            |target, hands_free| Cmd::StartCommand {
+                                target,
+                                selected_text: None,
+                                hands_free,
+                            },
+                        );
+                    }
+                    if asst_hot != 0 {
+                        let cmd_now_busy = !matches!(cmd_st, St::Idle);
+                        asst_st = step_secondary_hotkey(
+                            asst_st,
+                            asst_hot,
+                            asst_down,
+                            asst_edge,
+                            dictate_busy || cmd_now_busy,
+                            phase,
+                            &core,
+                            false,
+                            |target, hands_free| Cmd::StartAssistant { target, hands_free },
+                        );
                     }
                 }
             })
@@ -1610,6 +1693,44 @@ mod tests {
         assert!(!should_poll_cmd_other_keys(true, false));
         assert!(!should_poll_cmd_other_keys(false, true));
         assert!(!should_poll_cmd_other_keys(true, true));
+
+        // 3-way hotkey conflict resolution between primary, Command Mode, and Screen Assistant.
+        assert_eq!(
+            resolve_assistant_hotkey(
+                Some(Hotkey::Pause),
+                Some(Hotkey::RightShift),
+                Hotkey::RightCtrl,
+                None
+            ),
+            Some(Hotkey::Pause)
+        );
+        assert_eq!(
+            resolve_assistant_hotkey(
+                Some(Hotkey::RightCtrl),
+                Some(Hotkey::RightShift),
+                Hotkey::RightCtrl,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_assistant_hotkey(
+                Some(Hotkey::RightShift),
+                Some(Hotkey::RightShift),
+                Hotkey::RightCtrl,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_assistant_hotkey(
+                Some(Hotkey::RightCtrl),
+                Some(Hotkey::RightShift),
+                Hotkey::RightCtrl,
+                Some("ctrl+alt+a")
+            ),
+            Some(Hotkey::RightCtrl)
+        );
     }
 
     #[cfg(windows)]

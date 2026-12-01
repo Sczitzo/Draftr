@@ -197,10 +197,25 @@ impl State {
                     }
                 }
             } else if card.recovery {
-                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Kept · Ready to copy", FontId::proportional(12.5), ACCENT);
+                let footer_label = if card.status == "Screen Assistant" {
+                    "Screen Assistant"
+                } else {
+                    "Kept · Ready to copy"
+                };
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, footer_label, FontId::proportional(12.5), ACCENT);
                 let dismiss_rect = Rect::from_min_size(pos2(rect.right() - 36.0, footer_y - 13.0), vec2(26.0, 26.0));
                 let lab_rect = Rect::from_min_size(pos2(dismiss_rect.left() - 62.0, footer_y - 13.0), vec2(58.0, 26.0));
                 let copy_rect = Rect::from_min_size(pos2(lab_rect.left() - 58.0, footer_y - 13.0), vec2(54.0, 26.0));
+                let copy_tip = if card.status == "Screen Assistant" {
+                    "Copy answer to clipboard"
+                } else {
+                    "Copy recovered dictation to clipboard"
+                };
+                let dismiss_tip = if card.status == "Screen Assistant" {
+                    "Dismiss Screen Assistant card"
+                } else {
+                    "Dismiss recovery card"
+                };
                 let copy_btn = ui
                     .put(
                         copy_rect,
@@ -209,7 +224,7 @@ impl State {
                             .corner_radius(egui::CornerRadius::same(7)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Copy recovered dictation to clipboard");
+                    .on_hover_text(copy_tip);
                 let lab_btn = ui
                     .put(
                         lab_rect,
@@ -227,7 +242,7 @@ impl State {
                             .frame(false),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Dismiss recovery card");
+                    .on_hover_text(dismiss_tip);
                 if copy_btn.clicked() {
                     action = Action::Copy;
                 } else if lab_btn.clicked() {

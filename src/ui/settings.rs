@@ -449,6 +449,8 @@ fn render_general(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 render_general_dictation_card(ui, p, view, actions);
+                ui.add_space(12.0);
+                render_general_screen_assistant_card(ui, p, view, actions);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
@@ -459,7 +461,40 @@ fn render_general(
         render_general_dictation_card(ui, p, view, actions);
         ui.add_space(12.0);
         render_general_behavior_card(ui, p, view, actions);
+        ui.add_space(12.0);
+        render_general_screen_assistant_card(ui, p, view, actions);
     }
+}
+
+fn render_secondary_hotkey_combo(
+    ui: &mut Ui,
+    id_salt: &str,
+    mut current: Option<Hotkey>,
+    conflict_reason: impl Fn(Hotkey) -> Option<&'static str>,
+) -> Option<Option<Hotkey>> {
+    let selected_text = current.map_or("Off (not set)", Hotkey::label);
+    let mut changed = false;
+    ComboBox::from_id_salt(id_salt)
+        .width(175.0)
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            if ui.selectable_value(&mut current, None, "Off (not set)").changed() {
+                changed = true;
+            }
+            for hk in Hotkey::ALL {
+                let reason = conflict_reason(hk);
+                let text = match reason {
+                    Some(r) => format!("{} ({r})", hk.label()),
+                    None => hk.label().to_owned(),
+                };
+                ui.add_enabled_ui(reason.is_none(), |ui| {
+                    if ui.selectable_value(&mut current, Some(hk), text).changed() {
+                        changed = true;
+                    }
+                });
+            }
+        });
+    changed.then_some(current)
 }
 
 fn render_general_dictation_card(
@@ -499,36 +534,26 @@ fn render_general_dictation_card(
             "Command Mode hotkey",
             Some("Highlight text in any app, press this key, and speak an edit."),
             |ui| {
-                let mut cmd_hk = view.settings.command_hotkey;
-                let selected_text = cmd_hk.map_or("Off (not set)", Hotkey::label);
-                let mut changed = false;
-                ComboBox::from_id_salt("settings_command_hotkey")
-                    .width(175.0)
-                    .selected_text(selected_text)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_value(&mut cmd_hk, None, "Off (not set)").changed() {
-                            changed = true;
+                if let Some(next_hk) = render_secondary_hotkey_combo(
+                    ui,
+                    "settings_command_hotkey",
+                    view.settings.command_hotkey,
+                    |hk| {
+                        if view.settings.assistant_hotkey == Some(hk) {
+                            Some("assistant key")
+                        } else if crate::settings_bridge::validate_command_hotkey_choice(
+                            Some(hk),
+                            view.settings,
+                        )
+                        .is_err()
+                        {
+                            Some("dictation key")
+                        } else {
+                            None
                         }
-                        for hk in Hotkey::ALL {
-                            let conflicts = crate::settings_bridge::validate_command_hotkey_choice(
-                                Some(hk),
-                                view.settings,
-                            )
-                            .is_err();
-                            let text = if conflicts {
-                                format!("{} (dictation key)", hk.label())
-                            } else {
-                                hk.label().to_owned()
-                            };
-                            ui.add_enabled_ui(!conflicts, |ui| {
-                                if ui.selectable_value(&mut cmd_hk, Some(hk), text).changed() {
-                                    changed = true;
-                                }
-                            });
-                        }
-                    });
-                if changed {
-                    actions.push(UiAction::SetCommandHotkey(cmd_hk));
+                    },
+                ) {
+                    actions.push(UiAction::SetCommandHotkey(next_hk));
                 }
             },
         );
@@ -731,6 +756,192 @@ fn render_general_behavior_card(
                     );
                 });
             });
+    });
+}
+
+fn render_general_screen_assistant_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
+        setting_row(
+            ui,
+            p,
+            "Screen Assistant hotkey",
+            Some("Captures once on press (never watches in the background), answers out loud, and leaves your clipboard alone."),
+            |ui| {
+                if let Some(next_hk) = render_secondary_hotkey_combo(
+                    ui,
+                    "settings_assistant_hotkey",
+                    view.settings.assistant_hotkey,
+                    |hk| {
+                        if view.settings.command_hotkey == Some(hk) {
+                            Some("command key")
+                        } else if crate::settings_bridge::validate_assistant_hotkey_choice(
+                            Some(hk),
+                            view.settings,
+                        )
+                        .is_err()
+                        {
+                            Some("dictation key")
+                        } else {
+                            None
+                        }
+                    },
+                ) {
+                    actions.push(UiAction::SetAssistantHotkey(next_hk));
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        setting_row(
+            ui,
+            p,
+            "Capture scope",
+            Some("What to inspect when you press the Screen Assistant hotkey."),
+            |ui| {
+                let mut full = view.settings.assistant_capture_full_screen;
+                let opts = [(false, "Active window"), (true, "Full monitor")];
+                let lbl = if full { "Full monitor" } else { "Active window" };
+                if widgets::styled_combo(ui, "settings_assistant_scope", &mut full, lbl, 175.0, &opts) {
+                    actions.push(UiAction::SetAssistantCaptureFullScreen(full));
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let provider_opts: [(PromptProvider, &str); 4] = [
+            (PromptProvider::Local, "Local model (vision)"),
+            (PromptProvider::Gemini, "Gemini"),
+            (PromptProvider::Anthropic, "Claude"),
+            (PromptProvider::OpenAi, "OpenAI"),
+        ];
+        setting_row(
+            ui,
+            p,
+            "Vision AI",
+            Some("Model that reads the captured screenshot and answers your question."),
+            |ui| {
+                let mut prov = view.settings.assistant_provider;
+                let lbl = provider_opts
+                    .iter()
+                    .find_map(|&(pr, l)| (pr == prov).then_some(l))
+                    .unwrap_or(prov.label());
+                if widgets::styled_combo(
+                    ui,
+                    "settings_assistant_provider",
+                    &mut prov,
+                    lbl,
+                    175.0,
+                    &provider_opts,
+                ) {
+                    actions.push(UiAction::SetAssistantProvider(prov));
+                }
+            },
+        );
+
+        if view.settings.assistant_provider == PromptProvider::Local {
+            ui.add_space(6.0);
+            render_provider_local_model_row(
+                ui,
+                p,
+                "settings_assistant_local_model",
+                "Local vision model (e.g. gemma3:4b)",
+                &view.settings.assistant_local_model,
+                view.models,
+                |m| actions.push(UiAction::SetAssistantLocalModel(m)),
+            );
+        } else if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+            view.settings.assistant_provider,
+            view.settings.cloud_enabled,
+            view.api_keys_present,
+        ) {
+            ui.add_space(4.0);
+            widgets::badge(
+                ui,
+                p,
+                warn,
+                Some(if is_missing_key { p.rec } else { p.amber }),
+            );
+        }
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let mut speak = view.settings.assistant_speak_reply;
+        setting_row(
+            ui,
+            p,
+            "Read answers aloud",
+            Some("Speaks the reply out loud right after answering (press Esc to stop)."),
+            |ui| {
+                if widgets::pill_toggle(ui, p, &mut speak).changed() {
+                    actions.push(UiAction::SetAssistantSpeakReply(speak));
+                }
+            },
+        );
+
+        if speak {
+            ui.add_space(8.0);
+            setting_row(
+                ui,
+                p,
+                "Spoken voice",
+                Some("Built-in Windows voice is free and offline; ElevenLabs uses your API key."),
+                |ui| {
+                    let mut use_11 = view.settings.assistant_use_elevenlabs;
+                    let opts = [
+                        (false, "Windows voice (free)"),
+                        (true, "ElevenLabs (API)"),
+                    ];
+                    let lbl = if use_11 {
+                        "ElevenLabs (API)"
+                    } else {
+                        "Windows voice (free)"
+                    };
+                    if widgets::styled_combo(
+                        ui,
+                        "settings_assistant_tts",
+                        &mut use_11,
+                        lbl,
+                        175.0,
+                        &opts,
+                    ) {
+                        actions.push(UiAction::SetAssistantUseElevenLabs(use_11));
+                    }
+                },
+            );
+            if view.settings.assistant_use_elevenlabs {
+                ui.add_space(4.0);
+                if !view.settings.cloud_enabled {
+                    widgets::badge(
+                        ui,
+                        p,
+                        "Paid cloud AI is off (falls back to Windows voice)",
+                        Some(p.amber),
+                    );
+                } else if !view.elevenlabs_key_present {
+                    widgets::badge(
+                        ui,
+                        p,
+                        "Set ELEVENLABS_API_KEY (falls back to Windows voice)",
+                        Some(p.amber),
+                    );
+                } else {
+                    widgets::badge(ui, p, "ELEVENLABS_API_KEY ready", Some(p.green));
+                }
+            }
+        }
     });
 }
 
@@ -2745,12 +2956,15 @@ mod tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "Right Ctrl",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &file_import,
             toast: None,
@@ -2841,5 +3055,107 @@ mod tests {
             actions.iter().any(|a| matches!(a, UiAction::InstallCleanupModel(_))),
             "Clicking Download must emit UiAction::InstallCleanupModel, got {actions:?}"
         );
+    }
+
+    #[test]
+    fn screen_assistant_settings_render_in_desk_and_compact() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::WarmCharcoal.palette();
+        let settings = crate::storage::Settings {
+            assistant_hotkey: Some(crate::storage::Hotkey::Pause),
+            assistant_use_elevenlabs: true,
+            cloud_enabled: true,
+            ..Default::default()
+        };
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let view = UiView {
+            page: crate::app::Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: true,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+        };
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for (w, h) in [(900.0, 900.0), (450.0, 1200.0)] {
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general(ui, &p, &view, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect(&c.shape, &mut texts);
+            }
+            let joined = texts.join("\n");
+            assert!(joined.contains("Screen Assistant"));
+            assert!(joined.contains("Capture scope"));
+            assert!(joined.contains("ELEVENLABS_API_KEY ready"));
+        }
     }
 }

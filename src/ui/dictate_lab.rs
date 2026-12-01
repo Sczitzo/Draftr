@@ -21,6 +21,119 @@ pub const LAB_FLOATING_ANNOTATION_ID: &str = "lab_floating_annotation_note";
 pub const DICTATE_SANDBOX_ID: &str = "dictate_sandbox_editor";
 pub const DICTATE_VOCAB_ID: &str = "dictate_vocab_editor";
 
+fn render_ask_screen_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    can_start: bool,
+    recording: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    if can_start && !recording && !view.demo_recording && !view.meeting_active && !view.file_import.active {
+        if widgets::secondary_btn(ui, p, "Ask screen", true)
+            .on_hover_text("Capture the screen once, ask a question out loud, and hear the reply")
+            .clicked()
+        {
+            actions.push(UiAction::StartScreenAssistant);
+        }
+    }
+}
+
+fn render_assistant_reply_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    reply: &crate::engine::AssistantReply,
+    actions: &mut Vec<UiAction>,
+) {
+    let has_err = reply.error.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let border_accent = if has_err { p.rec } else { p.accent };
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, blend(p.surface, border_accent, 0.48)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut meta_parts: Vec<String> = Vec::new();
+            if !reply.scope_label.trim().is_empty() {
+                meta_parts.push(reply.scope_label.trim().to_owned());
+            }
+            if let Some(app) = reply.app_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let short_app: String = app.chars().take(32).collect();
+                meta_parts.push(short_app);
+            }
+            if !reply.provider_label.trim().is_empty() {
+                meta_parts.push(reply.provider_label.trim().to_owned());
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(RichText::new("Screen Assistant").size(14.0).strong().color(p.fg));
+                for part in &meta_parts {
+                    widgets::badge(ui, p, part, Some(border_accent));
+                }
+            });
+
+            if !reply.question.trim().is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("You asked: {}", reply.question.trim()))
+                            .size(12.5)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+
+            ui.add_space(6.0);
+            if let Some(err) = reply.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                ui.add(egui::Label::new(RichText::new(err).size(13.0).color(p.rec)).wrap());
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if widgets::secondary_btn(ui, p, "Open Screen Assistant settings", true).clicked() {
+                        actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+                    }
+                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        actions.push(UiAction::DismissAssistantReply);
+                    }
+                });
+            } else {
+                ui.add(
+                    egui::Label::new(RichText::new(&reply.answer).size(14.0).color(p.fg))
+                        .wrap()
+                        .selectable(true),
+                );
+                if let Some(note) = reply.tts_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p.amber)).wrap());
+                }
+                ui.add_space(8.0);
+                let has_answer = !reply.answer.trim().is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if view.assistant_speaking {
+                        if widgets::secondary_btn(ui, p, "Stop speaking", true).clicked() {
+                            actions.push(UiAction::StopAssistantSpeech);
+                        }
+                    } else if widgets::secondary_btn(ui, p, "Speak", has_answer).clicked() {
+                        actions.push(UiAction::ReplayAssistantSpeech);
+                    }
+                    if widgets::secondary_btn(ui, p, "Copy", has_answer).clicked() {
+                        actions.push(UiAction::CopyText(reply.answer.clone(), "Copied answer"));
+                    }
+                    if widgets::secondary_btn(ui, p, "To Prompt Lab", has_answer).clicked() {
+                        actions.push(UiAction::SendAssistantToLab);
+                    }
+                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        actions.push(UiAction::DismissAssistantReply);
+                    }
+                });
+            }
+        });
+}
+
 /// Render the Dictate landing page.
 #[allow(clippy::too_many_arguments)]
 pub fn render_dictate(
@@ -71,6 +184,11 @@ pub fn render_dictate(
     if recording {
         ui.add_space(14.0);
         render_live_transcript(ui, p, view);
+    }
+
+    if let Some(reply) = view.assistant_reply {
+        ui.add_space(14.0);
+        render_assistant_reply_card(ui, p, view, reply, actions);
     }
 
     // Below the top portion: keep border-inline titles starting with Voice test monitor.
@@ -306,6 +424,7 @@ fn render_hero_details(
                     if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                         actions.push(UiAction::CancelDictation);
                     }
+                    render_ask_screen_btn(ui, p, view, can_start, recording, actions);
                     if widgets::disclosure_btn(ui, p, "How it works", *show_how, 12.5, false, p.accent).clicked() {
                         *show_how = !*show_how;
                     }
@@ -396,6 +515,7 @@ fn render_hero_details(
             if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                 actions.push(UiAction::CancelDictation);
             }
+            render_ask_screen_btn(ui, p, view, can_start, recording, actions);
             if widgets::disclosure_btn(ui, p, "How it works", *show_how, 12.5, false, p.accent).clicked() {
                 *show_how = !*show_how;
             }
@@ -4905,12 +5025,15 @@ mod tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "Ctrl + Space",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
@@ -5015,12 +5138,15 @@ mod tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "Right Ctrl",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &retained_items,
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
@@ -5220,12 +5346,15 @@ mod tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "Right Ctrl",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
@@ -5362,12 +5491,15 @@ mod tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "Right Ctrl",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
@@ -5608,12 +5740,15 @@ mod tests {
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
             hotkey_display: "Right Ctrl",
             hotkey_parts: &[],
             demo_recording: false,
             demo_score_tooltip: false,
             retained: &[],
             clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
             meeting_active: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
@@ -5824,5 +5959,121 @@ mod tests {
             del_rect,
             close_rect
         );
+    }
+
+    #[test]
+    fn screen_assistant_reply_card_renders_and_emits_actions() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = crate::theme::ThemeId::WarmCharcoal.palette();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 1,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let reply = crate::engine::AssistantReply {
+            question: "What does this error mean?".into(),
+            answer: "The build failed because the port is already in use.".into(),
+            app_name: Some("VS Code".into()),
+            scope_label: "Active window".into(),
+            provider_label: "Gemini (gemini-3.5-flash-lite)".into(),
+            tts_note: Some("Set ELEVENLABS_API_KEY to use ElevenLabs — spoke with Windows voice.".into()),
+            error: None,
+        };
+        let view = UiView {
+            page: Page::Dictate,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, true),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: Some(&reply),
+            assistant_speaking: true,
+            meeting_active: false,
+            file_import: &crate::engine::FileImportSnapshot::default(),
+            toast: None,
+            time_secs: 0.0,
+        };
+        let mut dictate_ui = DictateUiState::default();
+        let mut vocab_buf = String::new();
+        let mut show_how = false;
+        let mut recent_open = false;
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_dictate(
+                            ui,
+                            &p,
+                            &view,
+                            &mut dictate_ui,
+                            &mut vocab_buf,
+                            &mut show_how,
+                            &mut recent_open,
+                            &mut actions,
+                        );
+                    });
+                });
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect(&c.shape, &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("Screen Assistant"), "expected Screen Assistant heading");
+        assert!(joined.contains("Stop speaking"), "expected Stop speaking button while speaking");
+        assert!(joined.contains("To Prompt Lab"), "expected To Prompt Lab button");
+        assert!(joined.contains("Ask screen"), "expected Ask screen button on Dictate hero");
     }
 }

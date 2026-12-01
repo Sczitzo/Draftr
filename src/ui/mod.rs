@@ -56,7 +56,7 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation command mode microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck",
+            Self::General => "general hotkey dictation command mode screen assistant vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck",
             Self::VoiceAi => "voice ai speech engine parakeet whisper download model install ollama formatting style benchmark app tone casual polished technical rules",
             Self::Snippets => "snippets voice triggers expansion templates email signature",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom",
@@ -247,12 +247,15 @@ pub struct UiView<'a> {
     pub model_status: &'a ModelStatusSnapshot,
     pub update_status: &'a crate::updater::UpdateSnapshot,
     pub api_keys_present: (bool, bool, bool), // (anthropic, openai, gemini)
+    pub elevenlabs_key_present: bool,
     pub hotkey_display: &'a str,
     pub hotkey_parts: &'a [String],
     pub demo_recording: bool,
     pub demo_score_tooltip: bool,
     pub retained: &'a [(String, String)],
     pub clipboard_recovery: bool,
+    pub assistant_reply: Option<&'a crate::engine::AssistantReply>,
+    pub assistant_speaking: bool,
     pub meeting_active: bool,
     pub file_import: &'a crate::engine::FileImportSnapshot,
     pub toast: Option<&'a str>,
@@ -273,11 +276,16 @@ pub enum UiAction {
     DismissRetained(usize),
     DismissStorageWarning(usize),
 
-    // Dictate
+    // Dictate & Screen Assistant
     OpenHotkeyPicker,
     StartDictation,
     FinishDictation,
     CancelDictation,
+    StartScreenAssistant,
+    StopAssistantSpeech,
+    ReplayAssistantSpeech,
+    SendAssistantToLab,
+    DismissAssistantReply,
     ClearDictateSandbox,
     OpenAudioFilePicker,
     ImportAudioFile(std::path::PathBuf),
@@ -328,6 +336,12 @@ pub enum UiAction {
 
     // Settings
     SetCommandHotkey(Option<Hotkey>),
+    SetAssistantHotkey(Option<Hotkey>),
+    SetAssistantProvider(PromptProvider),
+    SetAssistantLocalModel(String),
+    SetAssistantCaptureFullScreen(bool),
+    SetAssistantSpeakReply(bool),
+    SetAssistantUseElevenLabs(bool),
     SetMicrophone(String),
     SetDestination(Destination),
     SetLivePreview(bool),

@@ -36,11 +36,24 @@ pub enum EngineState {
     Unavailable(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssistantReply {
+    pub question: String,
+    pub answer: String,
+    pub app_name: Option<String>,
+    pub scope_label: String,
+    pub provider_label: String,
+    pub tts_note: Option<String>,
+    pub error: Option<String>,
+}
+
 pub enum Cmd {
     /// `target` records the original window and its focused child at shortcut activation.
     Start { target: Option<Target>, hands_free: bool },
     /// Start Command Mode ("Highlight & Edit Anywhere") targeting the focused app.
     StartCommand { target: Option<Target>, selected_text: Option<String>, hands_free: bool },
+    /// Start Screen Assistant (captures screen once at start and answers a spoken question).
+    StartAssistant { target: Option<Target>, hands_free: bool },
     MarkHandsFree,
     Finish,
     Cancel,
@@ -65,6 +78,7 @@ pub enum UiEvent {
     },
     LocalSuggestion { id: u64, result: Result<String, String>, model: String, draft_stamp: u64 },
     Models { models: Vec<String>, available: bool },
+    AssistantReply(AssistantReply),
 }
 
 pub struct Shared {
@@ -248,6 +262,7 @@ pub struct Core {
     pub(crate) engine_loading: AtomicBool,
     in_app_dictation_target: AtomicBool,
     pub media_duck: crate::media_duck::MediaDuck,
+    pub tts: crate::tts::TtsSpeaker,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
@@ -324,6 +339,11 @@ impl Core {
             } else {
                 crate::media_duck::MediaDuck::spawn()
             },
+            tts: if preview {
+                crate::tts::TtsSpeaker::disabled()
+            } else {
+                crate::tts::TtsSpeaker::new()
+            },
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -340,7 +360,17 @@ impl Core {
     }
 
     pub fn shutdown_media_duck(&self) {
+        self.tts.stop();
         self.media_duck.shutdown();
+    }
+
+    pub fn stop_tts(&self) {
+        self.tts.stop();
+        self.repaint();
+    }
+
+    pub fn tts_speaking(&self) -> bool {
+        self.tts.is_speaking()
     }
 
     pub fn set_in_app_dictation_target(&self, active: bool) {
@@ -1494,6 +1524,11 @@ struct ActiveCommand {
     restore_warning: Option<String>,
 }
 
+struct ActiveAssistant {
+    screenshot: crate::screen_capture::CapturedScreen,
+    app_name: Option<String>,
+}
+
 const COMMAND_OWN_WINDOW_STATUS: &str =
     "Switch to another app and highlight text to use Command Mode.";
 const COMMAND_OWN_WINDOW_OUTCOME: &str = "Switch to another app";
@@ -2547,6 +2582,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     let mut meeting_drain_handle: Option<std::thread::JoinHandle<MeetingDrainOutput>> = None;
     let mut recording_clipboard = None;
     let mut active_command: Option<ActiveCommand> = None;
+    let mut active_assistant: Option<ActiveAssistant> = None;
 
     for cmd in rx {
         match cmd {
@@ -2567,6 +2603,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
+                core.stop_tts();
                 core.shared.lock().unwrap().recording_error.clear();
                 let engine = core.shared.lock().unwrap().engine.clone();
                 match engine {
@@ -2588,6 +2625,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
                         active_command = None;
+                        active_assistant = None;
                         recording_clipboard = clipboard;
                         let gen = {
                             let mut sh = core.shared.lock().unwrap();
@@ -2670,6 +2708,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
+                core.stop_tts();
                 core.shared.lock().unwrap().recording_error.clear();
                 let engine = core.shared.lock().unwrap().engine.clone();
                 match engine {
@@ -2758,6 +2797,118 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 }
             }
+            Cmd::StartAssistant { target, hands_free } => {
+                if core.phase() != Phase::Idle
+                    || core.capture_paused.load(Ordering::Acquire)
+                    || core.draft_delivery_pending.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if core.meeting_active() {
+                    core.set_status("Stop the active meeting recording before using Screen Assistant.");
+                    core.set_outcome("Meeting recording active", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
+                if core.file_import_active() {
+                    core.set_status("Wait for or cancel the active audio file transcription before using Screen Assistant.");
+                    core.set_outcome("Audio file transcription active", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
+                core.stop_tts();
+                core.shared.lock().unwrap().recording_error.clear();
+                let engine = core.shared.lock().unwrap().engine.clone();
+                match engine {
+                    EngineState::Ready(_) => {}
+                    EngineState::Loading => {
+                        core.set_status("The speech model is still loading — try again in a moment.");
+                        core.cue(Cue::Error);
+                        continue;
+                    }
+                    EngineState::Unavailable(e) => {
+                        core.set_status(format!("Can't run Screen Assistant: speech isn't available ({e})."));
+                        core.cue(Cue::Error);
+                        continue;
+                    }
+                }
+                let s = core.settings();
+                let capture_hwnd = target.filter(|t| !t.is_ours()).map(Target::window);
+                let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
+                let screenshot = match crate::screen_capture::capture_screen_png(
+                    capture_hwnd,
+                    s.assistant_capture_full_screen,
+                ) {
+                    Ok(cap) => cap,
+                    Err(e) => {
+                        let msg = format!("Screen Assistant could not capture the screen: {e}");
+                        core.shared.lock().unwrap().recording_error = msg.clone();
+                        core.set_status(msg);
+                        core.set_outcome("Capture failed", 2.5);
+                        core.cue(Cue::Error);
+                        continue;
+                    }
+                };
+                match recorder.start_with_options(&s.microphone, s.quiet_mode) {
+                    Ok(label) => {
+                        active_command = None;
+                        recording_clipboard = None;
+                        let scope_note = screenshot.scope_label.clone();
+                        active_assistant = Some(ActiveAssistant { screenshot, app_name });
+                        let gen = {
+                            let mut sh = core.shared.lock().unwrap();
+                            sh.last_target = target;
+                            sh.captured_draft = None;
+                            sh.hands_free = hands_free;
+                            sh.rec_gen += 1;
+                            sh.live_text.clear();
+                            sh.live_note = "Screen Assistant".into();
+                            sh.outcome = None;
+                            sh.rec_gen
+                        };
+                        {
+                            let (lock, cvar) = &core.live_cache;
+                            *lock.lock().unwrap() = LiveCache {
+                                gen,
+                                vocab: s.vocab.clone(),
+                                quiet_mode: s.quiet_mode,
+                                ..LiveCache::default()
+                            };
+                            cvar.notify_all();
+                        }
+                        core.set_phase(Phase::Recording);
+                        core.set_status(format!("Screen Assistant ({scope_note}) — listening on {label}."));
+                        core.cue(Cue::Start);
+                        if s.auto_pause_media {
+                            core.media_duck.pause(gen);
+                        }
+                        if !core.preview {
+                            let (c, tap) = (core.clone(), recorder.tap());
+                            let quiet = s.quiet_mode;
+                            let _ = std::thread::Builder::new()
+                                .name("live-preview".into())
+                                .spawn(move || live_preview(c, tap, gen, quiet));
+                            if s.assistant_provider == crate::storage::PromptProvider::Local {
+                                let model = if s.assistant_local_model.trim().is_empty() {
+                                    s.local_model.clone()
+                                } else {
+                                    s.assistant_local_model.clone()
+                                };
+                                let url = s.ollama_url.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("assistant-warm".into())
+                                    .spawn(move || cleanup::prepare_local_model(&url, &model));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let message = format!("Couldn't start Screen Assistant recording: {e}.");
+                        core.shared.lock().unwrap().recording_error = message.clone();
+                        core.set_status(message);
+                        core.cue(Cue::Error);
+                    }
+                }
+            }
             Cmd::MarkHandsFree => {
                 let mut state = core.shared.lock().unwrap();
                 if state.phase == Phase::Recording {
@@ -2786,6 +2937,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 core.cue(Cue::Stop);
                 if let Some(cmd_ctx) = active_command.take() {
                     process_command(&core, samples, held, target, recording_clipboard.take(), cmd_ctx);
+                } else if let Some(asst_ctx) = active_assistant.take() {
+                    recording_clipboard = None;
+                    process_assistant(&core, samples, held, asst_ctx);
                 } else {
                     process(&core, samples, held, target, recording_clipboard.take());
                 }
@@ -2803,6 +2957,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 };
                 if may_cancel {
                     active_command = None;
+                    active_assistant = None;
                     recorder.cancel();
                     let auto_resume = core.settings.lock().unwrap().auto_resume_media;
                     core.media_duck.resume(gen, auto_resume);
@@ -3909,6 +4064,111 @@ fn process_command(
             "Command Mode — {outcome}. {secs:.1} s recognised in {speech_secs:.1} s, total {:.1} s.{restore_note}{warn_suffix}",
             t0.elapsed().as_secs_f32()
         ));
+    }
+}
+
+fn process_assistant(
+    core: &Arc<Core>,
+    samples: Vec<f32>,
+    held: Duration,
+    asst_ctx: ActiveAssistant,
+) {
+    let gen = core.shared.lock().unwrap().rec_gen;
+    abandon_live_cache(core, gen);
+
+    let ActiveAssistant { screenshot, app_name } = asst_ctx;
+    let scope_label = screenshot.scope_label.clone();
+
+    if samples.is_empty() && held > Duration::from_millis(500) {
+        recording_failed(core, "No audio arrived from the microphone.".into());
+        return;
+    }
+    let s = core.settings();
+    let silence_rms = audio::silence_rms(s.quiet_mode);
+    let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
+    if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
+        core.set_status("No question heard — Screen Assistant canceled.");
+        core.set_outcome("No speech heard", 2.5);
+        return;
+    }
+
+    core.set_status("Recognising your question…");
+    core.shared.lock().unwrap().live_note = "Finishing".into();
+    core.repaint();
+    let t0 = Instant::now();
+    let question = {
+        let mut g = core.engine.lock().unwrap();
+        match g.as_mut() {
+            Some(e) => e.transcribe(&samples, &s.vocab),
+            None => Err("the speech engine isn't loaded".into()),
+        }
+    };
+    let question = match question {
+        Ok(t) => t.trim().to_owned(),
+        Err(e) => {
+            recording_failed(core, format!("Recognition failed: {e}."));
+            return;
+        }
+    };
+    if question.is_empty() {
+        core.set_status("No question heard — Screen Assistant canceled.");
+        core.set_outcome("No speech heard", 2.5);
+        return;
+    }
+
+    {
+        let mut sh = core.shared.lock().unwrap();
+        sh.live_text = question.clone();
+        sh.live_note = "Thinking…".into();
+    }
+    core.set_status("Screen Assistant — analyzing screen…");
+    core.repaint();
+
+    let result = cleanup::ask_screen_assistant(
+        &s,
+        &screenshot.png_bytes,
+        &question,
+        app_name.as_deref(),
+        &scope_label,
+    );
+    drop(screenshot);
+
+    match result {
+        Ok((answer, provider_label)) => {
+            if s.assistant_speak_reply {
+                let c = core.clone();
+                core.tts.speak(&answer, s.assistant_use_elevenlabs, s.cloud_enabled, move || {
+                    c.repaint();
+                });
+            }
+            let tts_note = core.tts.take_note();
+            core.emit(UiEvent::AssistantReply(AssistantReply {
+                question,
+                answer,
+                app_name,
+                scope_label,
+                provider_label,
+                tts_note,
+                error: None,
+            }));
+            core.set_status(format!(
+                "Screen Assistant answered in {:.1} s.",
+                t0.elapsed().as_secs_f32()
+            ));
+            core.set_outcome("Screen Assistant", 12.0);
+        }
+        Err(err) => {
+            core.emit(UiEvent::AssistantReply(AssistantReply {
+                question,
+                answer: String::new(),
+                app_name,
+                scope_label,
+                provider_label: s.assistant_provider.label().to_owned(),
+                tts_note: None,
+                error: Some(err.clone()),
+            }));
+            recording_failed(core, format!("Screen Assistant failed: {err}"));
+        }
     }
 }
 
@@ -5894,6 +6154,7 @@ mod tests {
             engine_loading: AtomicBool::new(false),
             in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
+            tts: crate::tts::TtsSpeaker::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -6177,6 +6438,7 @@ mod tests {
             benchmark_active: AtomicBool::new(false),
             in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
+            tts: crate::tts::TtsSpeaker::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -6286,6 +6548,7 @@ mod tests {
             engine_loading: AtomicBool::new(false),
             in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
+            tts: crate::tts::TtsSpeaker::disabled(),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,

@@ -187,6 +187,18 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered_hotkey: Option<String>,
     pub command_hotkey: Option<Hotkey>,
+    #[serde(default)]
+    pub assistant_hotkey: Option<Hotkey>,
+    #[serde(default)]
+    pub assistant_provider: PromptProvider,
+    #[serde(default)]
+    pub assistant_local_model: String,
+    #[serde(default)]
+    pub assistant_capture_full_screen: bool,
+    #[serde(default = "default_true")]
+    pub assistant_speak_reply: bool,
+    #[serde(default)]
+    pub assistant_use_elevenlabs: bool,
     pub microphone: String,
     pub destination: Destination,
     pub sounds: bool,
@@ -317,6 +329,12 @@ impl Default for Settings {
             hotkey: Hotkey::RightCtrl,
             registered_hotkey: None,
             command_hotkey: None,
+            assistant_hotkey: None,
+            assistant_provider: PromptProvider::Local,
+            assistant_local_model: String::new(),
+            assistant_capture_full_screen: false,
+            assistant_speak_reply: true,
+            assistant_use_elevenlabs: false,
             microphone: String::new(),
             destination: Destination::LastApp,
             sounds: true,
@@ -1210,13 +1228,19 @@ mod tests {
         assert_eq!(missing_settings.schema_version, CURRENT_SCHEMA_VERSION);
         assert!(missing_warn.is_none());
 
-        // Legacy JSON missing schema_version gets schema_version == 1.
+        // Legacy JSON missing schema_version and assistant_* fields deserializes with safe defaults.
         std::fs::write(&settings_path, r#"{"hotkey":"Pause","cleanup":false}"#).unwrap();
         let (legacy, legacy_warn) = load_settings_from(&settings_path);
         assert!(legacy_warn.is_none());
         assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(legacy.hotkey, Hotkey::Pause);
         assert!(!legacy.cleanup);
+        assert_eq!(legacy.assistant_hotkey, None);
+        assert_eq!(legacy.assistant_provider, PromptProvider::Local);
+        assert!(legacy.assistant_local_model.is_empty());
+        assert!(!legacy.assistant_capture_full_screen);
+        assert!(legacy.assistant_speak_reply);
+        assert!(!legacy.assistant_use_elevenlabs);
 
         // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>.
         std::fs::write(&settings_path, "{broken settings json").unwrap();
