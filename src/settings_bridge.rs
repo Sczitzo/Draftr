@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn clear_log_files_removes_known_logs_and_ignores_missing() {
-        let dir = std::env::temp_dir().join(format!("listen-logs-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-logs-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let err_log = dir.join("last-error.txt");
         let keep = dir.join("settings.json");

@@ -4596,7 +4596,7 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
     };
     let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
     // Deliver to whichever external text box has focus when processing finishes (unless Destination is Workspace).
-    // If the user clicked Listen's own window after starting in an external app, preserve the external start target
+    // If the user clicked Draftr's own window after starting in an external app, preserve the external start target
     // so delivery detects focus loss and falls back to clipboard instead of hijacking into Prompt Lab.
     let final_target = if matches!(outcome, TranscriptResult::Discarded)
         || core.preview
@@ -4616,7 +4616,7 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
         final_target,
         |text, target| {
             // Trailing space on single-line dictation keeps back-to-back dictations separated,
-            // matching original Listen (`dictate.py`), while History and clipboard recovery keep
+            // matching original Draftr (`dictate.py`), while History and clipboard recovery keep
             // the clean trimmed transcript.
             let spoken = if !text.contains(['\r', '\n']) && !text.ends_with(char::is_whitespace) {
                 format!("{text} ")
@@ -4678,7 +4678,7 @@ fn save_and_deliver_inner(
         storage::append_history,
         |entry, outcome| {
             // If the final status cannot be saved, the original row still says to check before copying.
-            // Run the post-paste rewrite off the controller thread in live use so Listen returns to Idle
+            // Run the post-paste rewrite off the controller thread in live use so Draftr returns to Idle
             // immediately after pasting; `storage` flushes pending updates before any later read/append.
             if core.preview {
                 let _ = storage::update_latest_history_outcome(entry, outcome);
@@ -4859,7 +4859,7 @@ mod offline_flow {
     #[ignore = "uses an already-loaded local Ollama model with fixed sample text"]
     fn local_cleanup_preserves_meaning_in_sample() {
         let settings = Settings {
-            local_model: std::env::var("LISTEN_TEST_LOCAL_MODEL").unwrap(),
+            local_model: std::env::var("DRAFTR_TEST_LOCAL_MODEL").unwrap(),
             cloud_enabled: false,
             ..Settings::default()
         };
@@ -4926,7 +4926,7 @@ mod offline_flow {
         assert!(!external.is_ours());
         assert!(ours.is_ours());
 
-        // Clicking Listen's own window mid-recording/processing must preserve the external start target
+        // Clicking Draftr's own window mid-recording/processing must preserve the external start target
         // so delivery sees focus loss and copies to clipboard instead of routing to Prompt Lab.
         assert_eq!(resolve_delivery_target(Some(external), Some(ours)), Some(external));
         assert_eq!(resolve_delivery_target(Some(external), None), Some(external));
@@ -4967,10 +4967,10 @@ mod offline_flow {
         let events: Vec<_> = rx.try_iter().collect();
         assert!(
             !events.iter().any(|e| matches!(e, UiEvent::ToWorkspace { .. })),
-            "failed paste onto unfocused Listen window must never route to Prompt Lab"
+            "failed paste onto unfocused Draftr window must never route to Prompt Lab"
         );
 
-        // When an actual editable Listen field IS active (e.g., Prompt Lab Draft / Annotation),
+        // When an actual editable Draftr field IS active (e.g., Prompt Lab Draft / Annotation),
         // our window still routes via UiEvent::ToWorkspace.
         core.set_in_app_dictation_target(true);
         let outcome_in_app = save_and_deliver_with_store(
@@ -4990,7 +4990,7 @@ mod offline_flow {
         let events_in_app: Vec<_> = rx.try_iter().collect();
         assert!(events_in_app.iter().any(|e| matches!(e, UiEvent::ToWorkspace { target_is_ours: true, .. })));
 
-        // Explicit Destination::Workspace still routes to Prompt Lab even without focused Listen field.
+        // Explicit Destination::Workspace still routes to Prompt Lab even without focused Draftr field.
         let (ws_core, ws_rx) = Core::new(
             Settings {
                 destination: Destination::Workspace,
@@ -5020,9 +5020,9 @@ mod offline_flow {
     #[test]
     #[ignore = "requires an existing local runtime/model and a disposable APPDATA profile"]
     fn native_speech_saves_fixture_when_no_destination_is_open() {
-        let fixture = std::env::var("LISTEN_TEST_PCM").unwrap();
-        let installed_runtime = std::env::var("LISTEN_TEST_RUNTIME").unwrap();
-        let installed_model = std::env::var("LISTEN_TEST_MODEL").unwrap();
+        let fixture = std::env::var("DRAFTR_TEST_PCM").unwrap();
+        let installed_runtime = std::env::var("DRAFTR_TEST_RUNTIME").unwrap();
+        let installed_model = std::env::var("DRAFTR_TEST_MODEL").unwrap();
         let fixture = std::fs::read(fixture).unwrap();
         assert_eq!(fixture.len() % 2, 0);
         let samples: Vec<f32> = fixture.chunks_exact(2)
@@ -5091,7 +5091,7 @@ mod offline_flow {
         samples.extend(vec![0.0f32; sr]);
         let cache = LiveCache {
             gen: 7,
-            vocab: "Listen".into(),
+            vocab: "Draftr".into(),
             committed_upto: 3 * sr,
             committed: vec![CommittedPiece { raw: "First sentence.".into(), cleaned: PieceClean::Pending }],
             tail_end: 4 * sr + PREVIEW_WIN,
@@ -5102,7 +5102,7 @@ mod offline_flow {
 
         // Fast Path A: trailing audio after tail_end is silent and tail_end is on silence -> 0 transcribe calls!
         let mut calls = 0usize;
-        let fast = resolve_incremental_transcript(&samples, &cache, 7, "Listen", SILENCE_RMS, true, |_| {
+        let fast = resolve_incremental_transcript(&samples, &cache, 7, "Draftr", SILENCE_RMS, true, |_| {
             calls += 1;
             panic!("Fast Path A must not re-transcribe");
         }).unwrap();
@@ -5114,7 +5114,7 @@ mod offline_flow {
         let mut extended = samples.clone();
         extended.extend(vec![0.2f32; sr]);
         let mut seen_len = 0usize;
-        let partial = resolve_incremental_transcript(&extended, &cache, 7, "Listen", SILENCE_RMS, true, |slice| {
+        let partial = resolve_incremental_transcript(&extended, &cache, 7, "Draftr", SILENCE_RMS, true, |slice| {
             seen_len = slice.len();
             Ok("Second sentence plus more.".into())
         }).unwrap();
@@ -5125,14 +5125,14 @@ mod offline_flow {
         // Mid-word straddle guard: tail_end ended on loud audio and more audio followed -> re-transcribes tail!
         let straddle_cache = LiveCache { tail_end: 4 * sr, ..LiveCache {
             gen: 7,
-            vocab: "Listen".into(),
+            vocab: "Draftr".into(),
             committed_upto: 3 * sr,
             committed: vec![CommittedPiece { raw: "First sentence.".into(), cleaned: PieceClean::Pending }],
             tail_text: "Second sent".into(),
             ..LiveCache::default()
         }};
         let mut straddle_calls = 0usize;
-        let straddle = resolve_incremental_transcript(&samples, &straddle_cache, 7, "Listen", SILENCE_RMS, true, |slice| {
+        let straddle = resolve_incremental_transcript(&samples, &straddle_cache, 7, "Draftr", SILENCE_RMS, true, |slice| {
             straddle_calls += 1;
             assert_eq!(slice.len(), samples.len() - 3 * sr);
             Ok("Second sentence.".into())
@@ -5380,14 +5380,14 @@ mod offline_flow {
     fn cleanup_off_applies_locally_edited_vocab_and_spoken_commands() {
         let settings = Settings {
             cleanup: false,
-            vocab: "Ollama, CLAUDE.md, listen-rs".into(),
+            vocab: "Ollama, CLAUDE.md, draftr-rs".into(),
             ..Settings::default()
         };
 
-        let (vocab_out, note) = clean_transcript(&settings, "check ollama and claude md in listen rs", |_| {
+        let (vocab_out, note) = clean_transcript(&settings, "check ollama and claude md in draftr rs", |_| {
             panic!("cleanup is off")
         });
-        assert_eq!(vocab_out, "check Ollama and CLAUDE.md in listen-rs");
+        assert_eq!(vocab_out, "check Ollama and CLAUDE.md in draftr-rs");
         assert!(note.is_empty());
 
         let (para_out, _) = clean_transcript(&settings, "the build passed new paragraph now test the UI", |_| {
@@ -6013,12 +6013,12 @@ mod tests {
         );
         assert_eq!(ruled_tone, TonePreset::Casual);
 
-        // Listen's own window or Workspace destination returns Default without reading title.
+        // Draftr's own window or Workspace destination returns Default without reading title.
         let own_tone = resolve_target_tone_with(
             &auto_on,
             true,
             Some("chrome.exe".into()),
-            || panic!("must never read window title for Listen's own window"),
+            || panic!("must never read window title for Draftr's own window"),
         );
         assert_eq!(own_tone, TonePreset::Default);
 
@@ -6629,7 +6629,7 @@ mod tests {
 
         // While engine_loading is true, start_file_import rejects without leaving fi.active stuck.
         core.file_import.lock().unwrap().active = false;
-        let tmp = std::env::temp_dir().join(format!("listen_rs_race_{}.wav", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("draftr_race_{}.wav", std::process::id()));
         std::fs::write(&tmp, b"RIFF").unwrap();
         let (tx, _rx) = mpsc::channel();
         let (ui_tx, _ui_rx) = mpsc::channel();

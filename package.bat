@@ -7,11 +7,6 @@ cd /d "%~dp0"
 set "OUT=dist\Draftr"
 set "RUNTIME=%LOCALAPPDATA%\Draftr\runtimes\transcribe-0.4.2-cpu-vulkan"
 if not exist "%RUNTIME%\transcribe.dll" (
-  if exist "%LOCALAPPDATA%\Listen\runtimes\transcribe-0.4.2-cpu-vulkan\transcribe.dll" (
-    set "RUNTIME=%LOCALAPPDATA%\Listen\runtimes\transcribe-0.4.2-cpu-vulkan"
-  )
-)
-if not exist "%RUNTIME%\transcribe.dll" (
   if exist "%OUT%\runtime\transcribe-0.4.2-cpu-vulkan\transcribe.dll" (
     set "RUNTIME=%CD%\%OUT%\runtime\transcribe-0.4.2-cpu-vulkan"
   )
@@ -40,7 +35,7 @@ cargo build --release --locked || exit /b 1
 set "STAGE=dist\_stage_Draftr"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
 mkdir "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" "%STAGE%\models" || exit /b 1
-copy /y "target\release\listen-rs.exe" "%STAGE%\Draftr.exe" >nul || exit /b 1
+copy /y "target\release\draftr.exe" "%STAGE%\Draftr.exe" >nul || exit /b 1
 xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" >nul || exit /b 1
 copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
 copy /y NOTICE.md "%STAGE%\" >nul
@@ -58,16 +53,16 @@ if exist "%OUT%" (
 move /y "%STAGE%" "%OUT%" >nul || exit /b 1
 if exist "%OLD_OUT%" rmdir /s /q "%OLD_OUT%" >nul 2>nul
 
-rem Also copy standalone Draftr.exe, verify SHA-256 against target\release\listen-rs.exe,
+rem Also copy standalone Draftr.exe, verify SHA-256 against target\release\draftr.exe,
 rem and sign update-manifest.json for GitHub Releases when a release signing key is available.
 copy /y "%OUT%\Draftr.exe" "dist\Draftr.exe" >nul || exit /b 1
-powershell -NoProfile -Command "$src = (Get-FileHash -Algorithm SHA256 'target\release\listen-rs.exe').Hash; $pkg = (Get-FileHash -Algorithm SHA256 '%OUT%\Draftr.exe').Hash; $standalone = (Get-FileHash -Algorithm SHA256 'dist\Draftr.exe').Hash; if ($src -ne $pkg -or $src -ne $standalone) { Write-Error 'SHA-256 mismatch against target\release\listen-rs.exe'; exit 1 }" || exit /b 1
+powershell -NoProfile -Command "$src = (Get-FileHash -Algorithm SHA256 'target\release\draftr.exe').Hash; $pkg = (Get-FileHash -Algorithm SHA256 '%OUT%\Draftr.exe').Hash; $standalone = (Get-FileHash -Algorithm SHA256 'dist\Draftr.exe').Hash; if ($src -ne $pkg -or $src -ne $standalone) { Write-Error 'SHA-256 mismatch against target\release\draftr.exe'; exit 1 }" || exit /b 1
 
-set "KEY_FILE=%USERPROFILE%\.listen-release-key.b64"
-if defined LISTEN_UPDATE_SIGNING_KEY (
-  "target\release\listen-sign.exe" sign --asset Draftr.exe --exe "dist\Draftr.exe" --out "dist\update-manifest.json" || exit /b 1
+set "KEY_FILE=%USERPROFILE%\.draftr-release-key.b64"
+if defined DRAFTR_UPDATE_SIGNING_KEY (
+  "target\release\draftr-sign.exe" sign --asset Draftr.exe --exe "dist\Draftr.exe" --out "dist\update-manifest.json" || exit /b 1
 ) else if exist "%KEY_FILE%" (
-  "target\release\listen-sign.exe" sign --key "%KEY_FILE%" --asset Draftr.exe --exe "dist\Draftr.exe" --out "dist\update-manifest.json" || exit /b 1
+  "target\release\draftr-sign.exe" sign --key "%KEY_FILE%" --asset Draftr.exe --exe "dist\Draftr.exe" --out "dist\update-manifest.json" || exit /b 1
 ) else (
   echo Note: no release signing key found; skipped dist\update-manifest.json.
 )

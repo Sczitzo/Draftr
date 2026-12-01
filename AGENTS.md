@@ -1,6 +1,6 @@
-# Listen (`listen-rs`) Repository Guidelines
+# Draftr (`draftr`) Repository Guidelines
 
-100% pure-Rust Windows dictation, command mode, Prompt Lab, and meeting notetaker (`src/main.rs`, `src/bin/listen_sign.rs`). Read `.ai-context/LESSONS.md` and `.ai-context/DECISIONS.md` before substantive changes.
+100% pure-Rust Windows dictation, command mode, Prompt Lab, and meeting notetaker (`src/main.rs`, `src/bin/draftr_sign.rs`). Read `.ai-context/LESSONS.md` and `.ai-context/DECISIONS.md` before substantive changes.
 
 ## Code Review Checklist
 
@@ -8,7 +8,7 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
 
 - **Review Scope:** Check `git diff`, `git diff --cached`, and `git ls-files --others --exclude-standard` across `src/`, `tools/`, `Cargo.toml`, `build.rs`, `package.bat`, `mechanics.json`, `.github/`, `AGENTS.md`, and `.agents/`. Exclude `target/`, `dist/`, `docs/images/`, and `tools/__pycache__/` unless directly touched.
 - **Verification Gate:**
-  - Required: `cargo test --locked` (clear `http_proxy`/`https_proxy` if a sandbox proxy breaks `cleanup::local_tests::retry_backoff_and_cancellation_and_streaming` on `127.0.0.1`). Baseline: 237 passed, 0 failed, 5 ignored (`listen-rs`: 235; `listen-sign`: 2).
+  - Required: `cargo test --locked` (clear `http_proxy`/`https_proxy` if a sandbox proxy breaks `cleanup::local_tests::retry_backoff_and_cancellation_and_streaming` on `127.0.0.1`). Baseline: 237 passed, 0 failed, 5 ignored (`draftr`: 235; `draftr-sign`: 2).
   - Release/mechanics (when release binary or `mechanics.json` changes): `cargo build --release --locked` and `python tools/check_mechanics.py`.
   - Advisory (non-blocking): `cargo clippy --locked --all-targets` (65 pre-existing warnings) and `cargo fmt --check` (repo is not rustfmt-clean; avoid unrelated reformatting).
 - **Top Regression Invariants (check against `.ai-context/LESSONS.md` & `DECISIONS.md`):**
@@ -20,7 +20,7 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
 
 ## Porting & Dependency Guardrails
 
-- **100% Pure-Rust UI & Runtime:** Keep `listen-rs` pure Rust with zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies (preserving the existing bundled native speech runtime and Windows APIs).
+- **100% Pure-Rust UI & Runtime:** Keep `draftr` pure Rust with zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies (preserving the existing bundled native speech runtime and Windows APIs).
 - **Permissive Licenses & Attribution:** Only add dependencies or adapt logic under permissive licenses (`MIT`, `Apache-2.0`, `BSD` only — never `GPL`/`AGPL`/`MPL-2.0`). Record exact upstream repo URL, commit/version, and license in `NOTICE.md`, and never reuse third-party branding.
 - **Untracked Reference Repos:** Keep `/_refs/` listed in `.gitignore` and never commit cloned reference trees.
-- **UI Smoke & Contrast Verification:** When UI changes, run `.\target\release\listen-rs.exe --ui-check "$env:TEMP\listen-ui-check"` (remove the temp folder afterward) AND verify new controls across all 12 themes (extending `theme::tests::all_themes_meet_wcag_aa_contrast` for any new badge/status color), keyboard navigation, and the `480×760` Compact layout.
+- **UI Smoke & Contrast Verification:** When UI changes, run `.\target\release\draftr.exe --ui-check "$env:TEMP\draftr-ui-check"` (remove the temp folder afterward) AND verify new controls across all 12 themes (extending `theme::tests::all_themes_meet_wcag_aa_contrast` for any new badge/status color), keyboard navigation, and the `480×760` Compact layout.

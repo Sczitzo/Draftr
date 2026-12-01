@@ -231,7 +231,7 @@ pub fn check_native(directory: &std::path::Path) -> std::io::Result<()> {
             let mut pid = 0;
             let root = self.window as HWND;
             let thread = unsafe { GetWindowThreadProcessId(root, &mut pid) };
-            if thread == 0 || pid != self.pid || !class_is(root, "ListenRustMultilineProbe")
+            if thread == 0 || pid != self.pid || !class_is(root, "DraftrMultilineProbe")
                 || unsafe { GetAncestor(self.field as HWND, GA_ROOT) } != root
             {
                 return None;
@@ -293,7 +293,7 @@ pub fn check_native(directory: &std::path::Path) -> std::io::Result<()> {
         );
         match outcome.as_deref() {
             Some("paste confirmed") => "verified",
-            Some("kept in Draftr") | Some("kept in Keywick") | Some("kept in Listen") => "not_sent",
+            Some("kept in Draftr") => "not_sent",
             _ => "uncertain",
         }
     })();

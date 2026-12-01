@@ -149,20 +149,20 @@ pub struct MeetingDraft {
     pub segments: Vec<TranscriptSegment>,
 }
 
-/// Atomically save a crash-recovery meeting draft to `%APPDATA%\ListenRs\meeting-draft.json`.
+/// Atomically save a crash-recovery meeting draft to `%APPDATA%\Draftr\meeting-draft.json`.
 /// Never touches `meetings.json`.
 #[allow(dead_code)]
 pub fn save_draft(draft: &MeetingDraft) -> std::io::Result<()> {
     save_draft_at(&storage::data_dir().join(DRAFT_FILENAME), draft)
 }
 
-/// Load a crash-recovery meeting draft from `%APPDATA%\ListenRs\meeting-draft.json`, if present and valid.
+/// Load a crash-recovery meeting draft from `%APPDATA%\Draftr\meeting-draft.json`, if present and valid.
 #[allow(dead_code)]
 pub fn load_draft() -> Option<MeetingDraft> {
     load_draft_at(&storage::data_dir().join(DRAFT_FILENAME))
 }
 
-/// Remove `%APPDATA%\ListenRs\meeting-draft.json` if it exists.
+/// Remove `%APPDATA%\Draftr\meeting-draft.json` if it exists.
 #[allow(dead_code)]
 pub fn clear_draft() {
     clear_draft_at(&storage::data_dir().join(DRAFT_FILENAME));
@@ -185,13 +185,13 @@ pub fn clear_draft_at(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Load locally saved meeting notes from `%APPDATA%\ListenRs\meetings.json`.
+/// Load locally saved meeting notes from `%APPDATA%\Draftr\meetings.json`.
 /// Never uploads anything; returns an empty list if the file is missing or unreadable.
 pub fn load_meetings() -> Vec<MeetingNote> {
     load_meetings_from(&storage::data_dir().join("meetings.json"))
 }
 
-/// Save meeting notes atomically to `%APPDATA%\ListenRs\meetings.json`, capped at 100 notes.
+/// Save meeting notes atomically to `%APPDATA%\Draftr\meetings.json`, capped at 100 notes.
 /// Notes are stored in caller order (newest first recommended); entries beyond 100 are dropped.
 pub fn save_meetings(notes: &[MeetingNote]) -> std::io::Result<()> {
     save_meetings_to(&storage::data_dir().join("meetings.json"), notes)
@@ -825,7 +825,7 @@ mod tests {
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "listen-rs-meeting-{tag}-{}-{}",
+            "draftr-meeting-{tag}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

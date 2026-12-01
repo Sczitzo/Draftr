@@ -166,15 +166,12 @@ enum RetainedSource {
 pub(crate) fn is_missed_delivery_outcome(outcome: &str) -> bool {
     matches!(
         outcome.trim(),
-        "Open Draftr to recover text"
-            | "Open Keywick to recover text"
-            | "Open Listen to recover text"
-            | "Check the original app first"
+        "Open Draftr to recover text" | "Check the original app first"
     )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-enum FocusedListenField {
+enum FocusedDraftrField {
     #[default]
     None,
     DictateSandbox,
@@ -212,7 +209,7 @@ enum PCmd {
     LoadFavorite(usize),
 }
 
-pub struct ListenApp {
+pub struct DraftrApp {
     core: Arc<Core>,
     rx: Receiver<UiEvent>,
     workspace: crate::workspace::Workspace,
@@ -232,7 +229,7 @@ pub struct ListenApp {
     workspace_retained: Vec<(u64, String, String)>,
     vocab_buf: String,
     dictate_ui: DictateUiState,
-    focused_listen_field: FocusedListenField,
+    focused_draftr_field: FocusedDraftrField,
     show_how: bool,
     recent_open: bool,
 
@@ -294,7 +291,7 @@ pub struct ListenApp {
     hide_test: Option<(Instant, u32)>,
 }
 
-impl ListenApp {
+impl DraftrApp {
     pub fn new(cc: &eframe::CreationContext<'_>, mut settings: Settings, opts: LaunchOptions) -> Self {
         install_fonts(&cc.egui_ctx);
         let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
@@ -478,7 +475,7 @@ impl ListenApp {
             updater.check_async(Duration::from_secs(3), true);
         }
 
-        let mut app = ListenApp {
+        let mut app = DraftrApp {
             core,
             rx,
             workspace,
@@ -500,7 +497,7 @@ impl ListenApp {
             workspace_retained: Vec::new(),
             vocab_buf,
             dictate_ui: DictateUiState::default(),
-            focused_listen_field: FocusedListenField::None,
+            focused_draftr_field: FocusedDraftrField::None,
             show_how: false,
             recent_open: false,
             lab_ui: LabUiState::default(),
@@ -2534,7 +2531,7 @@ impl ListenApp {
                     }
                     if target_is_ours
                         && self.settings.destination != Destination::Workspace
-                        && self.focused_listen_field != FocusedListenField::LabDraft
+                        && self.focused_draftr_field != FocusedDraftrField::LabDraft
                     {
                         let copied = !self.core.preview
                             && !crate::winput::clipboard_recovery_pending()
@@ -2941,7 +2938,7 @@ impl ListenApp {
                 self.settings.quiet_mode,
             );
         }
-        if let Ok(path) = std::env::var("LISTEN_HIDE_TEST") {
+        if let Ok(path) = std::env::var("DRAFTR_HIDE_TEST") {
             match self.hide_test {
                 None => self.hide_test = Some((Instant::now(), 0)),
                 Some((at, n)) => {
@@ -3565,7 +3562,7 @@ impl ListenApp {
         // Toast pill at bottom-right
         if let Some(msg) = toast_str {
             let max_w = (ctx.screen_rect().width() - 36.0).clamp(180.0, 420.0);
-            egui::Area::new(egui::Id::new("listen-toast"))
+            egui::Area::new(egui::Id::new("draftr-toast"))
                 .order(egui::Order::Foreground)
                 .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -16.0))
                 .constrain(true)
@@ -3595,7 +3592,7 @@ impl ListenApp {
         }
     }
 
-    fn update_focused_listen_field(&mut self, ctx: &egui::Context) {
+    fn update_focused_draftr_field(&mut self, ctx: &egui::Context) {
         if self.snap.phase != Phase::Idle {
             return;
         }
@@ -3603,41 +3600,41 @@ impl ListenApp {
             || self.hotkey_modal.open
             || !ctx.input(|i| i.focused)
         {
-            self.focused_listen_field = FocusedListenField::None;
+            self.focused_draftr_field = FocusedDraftrField::None;
             self.core.set_in_app_dictation_target(false);
             return;
         }
         let focused = ctx.memory(|m| m.focused());
         let Some(fid) = focused else {
-            self.focused_listen_field = FocusedListenField::None;
+            self.focused_draftr_field = FocusedDraftrField::None;
             let has_in_app_target = self.page == Page::Dictate
                 || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
             self.core.set_in_app_dictation_target(has_in_app_target);
             return;
         };
         let next = if fid == egui::Id::new(ui::dictate_lab::DICTATE_SANDBOX_ID) {
-            FocusedListenField::DictateSandbox
+            FocusedDraftrField::DictateSandbox
         } else if fid == egui::Id::new(ui::dictate_lab::DICTATE_VOCAB_ID) {
-            FocusedListenField::Vocab
+            FocusedDraftrField::Vocab
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_DRAFT_ID) {
-            FocusedListenField::LabDraft
+            FocusedDraftrField::LabDraft
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID) {
-            FocusedListenField::LabAnnotationNote
+            FocusedDraftrField::LabAnnotationNote
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID) {
-            FocusedListenField::LabFloatingAnnotation
+            FocusedDraftrField::LabFloatingAnnotation
         } else if fid == egui::Id::new(ui::meetings_history::HISTORY_SEARCH_ID) {
-            FocusedListenField::HistorySearch
+            FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
-            FocusedListenField::MeetingsSearch
+            FocusedDraftrField::MeetingsSearch
         } else if fid == egui::Id::new(ui::settings::SNIPPET_TRIGGER_ID) {
-            FocusedListenField::SnippetTrigger
+            FocusedDraftrField::SnippetTrigger
         } else if fid == egui::Id::new(ui::settings::SNIPPET_EXPANSION_ID) {
-            FocusedListenField::SnippetExpansion
+            FocusedDraftrField::SnippetExpansion
         } else {
-            FocusedListenField::None
+            FocusedDraftrField::None
         };
-        self.focused_listen_field = next;
-        let has_in_app_target = self.focused_listen_field != FocusedListenField::None
+        self.focused_draftr_field = next;
+        let has_in_app_target = self.focused_draftr_field != FocusedDraftrField::None
             || self.page == Page::Dictate
             || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
         self.core.set_in_app_dictation_target(has_in_app_target);
@@ -3648,8 +3645,8 @@ impl ListenApp {
         if trimmed.is_empty() {
             return false;
         }
-        match self.focused_listen_field {
-            FocusedListenField::LabFloatingAnnotation => {
+        match self.focused_draftr_field {
+            FocusedDraftrField::LabFloatingAnnotation => {
                 if let Some(ref mut floating) = self.lab_ui.floating_annotation {
                     append_inline_text(&mut floating.note, trimmed);
                 } else {
@@ -3660,15 +3657,15 @@ impl ListenApp {
                 }
                 return true;
             }
-            FocusedListenField::LabAnnotationNote => {
+            FocusedDraftrField::LabAnnotationNote => {
                 append_inline_text(&mut self.lab_ui.annotation_draft, trimmed);
                 return true;
             }
-            FocusedListenField::DictateSandbox => {
+            FocusedDraftrField::DictateSandbox => {
                 append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                 return true;
             }
-            FocusedListenField::Vocab => {
+            FocusedDraftrField::Vocab => {
                 let mut candidate = self.vocab_buf.trim().to_owned();
                 if !candidate.is_empty() && !candidate.ends_with(',') {
                     candidate.push_str(", ");
@@ -3684,24 +3681,24 @@ impl ListenApp {
                 }
                 return true;
             }
-            FocusedListenField::HistorySearch => {
+            FocusedDraftrField::HistorySearch => {
                 append_inline_text(&mut self.history_ui.filter, trimmed);
                 return true;
             }
-            FocusedListenField::MeetingsSearch => {
+            FocusedDraftrField::MeetingsSearch => {
                 append_inline_text(&mut self.meeting_ui.filter, trimmed);
                 return true;
             }
-            FocusedListenField::SnippetTrigger => {
+            FocusedDraftrField::SnippetTrigger => {
                 append_inline_text(&mut self.settings_ui.snippet_trigger, trimmed);
                 return true;
             }
-            FocusedListenField::SnippetExpansion => {
+            FocusedDraftrField::SnippetExpansion => {
                 append_inline_text(&mut self.settings_ui.snippet_expansion, trimmed);
                 return true;
             }
-            FocusedListenField::LabDraft => return false,
-            FocusedListenField::None => {
+            FocusedDraftrField::LabDraft => return false,
+            FocusedDraftrField::None => {
                 if self.page == Page::Dictate {
                     append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                     return true;
@@ -4205,7 +4202,7 @@ impl ListenApp {
         let size = self.lantern.size(ctx, lantern::work_area_size(ctx, snap.anchor), &card);
         let title = self.lantern.window_title();
         let action = ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("listen-lantern"),
+            egui::ViewportId::from_hash_of("draftr-lantern"),
             egui::ViewportBuilder::default()
                 .with_title(&title)
                 .with_inner_size(size)
@@ -4432,7 +4429,7 @@ impl ListenApp {
     }
 }
 
-impl eframe::App for ListenApp {
+impl eframe::App for DraftrApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.demo_lantern {
             let card = lantern::Card {
@@ -4490,7 +4487,7 @@ impl eframe::App for ListenApp {
                 self.toast("Drop a supported audio file (.wav, .mp3, .m4a, .mp4, .flac, .wma, .aac).");
             }
         }
-        self.update_focused_listen_field(ctx);
+        self.update_focused_draftr_field(ctx);
         self.handle_actions(ctx, actions);
 
         if self.palette_open {
@@ -5404,7 +5401,7 @@ mod close_policy_tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "listen-rs-app-test-{label}-{}-{suffix}",
+            "draftr-app-test-{label}-{}-{suffix}",
             std::process::id()
         ));
         std::fs::create_dir(&path).unwrap();
@@ -5416,11 +5413,11 @@ mod close_policy_tests {
         let _ = std::fs::remove_dir(path);
     }
 
-    fn make_test_app(profile: &std::path::Path) -> super::ListenApp {
+    fn make_test_app(profile: &std::path::Path) -> super::DraftrApp {
         let settings = Settings::default();
         let (core, rx) = Core::new(settings.clone(), true);
         let workspace = crate::workspace::Workspace::load(profile);
-        let mut app = super::ListenApp {
+        let mut app = super::DraftrApp {
             core,
             rx,
             workspace,
@@ -5438,7 +5435,7 @@ mod close_policy_tests {
             workspace_retained: Vec::new(),
             vocab_buf: String::new(),
             dictate_ui: crate::ui::DictateUiState::default(),
-            focused_listen_field: super::FocusedListenField::None,
+            focused_draftr_field: super::FocusedDraftrField::None,
             show_how: false,
             recent_open: false,
             lab_ui: crate::ui::LabUiState::default(),
@@ -5727,7 +5724,7 @@ mod close_policy_tests {
         assert_eq!(super::resolve_paste_target(None, Some(external), None), Some(external));
 
         let redacted = super::redacted_data_dir_label(std::path::Path::new(
-            r"C:\Users\alice\AppData\Roaming\ListenRs",
+            r"C:\Users\alice\AppData\Roaming\Draftr",
         ));
         assert!(!redacted.contains("alice"), "path leaked username: {redacted}");
 
@@ -6087,7 +6084,7 @@ mod close_policy_tests {
             },
         );
 
-        // Frame 2: send Ctrl+Enter through ListenApp::shortcuts() + render_lab() in exact frame order.
+        // Frame 2: send Ctrl+Enter through DraftrApp::shortcuts() + render_lab() in exact frame order.
         let _ = ctx.run(
             eframe::egui::RawInput {
                 screen_rect: screen,
@@ -6367,7 +6364,7 @@ mod close_policy_tests {
         );
 
         // Focused voice routing while in LabFloatingAnnotation / LabAnnotationNote preserves Prompt Lab draft & score.
-        app.focused_listen_field = super::FocusedListenField::LabFloatingAnnotation;
+        app.focused_draftr_field = super::FocusedDraftrField::LabFloatingAnnotation;
         let matching = (app.workspace.context(), app.draft_change_stamp);
         app.core.emit(UiEvent::ToWorkspace {
             text: "Specify timeout".into(),
@@ -6383,7 +6380,7 @@ mod close_policy_tests {
             "Specify timeout"
         );
 
-        app.focused_listen_field = super::FocusedListenField::LabAnnotationNote;
+        app.focused_draftr_field = super::FocusedDraftrField::LabAnnotationNote;
         app.core.emit(UiEvent::ToWorkspace {
             text: "Keep under 5 lines".into(),
             draft: Some(matching),
@@ -6394,7 +6391,7 @@ mod close_policy_tests {
         assert_eq!(app.lab_ui.draft, "Original Prompt v2");
         assert_eq!(app.lab_ui.annotation_draft, "Keep under 5 lines");
 
-        // External dictation (target_is_ours: false) still appends into workspace draft even if focused_listen_field was set.
+        // External dictation (target_is_ours: false) still appends into workspace draft even if focused_draftr_field was set.
         app.core.emit(UiEvent::ToWorkspace {
             text: "External thought".into(),
             draft: Some(matching),
@@ -6436,8 +6433,6 @@ mod close_policy_tests {
     #[test]
     fn missed_delivery_outcome_filter_and_snippet_in_place_rename() {
         assert!(super::is_missed_delivery_outcome("Open Draftr to recover text"));
-        assert!(super::is_missed_delivery_outcome("Open Keywick to recover text"));
-        assert!(super::is_missed_delivery_outcome("Open Listen to recover text"));
         assert!(super::is_missed_delivery_outcome("Check the original app first"));
         assert!(!super::is_missed_delivery_outcome("Copied · Press Ctrl+V"));
         assert!(!super::is_missed_delivery_outcome("Review in Draftr"));

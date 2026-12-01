@@ -44,7 +44,7 @@ mod tests {
 
     #[test]
     fn report_replaces_the_previous_error_and_has_a_date_and_version() {
-        let path = std::env::temp_dir().join(format!("listen-report-{}.txt", std::process::id()));
+        let path = std::env::temp_dir().join(format!("draftr-report-{}.txt", std::process::id()));
         write_report(&path, "Previous error", "").unwrap();
         write_report(&path, "Latest error", "").unwrap();
         let report = std::fs::read_to_string(&path).unwrap();

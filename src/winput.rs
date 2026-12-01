@@ -1431,15 +1431,15 @@ mod imp {
         assert!(matches!(paused, Err(DeliveryError::NotSent(_))));
     }
 
-    /// Auto-reset event signaled when a second Listen.exe launch asks the running instance to show its window.
+    /// Auto-reset event signaled when a second Draftr.exe launch asks the running instance to show its window.
     static SHOW_EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
     /// Returns false when another copy is already running (and signals it to show its window).
     pub fn single_instance() -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-        let name: Vec<u16> = "Local\\ListenRsSingleInstance\0".encode_utf16().collect();
-        let show_name: Vec<u16> = "Local\\ListenRsShowWindow\0".encode_utf16().collect();
+        let name: Vec<u16> = "Local\\DraftrSingleInstance\0".encode_utf16().collect();
+        let show_name: Vec<u16> = "Local\\DraftrShowWindow\0".encode_utf16().collect();
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS {
@@ -1459,7 +1459,7 @@ mod imp {
         }
     }
 
-    /// Returns true once whenever another Listen.exe launch asked to bring this window to the front.
+    /// Returns true once whenever another Draftr.exe launch asked to bring this window to the front.
     pub fn take_show_request() -> bool {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -1467,7 +1467,7 @@ mod imp {
         unsafe { WaitForSingleObject(ev as windows_sys::Win32::Foundation::HANDLE, 0) == WAIT_OBJECT_0 }
     }
 
-    /// Where the window was before it was tucked away, so "Open Listen" puts it back.
+    /// Where the window was before it was tucked away, so "Open Draftr" puts it back.
     static PARKED: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
     /// "Hide" the main window (close → hide; Quit lives in the tray).
@@ -1500,7 +1500,7 @@ mod imp {
         }
     }
 
-    /// Bring the window back where it was, on the taskbar, in front ("Open Listen" in the tray).
+    /// Bring the window back where it was, on the taskbar, in front ("Open Draftr" in the tray).
     pub fn show_window(hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         if hwnd == 0 {

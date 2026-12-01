@@ -1083,6 +1083,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "draftr"
+version = "1.4.1"
+dependencies = [
+ "arboard",
+ "base64",
+ "clipboard-win",
+ "cpal",
+ "eframe",
+ "find-msvc-tools",
+ "image",
+ "libloading 0.8.9",
+ "raw-window-handle",
+ "regex",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "tungstenite",
+ "ureq",
+ "windows 0.58.0",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "ecolor"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2323,31 +2348,6 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
-name = "listen-rs"
-version = "1.4.0"
-dependencies = [
- "arboard",
- "base64",
- "clipboard-win",
- "cpal",
- "eframe",
- "find-msvc-tools",
- "image",
- "libloading 0.8.9",
- "raw-window-handle",
- "regex",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "tray-icon",
- "tungstenite",
- "ureq",
- "windows 0.58.0",
- "windows-sys 0.59.0",
-]
 
 [[package]]
 name = "litemap"

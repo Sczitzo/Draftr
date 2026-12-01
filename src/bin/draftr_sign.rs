@@ -1,8 +1,8 @@
 //! Release signing tool for Draftr auto-updates (Ed25519 via `ring`).
 //!
 //! Usage:
-//!   listen-sign keygen <private-key-path> [--force]
-//!   listen-sign sign [--key <private-key-path>] [--version <X.Y.Z>] \
+//!   draftr-sign keygen <private-key-path> [--force]
+//!   draftr-sign sign [--key <private-key-path>] [--version <X.Y.Z>] \
 //!                    --exe <path/to/Draftr.exe> --out <path/to/update-manifest.json> \
 //!                    [--notes "..."]
 
@@ -125,10 +125,10 @@ fn load_keypair(key_arg: Option<&str>) -> Result<Ed25519KeyPair, String> {
     let raw_b64 = if let Some(path) = key_arg {
         std::fs::read_to_string(path)
             .map_err(|e| format!("read signing key {path}: {e}"))?
-    } else if let Ok(env_val) = std::env::var("LISTEN_UPDATE_SIGNING_KEY") {
+    } else if let Ok(env_val) = std::env::var("DRAFTR_UPDATE_SIGNING_KEY") {
         env_val
     } else {
-        return Err("Provide --key <path> or set LISTEN_UPDATE_SIGNING_KEY".into());
+        return Err("Provide --key <path> or set DRAFTR_UPDATE_SIGNING_KEY".into());
     };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
@@ -209,7 +209,7 @@ fn sign(
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
-        eprintln!("Usage: listen-sign <keygen|sign> ...");
+        eprintln!("Usage: draftr-sign <keygen|sign> ...");
         std::process::exit(2);
     };
     let result = match cmd.as_str() {
@@ -231,7 +231,7 @@ fn main() {
             }
             match out {
                 Some(path) => keygen(&path, force),
-                None => Err("Usage: listen-sign keygen <private-key-path> [--force]".into()),
+                None => Err("Usage: draftr-sign keygen <private-key-path> [--force]".into()),
             }
         }
         "sign" => {
@@ -270,7 +270,7 @@ fn main() {
             match (exe, out) {
                 (Some(e), Some(o)) => sign(key.as_deref(), &version, &asset, &e, &o, &notes),
                 _ => Err(
-                    "Usage: listen-sign sign [--key <path>] [--version <X.Y.Z>] [--asset Draftr.exe] --exe <path> --out <update-manifest.json> [--notes \"...\"]"
+                    "Usage: draftr-sign sign [--key <path>] [--version <X.Y.Z>] [--asset Draftr.exe] --exe <path> --out <update-manifest.json> [--notes \"...\"]"
                         .into(),
                 ),
             }
@@ -278,7 +278,7 @@ fn main() {
         other => Err(format!("Unknown subcommand '{other}' (expected keygen or sign)")),
     };
     if let Err(err) = result {
-        eprintln!("listen-sign error: {err}");
+        eprintln!("draftr-sign error: {err}");
         std::process::exit(1);
     }
 }

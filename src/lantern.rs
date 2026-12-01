@@ -1194,7 +1194,7 @@ fn protected_window_with_avoidance(
     };
 
     fn property() -> *const u16 {
-        windows_sys::w!("ListenRsLanternOriginalWndProc")
+        windows_sys::w!("DraftrLanternOriginalWndProc")
     }
 
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1583,7 +1583,7 @@ mod tests {
             }
         }
 
-        let title = format!("Listen Lantern position test ({})", std::process::id());
+        let title = format!("Draftr Lantern position test ({})", std::process::id());
         let wide_title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
         let none = std::ptr::null_mut();
         unsafe {
@@ -1629,7 +1629,7 @@ mod tests {
 
         assert!(!enable_transparent_compositing(std::ptr::null_mut()));
 
-        let title = format!("Listen Lantern DWM transparency test ({})", std::process::id());
+        let title = format!("Draftr Lantern DWM transparency test ({})", std::process::id());
         let wide_title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
         let none = std::ptr::null_mut();
         unsafe {
@@ -2020,7 +2020,7 @@ mod tests {
             let card = TestWindow(CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 windows_sys::w!("STATIC"),
-                windows_sys::w!("Listen Lantern Shadow Move Test"),
+                windows_sys::w!("Draftr Lantern Shadow Move Test"),
                 WS_POPUP | WS_VISIBLE,
                 100,
                 100,
@@ -2098,7 +2098,7 @@ mod tests {
             recovery: true,
             caption: "Ready",
             text: "Recovered dictation text",
-            status: "Open Listen to recover text",
+            status: "Open Draftr to recover text",
         };
         let click_at = |x: f32, y: f32| {
             let mut out = Action::None;

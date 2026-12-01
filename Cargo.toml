@@ -1,6 +1,6 @@
 [package]
-name = "listen-rs"
-version = "1.4.0"
+name = "draftr"
+version = "1.4.1"
 edition = "2021"
 authors = ["Sczitzo"]
 description = "Draftr — fast, private, 100% pure-Rust local voice dictation, Command Mode, Prompt Lab, Screen Assistant, and meeting notetaker for Windows."
@@ -12,12 +12,12 @@ keywords = ["dictation", "speech-to-text", "whisper", "parakeet", "windows"]
 categories = ["multimedia::audio", "accessibility", "text-processing"]
 
 [[bin]]
-name = "listen-rs"
+name = "draftr"
 path = "src/main.rs"
 
 [[bin]]
-name = "listen-sign"
-path = "src/bin/listen_sign.rs"
+name = "draftr-sign"
+path = "src/bin/draftr_sign.rs"
 
 [dependencies]
 eframe = "0.31"

@@ -1,5 +1,5 @@
 //! Safe Windows clipboard paste transaction with delayed-render receipt and automatic
-//! restoration of the user's previous clipboard. Modeled on the reference Listen app's
+//! restoration of the user's previous clipboard. Modeled on the desktop voice dictation workflow's
 //! `paste_windows.py` and `multiline_delivery.py`.
 
 use super::{Delivery, DeliveryError, Target};
@@ -456,7 +456,7 @@ fn ensure_owner() -> Option<HWND> {
     let thread = std::thread::Builder::new()
         .name("clipboard-owner".into())
         .spawn(move || unsafe {
-            let class_name = wide("ListenRsClipboardOwner");
+            let class_name = wide("DraftrClipboardOwner");
             let instance = GetModuleHandleW(null());
             let wc = WNDCLASSW {
                 style: 0,

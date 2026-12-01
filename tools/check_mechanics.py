@@ -1,4 +1,4 @@
-"""Run the rebuilt Listen and compare its observations with the mechanics sheet."""
+"""Run the rebuilt Draftr and compare its observations with the mechanics sheet."""
 
 import argparse
 import hashlib
@@ -54,7 +54,7 @@ def compare(sheet, observations):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--executable", type=Path, default=APP / "target/release/listen-rs.exe")
+    parser.add_argument("--executable", type=Path, default=APP / "target/release/draftr.exe")
     parser.add_argument("--report", type=Path, help="Write the row-by-row results to a new JSON file")
     args = parser.parse_args()
     binary = args.executable.resolve(strict=True)
@@ -62,14 +62,14 @@ def main():
     sheet_path = APP / "mechanics.json"
     sheet_digest = sha256(sheet_path)
     sheet = read_json(sheet_path)
-    with tempfile.TemporaryDirectory(prefix="listen-mechanics-") as directory:
+    with tempfile.TemporaryDirectory(prefix="draftr-mechanics-") as directory:
         output = Path(directory) / "observations.json"
         subprocess.run([str(binary), "--measure-mechanics", str(output)], check=True, timeout=15)
         observations = read_json(output)
     if digest != sha256(binary) or sheet_digest != sha256(sheet_path):
         raise ValueError("The executable or mechanics sheet changed during the comparison")
     if not observations:
-        raise ValueError("Listen returned no measurements")
+        raise ValueError("Draftr returned no measurements")
 
     rows = compare(sheet, observations)
     totals = {status: sum(row["status"] == status for row in rows)

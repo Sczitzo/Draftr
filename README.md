@@ -7,9 +7,9 @@
 **The free, open-source, 100% local voice dictation, Screen Assistant, Prompt Lab, and meeting notetaker for Windows 10 & 11.**
 
 *Hold one key to talk instead of typing — no cloud servers, no account, and no monthly fee.*  
-*(Version **v1.4.0** — November 2026)*
+*(Version **v1.4.1** — November 2026)*
 
-[![Release v1.4.0](https://img.shields.io/github/v/release/Sczitzo/draftr?color=52A5FF&label=Release)](https://github.com/Sczitzo/draftr/releases/latest)
+[![Release v1.4.1](https://img.shields.io/github/v/release/Sczitzo/draftr?color=52A5FF&label=Release)](https://github.com/Sczitzo/draftr/releases/latest)
 [![Platform: Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8.svg)](#quick-start-60-seconds)
 [![License: MIT](https://img.shields.io/badge/License-MIT-48BB78.svg)](LICENSE)
 [![Speech: 100% Offline](https://img.shields.io/badge/Speech-100%25%20Local-52A5FF.svg)](#privacy-at-a-glance)
@@ -18,7 +18,7 @@
 
 <br />
 
-<img src="docs/images/hero-dictate.png" alt="Draftr v1.4.0 Dictate window in the Classic blueprint theme showing the Draftr emblem, push-to-talk puck, Ask screen button, live voice monitor, audio file drop zone, custom vocabulary, and recent dictations" width="100%" />
+<img src="docs/images/hero-dictate.png" alt="Draftr v1.4.1 Dictate window in the Classic blueprint theme showing the Draftr emblem, push-to-talk puck, Ask screen button, live voice monitor, audio file drop zone, custom vocabulary, and recent dictations" width="100%" />
 
 </div>
 
@@ -45,7 +45,7 @@
 
 ## Quick Start (60 Seconds)
 
-1. Download **`Draftr-v1.4.0-windows-x64.zip`** from **[Releases](https://github.com/Sczitzo/draftr/releases/latest)**.
+1. Download **`Draftr-v1.4.1-windows-x64.zip`** from **[Releases](https://github.com/Sczitzo/draftr/releases/latest)**.
 2. Unzip it anywhere (for example `C:\Tools\Draftr`).
 3. Double-click **`Draftr.exe`**.
 4. Hold **`Right Ctrl`** anywhere in Windows, speak, and release.
@@ -67,7 +67,7 @@
 - **Quiet / Whisper mode:** Boosts soft speech so you can dictate quietly late at night or in shared rooms.
 
 ### Screen Assistant, Audio Files, Meetings, Command Mode & Prompt Lab
-- **Screen Assistant (`v1.4.0`):** Ask questions about your active window or screen via a dedicated hotkey or **Ask screen** button — powered by pure-Rust **Gemini Live** instant native voice replies or streaming text + TTS (`Esc` stops playback anytime), with one-click copy or handoff to Prompt Lab.
+- **Screen Assistant:** Ask questions about your active window or screen via a dedicated hotkey or **Ask screen** button — powered by pure-Rust **Gemini Live** instant native voice replies or streaming text + TTS (`Esc` stops playback anytime), with one-click copy or handoff to Prompt Lab.
 - **Local audio file import:** Drop in `.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, or `.aac` files to transcribe offline, copy, send to Prompt Lab, or save as a meeting note.
 - **Bot-free multi-speaker Meeting Archive:** Records **your mic + Windows loopback audio** locally (zero meeting bots) into speaker-labeled dialogues (`System`, `Speaker 1–4`), crash-safe recovery, summaries, and action items.
 - **Command Mode:** Highlight text in any window, hold your Command Mode hotkey, and say *"make this shorter"* or *"turn into bullet points"*.
@@ -126,7 +126,7 @@
 
 ## Draftr vs. Cloud Dictation Apps
 
-| Feature | Draftr (`v1.4.0`) | Cloud Dictation Apps | Electron / Python Wrappers |
+| Feature | Draftr (`v1.4.1`) | Cloud Dictation Apps | Electron / Python Wrappers |
 |---|---|---|---|
 | **Price & account** | **$0 · Free MIT open source** (no login) | $12–$15/month subscription + account | Free, heavier setup |
 | **Offline speech-to-text** | **100% local (`Parakeet 0.6B` / `Whisper`)** | Cloud upload required | Local (often requires Python/Node) |

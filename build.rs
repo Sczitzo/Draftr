@@ -13,7 +13,7 @@ fn main() {
         .to_rgba8();
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let logo_rgba = image::imageops::resize(&hero_src, 128, 128, FilterType::Triangle);
-    let logo = File::create(output.join("listen-rust.png")).expect("create dashboard logo");
+    let logo = File::create(output.join("draftr.png")).expect("create dashboard logo");
     PngEncoder::new(logo)
         .write_image(
             logo_rgba.as_raw(),
@@ -49,13 +49,13 @@ fn embed_windows_icon(
         )
         .expect("encode Windows icon frame")
     });
-    let icon = File::create(output.join("listen-rust.ico")).expect("create Windows icon");
+    let icon = File::create(output.join("draftr.ico")).expect("create Windows icon");
     IcoEncoder::new(icon)
         .encode_images(&frames)
         .expect("write Windows icon");
     fs::write(
-        output.join("listen-rust.rc"),
-        "1 ICON \"listen-rust.ico\"\n",
+        output.join("draftr.rc"),
+        "1 ICON \"draftr.ico\"\n",
     )
     .expect("write Windows icon resource script");
 
@@ -70,7 +70,7 @@ fn embed_windows_icon(
         .unwrap_or_else(|| PathBuf::from("rc.exe"));
     let status = Command::new(rc)
         .current_dir(output)
-        .args(["/nologo", "/fo", "listen-rust.res", "listen-rust.rc"])
+        .args(["/nologo", "/fo", "draftr.res", "draftr.rc"])
         .status()
         .expect("run the Windows SDK resource compiler (rc.exe)");
     assert!(
@@ -78,7 +78,7 @@ fn embed_windows_icon(
         "could not compile the Windows icon resource"
     );
     println!(
-        "cargo:rustc-link-arg-bin=listen-rs={}",
-        output.join("listen-rust.res").display()
+        "cargo:rustc-link-arg-bin=draftr={}",
+        output.join("draftr.res").display()
     );
 }

@@ -1,4 +1,4 @@
-//! Presentation checks based on the current Listen reference (MIT, Sczitzo).
+//! Presentation checks for Draftr (MIT, Sczitzo).
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -4217,14 +4217,14 @@ mod tests {
 
     #[test]
     fn vocab_deterministic_postpass_and_reconciled_is_safe() {
-        let vocab = "Ollama, CLAUDE.md, OpenCode, listen-rs, Next.js, Rust, Git, Claude";
+        let vocab = "Ollama, CLAUDE.md, OpenCode, draftr-rs, Next.js, Rust, Git, Claude";
 
         // Deterministic post-pass fixes exact case-insensitive and structured separator-collapsed matches.
         let cases = [
             ("run ollama locally", "run Ollama locally"),
             ("update claude md first", "update CLAUDE.md first"),
             ("launch open code now", "launch OpenCode now"),
-            ("build listen rs", "build listen-rs"),
+            ("build draftr rs", "build draftr-rs"),
             ("deploy next.js app", "deploy Next.js app"),
             // Exact casing inside backticks or URLs is skipped.
             ("Run `ollama` and check ollama", "Run `ollama` and check Ollama"),
@@ -4254,7 +4254,7 @@ mod tests {
             ("check oh lama logs", "Check Ollama logs."),
             ("update claude md", "Update CLAUDE.md."),
             ("launch open code", "Launch OpenCode."),
-            ("build listen rs", "Build listen-rs."),
+            ("build draftr rs", "Build draftr-rs."),
         ] {
             assert!(
                 is_safe(raw, formatted, vocab),
@@ -4444,7 +4444,7 @@ mod tests {
 
     #[test]
     fn vocab_postpass_preserves_flags_paths_filenames_and_emails() {
-        let vocab = "Ollama, Config, CLAUDE.md, listen-rs";
+        let vocab = "Ollama, Config, CLAUDE.md, draftr-rs";
 
         // CLI flags, file paths, dotted filenames, and emails must NOT be partially rewritten.
         for untouched in [
@@ -4463,12 +4463,12 @@ mod tests {
         assert_eq!(standalone.corrected, "check Ollama and --ollama-host");
         assert!(standalone.locally_edited);
 
-        let full_lit = prepare_dictation("update claude.md and listen-rs", vocab);
-        assert_eq!(full_lit.corrected, "update CLAUDE.md and listen-rs");
+        let full_lit = prepare_dictation("update claude.md and draftr-rs", vocab);
+        assert_eq!(full_lit.corrected, "update CLAUDE.md and draftr-rs");
         assert!(full_lit.locally_edited);
 
-        let full_lit_hyphen = prepare_dictation("build Listen-RS now", vocab);
-        assert_eq!(full_lit_hyphen.corrected, "build listen-rs now");
+        let full_lit_hyphen = prepare_dictation("build Draftr-RS now", vocab);
+        assert_eq!(full_lit_hyphen.corrected, "build draftr-rs now");
         assert!(full_lit_hyphen.locally_edited);
     }
 

@@ -339,7 +339,7 @@ fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
 }
 
 fn run_cli(exe: &Path, model: &Path, threads: i32, samples: &[f32], vocab: &str) -> Result<String, String> {
-    let wav = std::env::temp_dir().join(format!("listen-rs-{}.wav", std::process::id()));
+    let wav = std::env::temp_dir().join(format!("draftr-{}.wav", std::process::id()));
     write_wav(&wav, samples).map_err(|e| format!("couldn't write audio: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
     let lang = if model.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".en")) {

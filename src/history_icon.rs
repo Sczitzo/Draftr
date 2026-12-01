@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn missing_executable_is_cached_without_error() {
-        let missing = Path::new(r"C:\definitely-missing-listen-icon-test.exe");
+        let missing = Path::new(r"C:\definitely-missing-draftr-icon-test.exe");
         assert_eq!(from_executable(missing), None);
         assert!(icon_cache().lock().unwrap().contains_key(missing));
         assert_eq!(from_executable(missing), None);

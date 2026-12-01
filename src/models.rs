@@ -602,7 +602,7 @@ impl InstallManager {
                 }
                 let r = agent
                     .get(&current_url)
-                    .set("User-Agent", "listen-rs")
+                    .set("User-Agent", "draftr")
                     .call()
                     .map_err(|e| format!("Download failed: {e}"))?;
                 if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
@@ -1117,7 +1117,7 @@ pub const PROMPT_LAB_BENCHMARK_CASES: &[PromptLabBenchCase] = &[
     },
     PromptLabBenchCase {
         kind: PromptLabBenchKind::Engineer,
-        draft: "refactor src/models.rs so unload_ollama_model clears cache and run cargo test --bin listen-rs models",
+        draft: "refactor src/models.rs so unload_ollama_model clears cache and run cargo test --bin draftr models",
         must_contain: &["src/models.rs", "cargo test"],
     },
     PromptLabBenchCase {
@@ -1704,7 +1704,7 @@ pub fn check_updates(
 
     if let Ok(resp) = agent
         .get("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10")
-        .set("User-Agent", "listen-rs")
+        .set("User-Agent", "draftr")
         .call()
     {
         if let Ok(Value::Array(releases)) = resp.into_json::<Value>() {
@@ -1877,7 +1877,7 @@ mod tests {
         assert_eq!(median(vec![0.9, 0.3, 0.5]), 0.5);
         assert_eq!(median(vec![0.8, 0.2, 0.4, 0.6]), 0.5);
 
-        let dir = std::env::temp_dir().join(format!("listen-bench-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-bench-test-{}", std::process::id()));
         let path = dir.join("benchmarks.json");
         let _ = std::fs::remove_dir_all(&dir);
         let mut data = SavedBenchmarks::default();
@@ -1967,7 +1967,7 @@ mod tests {
 
     #[test]
     fn installed_managed_whisper_models_ignores_tiny_or_unknown_files() {
-        let dir = std::env::temp_dir().join(format!("listen-whisper-scan-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-whisper-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ggml-small.en-q5_1.bin"), vec![0u8; 1024]).unwrap();
@@ -2022,7 +2022,7 @@ mod tests {
         assert_eq!(eng_case.kind, PromptLabBenchKind::Engineer);
         assert!(eval_prompt_lab_case(
             eng_case,
-            "Goal: Update src/models.rs.\nVerification: Run cargo test --bin listen-rs models."
+            "Goal: Update src/models.rs.\nVerification: Run cargo test --bin draftr models."
         ));
         assert!(!eval_prompt_lab_case(
             eng_case,

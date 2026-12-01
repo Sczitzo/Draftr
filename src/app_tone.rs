@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(
             resolve_tone_for_target(
                 "Code.exe",
-                Some("gmail_client.rs - listen-rs - Visual Studio Code"),
+                Some("gmail_client.rs - draftr - Visual Studio Code"),
                 &[],
                 true
             ),
@@ -844,7 +844,7 @@ mod tests {
             ("opera.exe", "(1) Messenger | Facebook - Opera", TonePreset::Casual),
             ("zen.exe", "Telegram Web - Zen Browser", TonePreset::Casual),
             ("msedge.exe", "Chat | Microsoft Teams - Microsoft Edge", TonePreset::Casual),
-            ("chrome.exe", "listen-rs/src/app_tone.rs · user/listen-rs · GitHub - Google Chrome", TonePreset::Technical),
+            ("chrome.exe", "draftr/src/app_tone.rs · user/draftr · GitHub - Google Chrome", TonePreset::Technical),
             ("firefox.exe", "Merge Requests · GitLab — Mozilla Firefox", TonePreset::Technical),
             ("brave.exe", "rust - Borrow checker - Stack Overflow - Brave", TonePreset::Technical),
             ("chromium.exe", "Animated Button - CodePen - Chromium", TonePreset::Technical),

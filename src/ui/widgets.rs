@@ -1,6 +1,6 @@
-//! Shared pure-Rust egui design system widgets for Listen.
+//! Shared pure-Rust egui design system widgets for Draftr.
 //!
-//! Matches Listen's visual grammar across all 12 WCAG AA themes:
+//! Matches Draftr's visual grammar across all WCAG AA themes:
 //! - Rounded bordered cards (`12 px` radius)
 //! - Border-inline legend frames (`frame_titled` left-aligned & `hotkey_card` centered)
 //! - Crisp pill toggles, unified dropdown combos, stat cards with Painter sparklines,
@@ -730,7 +730,7 @@ pub fn hoverable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color3
     badge_inner(ui, p, text, tint, true)
 }
 
-/// Crisp On/Off pill switch matching Listen's Settings toggle design.
+/// Crisp On/Off pill switch matching Draftr's Settings toggle design.
 pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
     let desired = vec2(60.0, 28.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
@@ -795,7 +795,7 @@ pub struct LegendBadge<'a> {
     pub tint: Option<Color32>,
 }
 
-/// Configuration for `frame_titled_ext` — single source of truth for Listen's
+/// Configuration for `frame_titled_ext` — single source of truth for Draftr's
 /// `<fieldset><legend>` border-inline card grammar across every page.
 pub struct TitledFrame<'a> {
     pub title: &'a str,
@@ -1579,7 +1579,7 @@ fn decode_app_icon_texture(ctx: &egui::Context, icon_b64: &str) -> Option<Textur
     let mut hasher = DefaultHasher::new();
     icon_b64.hash(&mut hasher);
     let hash = hasher.finish();
-    let cache_id = Id::new(("listen_app_icon_tex", hash));
+    let cache_id = Id::new(("draftr_app_icon_tex", hash));
 
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<TextureHandle>>(cache_id)) {
         return cached;
@@ -1641,7 +1641,7 @@ pub fn paint_app_icon_at(
 }
 
 /// Render a real Windows app logo PNG (cached on GPU) or a crisp rounded monogram fallback.
-/// Never renders a bordered text chip/pill — matching Listen's `.history-app` logo style.
+/// Never renders a bordered text chip/pill — matching Draftr's `.history-app` logo style.
 pub fn app_icon(
     ui: &mut Ui,
     p: &Palette,

@@ -27,8 +27,7 @@ use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_SLUG: &str = "Sczitzo/draftr";
-const FALLBACK_REPO_SLUG: &str = "Sczitzo/listen-rs";
-pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG, FALLBACK_REPO_SLUG];
+pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG];
 const REPO_ID: &str = "1472242417";
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
 pub const EXE_ASSET_NAME: &str = "Draftr.exe";
@@ -1205,14 +1204,14 @@ mod tests {
         assert!(is_allowed_download_url(
             "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/Draftr.exe"
         ));
-        assert!(is_allowed_download_url(
+        assert!(!is_allowed_download_url(
             "https://github.com/Sczitzo/listen-rs/releases/download/v1.4.0/Draftr.exe"
         ));
         assert!(is_allowed_url(
             "https://api.github.com/repos/Sczitzo/draftr/releases/latest",
             UrlKind::GitHubApi
         ));
-        assert!(is_allowed_url(
+        assert!(!is_allowed_url(
             "https://api.github.com/repos/Sczitzo/listen-rs/releases/latest",
             UrlKind::GitHubApi
         ));

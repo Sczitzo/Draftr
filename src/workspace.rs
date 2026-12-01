@@ -1957,7 +1957,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "listen-rs-workspace-{label}-{}-{suffix}",
+            "draftr-workspace-{label}-{}-{suffix}",
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
@@ -2889,13 +2889,13 @@ mod tests {
                 &[json!(ctx_before_ide), json!("AI prompt\nline 2\nuser tweak 2"), json!(false)],
                 "Writer",
                 PromptTarget::Auto,
-                "ListenRs, Parakeet",
+                "Draftr, Parakeet",
                 Some("VS Code"),
             )
             .unwrap();
         assert!(!non_coding_pass.system.contains("AI coding agent"));
         assert!(!non_coding_pass.system.contains("Active application context:"));
-        assert!(non_coding_pass.system.contains("ListenRs, Parakeet"));
+        assert!(non_coding_pass.system.contains("Draftr, Parakeet"));
         w.cancel_local(non_coding_pass.id);
 
         assert!(w.save_edit(&[json!("Fix the bugs in our module"), json!(ctx_before_ide), json!(3)], false));
@@ -2906,19 +2906,19 @@ mod tests {
                 &[json!(ctx_coding_ide), json!("Fix the bugs in our module"), json!(false)],
                 "Writer",
                 PromptTarget::Auto,
-                "ListenRs, Parakeet",
+                "Draftr, Parakeet",
                 Some("VS Code"),
             )
             .unwrap();
         assert!(ide_pass.system.contains("AI coding agent"));
         assert!(ide_pass.system.contains("Active application context: VS Code."));
-        assert!(ide_pass.system.contains("ListenRs, Parakeet"));
+        assert!(ide_pass.system.contains("Draftr, Parakeet"));
         let ide_stage2 = w
             .finish_local(ide_pass.id, Ok("Here is your prompt:\n<draft>\nRefactored prompt\n</draft>".into()), "Writer")
             .unwrap();
         assert_eq!(ide_stage2.text, "Refactored prompt");
         assert!(ide_stage2.system.contains("Active application context: VS Code."));
-        assert!(ide_stage2.system.contains("ListenRs, Parakeet"));
+        assert!(ide_stage2.system.contains("Draftr, Parakeet"));
         w.cancel_local(ide_stage2.id);
 
         // Balanced JSON extraction survives trailing {prose} after the JSON object.

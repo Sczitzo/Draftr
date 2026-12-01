@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Listen — 100% pure-Rust native local dictation, Command Mode, and meeting notetaker for Windows
+//! Draftr — 100% pure-Rust native local dictation, Command Mode, and meeting notetaker for Windows
 //! (original by Sczitzo, MIT License).
 
 mod app;
@@ -35,7 +35,7 @@ mod updater;
 mod winput;
 mod workspace;
 
-use app::{LaunchOptions, ListenApp, Page};
+use app::{DraftrApp, LaunchOptions, Page};
 use eframe::egui;
 use std::path::PathBuf;
 use theme::{LayoutId, ThemeId};
@@ -179,7 +179,7 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "Draftr",
         native,
-        Box::new(move |cc| Ok(Box::new(ListenApp::new(cc, settings, opts)))),
+        Box::new(move |cc| Ok(Box::new(DraftrApp::new(cc, settings, opts)))),
     );
     if result.is_err() {
         diagnostics::error_at(&report_profile, "Draftr could not start or run the desktop window.");

@@ -1,4 +1,4 @@
-//! Pure-Rust egui screens for Listen's Dictate and Prompt Lab views.
+//! Pure-Rust egui screens for Draftr's Dictate and Prompt Lab views.
 
 use crate::app::Page;
 use crate::engine::{EngineState, Phase};

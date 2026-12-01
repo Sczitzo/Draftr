@@ -1,4 +1,4 @@
-//! Pure-Rust native egui dashboard UI for Listen (zero JS/HTML/CSS/WebView2).
+//! Pure-Rust native egui dashboard UI for Draftr (zero JS/HTML/CSS/WebView2).
 //!
 //! Modular split:
 //! - `widgets`: shared visual primitives (border-inline frames, pill toggles, 3-band theme tiles, sparklines, icons)
@@ -264,7 +264,7 @@ pub struct UiView<'a> {
     pub time_secs: f64,
 }
 
-/// Actions emitted by UI screens and handled by `ListenApp`.
+/// Actions emitted by UI screens and handled by `DraftrApp`.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum UiAction {

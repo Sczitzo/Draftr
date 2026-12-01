@@ -1,9 +1,9 @@
 ---
 name: project-review
-description: Review changes to the Rust Listen Windows app using the AGENTS.md checklist, cargo test/clippy checks, and Windows manual verification.
+description: Review changes to the Rust Draftr Windows app using the AGENTS.md checklist, cargo test/clippy checks, and Windows manual verification.
 ---
 
-# Listen (`listen-rs`) Code Review
+# Draftr (`draftr`) Code Review
 
 1. From the repository root, read `AGENTS.md`, `.ai-context/LESSONS.md`, and relevant entries in `.ai-context/DECISIONS.md`. Keep the review read-only.
 2. Inspect staged, unstaged, and in-scope untracked changes (`git diff`, `git diff --cached`, `git ls-files --others --exclude-standard`). Run `cargo test --locked` (clearing `http_proxy`/`https_proxy` if needed for loopback SSE tests) and advisory `cargo clippy --locked --all-targets`. Run `python tools/check_mechanics.py` if mechanics or the release binary changed. Record exact commands, pass/fail counts, and any skipped checks.

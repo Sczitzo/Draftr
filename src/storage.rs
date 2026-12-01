@@ -46,7 +46,7 @@ pub fn validate_claude_model(model: &str) -> Result<String, String> {
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("ListenRs");
+    let dir = base.join("Draftr");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -303,7 +303,7 @@ pub fn default_transcribe_dir() -> String {
 
 fn installed_transcribe_dir() -> String {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-    base.join("Listen").join("runtimes").join("transcribe-0.4.2-cpu-vulkan").to_string_lossy().into_owned()
+    base.join("Draftr").join("runtimes").join("transcribe-0.4.2-cpu-vulkan").to_string_lossy().into_owned()
 }
 
 pub fn default_speech_model() -> String {
@@ -503,7 +503,7 @@ fn write_settings(path: &Path, settings: &Settings) -> std::io::Result<()> {
 #[cfg(test)]
 #[test]
 fn checked_settings_replace_the_old_file_and_report_failure() {
-    let root = std::env::temp_dir().join(format!("listen-rs-settings-test-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("draftr-settings-test-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let path = root.join("settings.json");
     let mut settings = Settings::default();
@@ -957,7 +957,7 @@ mod history_tests {
 
     #[test]
     fn appending_preserves_old_rows_and_isolates_truncated_tail() {
-        let dir = std::env::temp_dir().join(format!("listen-rs-history-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-history-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("history.jsonl");
         let sample = HistoryEntry { raw: "Test dictation".into(), ..Default::default() };
@@ -1171,7 +1171,7 @@ mod tests {
         assert_eq!(cmd_roundtrip.kind, "command");
 
         // remove_history_file: Ok(()) on existing file and NotFound, Err on real filesystem failure.
-        let dir = std::env::temp_dir().join(format!("listen-rs-clear-history-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-clear-history-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("history.jsonl");
@@ -1188,7 +1188,7 @@ mod tests {
 
     #[test]
     fn save_favorites_returns_error_on_write_failure_and_persists_on_success() {
-        let dir = std::env::temp_dir().join(format!("listen-rs-save-fav-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-save-fav-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let favs = vec![Favorite {
@@ -1227,7 +1227,7 @@ mod tests {
 
     #[test]
     fn corrupt_settings_and_favorites_are_quarantined_with_warning_and_schema_defaults() {
-        let dir = std::env::temp_dir().join(format!("listen-rs-corrupt-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-corrupt-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1286,7 +1286,7 @@ mod tests {
 
     #[test]
     fn history_rotation_preserves_latest_rows_and_allows_outcome_replacement() {
-        let dir = std::env::temp_dir().join(format!("listen-rs-rotate-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("draftr-rotate-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("history.jsonl");

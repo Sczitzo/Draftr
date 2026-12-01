@@ -925,7 +925,7 @@ mod tests {
 
     fn temp_wav_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("listen_rs_test_{}_{}.wav", std::process::id(), name));
+        p.push(format!("draftr_test_{}_{}.wav", std::process::id(), name));
         p
     }
 

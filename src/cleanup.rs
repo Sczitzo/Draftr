@@ -3240,9 +3240,9 @@ mod local_tests {
         let base = system_prompt(Style::Clean, "");
         assert_eq!(base, system_prompt_with_tone(Style::Clean, "", TonePreset::Default));
         for tone in [TonePreset::Casual, TonePreset::Polished, TonePreset::Technical] {
-            let prompt = system_prompt_with_tone(Style::Clean, "Listen", tone);
+            let prompt = system_prompt_with_tone(Style::Clean, "Draftr", tone);
             assert!(prompt.contains(&format!(" {}", tone_prompt_suffix(tone))));
-            assert!(prompt.contains("Listen"));
+            assert!(prompt.contains("Draftr"));
         }
         let remote = Settings {
             ollama_url: "https://example.invalid".into(),
@@ -3255,8 +3255,8 @@ mod local_tests {
 
     #[test]
     fn style_prompts_are_non_contradictory_and_use_vocab_words() {
-        let clean = system_prompt(Style::Clean, "Parakeet; Ollama\nKubernetes, listen-rs");
-        let tighten = system_prompt(Style::Tighten, "Parakeet; Ollama\nKubernetes, listen-rs");
+        let clean = system_prompt(Style::Clean, "Parakeet; Ollama\nKubernetes, draftr-rs");
+        let tighten = system_prompt(Style::Tighten, "Parakeet; Ollama\nKubernetes, draftr-rs");
 
         // Style::Clean preserves strict wording rules.
         assert!(clean.contains(STYLE_CLEAN));
@@ -3275,7 +3275,7 @@ mod local_tests {
         assert!(ASSESS_GENERAL.contains("Calibration:"));
 
         // Semicolon-, comma-, and newline-delimited vocab is parsed via storage::vocab_words.
-        let expected_words = crate::storage::vocab_words("Parakeet; Ollama\nKubernetes, listen-rs");
+        let expected_words = crate::storage::vocab_words("Parakeet; Ollama\nKubernetes, draftr-rs");
         let expected_clause = format!(
             " Spell these words exactly like this when they occur: {}.",
             expected_words.join(", ")
@@ -3284,7 +3284,7 @@ mod local_tests {
         assert!(tighten.contains(&expected_clause));
         assert_eq!(
             expected_words,
-            vec!["Parakeet", "Ollama", "Kubernetes", "listen-rs"]
+            vec!["Parakeet", "Ollama", "Kubernetes", "draftr-rs"]
         );
     }
 
@@ -3601,10 +3601,10 @@ mod local_tests {
             crate::command_mode::command_system_prompt()
         );
         // Configured vocab (comma, newline, semicolon) is included in Command Mode prompt.
-        let with_vocab = command_mode_system_prompt("Parakeet; Ollama\nlisten-rs, CLAUDE.md");
+        let with_vocab = command_mode_system_prompt("Parakeet; Ollama\ndraftr-rs, CLAUDE.md");
         assert!(with_vocab.starts_with(crate::command_mode::command_system_prompt()));
         assert!(
-            with_vocab.contains("Parakeet, Ollama, listen-rs, CLAUDE.md"),
+            with_vocab.contains("Parakeet, Ollama, draftr-rs, CLAUDE.md"),
             "expected vocab words in command mode prompt, got: {with_vocab}"
         );
 
@@ -4013,12 +4013,12 @@ mod local_tests {
             resolve_prompt_target_with_context(PromptTarget::General, "Fix src/main.rs", Some("Cursor.exe")),
             ResolvedTarget::General
         );
-        let injected = engineer_system_with_context(ResolvedTarget::CodingAgent, "listen-rs; Parakeet", Some("Cursor.exe"));
-        assert!(injected.contains("listen-rs, Parakeet"));
+        let injected = engineer_system_with_context(ResolvedTarget::CodingAgent, "draftr-rs; Parakeet", Some("Cursor.exe"));
+        assert!(injected.contains("draftr-rs, Parakeet"));
         assert!(injected.contains("Cursor.exe"));
         assert!(refine_system_with_context(ResolvedTarget::General, "Ollama", Some("Cursor.exe")).contains("Ollama"));
         assert!(!refine_system_with_context(ResolvedTarget::General, "Ollama", Some("Cursor.exe")).contains("Cursor.exe"));
-        assert!(!engineer_system_with_context(ResolvedTarget::General, "listen-rs", Some("VS Code")).contains("VS Code"));
+        assert!(!engineer_system_with_context(ResolvedTarget::General, "draftr-rs", Some("VS Code")).contains("VS Code"));
         assert!(!rebuild_system_with_context(ResolvedTarget::General, "", Some("Code.exe")).contains("Code.exe"));
         assert!(rebuild_system_with_context(ResolvedTarget::CodingAgent, "", Some("Code.exe")).contains("Code.exe"));
         assert!(engineer_system_with_context(ResolvedTarget::General, "Parakeet", None).contains("Parakeet"));

@@ -1,8 +1,8 @@
 //! Notification-area (tray) icon and menu, as in the original (dictate.py ~3120–3140, 2400).
 //!
-//! Original menu: "Open Listen" (default, also on click), favourites submenu ("(none saved yet)"
+//! Original menu: "Open Draftr" (default, also on click), favourites submenu ("(none saved yet)"
 //! disabled when empty, each item "{name}  ({uses})" copies the text), and Quit. The icon shows
-//! the Listen mark coloured by state; the tooltip reads "Listen: <status>".
+//! the Draftr mark coloured by state; the tooltip reads "Draftr: <status>".
 //! Quit closes the app through the same save check as the window's close button.
 
 use crate::mark;
@@ -146,7 +146,7 @@ impl Tray {
         {
             let wake = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                // "Open Listen" is the default item: a left click (or double click) opens the window.
+                // "Open Draftr" is the default item: a left click (or double click) opens the window.
                 let open = match e {
                     TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => true,
                     TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => true,
