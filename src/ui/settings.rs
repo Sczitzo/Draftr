@@ -426,7 +426,7 @@ fn render_section_content(
         SettingsSection::General => render_general(ui, p, view, state, actions),
         SettingsSection::VoiceAi => render_voice_ai(ui, p, view, state, actions),
         SettingsSection::Snippets => render_snippets(ui, p, view, state, actions),
-        SettingsSection::Appearance => render_appearance(ui, p, view, actions),
+        SettingsSection::Appearance => render_appearance(ui, p, view, state, actions),
         SettingsSection::PromptLab => render_prompt_lab(ui, p, view, state, actions),
         SettingsSection::System => render_system(ui, p, view, state, actions),
         SettingsSection::Integrations => render_integrations(ui, p, view, state, actions),
@@ -1120,6 +1120,119 @@ fn setting_toggle_row(
     changed
 }
 
+/// Scopes `egui::Slider` to compact proportions (`20 px` height, `4 px` rail, `104 px` track)
+/// matching `widgets::pill_toggle` (`38×20 px`) so slider rows align cleanly with neighboring toggles.
+fn compact_slider_scope<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.interact_size.y = 20.0;
+        style.spacing.slider_width = 104.0;
+        style.spacing.slider_rail_height = 4.0;
+        style.spacing.button_padding = vec2(8.0, 2.0);
+        style.spacing.item_spacing.x = 6.0;
+        style.visuals.selection.bg_fill = p.accent;
+        let track_bg = if p.dark { p.bg } else { p.surface2 };
+        style.visuals.widgets.inactive.bg_fill = track_bg;
+        style.visuals.widgets.inactive.weak_bg_fill = track_bg;
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.line_soft());
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.5_f32, p.fg);
+        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.accent);
+        style.visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.accent);
+        add(ui)
+    })
+    .inner
+}
+
+fn compact_readout_pill(ui: &mut Ui, p: &Palette, text: &str, previewing: bool) {
+    let fill = if previewing {
+        crate::theme::blend(p.surface, p.accent, if p.dark { 0.16 } else { 0.10 })
+    } else {
+        p.bg
+    };
+    let border = if previewing { p.accent } else { p.line_soft() };
+    let fg = if previewing { p.accent } else { p.fg };
+    Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.set_min_height(18.0);
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::monospace(11.5))
+                    .color(fg),
+            );
+        });
+}
+
+fn compact_reset_btn(ui: &mut Ui, p: &Palette, enabled: bool) -> egui::Response {
+    let fg = if enabled { p.fg } else { p.faint };
+    let b = egui::Button::new(RichText::new("Reset").size(11.5).color(fg))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, if enabled { p.line } else { p.line_soft() }))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(vec2(0.0, 22.0));
+    let resp = ui.add_enabled(enabled, b);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Shared commit-on-release state machine for compact sliders. Holds `draft` during pointer drags
+/// (preventing mid-drag layout/zoom thrash or disk-save spam) and commits once on release or click/keys.
+fn slider_commit_on_release<T: Copy>(
+    ui: &Ui,
+    resp: &eframe::egui::Response,
+    value: T,
+    draft: &mut Option<T>,
+    applied: T,
+    differs: impl FnOnce(T, T) -> bool,
+) -> Option<T> {
+    if resp.drag_started() || resp.dragged() {
+        *draft = Some(value);
+        None
+    } else if resp.drag_stopped() {
+        let committed = draft.take().unwrap_or(value);
+        differs(committed, applied).then_some(committed)
+    } else if resp.changed() {
+        *draft = None;
+        differs(value, applied).then_some(value)
+    } else if draft.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        let committed = draft.take().unwrap_or(value);
+        differs(committed, applied).then_some(committed)
+    } else {
+        None
+    }
+}
+
+fn render_zoom_preview_strip(ui: &mut Ui, p: &Palette, preview: f32, applied_zoom: f32) {
+    let rel = (preview / applied_zoom.max(0.5)).clamp(0.6, 1.8);
+    let pct = (preview * 100.0).round() as i32;
+    ui.add_space(6.0);
+    Frame::default()
+        .fill(crate::theme::blend(p.surface, p.accent, if p.dark { 0.08 } else { 0.05 }))
+        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Live preview — Hold Right Ctrl to dictate naturally.")
+                    .font(FontId::proportional((14.0 * rel).clamp(10.0, 24.0)))
+                    .strong()
+                    .color(p.fg),
+            );
+            ui.label(
+                RichText::new(format!("Release slider to apply {pct}% across Draftr"))
+                    .font(FontId::proportional((11.5 * rel).clamp(9.0, 18.0)))
+                    .color(p.muted),
+            );
+        });
+}
+
 // ---------------------------------------------------------------------------
 // Section 1: General
 // ---------------------------------------------------------------------------
@@ -1803,7 +1916,7 @@ fn render_voice_ai(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    render_voice_local_ai_card(ui, p, view, actions);
+    render_voice_local_ai_card(ui, p, view, state, actions);
     ui.add_space(12.0);
 
     let avail_w = ui.available_width();
@@ -1853,6 +1966,7 @@ fn render_voice_local_ai_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let (status_lbl, status_tint) = format_local_ai_status_pill(view, p);
@@ -2090,23 +2204,32 @@ fn render_voice_local_ai_card(
                         "Automatically unloads to 0 MB VRAM after idle timeout, or immediately when a fullscreen 3D game launches.",
                     ),
                     |ui| {
-                        let mut idle_secs = view
-                            .settings
-                            .local_ai_idle_unload_secs
-                            .clamp(60, 600);
-                        let slider = Slider::new(&mut idle_secs, 60..=600)
-                            .step_by(30.0)
-                            .custom_formatter(|v, _| {
-                                let s = v.round() as u64;
-                                if s % 60 == 0 {
-                                    format!("{s}s ({}m)", s / 60)
-                                } else {
-                                    format!("{s}s")
-                                }
-                            });
-                        if ui.add(slider).changed() {
-                            actions.push(UiAction::SetLocalAiIdleUnloadSecs(idle_secs));
-                        }
+                        let applied_secs = view.settings.local_ai_idle_unload_secs.clamp(60, 600);
+                        let mut idle_secs = state.idle_unload_draft.unwrap_or(applied_secs).clamp(60, 600);
+                        let previewing = state.idle_unload_draft.is_some();
+                        let label = if idle_secs % 60 == 0 {
+                            format!("{idle_secs}s ({}m)", idle_secs / 60)
+                        } else {
+                            format!("{idle_secs}s")
+                        };
+                        compact_slider_scope(ui, p, |ui| {
+                            let slider = Slider::new(&mut idle_secs, 60..=600)
+                                .step_by(30.0)
+                                .show_value(false)
+                                .trailing_fill(true);
+                            let resp = ui.add(slider);
+                            compact_readout_pill(ui, p, &label, previewing);
+                            if let Some(committed) = slider_commit_on_release(
+                                ui,
+                                &resp,
+                                idle_secs,
+                                &mut state.idle_unload_draft,
+                                applied_secs,
+                                |a, b| a != b,
+                            ) {
+                                actions.push(UiAction::SetLocalAiIdleUnloadSecs(committed));
+                            }
+                        });
                     },
                 );
             },
@@ -2887,6 +3010,7 @@ fn render_appearance(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     // Color scheme card
@@ -3005,26 +3129,44 @@ fn render_appearance(
 
     // Text size / Zoom + Screen-share privacy, Creator Mode & Sidebar default
     widgets::frame_titled(ui, p, "Display & Privacy", None, false, |ui| {
+        let applied_zoom = view.settings.zoom.clamp(0.85, 1.35);
         setting_row(
             ui,
             p,
             "Text size / Zoom",
             Some("Scale interface text and controls across Draftr."),
             |ui| {
-                let can_reset = (view.settings.zoom - 1.0).abs() > 0.005;
-                if widgets::secondary_btn(ui, p, "Reset (100%)", can_reset).clicked() {
-                    actions.push(UiAction::SetZoom(1.0));
-                }
-                ui.add_space(6.0);
-                let mut zoom = view.settings.zoom.clamp(0.85, 1.35);
-                let slider = Slider::new(&mut zoom, 0.85..=1.35)
-                    .step_by(0.05)
-                    .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32));
-                if ui.add(slider).changed() {
-                    actions.push(UiAction::SetZoom(zoom));
-                }
+                let mut zoom = state.zoom_draft.unwrap_or(applied_zoom).clamp(0.85, 1.35);
+                let previewing = state.zoom_draft.is_some();
+                let can_reset = (zoom - 1.0).abs() > 0.005 || (applied_zoom - 1.0).abs() > 0.005;
+                let pct = format!("{}%", (zoom * 100.0).round() as i32);
+                compact_slider_scope(ui, p, |ui| {
+                    if compact_reset_btn(ui, p, can_reset).clicked() {
+                        state.zoom_draft = None;
+                        actions.push(UiAction::SetZoom(1.0));
+                    }
+                    let slider = Slider::new(&mut zoom, 0.85..=1.35)
+                        .step_by(0.05)
+                        .show_value(false)
+                        .trailing_fill(true);
+                    let resp = ui.add(slider);
+                    compact_readout_pill(ui, p, &pct, previewing);
+                    if let Some(committed) = slider_commit_on_release(
+                        ui,
+                        &resp,
+                        zoom,
+                        &mut state.zoom_draft,
+                        applied_zoom,
+                        |a, b| (a - b).abs() > 0.001,
+                    ) {
+                        actions.push(UiAction::SetZoom(committed));
+                    }
+                });
             },
         );
+        if let Some(preview) = state.zoom_draft {
+            render_zoom_preview_strip(ui, p, preview, applied_zoom);
+        }
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
@@ -4718,5 +4860,308 @@ mod tests {
         assert!(hk_joined.contains("Mouse Forward"));
         assert!(hk_joined.contains("Mouse Middle"));
         assert!(hk_joined.contains("Non-consuming"));
+    }
+
+    #[test]
+    fn zoom_slider_is_compact_previews_during_drag_and_commits_on_release() {
+        use crate::engine::{EngineState, FileImportSnapshot, Phase};
+        use crate::storage::{HistoryEntry, Settings};
+        use crate::theme::{LayoutId, ThemeId};
+        use crate::updater::UpdateSnapshot;
+        use std::collections::VecDeque;
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("semibold".into()),
+            fonts
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Name("humanist".into()),
+            fonts
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut settings = Settings::default();
+        settings.layout = LayoutId::Sidebar;
+        settings.zoom = 1.0;
+
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history: Vec<HistoryEntry> = Vec::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let favorites = Vec::new();
+        let vocab_suggestions = Vec::new();
+        let models = Vec::new();
+        let mics = Vec::new();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = crate::ui::test_stores();
+
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::Appearance,
+            ..Default::default()
+        };
+
+        // 1. Verify compact slider & Reset button geometry (<= 24 px height)
+        let mut slider_rect = egui::Rect::NOTHING;
+        let mut reset_btn_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let applied_zoom = settings.zoom;
+                    setting_row(ui, &p, "Text size / Zoom", Some("desc"), |ui| {
+                        let mut zoom = ui_state.zoom_draft.unwrap_or(applied_zoom);
+                        compact_slider_scope(ui, &p, |ui| {
+                            reset_btn_rect = compact_reset_btn(ui, &p, true).rect;
+                            let slider = Slider::new(&mut zoom, 0.85..=1.35)
+                                .step_by(0.05)
+                                .show_value(false)
+                                .trailing_fill(true);
+                            slider_rect = ui.add(slider).rect;
+                            compact_readout_pill(ui, &p, "100%", false);
+                        });
+                    });
+                });
+            },
+        );
+        assert!(
+            slider_rect.height() <= 24.0,
+            "Compact zoom slider must stay <= 24px tall to match 20px toggles, got {}",
+            slider_rect.height()
+        );
+        assert!(
+            reset_btn_rect.height() <= 24.0,
+            "Compact Reset button must stay <= 24px tall, got {}",
+            reset_btn_rect.height()
+        );
+
+        let run_appearance_frame = |ui_state: &mut SettingsUiState,
+                                    settings: &Settings,
+                                    events: Vec<Event>,
+                                    actions: &mut Vec<UiAction>| {
+            let view = UiView {
+                page: crate::app::Page::Settings,
+                settings,
+                snap: &snap,
+                levels: &levels,
+                history: &history,
+                history_stats: &history_stats,
+                favorites: &favorites,
+                vocab_suggestions: &vocab_suggestions,
+                models: &models,
+                ollama_available: false,
+                mics: &mics,
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &stores.unified_tasks,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &stores.tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 1600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_appearance(ui, &p, &view, ui_state, actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => out.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_t(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes
+                .iter()
+                .for_each(|c| collect_t(&c.shape, &mut texts));
+            texts
+        };
+
+        // 2. Locate real slider & Reset positions inside render_appearance
+        let mut init_actions = Vec::new();
+        let init_texts = run_appearance_frame(&mut ui_state, &settings, vec![], &mut init_actions);
+        let pct_rect = init_texts
+            .iter()
+            .find(|(t, _)| t == "100%")
+            .map(|(_, r)| *r)
+            .expect("100% readout pill must render in Appearance");
+        let real_reset_rect = init_texts
+            .iter()
+            .find(|(t, _)| t == "Reset")
+            .map(|(_, r)| *r)
+            .expect("Reset button must render in Appearance");
+        let start_pos = pos2((pct_rect.right() + real_reset_rect.left()) * 0.5, pct_rect.center().y);
+        let drag_pos = pos2(real_reset_rect.left() - 22.0, pct_rect.center().y);
+
+        // 3. Press and drag mid-flight: must hold zoom_draft, show live preview, and emit ZERO SetZoom
+        let mut mid_actions = Vec::new();
+        let _ = run_appearance_frame(
+            &mut ui_state,
+            &settings,
+            vec![
+                Event::PointerMoved(start_pos),
+                Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut mid_actions,
+        );
+        let mid_texts = run_appearance_frame(
+            &mut ui_state,
+            &settings,
+            vec![Event::PointerMoved(drag_pos)],
+            &mut mid_actions,
+        );
+        let mid_joined: String = mid_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            mid_actions.iter().all(|a| !matches!(a, UiAction::SetZoom(_))),
+            "Mid-drag must NOT emit UiAction::SetZoom (would cause zoom feedback glitch), got {mid_actions:?}"
+        );
+        assert!(
+            ui_state.zoom_draft.is_some_and(|z| z > 1.05),
+            "Expected zoom_draft > 1.05 during drag, got {:?}",
+            ui_state.zoom_draft
+        );
+        assert!(mid_joined.contains("Live preview"));
+        assert!(mid_joined.contains("Release slider to apply"));
+
+        // 4. Release pointer: must clear zoom_draft and emit exactly ONE SetZoom(> 1.05)
+        let mut release_actions = Vec::new();
+        let _ = run_appearance_frame(
+            &mut ui_state,
+            &settings,
+            vec![Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut release_actions,
+        );
+        assert!(ui_state.zoom_draft.is_none());
+        let zoom_commits: Vec<f32> = release_actions
+            .iter()
+            .filter_map(|a| match a {
+                UiAction::SetZoom(z) => Some(*z),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            zoom_commits.len(),
+            1,
+            "Expected exactly 1 SetZoom on release, got {zoom_commits:?}"
+        );
+        assert!(zoom_commits[0] > 1.05);
+
+        // 5. Apply committed zoom, then click Reset -> emits SetZoom(1.0)
+        settings.zoom = zoom_commits[0];
+        let mut dummy_actions = Vec::new();
+        let mut reset_actions = Vec::new();
+        let _ = run_appearance_frame(
+            &mut ui_state,
+            &settings,
+            vec![
+                Event::PointerMoved(real_reset_rect.center()),
+                Event::PointerButton {
+                    pos: real_reset_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut dummy_actions,
+        );
+        let _ = run_appearance_frame(
+            &mut ui_state,
+            &settings,
+            vec![Event::PointerButton {
+                pos: real_reset_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut reset_actions,
+        );
+        assert!(
+            reset_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::SetZoom(z) if (*z - 1.0).abs() < 0.001)),
+            "Clicking Reset must emit SetZoom(1.0), got {reset_actions:?}"
+        );
+        assert!(ui_state.zoom_draft.is_none());
     }
 }

@@ -2873,7 +2873,11 @@ impl DraftrApp {
                 }
                 UiAction::SetTheme(t) => self.settings.theme = t,
                 UiAction::SetLayout(l) => self.settings.layout = l,
-                UiAction::SetZoom(z) => self.settings.zoom = z.clamp(0.85, 1.35),
+                UiAction::SetZoom(z) => {
+                    let snapped = ((z.clamp(0.85, 1.35) * 20.0).round() / 20.0).clamp(0.85, 1.35);
+                    self.settings.zoom = snapped;
+                    self.settings_ui.zoom_draft = None;
+                }
                 UiAction::SetPromptTarget(t) => self.settings.prompt_target = t,
                 UiAction::SetPromptEngine(p) => self.settings.prompt_engine = p,
                 UiAction::SetPromptJudge(p) => self.settings.prompt_judge = p,
@@ -3934,6 +3938,7 @@ impl DraftrApp {
                 }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
                     self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
+                    self.settings_ui.idle_unload_draft = None;
                 }
                 UiAction::InstallLocalLlm(model_id) => {
                     let res = self.installer.start(

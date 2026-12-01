@@ -435,6 +435,8 @@ pub struct SettingsUiState {
     pub vibe_root_error: Option<String>,
     pub mcp_client_tab: String,
     pub mcp_test_status: Option<Result<String, String>>,
+    pub zoom_draft: Option<f32>,
+    pub idle_unload_draft: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
