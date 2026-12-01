@@ -2,9 +2,11 @@
 
 #[allow(unused_imports)]
 use crate::app::Page;
+use crate::call_detect::DetectedCall;
 use crate::engine::{EngineState, Phase};
 use crate::storage::{PromptProvider, PromptTarget};
 use crate::theme::{blend, Palette};
+use crate::tour::{MicQuizState, MicQuizStep, TourRegistry, NOISE_FLOOR_DURATION_SECS};
 use crate::ui::{
     widgets, DictateUiState, FloatingAnnotationState, LabAssessmentView, LabUiState, SettingsSection,
     UiAction, UiView,
@@ -14,6 +16,7 @@ use eframe::egui::{
     Key, Layout, Margin, Modifiers, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape,
     Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
+use std::collections::VecDeque;
 
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
 pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
@@ -21,6 +24,180 @@ pub const LAB_ANNOTATION_DRAFT_ID: &str = "lab_annotation_draft";
 pub const LAB_FLOATING_ANNOTATION_ID: &str = "lab_floating_annotation_note";
 pub const DICTATE_SANDBOX_ID: &str = "dictate_sandbox_editor";
 pub const DICTATE_VOCAB_ID: &str = "dictate_vocab_editor";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomeInfoBanner {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub body: &'static str,
+    pub cta_label: &'static str,
+}
+
+/// Priority-ordered contextual Home tip / tutorial cards (dismissible via `settings.dismissed_banners`).
+pub const HOME_INFO_BANNERS: &[HomeInfoBanner] = &[
+    HomeInfoBanner {
+        id: "hub_banner_quiet_mic",
+        title: "Working around other people?",
+        body: "Calibrate Quiet Mode & your mic in 30 seconds so you can dictate softly anywhere.",
+        cta_label: "Show me how",
+    },
+    HomeInfoBanner {
+        id: "hub_banner_mcp_cli",
+        title: "Connect Claude, Cursor, or Antigravity",
+        body: "Search your local meetings, tasks, and notes via Draftr's 0-MB-idle MCP server & CLI.",
+        cta_label: "Set up MCP",
+    },
+    HomeInfoBanner {
+        id: "hub_banner_transforms",
+        title: "Transforms work anywhere you write",
+        body: "Create 1-click rewrite recipes with live diffs and automatic per-app polish.",
+        cta_label: "Explore Transforms",
+    },
+    HomeInfoBanner {
+        id: "hub_banner_mouse_controller",
+        title: "Dictate with a mouse button or controller",
+        body: "Bind side mouse buttons or Xbox triggers alongside your keyboard hotkey.",
+        cta_label: "Configure hotkey",
+    },
+    HomeInfoBanner {
+        id: "hub_banner_spotlight_tour",
+        title: "Take a 2-minute interactive spotlight tour",
+        body: "Walk through every Draftr feature with live highlights.",
+        cta_label: "Start tour",
+    },
+];
+
+pub(crate) fn home_banner_cta_action(id: &str) -> UiAction {
+    match id {
+        "hub_banner_quiet_mic" => UiAction::MicQuizOpen,
+        "hub_banner_mcp_cli" => UiAction::OpenSettingsSection(SettingsSection::Integrations),
+        "hub_banner_transforms" => UiAction::GoPage(Page::Transforms),
+        "hub_banner_mouse_controller" => UiAction::OpenHotkeyPicker,
+        "hub_banner_spotlight_tour" => UiAction::TourStart,
+        _ => UiAction::TourStart,
+    }
+}
+
+/// Returns all non-dismissed Home info banners in strict priority order.
+pub(crate) fn visible_home_banners(dismissed: &[String]) -> Vec<&'static HomeInfoBanner> {
+    HOME_INFO_BANNERS
+        .iter()
+        .filter(|b| !dismissed.iter().any(|d| d == b.id))
+        .collect()
+}
+
+/// Selects the active carousel banner from the priority-ordered non-dismissed list.
+/// Resets `active_idx` to `0` when all banners are dismissed or when the previous index
+/// falls past the end of the remaining list so dismissals cascade cleanly in priority order.
+pub(crate) fn select_active_home_banner(
+    dismissed: &[String],
+    active_idx: &mut usize,
+) -> Option<(&'static HomeInfoBanner, usize, usize)> {
+    let visible = visible_home_banners(dismissed);
+    if visible.is_empty() {
+        *active_idx = 0;
+        return None;
+    }
+    if *active_idx >= visible.len() {
+        *active_idx = 0;
+    }
+    Some((visible[*active_idx], *active_idx, visible.len()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAiStripState {
+    LoadedGpu {
+        label: String,
+        can_unload: bool,
+        idle_unload_secs: u64,
+    },
+    LoadedCpu {
+        label: String,
+        can_unload: bool,
+    },
+    ReadyIdle {
+        label: String,
+        model_name: Option<String>,
+    },
+    NotInstalled {
+        label: String,
+    },
+}
+
+pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
+    let st = view.local_llm_status;
+    if st.running {
+        let model_id = st
+            .model_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(view.settings.local_ai_model_id.as_str());
+        let entry = crate::local_llm::find_catalog_entry(model_id);
+        let can_unload = st.in_flight == 0;
+        if st.cpu_fallback {
+            LocalAiStripState::LoadedCpu {
+                label: "Local AI: Loaded (CPU · 0 MB VRAM)".to_owned(),
+                can_unload,
+            }
+        } else if let Some(entry) = entry {
+            LocalAiStripState::LoadedGpu {
+                label: format!("Local AI: Loaded (~{} MB VRAM)", entry.est_vram_mb),
+                can_unload,
+                idle_unload_secs: st.idle_unload_secs,
+            }
+        } else {
+            LocalAiStripState::LoadedGpu {
+                label: "Local AI: Loaded".to_owned(),
+                can_unload,
+                idle_unload_secs: st.idle_unload_secs,
+            }
+        }
+    } else if st.runtime_installed && !view.installed_local_llm_ids.is_empty() {
+        let model_name = crate::local_llm::find_catalog_entry(&view.settings.local_ai_model_id)
+            .map(|e| e.name.to_owned());
+        LocalAiStripState::ReadyIdle {
+            label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
+            model_name,
+        }
+    } else {
+        LocalAiStripState::NotInstalled {
+            label: "Built-in AI not installed".to_owned(),
+        }
+    }
+}
+
+pub(crate) fn mic_quiz_step_index(step: MicQuizStep) -> usize {
+    match step {
+        MicQuizStep::NoiseFloor => 0,
+        MicQuizStep::WhisperTest => 1,
+        MicQuizStep::Recommendations => 2,
+    }
+}
+
+pub(crate) fn mic_quiz_live_rms(quiz: &MicQuizState, levels: &VecDeque<f32>) -> f32 {
+    let from_quiz = if quiz.sampling {
+        match quiz.step {
+            MicQuizStep::NoiseFloor => quiz.noise_samples.last().copied(),
+            MicQuizStep::WhisperTest => quiz.speech_samples.last().copied(),
+            MicQuizStep::Recommendations => None,
+        }
+    } else {
+        None
+    };
+    from_quiz
+        .or_else(|| levels.back().copied())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0)
+}
+
+/// Maps linear RMS (`0.0..=1.0`) to a perceptual `0.0..=1.0` meter fraction spanning `-60..0 dBFS`.
+pub(crate) fn mic_quiz_rms_bar_fraction(rms: f32) -> f32 {
+    if rms <= 0.0001 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.clamp(1e-5, 1.0).log10();
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
 
 fn render_ask_screen_btn(
     ui: &mut Ui,
@@ -136,6 +313,970 @@ fn render_assistant_reply_card(
         });
 }
 
+/// Render the crisp top accent banner when WASAPI read-only call auto-detect spots an active call.
+pub fn render_active_call_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    call: &DetectedCall,
+    actions: &mut Vec<UiAction>,
+) {
+    let heading = format!(
+        "Active call detected in {} — Start bot-free recording?",
+        call.app_name
+    );
+    let subline = call
+        .window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Captures mic + system audio locally with zero meeting bots.");
+    let fill = p.info_banner_fill();
+    let border = blend(p.line_soft(), p.accent, if p.dark { 0.65 } else { 0.55 });
+    Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.25_f32, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                ui.painter().rect_filled(
+                    icon_r,
+                    CornerRadius::same(7),
+                    blend(fill, p.accent, if p.dark { 0.22 } else { 0.16 }),
+                );
+                widgets::draw_icon(ui.painter(), icon_r.shrink(5.0), widgets::Icon::Meetings, p.accent);
+                ui.add_space(6.0);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (x_rect, x_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    let x_col = if x_resp.hovered() { p.fg } else { p.muted };
+                    if x_resp.hovered() {
+                        ui.painter().rect_filled(
+                            x_rect,
+                            CornerRadius::same(6),
+                            blend(fill, p.surface2, 0.7),
+                        );
+                    }
+                    widgets::draw_close_x(ui.painter(), x_rect, x_col);
+                    if x_resp
+                        .on_hover_text("Dismiss call alert")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.push(UiAction::CallDismiss);
+                    }
+
+                    ui.add_space(4.0);
+                    let text_w = ui.available_width().max(120.0);
+                    ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(text_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&heading).size(13.5).strong().color(p.fg),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(subline).size(12.0).color(p.muted))
+                                .wrap(),
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::primary_btn(ui, p, "Record meeting", true).clicked() {
+                    actions.push(UiAction::CallRecordNow);
+                }
+                if widgets::secondary_btn(ui, p, "Snooze 30m", true).clicked() {
+                    actions.push(UiAction::CallSnooze30m);
+                }
+            });
+        });
+    ui.add_space(10.0);
+}
+
+fn paint_carousel_chevron(painter: &egui::Painter, rect: Rect, next: bool, color: Color32) {
+    let c = rect.center();
+    let dx = 2.6_f32;
+    let dy = 3.6_f32;
+    let st = Stroke::new(1.4_f32, color);
+    if next {
+        painter.add(Shape::line(
+            vec![
+                pos2(c.x - dx * 0.6, c.y - dy),
+                pos2(c.x + dx, c.y),
+                pos2(c.x - dx * 0.6, c.y + dy),
+            ],
+            st,
+        ));
+    } else {
+        painter.add(Shape::line(
+            vec![
+                pos2(c.x + dx * 0.6, c.y - dy),
+                pos2(c.x - dx, c.y),
+                pos2(c.x + dx * 0.6, c.y + dy),
+            ],
+            st,
+        ));
+    }
+}
+
+fn render_home_info_cards(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    dictate_ui: &mut DictateUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    if let Some((banner, idx, total)) =
+        select_active_home_banner(&view.settings.dismissed_banners, &mut dictate_ui.active_info_card_idx)
+    {
+        let mut cta_clicked = false;
+        let mut dismissed = false;
+        let card_resp = widgets::info_banner_card(
+            ui,
+            p,
+            banner.id,
+            banner.title,
+            banner.body,
+            banner.cta_label,
+            || cta_clicked = true,
+            || dismissed = true,
+        );
+        if cta_clicked {
+            actions.push(home_banner_cta_action(banner.id));
+        }
+        if dismissed {
+            actions.push(UiAction::DismissInfoBanner(banner.id.to_owned()));
+        }
+        view.tour_registry.track("dictate.info_cards", &card_resp);
+
+        if total > 1 {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("Tip {} of {}", idx + 1, total))
+                        .size(11.5)
+                        .color(p.faint),
+                );
+                for dot_i in 0..total {
+                    let active = dot_i == idx;
+                    let (dot_r, dot_resp) =
+                        ui.allocate_exact_size(vec2(if active { 14.0 } else { 8.0 }, 12.0), Sense::click());
+                    let pill = Rect::from_center_size(
+                        dot_r.center(),
+                        vec2(if active { 12.0 } else { 5.0 }, 5.0),
+                    );
+                    ui.painter().rect_filled(
+                        pill,
+                        CornerRadius::same(3),
+                        if active { p.accent } else { p.line },
+                    );
+                    if dot_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Show tip {}", dot_i + 1))
+                        .clicked()
+                    {
+                        dictate_ui.active_info_card_idx = dot_i;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (next_r, next_resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                    if next_resp.hovered() {
+                        ui.painter().rect_filled(next_r, CornerRadius::same(5), p.surface2);
+                    }
+                    paint_carousel_chevron(
+                        ui.painter(),
+                        next_r,
+                        true,
+                        if next_resp.hovered() { p.fg } else { p.muted },
+                    );
+                    if next_resp
+                        .on_hover_text("Next tip")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        dictate_ui.active_info_card_idx = (idx + 1) % total;
+                    }
+
+                    let (prev_r, prev_resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                    if prev_resp.hovered() {
+                        ui.painter().rect_filled(prev_r, CornerRadius::same(5), p.surface2);
+                    }
+                    paint_carousel_chevron(
+                        ui.painter(),
+                        prev_r,
+                        false,
+                        if prev_resp.hovered() { p.fg } else { p.muted },
+                    );
+                    if prev_resp
+                        .on_hover_text("Previous tip")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        dictate_ui.active_info_card_idx = (idx + total - 1) % total;
+                    }
+                });
+            });
+        }
+        ui.add_space(if ui.available_width() < 540.0 { 6.0 } else { 10.0 });
+    } else {
+        // Subtle restore link shown only when all Home banners have been dismissed.
+        let strip_resp = ui
+            .horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let link_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new("Restore tips").size(11.5).color(p.muted),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Bring back dismissed Home tip cards");
+                    if link_resp.hovered() {
+                        let r = link_resp.rect;
+                        ui.painter().line_segment(
+                            [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
+                            Stroke::new(1.0_f32, p.accent),
+                        );
+                    }
+                    if link_resp.clicked() {
+                        dictate_ui.active_info_card_idx = 0;
+                        actions.push(UiAction::RestoreAllInfoBanners);
+                    }
+                });
+            })
+            .response;
+        view.tour_registry.track("dictate.info_cards", &strip_resp);
+        ui.add_space(6.0);
+    }
+}
+
+fn render_local_ai_status_strip(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let strip_state = local_ai_strip_state(view);
+    let dot_color = match &strip_state {
+        LocalAiStripState::LoadedGpu { .. } => p.amber,
+        LocalAiStripState::LoadedCpu { .. } | LocalAiStripState::ReadyIdle { .. } => p.green,
+        LocalAiStripState::NotInstalled { .. } => p.muted,
+    };
+
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                draw_status_dot(ui, dot_color, false, view.time_secs);
+
+                match &strip_state {
+                    LocalAiStripState::LoadedGpu {
+                        label,
+                        can_unload,
+                        idle_unload_secs,
+                    } => {
+                        ui.label(RichText::new(label).size(12.5).strong().color(p.fg));
+                        let btn = widgets::secondary_btn(ui, p, "Unload GPU", *can_unload)
+                            .on_hover_text("Stop local AI worker immediately and free GPU VRAM to 0 MB")
+                            .on_disabled_hover_text("Waiting for active local AI request to finish");
+                        if btn.clicked() {
+                            actions.push(UiAction::UnloadLocalAiNow);
+                        }
+                        if *idle_unload_secs > 0 {
+                            ui.label(
+                                RichText::new(format!("auto-unloads after {}s idle", idle_unload_secs))
+                                    .size(11.5)
+                                    .color(p.faint),
+                            );
+                        }
+                    }
+                    LocalAiStripState::LoadedCpu { label, can_unload } => {
+                        ui.label(RichText::new(label).size(12.5).strong().color(p.fg));
+                        let btn = widgets::secondary_btn(ui, p, "Unload GPU", *can_unload)
+                            .on_hover_text("Stop local AI worker process immediately")
+                            .on_disabled_hover_text("Waiting for active local AI request to finish");
+                        if btn.clicked() {
+                            actions.push(UiAction::UnloadLocalAiNow);
+                        }
+                    }
+                    LocalAiStripState::ReadyIdle { label, model_name } => {
+                        ui.label(RichText::new(label).size(12.5).strong().color(p.fg));
+                        if let Some(name) = model_name {
+                            widgets::badge(ui, p, name, Some(p.green));
+                        }
+                    }
+                    LocalAiStripState::NotInstalled { label } => {
+                        ui.label(RichText::new(label).size(12.5).color(p.muted));
+                        if widgets::secondary_btn(ui, p, "Install Built-in AI", true)
+                            .on_hover_text("Open Settings → Voice & AI to install zero-setup local AI")
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
+                        }
+                    }
+                }
+
+                // Quick Quiet Mode toggle pill (also provides the `dictate.quiet` spotlight anchor)
+                let quiet_on = view.settings.quiet_mode;
+                let quiet_label = if quiet_on {
+                    "Quiet Mode: ON"
+                } else {
+                    "Quiet Mode: OFF"
+                };
+                let quiet_fill = if quiet_on {
+                    blend(p.surface2, p.accent, if p.dark { 0.22 } else { 0.14 })
+                } else {
+                    p.surface2
+                };
+                let quiet_stroke = if quiet_on {
+                    Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.65))
+                } else {
+                    Stroke::new(1.0_f32, p.line_soft())
+                };
+                let quiet_btn = egui::Button::new(
+                    RichText::new(quiet_label)
+                        .size(11.5)
+                        .strong()
+                        .color(if quiet_on { p.fg } else { p.muted }),
+                )
+                .fill(quiet_fill)
+                .stroke(quiet_stroke)
+                .corner_radius(CornerRadius::same(99))
+                .min_size(vec2(0.0, 24.0));
+                let quiet_resp = ui
+                    .add(quiet_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Toggle boosted whisper sensitivity for quiet rooms");
+                view.tour_registry.track("dictate.quiet", &quiet_resp);
+                if quiet_resp.clicked() {
+                    actions.push(UiAction::SetQuietMode(!quiet_on));
+                }
+            });
+
+            if let Some(err) = view
+                .local_llm_status
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(p.rec)).wrap());
+            }
+        });
+}
+
+fn paint_rms_meter(
+    ui: &mut Ui,
+    p: &Palette,
+    live_rms: f32,
+    peak_rms: Option<f32>,
+    floor_rms: Option<f32>,
+    label: &str,
+) {
+    let frac = mic_quiz_rms_bar_fraction(live_rms);
+    let db = if live_rms <= 0.0001 {
+        None
+    } else {
+        Some(20.0 * live_rms.clamp(1e-5, 1.0).log10())
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let readout = match db {
+                Some(v) => format!("{v:.0} dBFS"),
+                None => "Silent".to_owned(),
+            };
+            ui.label(
+                RichText::new(readout)
+                    .font(FontId::monospace(11.5))
+                    .color(p.muted),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    let bar_w = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), p.surface2);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, p.line_soft()),
+        StrokeKind::Inside,
+    );
+
+    if frac > 0.01 {
+        let fill_color = if live_rms >= 0.85 {
+            p.rec
+        } else if live_rms >= 0.02 {
+            p.green
+        } else {
+            p.accent
+        };
+        let fill_w = (rect.width() * frac).clamp(6.0, rect.width());
+        let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, CornerRadius::same(6), fill_color);
+    }
+
+    // Optional ambient floor marker
+    if let Some(floor) = floor_rms.filter(|v| *v > 0.0001) {
+        let fx = rect.left() + rect.width() * mic_quiz_rms_bar_fraction(floor);
+        painter.line_segment(
+            [pos2(fx, rect.top() + 1.0), pos2(fx, rect.bottom() - 1.0)],
+            Stroke::new(1.5_f32, p.muted),
+        );
+    }
+
+    // Optional speech peak hold marker
+    if let Some(peak) = peak_rms.filter(|v| *v > 0.0001) {
+        let px = rect.left() + rect.width() * mic_quiz_rms_bar_fraction(peak);
+        painter.line_segment(
+            [pos2(px, rect.top() + 1.0), pos2(px, rect.bottom() - 1.0)],
+            Stroke::new(2.0_f32, p.amber),
+        );
+    }
+}
+
+fn render_mic_quiz_device_picker(
+    ui: &mut Ui,
+    p: &Palette,
+    quiz: &MicQuizState,
+    mics: &[String],
+    id_salt: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        ui.label(RichText::new("Microphone:").size(12.5).color(p.muted));
+        let current = if quiz.selected_mic.trim().is_empty() {
+            "System default"
+        } else {
+            quiz.selected_mic.as_str()
+        };
+        ComboBox::from_id_salt(id_salt)
+            .selected_text(current)
+            .width((ui.available_width() - 96.0).clamp(140.0, 260.0))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(quiz.selected_mic.is_empty(), "System default")
+                    .clicked()
+                {
+                    actions.push(UiAction::MicQuizSelectMic(String::new()));
+                }
+                for m in mics {
+                    if ui.selectable_label(quiz.selected_mic == *m, m).clicked() {
+                        actions.push(UiAction::MicQuizSelectMic(m.clone()));
+                    }
+                }
+            });
+    });
+}
+
+fn render_mic_quiz_progress_segments(
+    ui: &mut Ui,
+    p: &Palette,
+    step: MicQuizStep,
+    sampling: bool,
+    elapsed_secs: f32,
+) {
+    let active_idx = mic_quiz_step_index(step);
+    let labels = ["1. Room noise", "2. Whisper test", "3. Results"];
+    let gap = 8.0_f32;
+    let avail_w = ui.available_width().max(180.0);
+    let seg_w = ((avail_w - gap * 2.0) / 3.0).max(52.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, label) in labels.iter().enumerate() {
+            ui.allocate_ui_with_layout(vec2(seg_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(seg_w);
+                let (bar_r, _) = ui.allocate_exact_size(vec2(seg_w, 6.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(bar_r, CornerRadius::same(3), p.surface2);
+                if i < active_idx {
+                    painter.rect_filled(bar_r, CornerRadius::same(3), p.green);
+                } else if i == active_idx {
+                    let frac = if step == MicQuizStep::NoiseFloor && sampling {
+                        (elapsed_secs / NOISE_FLOOR_DURATION_SECS).clamp(0.15, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let fill_r = Rect::from_min_size(
+                        bar_r.min,
+                        vec2((bar_r.width() * frac).max(6.0), bar_r.height()),
+                    );
+                    painter.rect_filled(fill_r, CornerRadius::same(3), p.accent);
+                } else {
+                    painter.rect_stroke(
+                        bar_r,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0_f32, p.line_soft()),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if i < active_idx {
+                        let (chk_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                        widgets::draw_icon(ui.painter(), chk_r, widgets::Icon::Check, p.green);
+                    }
+                    let text_col = if i == active_idx {
+                        p.fg
+                    } else if i < active_idx {
+                        p.green
+                    } else {
+                        p.faint
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(*label).size(11.0).color(text_col))
+                            .truncate(),
+                    );
+                });
+            });
+        }
+    });
+}
+
+/// Interactive 3-step Mic & Quiet-Room Calibration Quiz modal.
+/// Idempotent per frame so calling from `render_dictate` or globally from `app.rs` never double-renders.
+pub fn render_mic_quiz_modal(
+    ctx: &egui::Context,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let quiz = view.mic_quiz;
+    if !quiz.open {
+        return;
+    }
+
+    let pass_nr = ctx.cumulative_pass_nr();
+    let guard_id = egui::Id::new("draftr_mic_quiz_rendered_pass");
+    let already_rendered = ctx.data(|d| d.get_temp::<u64>(guard_id)) == Some(pass_nr);
+    if already_rendered {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(guard_id, pass_nr));
+
+    let screen = ctx.screen_rect();
+    let modal_w = (screen.width() - 32.0).clamp(280.0, 468.0);
+
+    // Dimmed full-screen backdrop
+    egui::Area::new(egui::Id::new("draftr_mic_quiz_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
+        });
+
+    let live_rms = mic_quiz_live_rms(quiz, view.levels);
+    let hotkey_text = if view.hotkey_display.trim().is_empty() {
+        "Right Ctrl"
+    } else {
+        view.hotkey_display
+    };
+
+    egui::Area::new(egui::Id::new("draftr_mic_quiz_modal"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .constrain(true)
+        .show(ctx, |ui| {
+            Frame::default()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.5_f32, p.accent))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    ui.set_max_width(modal_w);
+
+                    // Header row
+                    ui.horizontal(|ui| {
+                        let (icon_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            icon_r,
+                            CornerRadius::same(7),
+                            blend(p.surface, p.accent, if p.dark { 0.22 } else { 0.14 }),
+                        );
+                        widgets::draw_icon(ui.painter(), icon_r.shrink(5.0), widgets::Icon::Mic, p.accent);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Mic & Quiet-Room Calibration")
+                                .size(15.5)
+                                .strong()
+                                .color(p.fg),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (x_r, x_resp) =
+                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                            if x_resp.hovered() {
+                                ui.painter().rect_filled(x_r, CornerRadius::same(6), p.surface2);
+                            }
+                            widgets::draw_close_x(
+                                ui.painter(),
+                                x_r,
+                                if x_resp.hovered() { p.fg } else { p.muted },
+                            );
+                            if x_resp
+                                .on_hover_text("Close calibration")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.push(UiAction::MicQuizClose);
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    render_mic_quiz_progress_segments(
+                        ui,
+                        p,
+                        quiz.step,
+                        quiz.sampling,
+                        quiz.elapsed_secs,
+                    );
+                    ui.add_space(10.0);
+                    widgets::hline_soft(ui, p);
+                    ui.add_space(10.0);
+
+                    match quiz.step {
+                            MicQuizStep::NoiseFloor => {
+                                ui.label(
+                                    RichText::new("Step 1 of 3 · Measure Room Noise")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.fg),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Stay quiet for 2 seconds so Draftr can sample your ambient room noise floor.")
+                                            .size(12.5)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(10.0);
+                                render_mic_quiz_device_picker(
+                                    ui,
+                                    p,
+                                    quiz,
+                                    view.mics,
+                                    "mic_quiz_step1_combo",
+                                    actions,
+                                );
+                                ui.add_space(10.0);
+                                paint_rms_meter(
+                                    ui,
+                                    p,
+                                    live_rms,
+                                    None,
+                                    None,
+                                    if quiz.sampling {
+                                        "Sampling room noise…"
+                                    } else {
+                                        "Live mic input"
+                                    },
+                                );
+                                ui.add_space(10.0);
+
+                                if quiz.sampling {
+                                    let frac = (quiz.elapsed_secs / NOISE_FLOOR_DURATION_SECS)
+                                        .clamp(0.0, 1.0);
+                                    let (p_rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width().max(120.0), 6.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(p_rect, CornerRadius::same(3), p.surface2);
+                                    let fill_r = Rect::from_min_size(
+                                        p_rect.min,
+                                        vec2((p_rect.width() * frac).max(6.0), p_rect.height()),
+                                    );
+                                    ui.painter().rect_filled(fill_r, CornerRadius::same(3), p.accent);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Sampling… {:.1}s / {:.0}s",
+                                            quiz.elapsed_secs.min(NOISE_FLOOR_DURATION_SECS),
+                                            NOISE_FLOOR_DURATION_SECS
+                                        ))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                    );
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                        if widgets::primary_btn(ui, p, "Measure room noise (2s)", true)
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::MicQuizStartNoiseFloor);
+                                        }
+                                        if widgets::ghost_btn(ui, p, "Skip to whisper test", true)
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::MicQuizStartWhisperTest);
+                                        }
+                                    });
+                                }
+                            }
+                            MicQuizStep::WhisperTest => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                    ui.label(
+                                        RichText::new("Step 2 of 3 · Try Whispering")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(p.fg),
+                                    );
+                                    widgets::badge(
+                                        ui,
+                                        p,
+                                        &format!("Floor {:.0} dBFS", quiz.noise_floor_db()),
+                                        None,
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                render_mic_quiz_device_picker(
+                                    ui,
+                                    p,
+                                    quiz,
+                                    view.mics,
+                                    "mic_quiz_step2_combo",
+                                    actions,
+                                );
+                                ui.add_space(10.0);
+
+                                // Interactive try-whispering prompt box
+                                Frame::default()
+                                    .fill(p.info_banner_fill())
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        blend(p.line_soft(), p.accent, 0.42),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Speak softly — or test with your {hotkey_text} hotkey — and read this line aloud:"
+                                                ))
+                                                .size(12.0)
+                                                .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "\"Send the design notes to Alex before noon and remind me to review the pull request.\"",
+                                                )
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if !quiz.sample_transcript.trim().is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Heard: {}",
+                                                        quiz.sample_transcript.trim()
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(p.green),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(10.0);
+                                paint_rms_meter(
+                                    ui,
+                                    p,
+                                    live_rms,
+                                    (quiz.speech_peak_rms > 0.0).then_some(quiz.speech_peak_rms),
+                                    Some(quiz.noise_floor_rms),
+                                    if quiz.sampling {
+                                        "Live voice level (peak marked)"
+                                    } else {
+                                        "Voice level"
+                                    },
+                                );
+                                if quiz.speech_peak_rms > 0.0 {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Peak: {:.0} dBFS · Signal-to-noise: {:.0} dB",
+                                            quiz.speech_peak_db(),
+                                            quiz.snr_db()
+                                        ))
+                                        .size(11.5)
+                                        .color(p.muted),
+                                    );
+                                }
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                    if !quiz.sampling {
+                                        if widgets::primary_btn(ui, p, "Start whisper test", true)
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::MicQuizStartWhisperTest);
+                                        }
+                                    } else if widgets::primary_btn(
+                                        ui,
+                                        p,
+                                        "Finish & see recommendation",
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::MicQuizFinishWhisperTest);
+                                    }
+                                    if widgets::ghost_btn(ui, p, "Re-measure noise", true).clicked()
+                                    {
+                                        actions.push(UiAction::MicQuizStartNoiseFloor);
+                                    }
+                                });
+                            }
+                            MicQuizStep::Recommendations => {
+                                ui.label(
+                                    RichText::new("Step 3 of 3 · Recommended Setup")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.fg),
+                                );
+                                ui.add_space(8.0);
+
+                                let rec_mic = if quiz.selected_mic.trim().is_empty() {
+                                    "System default microphone"
+                                } else {
+                                    quiz.selected_mic.as_str()
+                                };
+                                let quiet_badge = if quiz.recommended_quiet_mode {
+                                    ("Quiet Mode: ON", p.accent)
+                                } else {
+                                    ("Quiet Mode: OFF (Standard)", p.green)
+                                };
+                                let summary_text = if quiz.recommendation_summary.trim().is_empty()
+                                {
+                                    if quiz.recommended_quiet_mode {
+                                        "Quiet Mode ON is recommended for crisp low-volume dictation."
+                                    } else {
+                                        "Standard dictation mode is recommended for your microphone level."
+                                    }
+                                } else {
+                                    quiz.recommendation_summary.as_str()
+                                };
+
+                                Frame::default()
+                                    .fill(p.surface2)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        blend(p.line_soft(), quiet_badge.1, 0.5),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                            ui.label(
+                                                RichText::new("Microphone:")
+                                                    .size(12.5)
+                                                    .color(p.muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(rec_mic)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(p.fg),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                            ui.label(
+                                                RichText::new("Mode:")
+                                                    .size(12.5)
+                                                    .color(p.muted),
+                                            );
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                quiet_badge.0,
+                                                Some(quiet_badge.1),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Noise floor: {:.0} dBFS · Speech peak: {:.0} dBFS · SNR: {:.0} dB",
+                                                quiz.noise_floor_db(),
+                                                quiz.speech_peak_db(),
+                                                quiz.snr_db()
+                                            ))
+                                            .font(FontId::monospace(11.5))
+                                            .color(p.muted),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(summary_text).size(12.5).color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                    if widgets::primary_btn(ui, p, "Apply recommended setup", true)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::MicQuizApplyRecommendations);
+                                    }
+                                    if widgets::secondary_btn(ui, p, "Retest", true).clicked() {
+                                        actions.push(UiAction::MicQuizStartNoiseFloor);
+                                    }
+                                    if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                                        actions.push(UiAction::MicQuizClose);
+                                    }
+                                });
+                            }
+                        }
+                });
+        });
+}
+
 /// Render the Dictate landing page.
 #[allow(clippy::too_many_arguments)]
 pub fn render_dictate(
@@ -149,6 +1290,12 @@ pub fn render_dictate(
     actions: &mut Vec<UiAction>,
 ) {
     render_recovery_banners(ui, p, view, actions);
+
+    if let Some(call) = view.active_call {
+        render_active_call_banner(ui, p, call, actions);
+    }
+
+    render_home_info_cards(ui, p, view, dictate_ui, actions);
 
     let rec_err = view.snap.recording_error.trim();
     if !rec_err.is_empty() {
@@ -174,6 +1321,14 @@ pub fn render_dictate(
     let loading = !recording && !working && matches!(view.snap.engine, EngineState::Loading);
     let unavailable = !recording && !working && matches!(view.snap.engine, EngineState::Unavailable(_));
 
+    let compact_home = ui.available_width() < 540.0;
+    let card_gap = if compact_home { 8.0 } else { 14.0 };
+    let hero_margin = if compact_home {
+        Margin::symmetric(14, 10)
+    } else {
+        Margin::symmetric(16, 14)
+    };
+
     // Top tactile voice instrument deck (double-bezel housing + drafting grid, no border-inline legend)
     widgets::machined_bezel_frame_motif(
         ui,
@@ -181,7 +1336,7 @@ pub fn render_dictate(
         recording,
         true,
         widgets::BlueprintMotif::Dictate,
-        Margin::symmetric(16, 14),
+        hero_margin,
         |ui| {
         let can_start = !working && !loading && !unavailable;
         render_hero_details(
@@ -189,25 +1344,29 @@ pub fn render_dictate(
         );
     });
 
+    // Compact Built-in Local AI readiness & Quiet Mode pill strip
+    ui.add_space(if compact_home { 8.0 } else { 10.0 });
+    render_local_ai_status_strip(ui, p, view, actions);
+
     // Live provisional transcript box (shown while recording or in demo mode).
     if recording {
-        ui.add_space(14.0);
+        ui.add_space(card_gap);
         render_live_transcript(ui, p, view);
     }
 
     if let Some(reply) = view.assistant_reply {
-        ui.add_space(14.0);
+        ui.add_space(card_gap);
         render_assistant_reply_card(ui, p, view, reply, actions);
     }
 
     // Below the top portion: keep border-inline titles starting with Voice test monitor.
-    ui.add_space(14.0);
-    render_dictate_sandbox_card(ui, p, dictate_ui, actions);
+    ui.add_space(card_gap);
+    render_dictate_sandbox_card(ui, p, view, dictate_ui, actions);
 
-    ui.add_space(14.0);
+    ui.add_space(card_gap);
     render_file_import_card(ui, p, view, actions);
 
-    ui.add_space(14.0);
+    ui.add_space(card_gap);
     let avail_w = ui.available_width();
     if avail_w >= 620.0 {
         let gap = 12.0_f32;
@@ -227,6 +1386,10 @@ pub fn render_dictate(
         render_vocabulary_card(ui, p, view, dictate_ui, vocab_buf, actions);
         ui.add_space(14.0);
         render_recent_card(ui, p, view, recent_open, actions);
+    }
+
+    if view.mic_quiz.open {
+        render_mic_quiz_modal(ui.ctx(), p, view, actions);
     }
 }
 
@@ -388,6 +1551,7 @@ fn render_hero_details(
             };
             let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start)
                 .on_hover_text(puck_tip);
+            view.tour_registry.track("dictate.puck", &puck);
             if puck.clicked() {
                 if recording {
                     actions.push(UiAction::FinishDictation);
@@ -466,6 +1630,7 @@ fn render_hero_details(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start);
+            view.tour_registry.track("dictate.puck", &puck);
             if puck.clicked() {
                 if recording {
                     actions.push(UiAction::FinishDictation);
@@ -628,46 +1793,55 @@ fn render_live_transcript(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
 fn render_dictate_sandbox_card(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     dictate_ui: &mut DictateUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let sandbox_id = egui::Id::new(DICTATE_SANDBOX_ID);
     let focused = ui.ctx().memory(|m| m.has_focus(sandbox_id));
-    widgets::frame_titled(ui, p, "Voice test monitor", None, focused, |ui| {
-        let resp = ui.add(
-            TextEdit::multiline(&mut dictate_ui.sandbox_text)
-                .id(sandbox_id)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(10, 8))
-                .hint_text("Speak here to test your mic. Your words stay right here."),
-        );
-        let has_text = !dictate_ui.sandbox_text.trim().is_empty();
-        if has_text || resp.has_focus() {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Dictating on Dictate lands here cleanly without altering Prompt Lab.")
-                        .size(11.5)
-                        .color(p.faint),
-                );
-                if has_text {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
-                            actions.push(UiAction::ClearDictateSandbox);
-                        }
-                        if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
-                            actions.push(UiAction::CopyText(
-                                dictate_ui.sandbox_text.clone(),
-                                "Copied test text",
-                            ));
-                        }
-                    });
-                }
-            });
-        }
+    let sandbox_rows = if ui.available_width() < 540.0 && dictate_ui.sandbox_text.trim().is_empty() && !focused {
+        1
+    } else {
+        2
+    };
+    let scope = ui.scope(|ui| {
+        widgets::frame_titled(ui, p, "Voice test monitor", None, focused, |ui| {
+            let resp = ui.add(
+                TextEdit::multiline(&mut dictate_ui.sandbox_text)
+                    .id(sandbox_id)
+                    .desired_rows(sandbox_rows)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 8))
+                    .hint_text("Speak here to test your mic. Your words stay right here."),
+            );
+            let has_text = !dictate_ui.sandbox_text.trim().is_empty();
+            if has_text || resp.has_focus() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Dictating on Dictate lands here cleanly without altering Prompt Lab.")
+                            .size(11.5)
+                            .color(p.faint),
+                    );
+                    if has_text {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                                actions.push(UiAction::ClearDictateSandbox);
+                            }
+                            if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
+                                actions.push(UiAction::CopyText(
+                                    dictate_ui.sandbox_text.clone(),
+                                    "Copied test text",
+                                ));
+                            }
+                        });
+                    }
+                });
+            }
+        });
     });
+    view.tour_registry.track("dictate.sandbox", &scope.response);
 }
 
 fn render_file_import_card(
@@ -677,6 +1851,7 @@ fn render_file_import_card(
     actions: &mut Vec<UiAction>,
 ) {
     let fi = view.file_import;
+    let scope = ui.scope(|ui| {
     widgets::frame_titled(ui, p, "Transcribe audio file", None, fi.active, |ui| {
         if fi.active {
             ui.horizontal_wrapped(|ui| {
@@ -810,6 +1985,8 @@ fn render_file_import_card(
             }
         }
     });
+    });
+    view.tour_registry.track("dictate.audio_drop", &scope.response);
 }
 
 fn render_vocabulary_card(
@@ -1237,7 +2414,15 @@ pub fn render_lab_with_footer_mode(
 
     // Option B split Draft card (readiness pill on border, editor left + inline annotations margin right)
     ui.add_space(10.0);
-    render_draft_card(ui, p, state, busy, view.demo_score_tooltip, actions);
+    render_draft_card_with_tour(
+        ui,
+        p,
+        state,
+        busy,
+        view.demo_score_tooltip,
+        Some(view.tour_registry),
+        actions,
+    );
 
     if pinned_footer {
         // On Compact / narrow viewports, the primary CTA row and active status callouts live in
@@ -1260,6 +2445,7 @@ pub fn render_lab_with_footer_mode(
         has_fresh_grade,
         is_paste_ready,
         has_actionable_input,
+        Some(view.tour_registry),
         actions,
     );
 
@@ -1374,6 +2560,7 @@ pub fn render_lab_compact_footer(
         has_fresh_grade,
         is_paste_ready,
         has_actionable_input,
+        Some(view.tour_registry),
         actions,
     );
 }
@@ -1388,6 +2575,7 @@ fn render_lab_cta_row(
     has_fresh_grade: bool,
     is_paste_ready: bool,
     has_actionable_input: bool,
+    tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) {
     // Primary action row:
@@ -1423,14 +2611,21 @@ fn render_lab_cta_row(
                 } else {
                     "Refine draft using checked annotations and notes"
                 });
+            if let Some(reg) = tour_registry {
+                reg.track("lab.engineer", &refine_resp);
+            }
             if refine_resp.clicked() {
                 actions.push(collect_lab_engineer_action(state));
             }
-        } else if widgets::primary_btn(ui, p, "Engineer", has_draft && !busy)
-            .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness")
-            .clicked()
-        {
-            actions.push(collect_lab_engineer_action(state));
+        } else {
+            let eng_resp = widgets::primary_btn(ui, p, "Engineer", has_draft && !busy)
+                .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness");
+            if let Some(reg) = tour_registry {
+                reg.track("lab.engineer", &eng_resp);
+            }
+            if eng_resp.clicked() {
+                actions.push(collect_lab_engineer_action(state));
+            }
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1940,12 +3135,25 @@ fn render_favorites_panel(
     });
 }
 
+#[cfg(test)]
 fn render_draft_card(
     ui: &mut Ui,
     p: &Palette,
     state: &mut LabUiState,
     busy: bool,
     force_tooltip_open: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    render_draft_card_with_tour(ui, p, state, busy, force_tooltip_open, None, actions);
+}
+
+fn render_draft_card_with_tour(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    busy: bool,
+    force_tooltip_open: bool,
+    tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) {
     let (readiness_label, readiness_tint) =
@@ -1993,6 +3201,7 @@ fn render_draft_card(
                             has_diff,
                             &readiness_label,
                             readiness_tint,
+                            tour_registry,
                             actions,
                         ));
                     },
@@ -2033,6 +3242,7 @@ fn render_draft_card(
                 has_diff,
                 &readiness_label,
                 readiness_tint,
+                tour_registry,
                 actions,
             ));
         });
@@ -2074,6 +3284,7 @@ fn render_draft_deck_body(
     has_diff: bool,
     readiness_label: &str,
     readiness_tint: Option<Color32>,
+    tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) -> Response {
     let mut score_resp_out: Option<Response> = None;
@@ -2206,7 +3417,16 @@ fn render_draft_deck_body(
     }
 
     ui.add_space(8.0);
-    render_lab_draft_editor(ui, p, state, draft_id, editor_rows, busy, actions);
+    render_lab_draft_editor(
+        ui,
+        p,
+        state,
+        draft_id,
+        editor_rows,
+        busy,
+        tour_registry,
+        actions,
+    );
 
     score_resp_out.expect("badge response created")
 }
@@ -2399,6 +3619,7 @@ fn paint_draft_selection_highlight(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_lab_draft_editor(
     ui: &mut Ui,
     p: &Palette,
@@ -2406,6 +3627,7 @@ fn render_lab_draft_editor(
     draft_id: egui::Id,
     rows: usize,
     busy: bool,
+    tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) {
     let output = TextEdit::multiline(&mut state.draft)
@@ -2415,6 +3637,10 @@ fn render_lab_draft_editor(
         .margin(Margin::same(12))
         .hint_text("Write a prompt or describe what you want it to do.")
         .show(ui);
+    if let Some(reg) = tour_registry {
+        reg.track("lab.draft", &output.response);
+        reg.track("lab.editor", &output.response);
+    }
 
     let (secondary_pressed, secondary_down, secondary_released, pointer_pos) = ui.input(|i| {
         (
@@ -6223,5 +7449,681 @@ mod tests {
         assert!(joined.contains("Stop speaking"), "expected Stop speaking button while speaking");
         assert!(joined.contains("To Prompt Lab"), "expected To Prompt Lab button");
         assert!(joined.contains("Ask screen"), "expected Ask screen button on Dictate hero");
+    }
+
+    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_shape_texts(s, out)),
+            _ => {}
+        }
+    }
+
+    fn assert_no_tofu_glyphs(joined: &str, context: &str) {
+        for forbidden in [
+            '\u{2713}', '\u{2714}', '\u{25BE}', '\u{25B8}', '\u{2715}', '\u{2716}', '\u{2605}',
+            '\u{2699}',
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "{context}: found forbidden Unicode tofu glyph '{forbidden}' in:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn home_info_banner_priority_cascade_dismissal_and_restore_link() {
+        assert_eq!(HOME_INFO_BANNERS.len(), 5);
+        assert!(matches!(
+            home_banner_cta_action("hub_banner_quiet_mic"),
+            UiAction::MicQuizOpen
+        ));
+        assert!(matches!(
+            home_banner_cta_action("hub_banner_mcp_cli"),
+            UiAction::OpenSettingsSection(SettingsSection::Integrations)
+        ));
+        assert!(matches!(
+            home_banner_cta_action("hub_banner_transforms"),
+            UiAction::GoPage(Page::Transforms)
+        ));
+        assert!(matches!(
+            home_banner_cta_action("hub_banner_mouse_controller"),
+            UiAction::OpenHotkeyPicker
+        ));
+        assert!(matches!(
+            home_banner_cta_action("hub_banner_spotlight_tour"),
+            UiAction::TourStart
+        ));
+
+        let mut dismissed: Vec<String> = Vec::new();
+        let mut idx = 0usize;
+
+        // Priority cascade through all 5 cards in strict order
+        for (expected_pos, expected) in HOME_INFO_BANNERS.iter().enumerate() {
+            let (banner, cur_idx, total) =
+                select_active_home_banner(&dismissed, &mut idx).expect("expected visible banner");
+            assert_eq!(banner.id, expected.id, "priority step {expected_pos}");
+            assert_eq!(cur_idx, 0);
+            assert_eq!(total, HOME_INFO_BANNERS.len() - expected_pos);
+            dismissed.push(banner.id.to_owned());
+        }
+
+        // Once all 5 are dismissed, carousel returns None and index resets to 0
+        idx = 3;
+        assert!(select_active_home_banner(&dismissed, &mut idx).is_none());
+        assert_eq!(idx, 0);
+
+        // Rendering Home with all banners dismissed shows subtle "Restore tips" link only then
+        let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let mut settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 1,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let registry = TourRegistry::new();
+
+        let render_home_text = |s: &crate::storage::Settings| -> String {
+            registry.begin_frame();
+            let view = UiView {
+                page: Page::Dictate,
+                settings: s,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: true,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &crate::ui::test_stores().dictionary,
+                folders: &crate::ui::test_stores().folders,
+                scratchpad: &crate::ui::test_stores().scratchpad,
+                tasks_store: &crate::ui::test_stores().tasks_store,
+                unified_tasks: &crate::ui::test_stores().unified_tasks,
+                transforms: &crate::ui::test_stores().transforms,
+                transform_run: &crate::ui::test_stores().transform_run,
+                style_profile: &crate::ui::test_stores().style_profile,
+                insights_report: &crate::ui::test_stores().insights_report,
+                voice_profile: &crate::ui::test_stores().voice_profile,
+                voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                meeting_templates: &crate::ui::test_stores().meeting_templates,
+                meeting_skills: &crate::ui::test_stores().meeting_skills,
+                meeting_qa: &crate::ui::test_stores().meeting_qa,
+                local_llm_status: &crate::ui::test_stores().local_llm_status,
+                installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+                vibe_stats: &crate::ui::test_stores().vibe_stats,
+                active_call: None,
+                tour_registry: &registry,
+                checklist: &crate::ui::test_stores().checklist,
+                mic_quiz: &crate::ui::test_stores().mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let mut dictate_ui = DictateUiState::default();
+            let mut vocab_buf = String::new();
+            let mut show_how = false;
+            let mut recent_open = false;
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_dictate(
+                                ui,
+                                &p,
+                                &view,
+                                &mut dictate_ui,
+                                &mut vocab_buf,
+                                &mut show_how,
+                                &mut recent_open,
+                                &mut actions,
+                            );
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect_shape_texts(&c.shape, &mut texts);
+            }
+            texts.join("\n")
+        };
+
+        let first_frame = render_home_text(&settings);
+        assert!(first_frame.contains("Working around other people?"));
+        assert!(first_frame.contains("Show me how"));
+        assert!(!first_frame.contains("Restore tips"));
+        assert_no_tofu_glyphs(&first_frame, "Home with banner #1");
+
+        settings.dismissed_banners = dismissed;
+        let all_dismissed = render_home_text(&settings);
+        assert!(all_dismissed.contains("Restore tips"));
+        assert!(!all_dismissed.contains("Working around other people?"));
+        assert!(registry.rect_of("dictate.info_cards").is_some());
+        assert_no_tofu_glyphs(&all_dismissed, "Home with all banners dismissed");
+    }
+
+    #[test]
+    fn active_call_banner_and_local_ai_status_strip_cover_all_states() {
+        let (ctx, p) = test_egui_ctx(ThemeId::Obsidian);
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 1,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let call = DetectedCall {
+            app_name: "Zoom".into(),
+            process_name: "zoom.exe".into(),
+            pid: 4242,
+            window_title: Some("Design Weekly".into()),
+        };
+
+        let make_view = |llm_status: &'static crate::local_llm::LocalLlmStatus,
+                         installed: &'static std::collections::HashSet<String>,
+                         active_call: Option<&'static DetectedCall>| {
+            UiView {
+                page: Page::Dictate,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: true,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &crate::ui::test_stores().dictionary,
+                folders: &crate::ui::test_stores().folders,
+                scratchpad: &crate::ui::test_stores().scratchpad,
+                tasks_store: &crate::ui::test_stores().tasks_store,
+                unified_tasks: &crate::ui::test_stores().unified_tasks,
+                transforms: &crate::ui::test_stores().transforms,
+                transform_run: &crate::ui::test_stores().transform_run,
+                style_profile: &crate::ui::test_stores().style_profile,
+                insights_report: &crate::ui::test_stores().insights_report,
+                voice_profile: &crate::ui::test_stores().voice_profile,
+                voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                meeting_templates: &crate::ui::test_stores().meeting_templates,
+                meeting_skills: &crate::ui::test_stores().meeting_skills,
+                meeting_qa: &crate::ui::test_stores().meeting_qa,
+                local_llm_status: llm_status,
+                installed_local_llm_ids: installed,
+                vibe_stats: &crate::ui::test_stores().vibe_stats,
+                active_call,
+                tour_registry: &crate::ui::test_stores().tour_registry,
+                checklist: &crate::ui::test_stores().checklist,
+                mic_quiz: &crate::ui::test_stores().mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            }
+        };
+
+        // 1. Not installed
+        let not_installed_status = Box::leak(Box::new(crate::local_llm::LocalLlmStatus {
+            runtime_installed: false,
+            running: false,
+            model_id: None,
+            port: None,
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_secs: 0,
+            idle_unload_secs: 180,
+            last_error: None,
+        }));
+        let empty_installed = Box::leak(Box::new(std::collections::HashSet::new()));
+        let v1 = make_view(not_installed_status, empty_installed, None);
+        assert_eq!(
+            local_ai_strip_state(&v1),
+            LocalAiStripState::NotInstalled {
+                label: "Built-in AI not installed".into(),
+            }
+        );
+
+        // 2. Ready (0 MB VRAM idle)
+        let ready_status = Box::leak(Box::new(crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            running: false,
+            model_id: None,
+            port: None,
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_secs: 0,
+            idle_unload_secs: 180,
+            last_error: None,
+        }));
+        let mut installed_set = std::collections::HashSet::new();
+        installed_set.insert("qwen2.5-1.5b".to_owned());
+        let installed_ref = Box::leak(Box::new(installed_set));
+        let v2 = make_view(ready_status, installed_ref, None);
+        assert!(matches!(
+            local_ai_strip_state(&v2),
+            LocalAiStripState::ReadyIdle { ref label, .. } if label == "Local AI: Ready (0 MB VRAM idle)"
+        ));
+
+        // 3. Loaded GPU (~1550 MB VRAM) + Active call banner render at 480x760 Compact width
+        let loaded_status = Box::leak(Box::new(crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            running: true,
+            model_id: Some("qwen2.5-1.5b".into()),
+            port: Some(12345),
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_secs: 12,
+            idle_unload_secs: 180,
+            last_error: None,
+        }));
+        let call_ref = Box::leak(Box::new(call));
+        let v3 = make_view(loaded_status, installed_ref, Some(call_ref));
+        assert_eq!(
+            local_ai_strip_state(&v3),
+            LocalAiStripState::LoadedGpu {
+                label: "Local AI: Loaded (~1550 MB VRAM)".into(),
+                can_unload: true,
+                idle_unload_secs: 180,
+            }
+        );
+
+        let mut dictate_ui = DictateUiState::default();
+        let mut vocab_buf = String::new();
+        let mut show_how = false;
+        let mut recent_open = false;
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_dictate(
+                            ui,
+                            &p,
+                            &v3,
+                            &mut dictate_ui,
+                            &mut vocab_buf,
+                            &mut show_how,
+                            &mut recent_open,
+                            &mut actions,
+                        );
+                    });
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_shape_texts(&c.shape, &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("Active call detected in Zoom — Start bot-free recording?"));
+        assert!(joined.contains("Record meeting"));
+        assert!(joined.contains("Snooze 30m"));
+        assert!(joined.contains("Local AI: Loaded (~1550 MB VRAM)"));
+        assert!(joined.contains("Unload GPU"));
+        assert_no_tofu_glyphs(&joined, "Active call + Local AI strip");
+    }
+
+    #[test]
+    fn mic_quiz_modal_renders_all_three_steps_cleanly_at_compact_and_wide() {
+        assert_eq!(mic_quiz_step_index(MicQuizStep::NoiseFloor), 0);
+        assert_eq!(mic_quiz_step_index(MicQuizStep::WhisperTest), 1);
+        assert_eq!(mic_quiz_step_index(MicQuizStep::Recommendations), 2);
+        assert!(mic_quiz_rms_bar_fraction(0.0) == 0.0);
+        assert!(mic_quiz_rms_bar_fraction(0.015) > 0.3);
+        assert!(mic_quiz_rms_bar_fraction(1.0) == 1.0);
+
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 1,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let mut levels = VecDeque::new();
+        levels.push_back(0.018);
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let mics = vec!["USB Studio Mic".to_owned(), "Headset Mic".to_owned()];
+
+        let run_step = |quiz: &MicQuizState, width: f32| -> String {
+            let (ctx, p) = test_egui_ctx(ThemeId::Paper);
+            let view = UiView {
+                page: Page::Dictate,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: true,
+                mics: &mics,
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Mouse Back",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &crate::ui::test_stores().dictionary,
+                folders: &crate::ui::test_stores().folders,
+                scratchpad: &crate::ui::test_stores().scratchpad,
+                tasks_store: &crate::ui::test_stores().tasks_store,
+                unified_tasks: &crate::ui::test_stores().unified_tasks,
+                transforms: &crate::ui::test_stores().transforms,
+                transform_run: &crate::ui::test_stores().transform_run,
+                style_profile: &crate::ui::test_stores().style_profile,
+                insights_report: &crate::ui::test_stores().insights_report,
+                voice_profile: &crate::ui::test_stores().voice_profile,
+                voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                meeting_templates: &crate::ui::test_stores().meeting_templates,
+                meeting_skills: &crate::ui::test_stores().meeting_skills,
+                meeting_qa: &crate::ui::test_stores().meeting_qa,
+                local_llm_status: &crate::ui::test_stores().local_llm_status,
+                installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+                vibe_stats: &crate::ui::test_stores().vibe_stats,
+                active_call: None,
+                tour_registry: &crate::ui::test_stores().tour_registry,
+                checklist: &crate::ui::test_stores().checklist,
+                mic_quiz: quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                ..Default::default()
+            };
+            // Frame 0 measures the centered Area; Frame 1 paints it visibly.
+            let _ = ctx.run(raw.clone(), |ctx| {
+                render_mic_quiz_modal(ctx, &p, &view, &mut actions);
+            });
+            let out = ctx.run(raw, |ctx| {
+                render_mic_quiz_modal(ctx, &p, &view, &mut actions);
+                // Second call on the same pass must be idempotent (no duplicate rendering)
+                render_mic_quiz_modal(ctx, &p, &view, &mut actions);
+            });
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect_shape_texts(&c.shape, &mut texts);
+            }
+            texts.join("\n")
+        };
+
+        // Step 1: NoiseFloor
+        let mut quiz = MicQuizState::default();
+        quiz.open_with_mic("USB Studio Mic".into());
+        let step1_text = run_step(&quiz, 480.0);
+        assert!(step1_text.contains("Step 1 of 3"));
+        assert!(step1_text.contains("Measure room noise (2s)"));
+        assert_eq!(step1_text.matches("Mic & Quiet-Room Calibration").count(), 1);
+        assert_no_tofu_glyphs(&step1_text, "Mic Quiz Step 1");
+
+        // Step 2: WhisperTest (verifies real hotkey interpolation + peak readout)
+        quiz.begin_noise_floor();
+        quiz.push_rms_sample(0.003, 2.1);
+        assert_eq!(quiz.step, MicQuizStep::WhisperTest);
+        quiz.begin_whisper_test();
+        quiz.push_rms_sample(0.022, 0.5);
+        let step2_text = run_step(&quiz, 480.0);
+        assert!(step2_text.contains("Step 2 of 3"));
+        assert!(step2_text.contains("Mouse Back"));
+        assert!(step2_text.contains("Finish & see recommendation"));
+        assert_no_tofu_glyphs(&step2_text, "Mic Quiz Step 2");
+
+        // Step 3: Recommendations
+        quiz.finish_whisper_test();
+        assert_eq!(quiz.step, MicQuizStep::Recommendations);
+        assert!(quiz.recommended_quiet_mode);
+        let step3_text = run_step(&quiz, 960.0);
+        assert!(step3_text.contains("Step 3 of 3"));
+        assert!(step3_text.contains("Quiet Mode: ON"));
+        assert!(step3_text.contains("USB Studio Mic"));
+        assert!(step3_text.contains("Apply recommended setup"));
+        assert!(step3_text.contains("Close"));
+        assert_no_tofu_glyphs(&step3_text, "Mic Quiz Step 3");
+    }
+
+    #[test]
+    fn tour_registry_tracks_home_and_lab_anchors() {
+        let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 1,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let registry = TourRegistry::new();
+
+        let view = UiView {
+            page: Page::Dictate,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        // Home anchors (both wide and Compact)
+        for width in [960.0_f32, 480.0_f32] {
+            registry.begin_frame();
+            let mut dictate_ui = DictateUiState::default();
+            let mut vocab_buf = String::new();
+            let mut show_how = false;
+            let mut recent_open = false;
+            let mut actions = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_dictate(
+                                ui,
+                                &p,
+                                &view,
+                                &mut dictate_ui,
+                                &mut vocab_buf,
+                                &mut show_how,
+                                &mut recent_open,
+                                &mut actions,
+                            );
+                        });
+                    });
+                },
+            );
+            for id in [
+                "dictate.puck",
+                "dictate.info_cards",
+                "dictate.sandbox",
+                "dictate.quiet",
+                "dictate.audio_drop",
+            ] {
+                assert!(
+                    registry.rect_of(id).is_some(),
+                    "Home width {width}: expected TourRegistry anchor '{id}'"
+                );
+            }
+        }
+
+        // Prompt Lab anchors (inline Desk + Compact pinned footer)
+        for pinned in [false, true] {
+            registry.begin_frame();
+            let mut lab_state = LabUiState {
+                draft: "Draft a crisp release checklist.".into(),
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let width = if pinned { 480.0 } else { 960.0 };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if pinned {
+                        egui::TopBottomPanel::bottom("test_lab_footer").show(ctx, |ui| {
+                            render_lab_compact_footer(ui, &p, &view, &mut lab_state, &mut actions);
+                        });
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_lab_with_footer_mode(
+                            ui,
+                            &p,
+                            &view,
+                            &mut lab_state,
+                            pinned,
+                            &mut actions,
+                        );
+                    });
+                },
+            );
+            for id in ["lab.draft", "lab.editor", "lab.engineer"] {
+                assert!(
+                    registry.rect_of(id).is_some(),
+                    "Prompt Lab pinned={pinned}: expected TourRegistry anchor '{id}'"
+                );
+            }
+        }
     }
 }
