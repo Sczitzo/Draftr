@@ -1173,6 +1173,416 @@ fn local_output(response: &Value) -> Result<String, String> {
     }
 }
 
+#[allow(dead_code)]
+fn validate_loopback_base_url(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("Built-in local AI URL contains invalid characters.".into());
+    }
+    let Some(port_str) = trimmed.strip_prefix("http://127.0.0.1:") else {
+        return Err("Built-in local AI must bind strictly to http://127.0.0.1:<port>.".into());
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Built-in local AI URL must specify a valid loopback port.".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "Built-in local AI URL has an invalid port number.".to_string())?;
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+#[allow(dead_code)]
+fn local_openai_compat_payload(
+    model: &str,
+    system: &str,
+    prompt: &str,
+    max_tokens: u32,
+    json_schema: Option<(&str, Value)>,
+    stream: bool,
+    disable_thinking: bool,
+) -> Value {
+    let mut payload = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": prompt }
+        ],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "stream": stream
+    });
+    if disable_thinking {
+        payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    if let Some((schema_name, schema)) = json_schema {
+        payload["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name,
+                "strict": true,
+                "schema": schema
+            }
+        });
+    }
+    payload
+}
+
+#[allow(dead_code)]
+fn local_compat_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(code, resp) => {
+            let mut body = String::new();
+            let _ = resp.into_reader().take(4096).read_to_string(&mut body);
+            let (_, detail) = extract_provider_error_info(&body);
+            match detail {
+                Some(msg) => format!("Built-in local AI answered HTTP {code}: {msg}"),
+                None => format!("Built-in local AI answered HTTP {code}."),
+            }
+        }
+        ureq::Error::Transport(t) => {
+            let lower = t.to_string().to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                "the model took too long".into()
+            } else {
+                "Built-in local AI could not be reached.".into()
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn extract_openai_compat_chat_text(response: &Value) -> Result<String, String> {
+    if let Some(msg) = response["error"]["message"].as_str() {
+        return Err(format!(
+            "Built-in local AI error: {}",
+            sanitize_provider_detail(msg)
+        ));
+    }
+    let choice = &response["choices"][0];
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        if reason == "length" {
+            return Err("the model stopped before finishing".into());
+        }
+    }
+    let content = choice["message"]["content"].as_str().unwrap_or("");
+    let cleaned = strip_think(content);
+    if cleaned.is_empty() {
+        Err("the model returned nothing".into())
+    } else {
+        Ok(cleaned)
+    }
+}
+
+#[allow(dead_code)]
+fn read_openai_compat_sse_stream<R: BufRead>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut on_chunk: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
+    let mut full = String::new();
+    let mut think_filter = ThinkStreamFilter::default();
+    let mut done_seen = false;
+    read_sse_events(reader, deadline, cancel, |payload| {
+        let v: Value = serde_json::from_str(payload)
+            .map_err(|_| "Built-in local AI returned an unreadable stream event.".to_string())?;
+        if let Some(msg) = v["error"]["message"].as_str() {
+            return Err(format!(
+                "Built-in local AI error: {}",
+                sanitize_provider_detail(msg)
+            ));
+        }
+        let choice = &v["choices"][0];
+        if let Some(delta) = choice["delta"]["content"].as_str() {
+            if !delta.is_empty() {
+                let visible = think_filter.push(delta);
+                if !visible.is_empty() {
+                    full.push_str(&visible);
+                    if let Some(cb) = on_chunk.as_deref_mut() {
+                        cb(&visible);
+                    }
+                }
+            }
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            if reason == "length" {
+                return Err("the model stopped before finishing".into());
+            }
+            if !reason.trim().is_empty() {
+                done_seen = true;
+            }
+        }
+        Ok(true)
+    })?;
+    let tail = think_filter.finish();
+    if !tail.is_empty() {
+        full.push_str(&tail);
+        if let Some(cb) = on_chunk.as_deref_mut() {
+            cb(&tail);
+        }
+    }
+    if !done_seen {
+        if full.trim().is_empty() {
+            return Err("the model returned nothing".into());
+        }
+        return Err("the model stopped before finishing".into());
+    }
+    let cleaned = strip_think(&full);
+    if cleaned.is_empty() {
+        Err("the model returned nothing".into())
+    } else {
+        Ok(cleaned)
+    }
+}
+
+/// Non-streaming OpenAI-compatible `POST /v1/chat/completions` call against a managed loopback
+/// `llama-server.exe` `LocalLlmEndpoint` with Bearer authentication, shared deadline, optional
+/// JSON Schema `response_format`, and cooperative cancellation.
+#[allow(dead_code)]
+pub fn local_openai_compat_chat(
+    endpoint: &crate::local_llm::LocalLlmEndpoint,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    max_tokens: u32,
+    json_schema: Option<(&str, Value)>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
+    let base = validate_loopback_base_url(&endpoint.base_url)?;
+    if endpoint.api_key.trim().is_empty() {
+        return Err("Built-in local AI endpoint is missing its authentication token.".into());
+    }
+    check_local_context_budget(system, prompt, max_tokens)?;
+    let deadline = Instant::now() + timeout;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "the model took too long".to_string())?;
+    let payload = local_openai_compat_payload(
+        &endpoint.model_id,
+        system,
+        prompt,
+        max_tokens,
+        json_schema,
+        false,
+        endpoint.disable_thinking,
+    );
+    let resp = local_agent()
+        .post(&format!("{base}/v1/chat/completions"))
+        .set("Authorization", &format!("Bearer {}", endpoint.api_key))
+        .timeout(remaining)
+        .send_json(payload)
+        .map_err(|e| {
+            if is_cancelled(cancel) {
+                "Request canceled.".into()
+            } else {
+                local_compat_error(e)
+            }
+        })?;
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
+    let body: Value = resp
+        .into_json()
+        .map_err(|e| format!("failed to parse JSON response from built-in local AI: {e}"))?;
+    extract_openai_compat_chat_text(&body)
+}
+
+/// Streaming SSE OpenAI-compatible `POST /v1/chat/completions` call against a managed loopback
+/// `llama-server.exe` `LocalLlmEndpoint`, reusing `ThinkStreamFilter`, `AtomicBool` cancel,
+/// shared deadline, and JSON Schema `response_format`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn local_openai_compat_stream(
+    endpoint: &crate::local_llm::LocalLlmEndpoint,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    max_tokens: u32,
+    json_schema: Option<(&str, Value)>,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
+    let base = validate_loopback_base_url(&endpoint.base_url)?;
+    if endpoint.api_key.trim().is_empty() {
+        return Err("Built-in local AI endpoint is missing its authentication token.".into());
+    }
+    check_local_context_budget(system, prompt, max_tokens)?;
+    let deadline = Instant::now() + timeout;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "the model took too long".to_string())?;
+    let payload = local_openai_compat_payload(
+        &endpoint.model_id,
+        system,
+        prompt,
+        max_tokens,
+        json_schema,
+        true,
+        endpoint.disable_thinking,
+    );
+    let url = format!("{base}/v1/chat/completions");
+    let auth = format!("Bearer {}", endpoint.api_key);
+    // Avoid `.timeout(remaining)` on streaming requests (ureq 2.12 overwrites the socket read
+    // timeout with the full deadline); bound socket reads via `STREAM_READ_TIMEOUT.min(remaining)`.
+    let scoped;
+    let agent = if remaining < STREAM_READ_TIMEOUT {
+        scoped = build_local_streaming_agent(remaining);
+        &scoped
+    } else {
+        local_streaming_agent()
+    };
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &auth)
+        .send_json(payload)
+        .map_err(|e| {
+            if is_cancelled(cancel) {
+                "Request canceled.".into()
+            } else {
+                local_compat_error(e)
+            }
+        })?;
+    let mut reader = BufReader::new(resp.into_reader());
+    read_openai_compat_sse_stream(&mut reader, deadline, cancel, on_chunk)
+}
+
+/// Resolution result for unified local AI routing: Built-in `llama-server.exe` → Ollama →
+/// Deterministic Tier-0 fallback.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum ResolvedLocalEndpoint {
+    BuiltIn(crate::local_llm::LocalLlmEndpoint),
+    Ollama { url: String, model: String },
+    DeterministicFallback { reason: String },
+}
+
+/// Resolves the best available local AI backend in priority order:
+/// - When `prefer_builtin` is `true`: Built-in `llama-server.exe` (if installed) → local Ollama →
+///   `DeterministicFallback`.
+/// - When `prefer_builtin` is `false`: local Ollama → `DeterministicFallback`.
+#[allow(dead_code)]
+pub fn resolve_local_endpoint(
+    prefer_builtin: bool,
+    ollama_url: &str,
+    model_id: &str,
+    idle_secs: u64,
+) -> ResolvedLocalEndpoint {
+    let mut builtin_err: Option<String> = None;
+    if prefer_builtin {
+        let builtin_target = if crate::local_llm::is_installed(model_id) {
+            Some(model_id)
+        } else {
+            crate::local_llm::any_installed_model_id()
+        };
+        if let Some(target_id) = builtin_target {
+            match crate::local_llm::supervisor().ensure_ready(target_id, idle_secs) {
+                Ok(ep) => return ResolvedLocalEndpoint::BuiltIn(ep),
+                Err(err) => builtin_err = Some(err),
+            }
+        }
+    }
+
+    if let Ok(base) = local_ollama_url(ollama_url) {
+        let trimmed_model = model_id.trim();
+        let mut ollama_candidate = None;
+        if !trimmed_model.is_empty()
+            && check_local_model(
+                local_agent(),
+                base,
+                trimmed_model,
+                Duration::from_secs(2),
+                true,
+            )
+            .is_ok()
+        {
+            ollama_candidate = Some(trimmed_model.to_owned());
+        } else if prefer_builtin
+            && (trimmed_model.is_empty()
+                || crate::local_llm::find_catalog_entry(trimmed_model).is_some())
+        {
+            // Caller passed an empty or built-in catalog ID while falling back to Ollama: try first local Ollama model.
+            if let Ok(models) = ollama_models(base) {
+                if let Some(first) = models.into_iter().next() {
+                    if check_local_model(local_agent(), base, &first, Duration::from_secs(2), true)
+                        .is_ok()
+                    {
+                        ollama_candidate = Some(first);
+                    }
+                }
+            }
+        }
+        if let Some(model) = ollama_candidate {
+            return ResolvedLocalEndpoint::Ollama {
+                url: base.to_owned(),
+                model,
+            };
+        }
+    }
+
+    let reason = builtin_err.unwrap_or_else(|| {
+        "No local AI model is ready (install Built-in AI or start Ollama). Using deterministic fallback."
+            .into()
+    });
+    ResolvedLocalEndpoint::DeterministicFallback { reason }
+}
+
+/// Executes a prompt against a `ResolvedLocalEndpoint` so callers (Transforms, Meetings, Voice
+/// Profile, Prompt Lab, Cleanup) share one unified HTTP/streaming implementation.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn run_resolved_local_chat(
+    resolved: &ResolvedLocalEndpoint,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    max_tokens: u32,
+    json_schema: Option<(&str, Value)>,
+    stream: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
+    match resolved {
+        ResolvedLocalEndpoint::BuiltIn(ep) => {
+            if stream {
+                local_openai_compat_stream(
+                    ep,
+                    system,
+                    prompt,
+                    timeout,
+                    max_tokens,
+                    json_schema,
+                    cancel,
+                    on_chunk,
+                )
+            } else {
+                local_openai_compat_chat(ep, system, prompt, timeout, max_tokens, json_schema, cancel)
+            }
+        }
+        ResolvedLocalEndpoint::Ollama { url, model } => ollama_chat_with_options(
+            url,
+            model,
+            system,
+            prompt,
+            timeout,
+            true,
+            json_schema.map(|(_, schema)| schema),
+            max_tokens,
+            stream,
+            cancel,
+            on_chunk,
+        ),
+        ResolvedLocalEndpoint::DeterministicFallback { reason } => Err(reason.clone()),
+    }
+}
+
 /// Ask Ollama to load the model now so the first cleanup is quick.
 pub fn ollama_warm(url: &str, model: &str) {
     let Ok(url) = local_ollama_url(url) else { return };
@@ -4633,5 +5043,256 @@ mod local_tests {
             "expected helpful vision model message, got: {non_vision_err}"
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn local_openai_compat_http_sse_streaming_cancel_think_filter_and_schema() {
+        use std::io::{Cursor, Read, Write};
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Strict 127.0.0.1 loopback validation.
+        assert_eq!(
+            validate_loopback_base_url("http://127.0.0.1:43210/").unwrap(),
+            "http://127.0.0.1:43210"
+        );
+        assert!(validate_loopback_base_url("http://example.com:8080").is_err());
+        assert!(validate_loopback_base_url("https://127.0.0.1:8080").is_err());
+        assert!(validate_loopback_base_url("http://127.0.0.1:8080/v1").is_err());
+        assert!(validate_loopback_base_url("http://127.0.0.1:0").is_err());
+        assert!(validate_loopback_base_url("http://user@127.0.0.1:8080").is_err());
+
+        // 2. Payload builder verifies Qwen3 disable_thinking and JSON Schema response_format.
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let p = local_openai_compat_payload(
+            "qwen3-4b",
+            "SYS",
+            "USR",
+            512,
+            Some(("check_result", schema.clone())),
+            false,
+            true,
+        );
+        assert_eq!(p["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(p["response_format"]["type"], "json_schema");
+        assert_eq!(p["response_format"]["json_schema"]["name"], "check_result");
+        assert_eq!(p["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(p["response_format"]["json_schema"]["schema"], schema);
+
+        // 3. Mock 127.0.0.1 OpenAI-compatible server:
+        //    Call 1: non-streaming JSON response + Bearer auth verification + <think> stripping.
+        //    Call 2: SSE streaming with split <think> tag across chunks.
+        //    Call 3: SSE streaming mid-stream cooperative cancellation.
+        //    Call 4: HTTP 401 error echoing Bearer token (must be redacted).
+        let api_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected_auth = format!("authorization: bearer {api_key}");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth_seen = Arc::new(AtomicUsize::new(0));
+        let auth_seen_srv = Arc::clone(&auth_seen);
+        let expected_auth_srv = expected_auth.clone();
+        let api_key_srv = api_key.to_owned();
+
+        let server = std::thread::spawn(move || {
+            for call_idx in 1..=4usize {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.ends_with(b"}") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    if req.to_ascii_lowercase().contains(&expected_auth_srv)
+                        && req.starts_with("POST /v1/chat/completions ")
+                    {
+                        auth_seen_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match call_idx {
+                        1 => {
+                            let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"<think>scratchpad</think>{\"ok\":true}"}}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        2 => {
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"nk>hidden reasoning</th\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"ink>Hello \"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        3 => {
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Chunk 1 \"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Chunk 2\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        _ => {
+                            let body = format!(
+                                "{{\"error\":{{\"message\":\"invalid Bearer {api_key_srv}\"}}}}"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let endpoint = crate::local_llm::LocalLlmEndpoint::for_test(
+            format!("http://{addr}"),
+            api_key,
+            "qwen3-4b",
+            true,
+        );
+
+        // Call 1: Non-streaming chat with JSON schema + <think> stripping.
+        let non_stream = local_openai_compat_chat(
+            &endpoint,
+            "Return JSON",
+            "Check",
+            Duration::from_secs(5),
+            256,
+            Some(("check_result", schema)),
+            None,
+        )
+        .expect("non-streaming local OpenAI-compat response");
+        assert_eq!(non_stream, r#"{"ok":true}"#);
+
+        // Call 2: Streaming SSE with ThinkStreamFilter hiding split <think> tags from callbacks.
+        let mut streamed_chunks = Vec::new();
+        let mut collect = |chunk: &str| streamed_chunks.push(chunk.to_owned());
+        let resolved = ResolvedLocalEndpoint::BuiltIn(crate::local_llm::LocalLlmEndpoint::for_test(
+            format!("http://{addr}"),
+            api_key,
+            "qwen3-4b",
+            true,
+        ));
+        let streamed = run_resolved_local_chat(
+            &resolved,
+            "Be concise",
+            "Say hi",
+            Duration::from_secs(5),
+            256,
+            None,
+            true,
+            None,
+            Some(&mut collect),
+        )
+        .expect("streamed local OpenAI-compat response");
+        assert_eq!(streamed, "Hello world!");
+        assert_eq!(streamed_chunks.join(""), "Hello world!");
+        assert!(
+            streamed_chunks.iter().all(|c| !c.contains("hidden") && !c.contains("think")),
+            "ThinkStreamFilter must keep <think> tokens out of streamed chunks: {streamed_chunks:?}"
+        );
+
+        // Call 3: Mid-stream cooperative cancellation via AtomicBool.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let mut cancel_on_first = |_: &str| {
+            cancel_trigger.store(true, Ordering::Relaxed);
+        };
+        let cancel_err = local_openai_compat_stream(
+            &endpoint,
+            "Be concise",
+            "Cancel me",
+            Duration::from_secs(5),
+            256,
+            None,
+            Some(&cancel_flag),
+            Some(&mut cancel_on_first),
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err, "Request canceled.");
+
+        // Call 4: Error response redacts Bearer secret.
+        let auth_err = local_openai_compat_chat(
+            &endpoint,
+            "SYS",
+            "USR",
+            Duration::from_secs(5),
+            256,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(auth_err.contains("HTTP 401"), "got: {auth_err}");
+        assert!(!auth_err.contains(api_key), "error leaked api_key: {auth_err}");
+        assert!(auth_err.contains("[redacted]"), "expected redacted token: {auth_err}");
+
+        let _ = server.join();
+        assert_eq!(auth_seen.load(Ordering::SeqCst), 4);
+
+        // 4. Truncated SSE stream (missing finish_reason) and finish_reason: "length" fail cleanly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n";
+        assert!(read_openai_compat_sse_stream(
+            &mut BufReader::new(Cursor::new(truncated)),
+            deadline,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .contains("stopped before finishing"));
+
+        let length_cut = "data: {\"choices\":[{\"delta\":{\"content\":\"Cut\"},\"finish_reason\":\"length\"}]}\n\n";
+        assert!(read_openai_compat_sse_stream(
+            &mut BufReader::new(Cursor::new(length_cut)),
+            deadline,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .contains("stopped before finishing"));
+
+        // 5. resolve_local_endpoint falls back cleanly to DeterministicFallback when invalid/unreachable.
+        let fallback = resolve_local_endpoint(false, "http://127.0.0.1:1", "missing-model", 180);
+        assert!(matches!(fallback, ResolvedLocalEndpoint::DeterministicFallback { .. }));
+        assert!(run_resolved_local_chat(
+            &fallback,
+            "SYS",
+            "USR",
+            Duration::from_secs(1),
+            128,
+            None,
+            false,
+            None,
+            None,
+        )
+        .is_err());
     }
 }

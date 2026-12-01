@@ -3,7 +3,9 @@
 
 use crate::cleanup;
 use crate::formatting;
+use crate::local_llm;
 use crate::storage::{self, Settings, SpeechChoice, Style};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -19,6 +21,10 @@ const WHISPER_ASSET_NAME: &str = "whisper-bin-x64.zip";
 const MAX_RUNTIME_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RUNTIME_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RUNTIME_ARCHIVE_ENTRIES: usize = 64;
+const MAX_LLAMA_RUNTIME_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LLAMA_RUNTIME_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LLAMA_ARCHIVE_ENTRIES: usize = 256;
+const MAX_LOCAL_LLM_MODEL_BYTES: u64 = 6_000_000_000;
 const MAX_SPEECH_MODEL_BYTES: u64 = 1500 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 6;
 const OLLAMA_PULL_STALL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -327,6 +333,12 @@ impl InstallManager {
                     return json!({"ok": false, "message": "That speech model cannot be downloaded."})
                 }
             },
+            "local_llm" => match local_llm::find_catalog_entry(id) {
+                Some(entry) if entry.license == "Apache-2.0" => entry.name.to_owned(),
+                _ => {
+                    return json!({"ok": false, "message": "Unknown built-in local AI model."})
+                }
+            },
             _ => return json!({"ok": false, "message": "Unknown model type."}),
         };
 
@@ -359,10 +371,10 @@ impl InstallManager {
         let spawned = std::thread::Builder::new()
             .name("model-install".into())
             .spawn(move || {
-                let result = if kind_owned == "cleanup" {
-                    mgr.run_ollama_pull(&ollama_url, &id_owned)
-                } else {
-                    mgr.run_speech_install(&id_owned)
+                let result = match kind_owned.as_str() {
+                    "cleanup" => mgr.run_ollama_pull(&ollama_url, &id_owned),
+                    "local_llm" => mgr.run_local_llm_install(&id_owned),
+                    _ => mgr.run_speech_install(&id_owned),
                 };
                 let mut st = lock_unpoisoned(&mgr.state);
                 st.active = false;
@@ -480,6 +492,24 @@ impl InstallManager {
         }
     }
 
+    fn run_local_llm_install(&self, model_id: &str) -> Result<String, String> {
+        let entry = local_llm::find_catalog_entry(model_id)
+            .filter(|e| e.license == "Apache-2.0")
+            .ok_or_else(|| "Unknown built-in local AI model.".to_string())?;
+        if !local_llm::runtime_installed() {
+            install_local_llm_runtime(Some(&self.cancel), |status, dl, total| {
+                self.update_progress(status, dl, total);
+            })?;
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Download canceled.".into());
+        }
+        install_local_llm_model(model_id, Some(&self.cancel), |status, dl, total| {
+            self.update_progress(status, dl, total);
+        })?;
+        Ok(format!("Installed {}. Built-in local AI is ready.", entry.name))
+    }
+
     fn run_speech_install(&self, id: &str) -> Result<String, String> {
         let entry = find_speech_entry(id).ok_or_else(|| "Unknown speech model.".to_string())?;
         let runtime_dir = whisper_runtime_dir();
@@ -583,115 +613,310 @@ impl InstallManager {
         label: &str,
         max_bytes: u64,
     ) -> Result<(), String> {
-        self.update_progress(label, 0, 0);
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(5))
-            .build();
+        download_https_file_to(
+            initial_url,
+            dest,
+            label,
+            max_bytes,
+            "partial",
+            Some(&self.cancel),
+            |status, dl, total| self.update_progress(status, dl, total),
+        )
+    }
+}
 
-        let mut current_url = initial_url.to_owned();
-        let resp = {
-            let mut final_resp = None;
-            for _ in 0..=MAX_REDIRECT_HOPS {
-                if self.cancel.load(Ordering::Relaxed) {
-                    return Err("Download canceled.".into());
+fn temp_download_path(dest: &Path, suffix: &str) -> PathBuf {
+    let base_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned());
+    dest.with_file_name(format!("{base_name}.{}.{suffix}", std::process::id()))
+}
+
+fn download_https_file_to(
+    initial_url: &str,
+    dest: &Path,
+    label: &str,
+    max_bytes: u64,
+    temp_suffix: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(&str, u64, u64),
+) -> Result<(), String> {
+    let is_canceled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    on_progress(label, 0, 0);
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(5))
+        .build();
+
+    let mut current_url = initial_url.to_owned();
+    let resp = {
+        let mut final_resp = None;
+        for _ in 0..=MAX_REDIRECT_HOPS {
+            if is_canceled() {
+                return Err("Download canceled.".into());
+            }
+            if !is_allowed_download_url(&current_url) {
+                return Err("Download URL was rejected by the allowlist.".into());
+            }
+            let r = agent
+                .get(&current_url)
+                .set("User-Agent", "draftr")
+                .call()
+                .map_err(|e| format!("Download failed: {e}"))?;
+            if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+                let loc = r
+                    .header("Location")
+                    .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
+                current_url = resolve_redirect_url(&current_url, loc)
+                    .ok_or_else(|| "Invalid redirect Location header.".to_string())?;
+                continue;
+            }
+            final_resp = Some(r);
+            break;
+        }
+        final_resp.ok_or_else(|| "Too many redirects while downloading file.".to_string())?
+    };
+
+    let total = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if total > max_bytes {
+        return Err("File size exceeds safety limit.".into());
+    }
+
+    let partial = temp_download_path(dest, temp_suffix);
+    let write_result = (|| -> Result<(), String> {
+        let mut out = std::fs::File::create(&partial)
+            .map_err(|e| format!("Could not write temporary file: {e}"))?;
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        let mut last_activity = Instant::now();
+        loop {
+            if is_canceled() {
+                return Err("Download canceled.".into());
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    last_activity = Instant::now();
+                    n
                 }
-                if !is_allowed_download_url(&current_url) {
-                    return Err("Download URL was rejected by the allowlist.".into());
-                }
-                let r = agent
-                    .get(&current_url)
-                    .set("User-Agent", "draftr")
-                    .call()
-                    .map_err(|e| format!("Download failed: {e}"))?;
-                if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
-                    let loc = r
-                        .header("Location")
-                        .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
-                    current_url = resolve_redirect_url(&current_url, loc)
-                        .ok_or_else(|| "Invalid redirect Location header.".to_string())?;
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    if is_canceled() {
+                        return Err("Download canceled.".into());
+                    }
+                    if last_activity.elapsed() > Duration::from_secs(45) {
+                        return Err("Download timed out.".into());
+                    }
                     continue;
                 }
-                final_resp = Some(r);
-                break;
+                Err(e) => return Err(format!("Download interrupted: {e}")),
+            };
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > max_bytes {
+                return Err("Downloaded file exceeded safety limit.".into());
             }
-            final_resp.ok_or_else(|| "Too many redirects while downloading file.".to_string())?
-        };
-
-        let total = resp
-            .header("Content-Length")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        if total > max_bytes {
-            return Err("File size exceeds safety limit.".into());
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Could not save downloaded bytes: {e}"))?;
+            on_progress(label, downloaded, total);
         }
-
-        let partial = dest.with_extension(format!("{}.partial", std::process::id()));
-        let write_result = (|| -> Result<(), String> {
-            let mut out = std::fs::File::create(&partial)
-                .map_err(|e| format!("Could not write temporary file: {e}"))?;
-            let mut reader = resp.into_reader();
-            let mut buf = [0u8; 64 * 1024];
-            let mut downloaded = 0u64;
-            let mut last_activity = Instant::now();
-            loop {
-                if self.cancel.load(Ordering::Relaxed) {
-                    return Err("Download canceled.".into());
-                }
-                let n = match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        last_activity = Instant::now();
-                        n
-                    }
-                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                        if self.cancel.load(Ordering::Relaxed) {
-                            return Err("Download canceled.".into());
-                        }
-                        if last_activity.elapsed() > Duration::from_secs(45) {
-                            return Err("Download timed out.".into());
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(format!("Download interrupted: {e}")),
-                };
-                downloaded = downloaded.saturating_add(n as u64);
-                if downloaded > max_bytes {
-                    return Err("Downloaded file exceeded safety limit.".into());
-                }
-                out.write_all(&buf[..n])
-                    .map_err(|e| format!("Could not save downloaded bytes: {e}"))?;
-                self.update_progress(label, downloaded, total);
-            }
-            out.flush()
-                .map_err(|e| format!("Could not flush download: {e}"))?;
-            if total > 0 && downloaded != total {
-                return Err("Download ended early before all bytes arrived.".into());
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&partial);
-            return Err(err);
+        out.flush()
+            .map_err(|e| format!("Could not flush download: {e}"))?;
+        if total > 0 && downloaded != total {
+            return Err("Download ended early before all bytes arrived.".into());
         }
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
-        }
-        std::fs::rename(&partial, dest).map_err(|e| {
-            let _ = std::fs::remove_file(&partial);
-            format!("Could not finalize downloaded file: {e}")
-        })?;
         Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
     }
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&partial, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        format!("Could not finalize downloaded file: {e}")
+    })?;
+    Ok(())
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Could not open file for checksum: {e}"))?;
+    let mut ctx = Sha256Context::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Could not read file for checksum: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let actual = sha256_file_hex(path)?;
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(format!(
+            "SHA-256 verification failed for downloaded runtime (expected {}, got {}).",
+            expected_hex.trim(),
+            actual
+        ));
+    }
+    Ok(())
+}
+
+fn extract_llama_runtime_zip(
+    zip_path: &Path,
+    runtime_dir: &Path,
+    on_progress: &mut impl FnMut(&str, u64, u64),
+) -> Result<PathBuf, String> {
+    on_progress("Inspecting llama.cpp runtime archive…", 0, 0);
+    let listing = run_system_tar(&["-tvf", &zip_path.to_string_lossy()])
+        .map_err(|e| format!("Could not inspect llama.cpp archive: {e}"))?;
+    validate_tar_verbose_listing_with_limits(
+        &listing,
+        MAX_LLAMA_ARCHIVE_ENTRIES,
+        MAX_LLAMA_RUNTIME_UNCOMPRESSED_BYTES,
+    )?;
+
+    let staging = runtime_dir.with_extension(format!("staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("Could not create staging folder: {e}"))?;
+    on_progress("Extracting llama.cpp runtime…", 0, 0);
+    let extracted = run_system_tar(&[
+        "-xf",
+        &zip_path.to_string_lossy(),
+        "-C",
+        &staging.to_string_lossy(),
+    ]);
+    if let Err(err) = extracted {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("Could not extract llama.cpp runtime: {err}"));
+    }
+    if verify_extracted_tree(&staging, MAX_LLAMA_RUNTIME_UNCOMPRESSED_BYTES).is_err()
+        || local_llm::find_llama_server_in(&staging).is_none()
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("llama.cpp runtime archive failed post-extraction safety verification.".into());
+    }
+    // Ensure no active child process holds a lock on files in `runtime_dir` before swapping.
+    local_llm::supervisor().unload_now();
+    if runtime_dir.exists() {
+        let _ = std::fs::remove_dir_all(runtime_dir);
+    }
+    std::fs::rename(&staging, runtime_dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        format!("Could not finish installing llama.cpp runtime: {e}")
+    })?;
+    local_llm::find_llama_server_in(runtime_dir)
+        .ok_or_else(|| "llama-server.exe was not found after extraction.".to_string())
+}
+
+/// Downloads the pinned MIT `ggml-org/llama.cpp` Windows Vulkan x64 release zip via the HTTPS
+/// allowlisted downloader, verifies its SHA-256 digest, and safely extracts it with
+/// `System32\tar.exe` into `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp\`.
+pub fn install_local_llm_runtime(
+    cancel: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(&str, u64, u64),
+) -> Result<PathBuf, String> {
+    if !is_safe_release_tag(local_llm::LLAMA_CPP_PINNED_TAG) {
+        return Err("Invalid llama.cpp release tag.".into());
+    }
+    let runtime_dir = local_llm::runtime_dir();
+    let parent = runtime_dir
+        .parent()
+        .ok_or_else(|| "Invalid llama.cpp runtime directory.".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Could not create runtime folder: {e}"))?;
+    sweep_stale_artifacts(parent);
+
+    let zip_path = parent.join(format!("llama-runtime-{}.zip", std::process::id()));
+    let label = format!(
+        "Downloading llama.cpp runtime ({})…",
+        local_llm::LLAMA_CPP_PINNED_TAG
+    );
+    let download_res = download_https_file_to(
+        local_llm::LLAMA_CPP_WIN_VULKAN_URL,
+        &zip_path,
+        &label,
+        MAX_LLAMA_RUNTIME_ZIP_BYTES,
+        "part",
+        cancel,
+        |s, dl, tot| on_progress(s, dl, tot),
+    );
+    if let Err(err) = download_res {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(err);
+    }
+    on_progress("Verifying llama.cpp runtime SHA-256…", 0, 0);
+    if let Err(err) = verify_sha256_file(&zip_path, local_llm::LLAMA_CPP_WIN_VULKAN_SHA256) {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(err);
+    }
+    let extract_res = extract_llama_runtime_zip(&zip_path, &runtime_dir, &mut on_progress);
+    let _ = std::fs::remove_file(&zip_path);
+    extract_res
+}
+
+/// Downloads the selected verified Apache-2.0 GGUF model from `local_llm::LOCAL_LLM_CATALOG`
+/// into `%APPDATA%\Draftr\models\llm\` via an atomic `.part` rename.
+pub fn install_local_llm_model(
+    model_id: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(&str, u64, u64),
+) -> Result<PathBuf, String> {
+    let entry = local_llm::find_catalog_entry(model_id)
+        .filter(|e| e.license == "Apache-2.0")
+        .ok_or_else(|| format!("Unknown or unapproved built-in local AI model: {model_id}"))?;
+    let models_dir = local_llm::models_dir();
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Could not create local LLM models folder: {e}"))?;
+    sweep_stale_artifacts(&models_dir);
+
+    let dest = models_dir.join(entry.filename);
+    let label = format!("Downloading {}…", entry.name);
+    download_https_file_to(
+        entry.download_url,
+        &dest,
+        &label,
+        MAX_LOCAL_LLM_MODEL_BYTES,
+        "part",
+        cancel,
+        |s, dl, tot| on_progress(s, dl, tot),
+    )?;
+    if !local_llm::is_valid_gguf_file(&dest) {
+        let _ = std::fs::remove_file(&dest);
+        return Err("Downloaded GGUF model file was incomplete or invalid.".into());
+    }
+    Ok(dest)
 }
 
 fn sweep_stale_artifacts(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".partial") || (name.starts_with("whisper-runtime-") && name.ends_with(".zip")) {
+        if name.ends_with(".partial")
+            || name.ends_with(".part")
+            || (name.starts_with("whisper-runtime-") && name.ends_with(".zip"))
+            || (name.starts_with("llama-runtime-") && name.ends_with(".zip"))
+        {
             let _ = std::fs::remove_file(entry.path());
         } else if name.contains(".staging-") && entry.path().is_dir() {
             let _ = std::fs::remove_dir_all(entry.path());
@@ -732,6 +957,18 @@ fn run_system_tar(args: &[&str]) -> Result<String, String> {
 }
 
 pub fn validate_tar_verbose_listing(listing: &str) -> Result<(), String> {
+    validate_tar_verbose_listing_with_limits(
+        listing,
+        MAX_RUNTIME_ARCHIVE_ENTRIES,
+        MAX_RUNTIME_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn validate_tar_verbose_listing_with_limits(
+    listing: &str,
+    max_entries: usize,
+    max_uncompressed_bytes: u64,
+) -> Result<(), String> {
     let mut count = 0usize;
     let mut total_size = 0u64;
     for raw_line in listing.lines() {
@@ -740,7 +977,7 @@ pub fn validate_tar_verbose_listing(listing: &str) -> Result<(), String> {
             continue;
         }
         count += 1;
-        if count > MAX_RUNTIME_ARCHIVE_ENTRIES {
+        if count > max_entries {
             return Err("Archive contains too many entries.".into());
         }
         let first = line.as_bytes()[0];
@@ -756,7 +993,7 @@ pub fn validate_tar_verbose_listing(listing: &str) -> Result<(), String> {
             .parse::<u64>()
             .map_err(|_| "Unrecognized archive entry size.".to_string())?;
         total_size = total_size.saturating_add(size);
-        if total_size > MAX_RUNTIME_UNCOMPRESSED_BYTES {
+        if total_size > max_uncompressed_bytes {
             return Err("Archive uncompressed size exceeds safety limit.".into());
         }
         let name = parts[8..].join(" ");
@@ -2042,5 +2279,50 @@ mod tests {
             .run_prompt_lab_cases_for_model(&Settings::default(), "qwen3.5:2b")
             .unwrap_err();
         assert_eq!(err, "Benchmark canceled.");
+    }
+
+    #[test]
+    fn local_llm_installer_allowlist_checksum_and_validation() {
+        assert!(is_allowed_download_url(local_llm::LLAMA_CPP_WIN_VULKAN_URL));
+        assert!(is_safe_release_tag(local_llm::LLAMA_CPP_PINNED_TAG));
+        for entry in local_llm::LOCAL_LLM_CATALOG {
+            assert!(
+                is_allowed_download_url(entry.download_url),
+                "catalog URL must pass HTTPS allowlist: {}",
+                entry.download_url
+            );
+            assert_eq!(entry.license, "Apache-2.0");
+        }
+
+        let err = install_local_llm_model("qwen2.5-3b", None, |_, _, _| {}).unwrap_err();
+        assert!(err.contains("Unknown"));
+
+        let cancel = AtomicBool::new(true);
+        let cancel_err = install_local_llm_runtime(Some(&cancel), |_, _, _| {}).unwrap_err();
+        assert_eq!(cancel_err, "Download canceled.");
+
+        let mgr = Arc::new(InstallManager::new());
+        assert_eq!(
+            mgr.start("local_llm", "qwen2.5-3b", "http://127.0.0.1:11434".into(), false)["ok"],
+            false
+        );
+        assert_eq!(
+            mgr.start("local_llm", "qwen2.5-1.5b", "http://127.0.0.1:11434".into(), true)["ok"],
+            false
+        );
+
+        let part = temp_download_path(Path::new(r"C:\tmp\Qwen3-4B-Q4_K_M.gguf"), "part");
+        assert!(part.to_string_lossy().ends_with(".part"));
+
+        let dir = std::env::temp_dir().join(format!("draftr-sha256-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("sample.bin");
+        std::fs::write(&sample, b"hello draftr").unwrap();
+        let digest = sha256_file_hex(&sample).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(verify_sha256_file(&sample, &digest).is_ok());
+        assert!(verify_sha256_file(&sample, &"0".repeat(64)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

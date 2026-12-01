@@ -18,6 +18,7 @@ mod gemini_live;
 #[cfg(windows)]
 mod history_icon;
 mod lantern;
+mod local_llm;
 mod mark;
 mod mechanics;
 mod media_duck;
