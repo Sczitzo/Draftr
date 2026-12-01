@@ -430,6 +430,53 @@ fn setting_row(
     }
 }
 
+fn setting_toggle_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    subtitle: Option<&str>,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    let avail = ui.available_width();
+
+    if avail < 190.0 {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).size(14.0).strong().color(p.fg));
+            if let Some(sub) = subtitle {
+                ui.label(RichText::new(sub).size(12.0).color(p.muted));
+            }
+            ui.add_space(4.0);
+            if widgets::pill_toggle(ui, p, value).changed() {
+                changed = true;
+            }
+        });
+    } else {
+        let gap = 14.0_f32;
+        let text_w = (avail - widgets::TOGGLE_WIDTH - gap).max(100.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                vec2(text_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(text_w);
+                    ui.label(RichText::new(title).size(14.0).strong().color(p.fg));
+                    if let Some(sub) = subtitle {
+                        ui.label(RichText::new(sub).size(12.0).color(p.muted));
+                    }
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if widgets::pill_toggle(ui, p, value).changed() {
+                    changed = true;
+                }
+            });
+        });
+    }
+    changed
+}
+
 // ---------------------------------------------------------------------------
 // Section 1: General
 // ---------------------------------------------------------------------------
@@ -647,92 +694,80 @@ fn render_general_behavior_card(
         let mut auto_pause_media = view.settings.auto_pause_media;
         let mut auto_resume_media = view.settings.auto_resume_media;
 
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Live preview",
             Some("Show partial words on the indicator while speaking."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut live_preview).changed() {
-                    actions.push(UiAction::SetLivePreview(live_preview));
-                }
-            },
-        );
+            &mut live_preview,
+        ) {
+            actions.push(UiAction::SetLivePreview(live_preview));
+        }
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Floating card",
             Some("Display the Lantern status card near the cursor."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut floating_card).changed() {
-                    actions.push(UiAction::SetFloatingCard(floating_card));
-                }
-            },
-        );
+            &mut floating_card,
+        ) {
+            actions.push(UiAction::SetFloatingCard(floating_card));
+        }
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Sound cues",
             Some("Play subtle chimes when recording starts and stops."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut sounds).changed() {
-                    actions.push(UiAction::SetSounds(sounds));
-                }
-            },
-        );
+            &mut sounds,
+        ) {
+            actions.push(UiAction::SetSounds(sounds));
+        }
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Restore clipboard",
             Some("Put your previous clipboard contents back after pasting."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut restore_clipboard).changed() {
-                    actions.push(UiAction::SetRestoreClipboard(restore_clipboard));
-                }
-            },
-        );
+            &mut restore_clipboard,
+        ) {
+            actions.push(UiAction::SetRestoreClipboard(restore_clipboard));
+        }
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Quiet / whisper mode",
             Some("Boosts soft speech and lowers the silence threshold."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut quiet_mode).changed() {
-                    actions.push(UiAction::SetQuietMode(quiet_mode));
-                }
-            },
-        );
+            &mut quiet_mode,
+        ) {
+            actions.push(UiAction::SetQuietMode(quiet_mode));
+        }
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Pause playing media while dictating",
             Some("Pauses active background audio or video during push-to-talk."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut auto_pause_media).changed() {
-                    actions.push(UiAction::SetAutoPauseMedia(auto_pause_media));
-                }
-            },
-        );
+            &mut auto_pause_media,
+        ) {
+            actions.push(UiAction::SetAutoPauseMedia(auto_pause_media));
+        }
         ui.add_space(6.0);
 
         Frame::default()
@@ -744,17 +779,15 @@ fn render_general_behavior_card(
             })
             .show(ui, |ui| {
                 ui.add_enabled_ui(auto_pause_media, |ui| {
-                    setting_row(
+                    if setting_toggle_row(
                         ui,
                         p,
                         "Auto-resume when recording stops",
                         Some("Resumes media paused by Draftr once recording ends."),
-                        |ui| {
-                            if widgets::pill_toggle(ui, p, &mut auto_resume_media).changed() {
-                                actions.push(UiAction::SetAutoResumeMedia(auto_resume_media));
-                            }
-                        },
-                    );
+                        &mut auto_resume_media,
+                    ) {
+                        actions.push(UiAction::SetAutoResumeMedia(auto_resume_media));
+                    }
                 });
             });
     });
@@ -972,17 +1005,15 @@ fn render_general_screen_assistant_card(
             );
         } else {
             let mut speak = view.settings.assistant_speak_reply;
-            setting_row(
+            if setting_toggle_row(
                 ui,
                 p,
                 "Read answers aloud",
                 Some("Speaks the reply out loud right after answering (press Esc to stop)."),
-                |ui| {
-                    if widgets::pill_toggle(ui, p, &mut speak).changed() {
-                        actions.push(UiAction::SetAssistantSpeakReply(speak));
-                    }
-                },
-            );
+                &mut speak,
+            ) {
+                actions.push(UiAction::SetAssistantSpeakReply(speak));
+            }
 
             if speak {
                 ui.add_space(8.0);
@@ -1228,17 +1259,15 @@ fn render_voice_formatting_card(
     };
     widgets::frame_titled_badge(ui, p, "AI formatting", ollama_lbl, ollama_tint, false, |ui| {
         let mut cleanup = view.settings.cleanup;
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "AI formatting",
             Some("Clean up punctuation, fillers, and phrasing locally with Ollama."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut cleanup).changed() {
-                    actions.push(UiAction::SetCleanup(cleanup));
-                }
-            },
-        );
+            &mut cleanup,
+        ) {
+            actions.push(UiAction::SetCleanup(cleanup));
+        }
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
@@ -1529,17 +1558,15 @@ fn render_voice_tone_card(
 ) {
     widgets::frame_titled(ui, p, "App-Aware Tone & Style", None, false, |ui| {
         let mut auto_tone = view.settings.auto_app_tone;
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Auto-detect tone by app",
             Some("Casual for chat, polished for email or docs, technical for code"),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut auto_tone).changed() {
-                    actions.push(UiAction::SetAutoAppTone(auto_tone));
-                }
-            },
-        );
+            &mut auto_tone,
+        ) {
+            actions.push(UiAction::SetAutoAppTone(auto_tone));
+        }
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
@@ -2151,25 +2178,22 @@ fn render_prompt_lab_cloud_card(
 ) {
     widgets::frame_titled(ui, p, "Paid cloud APIs", None, false, |ui| {
         let mut cloud = view.settings.cloud_enabled;
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Allow paid cloud APIs",
             Some("Enable Anthropic, OpenAI, or Gemini when selected above."),
-            |ui| {
-                ui.horizontal(|ui| {
-                    if !cloud
-                        && (view.settings.prompt_engine != PromptProvider::Local
-                            || view.settings.prompt_judge != PromptProvider::Local)
-                    {
-                        widgets::badge(ui, p, "Required for selected cloud AI", Some(p.amber));
-                    }
-                    if widgets::pill_toggle(ui, p, &mut cloud).changed() {
-                        actions.push(UiAction::SetCloudEnabled(cloud));
-                    }
-                });
-            },
-        );
+            &mut cloud,
+        ) {
+            actions.push(UiAction::SetCloudEnabled(cloud));
+        }
+        if !cloud
+            && (view.settings.prompt_engine != PromptProvider::Local
+                || view.settings.prompt_judge != PromptProvider::Local)
+        {
+            ui.add_space(4.0);
+            widgets::badge(ui, p, "Required for selected cloud AI", Some(p.amber));
+        }
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
@@ -2448,17 +2472,15 @@ fn render_system_updates_card(
         ui.add_space(8.0);
 
         let mut auto_check = view.settings.auto_check_updates;
-        setting_row(
+        if setting_toggle_row(
             ui,
             p,
             "Check for updates on launch",
             Some("Quietly checks GitHub Releases on startup and shows a banner when ready."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut auto_check).changed() {
-                    actions.push(UiAction::SetAutoCheckUpdates(auto_check));
-                }
-            },
-        );
+            &mut auto_check,
+        ) {
+            actions.push(UiAction::SetAutoCheckUpdates(auto_check));
+        }
     });
 }
 

@@ -730,50 +730,120 @@ pub fn hoverable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color3
     badge_inner(ui, p, text, tint, true)
 }
 
-/// Crisp On/Off pill switch matching Draftr's Settings toggle design.
+/// Fixed width of Draftr's Studio LED Keycap toggle switch (`42 × 20 px` visual housing).
+pub const TOGGLE_WIDTH: f32 = 42.0;
+
+fn ui_animations_enabled(ctx: &egui::Context) -> bool {
+    let id = Id::new("draftr_ui_animations_enabled");
+    if let Some(v) = ctx.data(|d| d.get_temp::<bool>(id)) {
+        return v;
+    }
+    let v = crate::lantern::animations_enabled();
+    ctx.data_mut(|d| d.insert_temp(id, v));
+    v
+}
+
+/// Tactile Studio LED Keycap switch (`42 × 20 px` housing inside a `42 × 24 px` hit target).
 pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
-    let desired = vec2(60.0, 28.0);
+    let desired = vec2(TOGGLE_WIDTH, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.clicked() {
+    let enabled = ui.is_enabled();
+    if enabled && resp.clicked() {
         *value = !*value;
         resp.mark_changed();
     }
-    let on = *value;
-    let bg = if on { p.accent } else { p.surface2 };
-    let stroke = if resp.hovered() {
-        Stroke::new(1.2_f32, p.accent)
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, ""));
+
+    let dur = if ui_animations_enabled(ui.ctx()) { 0.15 } else { 0.0 };
+    let t_raw = ui.ctx().animate_bool_with_time(resp.id, *value, dur);
+    let t = t_raw * t_raw * (3.0 - 2.0 * t_raw);
+
+    let slot = Rect::from_center_size(rect.center(), vec2(TOGGLE_WIDTH, 20.0));
+    let tc = p.toggle_switch_colors();
+    let hovered = enabled && resp.hovered();
+
+    // egui's `add_enabled_ui(false, ...)` fades all painted shapes once via `fade_out_to_color()`;
+    // keep raw palette tokens here so disabled switches are dimmed once rather than twice.
+    let slot_fill = blend(tc.slot_off_fill, tc.slot_on_fill, t);
+    let slot_stroke = if hovered {
+        p.accent
     } else {
-        Stroke::new(1.0_f32, if on { p.accent } else { p.line })
+        blend(tc.slot_off_stroke, tc.slot_on_stroke, t)
     };
+    let cap_fill = blend(tc.cap_off_fill, tc.cap_on_fill, t);
+    let cap_stroke_off = if hovered { tc.slot_off_stroke } else { tc.cap_off_stroke };
+    let cap_stroke = blend(cap_stroke_off, tc.cap_on_stroke, t);
+    let led_col = blend(tc.led_off, tc.led_on, t);
+
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), bg);
-    painter.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
 
-    let knob_w = 20.0;
-    let knob_h = 20.0;
-    let pad = 4.0;
-    let knob_x = if on { rect.right() - pad - knob_w } else { rect.left() + pad };
-    let knob = Rect::from_min_size(pos2(knob_x, rect.top() + pad), vec2(knob_w, knob_h));
-    let knob_fill = if on { p.accent_fg } else { p.fg };
-    painter.rect_filled(knob, CornerRadius::same(5), knob_fill);
+    // 1. Recessed slot housing + subtle top inner recess shadow + 1px slot border.
+    painter.rect_filled(slot, CornerRadius::same(6), slot_fill);
+    if enabled {
+        let recess_col = Color32::from_black_alpha(if p.dark { 72 } else { 24 });
+        painter.line_segment(
+            [pos2(slot.left() + 5.0, slot.top() + 1.25), pos2(slot.right() - 5.0, slot.top() + 1.25)],
+            Stroke::new(1.0_f32, recess_col),
+        );
+    }
+    painter.rect_stroke(
+        slot,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, slot_stroke),
+        StrokeKind::Inside,
+    );
 
-    let lbl = if on { "On" } else { "Off" };
-    let lbl_color = if on { p.accent_fg } else { p.muted };
-    let lbl_pos = if on {
-        pos2(rect.left() + 14.0, rect.center().y)
-    } else {
-        pos2(rect.right() - 16.0, rect.center().y)
-    };
-    painter.text(lbl_pos, Align2::CENTER_CENTER, lbl, FontId::proportional(11.5), lbl_color);
+    // 2. Sliding tactile keycap geometry (concentric 4px radius inside 6px slot with 2px pad).
+    let pad = 2.0;
+    let cap_w = 20.0;
+    let cap_h = 16.0;
+    let cap_x = egui::lerp((slot.left() + pad)..=(slot.right() - pad - cap_w), t);
+    let cap = Rect::from_min_size(pos2(cap_x, slot.top() + pad), vec2(cap_w, cap_h));
+
+    // 3. Soft keycap drop shadow.
+    if enabled {
+        painter.rect_filled(
+            cap.translate(vec2(0.0, 1.0)),
+            CornerRadius::same(4),
+            Color32::from_black_alpha(if p.dark { 72 } else { 24 }),
+        );
+    }
+
+    // 4. Keycap body + border + 1px top specular rim highlight.
+    painter.rect_filled(cap, CornerRadius::same(4), cap_fill);
+    painter.rect_stroke(
+        cap,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, cap_stroke),
+        StrokeKind::Inside,
+    );
+    let spec_alpha = if p.dark { 28 } else { 185 };
+    painter.line_segment(
+        [pos2(cap.left() + 4.0, cap.top() + 1.0), pos2(cap.right() - 4.0, cap.top() + 1.0)],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(spec_alpha)),
+    );
+
+    // 5. Status LED halo when active + 6. Crisp center LED pip.
+    if enabled && t > 0.05 {
+        painter.circle_filled(cap.center(), 4.5, tc.led_halo.gamma_multiply(t));
+    }
+    painter.circle_filled(cap.center(), 2.3, led_col);
+
+    // 7. Keyboard focus ring.
     if resp.has_focus() {
         painter.rect_stroke(
-            rect.expand(2.5),
-            CornerRadius::same(10),
+            slot.expand(2.5),
+            CornerRadius::same(8),
             Stroke::new(2.0_f32, p.accent),
             StrokeKind::Outside,
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Leading visual ornament rendered inline with a top-border legend title.
@@ -1680,4 +1750,219 @@ pub fn styled_combo<T: PartialEq + Copy>(
             }
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeId;
+
+    fn run_toggle_frame(
+        ctx: &egui::Context,
+        p: &Palette,
+        enabled: bool,
+        value: &mut bool,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> (Rect, bool, egui::FullOutput) {
+        let mut rect = Rect::NOTHING;
+        let mut changed = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let resp = pill_toggle(ui, p, value);
+                        rect = resp.rect;
+                        changed = resp.changed();
+                    });
+                });
+            },
+        );
+        (rect, changed, out)
+    }
+
+    fn find_rects_of_size(shape: &Shape, target_w: f32, target_h: f32, out: &mut Vec<Rect>) {
+        match shape {
+            Shape::Rect(r) => {
+                if (r.rect.width() - target_w).abs() < 0.5 && (r.rect.height() - target_h).abs() < 0.5 {
+                    out.push(r.rect);
+                }
+            }
+            Shape::Vec(items) => {
+                for item in items {
+                    find_rects_of_size(item, target_w, target_h, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn pill_toggle_allocates_42x24_and_toggles_when_enabled() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut value = false;
+
+        let (rect, changed, _) = run_toggle_frame(&ctx, &p, true, &mut value, Vec::new(), 0.0);
+        assert!((rect.width() - TOGGLE_WIDTH).abs() < 0.5);
+        assert!((rect.height() - 24.0).abs() < 0.5);
+        assert!(!changed);
+        assert!(!value);
+
+        let center = rect.center();
+        for (idx, events) in [
+            vec![egui::Event::PointerMoved(center)],
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, ch, _) = run_toggle_frame(&ctx, &p, true, &mut value, events, (idx + 1) as f64 * 0.05);
+            if idx == 2 {
+                assert!(ch, "releasing pointer on enabled pill_toggle must mark changed");
+            }
+        }
+        assert!(value, "enabled pill_toggle click must flip false -> true");
+    }
+
+    #[test]
+    fn pill_toggle_ignores_clicks_when_disabled() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut value = true;
+
+        let (rect, _, _) = run_toggle_frame(&ctx, &p, false, &mut value, Vec::new(), 0.0);
+        let center = rect.center();
+        for (idx, events) in [
+            vec![egui::Event::PointerMoved(center)],
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, ch, _) = run_toggle_frame(&ctx, &p, false, &mut value, events, (idx + 1) as f64 * 0.05);
+            assert!(!ch, "disabled pill_toggle must never report changed");
+        }
+        assert!(value, "disabled pill_toggle must keep original value");
+    }
+
+    #[test]
+    fn pill_toggle_snaps_immediately_when_reduced_motion_enabled() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::new("draftr_ui_animations_enabled"), false));
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut value = false;
+
+        let (rect, _, _) = run_toggle_frame(&ctx, &p, true, &mut value, Vec::new(), 0.0);
+        value = true;
+        let (_, _, out) = run_toggle_frame(&ctx, &p, true, &mut value, Vec::new(), 0.01);
+
+        let mut cap_rects = Vec::new();
+        for clipped in &out.shapes {
+            find_rects_of_size(&clipped.shape, 20.0, 16.0, &mut cap_rects);
+        }
+        assert!(
+            !cap_rects.is_empty(),
+            "expected 20x16 keycap rect to be painted"
+        );
+        let slot = Rect::from_center_size(rect.center(), vec2(TOGGLE_WIDTH, 20.0));
+        let expected_on_x = slot.right() - 2.0 - 20.0;
+        assert!(
+            cap_rects.iter().any(|r| (r.min.x - expected_on_x).abs() < 0.5),
+            "reduced-motion toggle must snap keycap to On x={expected_on_x:.1} in one frame, got {cap_rects:?}"
+        );
+    }
+
+    #[test]
+    fn pill_toggle_focus_ring_and_space_key_activation_work() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut value = false;
+
+        let mut focus_id = Id::NULL;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = pill_toggle(ui, &p, &mut value);
+                    focus_id = resp.id;
+                    resp.request_focus();
+                });
+            },
+        );
+
+        let mut changed = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0))),
+                time: Some(0.05),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = pill_toggle(ui, &p, &mut value);
+                    assert_eq!(resp.id, focus_id);
+                    changed = resp.changed();
+                });
+            },
+        );
+        assert!(changed && value, "Space key on focused pill_toggle must flip false -> true");
+
+        let mut focus_rings = Vec::new();
+        for clipped in &out.shapes {
+            find_rects_of_size(&clipped.shape, TOGGLE_WIDTH + 5.0, 25.0, &mut focus_rings);
+        }
+        assert!(!focus_rings.is_empty(), "focused pill_toggle must paint a 47x25 outer focus ring");
+    }
 }

@@ -6970,6 +6970,206 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn settings_behavior_toggles_align_right_and_omit_text_in_desk_and_compact() {
+        fn collect_texts_and_slots(
+            shape: &eframe::egui::Shape,
+            texts: &mut Vec<(eframe::egui::Pos2, String)>,
+            slots: &mut Vec<eframe::egui::Rect>,
+        ) {
+            match shape {
+                eframe::egui::Shape::Text(t) => texts.push((t.pos, t.galley.text().to_owned())),
+                eframe::egui::Shape::Rect(r) => {
+                    if (r.rect.width() - crate::ui::widgets::TOGGLE_WIDTH).abs() < 0.5
+                        && (r.rect.height() - 20.0).abs() < 0.5
+                    {
+                        slots.push(r.rect);
+                    }
+                }
+                eframe::egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect_texts_and_slots(item, texts, slots);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("behavior-toggle-layout");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::General;
+        let p = app.settings.theme.palette();
+
+        let mut sim_time = 0.0_f64;
+
+        for (layout, size, label, scroll_steps) in [
+            (crate::theme::LayoutId::Desk, eframe::egui::vec2(920.0, 960.0), "Desk 920x960", 1),
+            (crate::theme::LayoutId::Compact, eframe::egui::vec2(480.0, 760.0), "Compact 480x760", 6),
+        ] {
+            app.settings.layout = layout;
+            let behavior_titles = [
+                "Live preview",
+                "Floating card",
+                "Sound cues",
+                "Restore clipboard",
+                "Quiet / whisper mode",
+                "Pause playing media while dictating",
+                "Auto-resume when recording stops",
+            ];
+            let mut seen_aligned = std::collections::HashMap::<&'static str, f32>::new();
+
+            for frame in 0..=scroll_steps {
+                let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(
+                    size.x * 0.65,
+                    size.y * 0.5,
+                ))];
+                if frame >= 1 {
+                    events.push(eframe::egui::Event::MouseWheel {
+                        unit: eframe::egui::MouseWheelUnit::Point,
+                        delta: eframe::egui::vec2(0.0, -160.0),
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                let out = ctx.run(
+                    eframe::egui::RawInput {
+                        screen_rect: Some(eframe::egui::Rect::from_min_size(
+                            eframe::egui::Pos2::ZERO,
+                            size,
+                        )),
+                        time: Some(sim_time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.render_shell(ctx, &p);
+                    },
+                );
+                sim_time += 0.05;
+
+                let mut texts = Vec::new();
+                let mut slots = Vec::new();
+                for clipped in &out.shapes {
+                    collect_texts_and_slots(&clipped.shape, &mut texts, &mut slots);
+                }
+
+                for title in behavior_titles {
+                    if let Some(title_pos) =
+                        texts.iter().find_map(|(pos, txt)| (txt == title).then_some(*pos))
+                    {
+                        if let Some(slot) = slots.iter().find(|r| {
+                            r.min.x > title_pos.x + 80.0 && (r.min.y - title_pos.y).abs() < 12.0
+                        }) {
+                            assert!(
+                                slot.right() < size.x - 10.0,
+                                "{label}: '{title}' toggle {slot:?} clipped past viewport {size:?}"
+                            );
+                            seen_aligned.entry(title).or_insert(slot.right());
+                        }
+                    }
+                }
+
+                for slot in &slots {
+                    for (pos, txt) in &texts {
+                        if slot.contains(*pos) {
+                            assert!(
+                                txt != "On" && txt != "Off",
+                                "{label}: toggle slot {slot:?} must not contain '{txt}' text"
+                            );
+                        }
+                    }
+                }
+            }
+
+            for title in behavior_titles {
+                assert!(
+                    seen_aligned.contains_key(title),
+                    "{label}: '{title}' never showed a right-aligned 42x20 toggle on the same row"
+                );
+            }
+            let first_right = seen_aligned["Live preview"];
+            for (title, right_edge) in &seen_aligned {
+                assert!(
+                    (right_edge - first_right).abs() < 1.5,
+                    "{label}: '{title}' right edge {right_edge:.1} drifted from 'Live preview' {first_right:.1}"
+                );
+            }
+        }
+
+        // Also check PromptLab's "Allow paid cloud APIs" toggle + warning badge layout.
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.settings_ui.section = crate::ui::SettingsSection::PromptLab;
+        app.settings.cloud_enabled = false;
+        app.settings.prompt_engine = crate::storage::PromptProvider::Anthropic;
+        let mut cloud_verified = false;
+        for frame in 0..=4 {
+            let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(240.0, 400.0))];
+            if frame >= 1 {
+                events.push(eframe::egui::Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: eframe::egui::vec2(0.0, -240.0),
+                    modifiers: eframe::egui::Modifiers::NONE,
+                });
+            }
+            let out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(480.0, 760.0),
+                    )),
+                    time: Some(sim_time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            sim_time += 0.05;
+            let mut texts = Vec::new();
+            let mut slots = Vec::new();
+            for clipped in &out.shapes {
+                collect_texts_and_slots(&clipped.shape, &mut texts, &mut slots);
+            }
+            if let (Some(title_pos), Some(badge_pos)) = (
+                texts.iter().find_map(|(pos, txt)| (txt == "Allow paid cloud APIs").then_some(*pos)),
+                texts
+                    .iter()
+                    .find_map(|(pos, txt)| (txt == "Required for selected cloud AI").then_some(*pos)),
+            ) {
+                let aligned_slot = slots.iter().find(|r| {
+                    r.min.x > title_pos.x + 80.0 && (r.min.y - title_pos.y).abs() < 12.0
+                });
+                assert!(
+                    aligned_slot.is_some(),
+                    "Compact PromptLab: 'Allow paid cloud APIs' must have a right-aligned 42x20 toggle"
+                );
+                assert!(
+                    badge_pos.y > title_pos.y + 16.0,
+                    "Compact PromptLab: warning badge {badge_pos:?} must sit below toggle title {title_pos:?}"
+                );
+                cloud_verified = true;
+                break;
+            }
+        }
+        assert!(cloud_verified, "Compact PromptLab: never observed 'Allow paid cloud APIs' + warning badge");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn screen_assistant_event_preserves_lab_and_sends_safely_when_requested() {
         let path = test_profile("screen-assistant-isolation");
         let mut app = make_test_app(&path);

@@ -606,6 +606,75 @@ impl Palette {
             stroke,
         }
     }
+
+    /// Theme-aware colors for the Studio LED Keycap toggle switch (`widgets::pill_toggle`),
+    /// guaranteed to meet >= 3.0:1 boundary contrast and >= 4.5:1 active LED indicator contrast.
+    pub fn toggle_switch_colors(&self) -> ToggleSwitchColors {
+        let card_bg = self.card_composite_bg();
+        let slot_off_fill = if self.dark { self.bg } else { self.surface2 };
+        let slot_on_fill = blend(slot_off_fill, self.accent, if self.dark { 0.24 } else { 0.20 });
+
+        let mut slot_off_stroke = self.line;
+        if contrast_ratio(slot_off_stroke, card_bg) < 3.0 {
+            let mut resolved = None;
+            for step in 1..=20 {
+                let cand = blend(self.line, self.muted, step as f32 * 0.05);
+                if contrast_ratio(cand, card_bg) >= 3.1 {
+                    resolved = Some(cand);
+                    break;
+                }
+            }
+            if resolved.is_none() {
+                for step in 1..=20 {
+                    let cand = blend(self.muted, self.fg, step as f32 * 0.05);
+                    if contrast_ratio(cand, card_bg) >= 3.1 {
+                        resolved = Some(cand);
+                        break;
+                    }
+                }
+            }
+            slot_off_stroke = resolved.unwrap_or(self.fg);
+        }
+
+        let slot_on_stroke = self.accent;
+        let cap_off_fill = if self.dark { self.surface2 } else { self.surface };
+        let cap_on_fill = self.surface;
+        let cap_off_stroke = blend(cap_off_fill, slot_off_stroke, 0.65);
+        let cap_on_stroke = self.accent;
+        let led_off = blend(cap_off_fill, self.muted, if self.dark { 0.55 } else { 0.65 });
+        let led_on = self.accent;
+        let [r, g, b, _] = self.accent.to_array();
+        let led_halo = Color32::from_rgba_unmultiplied(r, g, b, if self.dark { 72 } else { 48 });
+
+        ToggleSwitchColors {
+            slot_off_fill,
+            slot_on_fill,
+            slot_off_stroke,
+            slot_on_stroke,
+            cap_off_fill,
+            cap_on_fill,
+            cap_off_stroke,
+            cap_on_stroke,
+            led_off,
+            led_on,
+            led_halo,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ToggleSwitchColors {
+    pub slot_off_fill: Color32,
+    pub slot_on_fill: Color32,
+    pub slot_off_stroke: Color32,
+    pub slot_on_stroke: Color32,
+    pub cap_off_fill: Color32,
+    pub cap_on_fill: Color32,
+    pub cap_off_stroke: Color32,
+    pub cap_on_stroke: Color32,
+    pub led_off: Color32,
+    pub led_on: Color32,
+    pub led_halo: Color32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -771,6 +840,14 @@ mod tests {
                 assert!(label_cr >= 4.5, "{name}: {tag_label} label_fg vs fill = {label_cr:.2} (< 4.5)");
                 assert!(ts_cr >= 4.5, "{name}: {tag_label} ts_fg vs fill = {ts_cr:.2} (< 4.5)");
             }
+
+            let tc = p.toggle_switch_colors();
+            let led_cr = contrast_ratio(tc.led_on, tc.cap_on_fill);
+            let slot_on_cr = contrast_ratio(tc.slot_on_stroke, p.card_composite_bg());
+            let slot_off_cr = contrast_ratio(tc.slot_off_stroke, p.card_composite_bg());
+            assert!(led_cr >= 4.5, "{name}: toggle led_on vs cap_on_fill = {led_cr:.2} (< 4.5)");
+            assert!(slot_on_cr >= 3.0, "{name}: toggle slot_on_stroke vs card_composite_bg = {slot_on_cr:.2} (< 3.0)");
+            assert!(slot_off_cr >= 3.0, "{name}: toggle slot_off_stroke vs card_composite_bg = {slot_off_cr:.2} (< 3.0)");
 
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);
