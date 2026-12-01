@@ -1,0 +1,927 @@
+//! Guided Spotlight Tour, Setup Checklist, and 3-step Interactive Mic Quiz state machines.
+//!
+//! Pure-Rust, zero external dependencies, 100% unit-testable without a live audio device or window.
+
+#![allow(dead_code)]
+
+use crate::app::Page;
+use crate::storage::Settings;
+use crate::ui::SettingsSection;
+use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+// ---------------------------------------------------------------------------
+// 1. Per-frame TourRegistry
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Debug)]
+struct TourRegistryInner {
+    rects: HashMap<&'static str, egui::Rect>,
+    requested_reveal: Option<&'static str>,
+}
+
+/// Lightweight per-frame registry mapping semantic widget IDs (e.g. `"dictate.puck"`) to screen
+/// coordinates so the Spotlight overlay can paint a live interactive cutout around any control
+/// and request `scroll_to_me` when the target is off-screen.
+#[derive(Default, Debug)]
+pub struct TourRegistry {
+    inner: Mutex<TourRegistryInner>,
+}
+
+impl TourRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear previous frame's widget rectangles at the start of each frame (preserves any pending
+    /// `requested_reveal` until the target widget renders and scrolls itself into view).
+    pub fn begin_frame(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rects.clear();
+    }
+
+    /// Register a widget's screen rectangle for the current frame.
+    pub fn register(&self, target_id: &'static str, rect: egui::Rect) {
+        if rect.is_positive() {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.rects.insert(target_id, rect);
+        }
+    }
+
+    /// One-line helper for UI screens: registers `resp.rect` AND scrolls the widget into view
+    /// if the Spotlight tour requested a reveal for `target_id`.
+    pub fn track(&self, target_id: &'static str, resp: &egui::Response) {
+        let should_scroll = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if resp.rect.is_positive() {
+                g.rects.insert(target_id, resp.rect);
+            }
+            if g.requested_reveal == Some(target_id) {
+                g.requested_reveal = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_scroll {
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
+    }
+
+    /// Ask the next frame that renders `target_id` to auto-scroll it into view.
+    pub fn request_reveal(&self, target_id: &'static str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.requested_reveal = Some(target_id);
+    }
+
+    pub fn clear_reveal(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.requested_reveal = None;
+    }
+
+    pub fn requested_reveal(&self) -> Option<&'static str> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.requested_reveal
+    }
+
+    pub fn rect_of(&self, target_id: &str) -> Option<egui::Rect> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rects.get(target_id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Built-in 9-step Guided Tour + Ad-hoc Spotlight
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TourStep {
+    pub id: &'static str,
+    pub target_id: &'static str,
+    pub page: Page,
+    pub settings_section: Option<SettingsSection>,
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "home-dictate",
+        target_id: "dictate.puck",
+        page: Page::Dictate,
+        settings_section: None,
+        title: "Home Dictate",
+        body: "Hold your dictation hotkey anywhere — or click the puck — to transcribe locally on CPU (0 MB VRAM) and paste straight into your active app.",
+    },
+    TourStep {
+        id: "quiet-info-cards",
+        target_id: "dictate.info_cards",
+        page: Page::Dictate,
+        settings_section: None,
+        title: "Quiet Mode & Info Cards",
+        body: "Late-night whisper capture, audio file drop-to-transcribe, and quick tip cards live right on Home. Dismiss any tip once you know it.",
+    },
+    TourStep {
+        id: "prompt-lab",
+        target_id: "lab.editor",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Prompt Lab",
+        body: "Dictate rough ideas, right-drag any phrase to annotate, score your prompt, and compare revisions side-by-side without ever losing a draft.",
+    },
+    TourStep {
+        id: "meetings",
+        target_id: "meetings.record",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Bot-Free Meetings",
+        body: "Capture your mic plus system audio locally with automatic speaker clustering, summary templates, post-meeting skills, and cited Q&A.",
+    },
+    TourStep {
+        id: "scratchpad-tasks",
+        target_id: "nav.scratchpad",
+        page: Page::Scratchpad,
+        settings_section: None,
+        title: "Scratchpad & My Tasks",
+        body: "Keep quick voice notes organized in folders, and track every meeting action item and Markdown checklist together in Tasks.",
+    },
+    TourStep {
+        id: "insights-voice-profile",
+        target_id: "nav.insights",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Insights & Voice Profile",
+        body: "See words dictated, typing time saved, streaks, your 16-week activity heatmap, Voice Profile archetype, and full searchable History.",
+    },
+    TourStep {
+        id: "transforms-style",
+        target_id: "nav.transforms",
+        page: Page::Transforms,
+        settings_section: None,
+        title: "Transforms & Style",
+        body: "Apply one-click polish recipes (or auto-apply per app) and teach Draftr your authentic cadence with per-app Style rules and Writing Samples.",
+    },
+    TourStep {
+        id: "dictionary-snippets",
+        target_id: "nav.dictionary",
+        page: Page::Dictionary,
+        settings_section: None,
+        title: "Dictionary & Snippets",
+        body: "Fix recurring names or jargon deterministically before cleanup, review auto-learned edit suggestions, and expand dynamic voice snippets.",
+    },
+    TourStep {
+        id: "local-ai-mcp",
+        target_id: "settings.integrations",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Integrations),
+        title: "Local AI & MCP Integrations",
+        body: "Run built-in local AI that auto-unloads to 0 MB VRAM when idle, connect Claude/Cursor/Antigravity via MCP, and enable Vibe Coding or screen-share hiding.",
+    },
+];
+
+/// Navigation instruction returned whenever a tour step starts or changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TourNavigation {
+    pub page: Option<Page>,
+    pub settings_section: Option<SettingsSection>,
+    pub reveal_target: Option<&'static str>,
+}
+
+/// Single-target spotlight (triggered by `draftr://tour/spotlight/<id>`, Info Cards, or Checklist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdHocSpotlight {
+    pub target_id: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Presentation snapshot consumed by `ui::tour_overlay::render_tour_overlay`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTourCard {
+    pub target_id: String,
+    pub title: String,
+    pub body: String,
+    pub step_num: usize,
+    pub total_steps: usize,
+    pub is_ad_hoc: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TourState {
+    pub active: bool,
+    pub step_index: usize,
+    pub ad_hoc: Option<AdHocSpotlight>,
+    pub completed_once: bool,
+}
+
+impl TourState {
+    pub fn start_guided(&mut self) -> TourNavigation {
+        self.active = true;
+        self.step_index = 0;
+        self.ad_hoc = None;
+        let step = BUILT_IN_TOUR_STEPS[0];
+        TourNavigation {
+            page: Some(step.page),
+            settings_section: step.settings_section,
+            reveal_target: Some(step.target_id),
+        }
+    }
+
+    /// Start a single-target spotlight for a known or custom `target_id`.
+    pub fn spotlight_target(&mut self, target_id: &str) -> TourNavigation {
+        let trimmed = target_id.trim();
+        // Check built-in steps first for exact match.
+        if let Some(step) = BUILT_IN_TOUR_STEPS
+            .iter()
+            .find(|s| s.target_id.eq_ignore_ascii_case(trimmed) || s.id.eq_ignore_ascii_case(trimmed))
+        {
+            self.active = true;
+            self.ad_hoc = Some(AdHocSpotlight {
+                target_id: step.target_id.to_owned(),
+                title: step.title.to_owned(),
+                body: step.body.to_owned(),
+            });
+            return TourNavigation {
+                page: Some(step.page),
+                settings_section: step.settings_section,
+                reveal_target: Some(step.target_id),
+            };
+        }
+
+        // Known secondary spotlight targets across the app.
+        let (canonical_target, page, section, title, body): (
+            Option<&'static str>,
+            Option<Page>,
+            Option<SettingsSection>,
+            &str,
+            &str,
+        ) = match trimmed.to_ascii_lowercase().as_str() {
+            "dictate.quiet" | "quiet" => (
+                Some("dictate.quiet"),
+                Some(Page::Dictate),
+                None,
+                "Quiet / Whisper Mode",
+                "Boost microphone sensitivity for soft late-night dictation without waking the room.",
+            ),
+            "dictate.audio_drop" | "audio_drop" => (
+                Some("dictate.audio_drop"),
+                Some(Page::Dictate),
+                None,
+                "Audio File Drop Zone",
+                "Drop any .wav, .mp3, .m4a, .mp4, or .flac recording here to transcribe locally.",
+            ),
+            "settings.local_ai" | "local_ai" => (
+                Some("settings.local_ai"),
+                Some(Page::Settings),
+                Some(SettingsSection::VoiceAi),
+                "Built-in Local AI",
+                "Install the local Vulkan/CPU model runtime for instant polish, transforms, and meeting Q&A. Auto-unloads to 0 MB VRAM when idle.",
+            ),
+            "settings.mcp" | "mcp" => (
+                Some("settings.integrations"),
+                Some(Page::Settings),
+                Some(SettingsSection::Integrations),
+                "MCP & CLI Integrations",
+                "Copy a ready-to-paste MCP server config for Claude Desktop, Cursor, Antigravity, or VS Code.",
+            ),
+            "nav.tasks" | "tasks" => (
+                Some("nav.tasks"),
+                Some(Page::Tasks),
+                None,
+                "My Tasks",
+                "Every meeting action item, Scratchpad checklist, and standalone todo synced in one place.",
+            ),
+            "nav.style" | "style" => (
+                Some("nav.style"),
+                Some(Page::Style),
+                None,
+                "Style & Writing Samples",
+                "Customize tone per app category and add short authentic samples so Draftr mirrors your voice.",
+            ),
+            "sidebar.checklist" | "checklist" => (
+                Some("sidebar.checklist"),
+                None,
+                None,
+                "Setup Checklist",
+                "Complete these five quick steps to calibrate your mic and unlock Draftr's local superpowers.",
+            ),
+            _ => (
+                None,
+                None,
+                None,
+                "Feature Spotlight",
+                "Use the highlighted control or click Done to dismiss this spotlight.",
+            ),
+        };
+
+        self.active = true;
+        self.ad_hoc = Some(AdHocSpotlight {
+            target_id: canonical_target.unwrap_or(trimmed).to_owned(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+        });
+        TourNavigation {
+            page,
+            settings_section: section,
+            reveal_target: canonical_target,
+        }
+    }
+
+    /// Advance to the next step; returns `None` when the tour finishes.
+    pub fn next(&mut self) -> Option<TourNavigation> {
+        if !self.active {
+            return None;
+        }
+        if self.ad_hoc.is_some() {
+            self.finish();
+            return None;
+        }
+        if self.step_index + 1 >= BUILT_IN_TOUR_STEPS.len() {
+            self.finish();
+            return None;
+        }
+        self.step_index += 1;
+        let step = BUILT_IN_TOUR_STEPS[self.step_index];
+        Some(TourNavigation {
+            page: Some(step.page),
+            settings_section: step.settings_section,
+            reveal_target: Some(step.target_id),
+        })
+    }
+
+    /// Move to the previous step in the guided tour.
+    pub fn prev(&mut self) -> Option<TourNavigation> {
+        if !self.active || self.ad_hoc.is_some() || self.step_index == 0 {
+            return None;
+        }
+        self.step_index -= 1;
+        let step = BUILT_IN_TOUR_STEPS[self.step_index];
+        Some(TourNavigation {
+            page: Some(step.page),
+            settings_section: step.settings_section,
+            reveal_target: Some(step.target_id),
+        })
+    }
+
+    pub fn skip(&mut self) {
+        self.active = false;
+        self.ad_hoc = None;
+    }
+
+    pub fn finish(&mut self) {
+        self.active = false;
+        self.ad_hoc = None;
+        self.completed_once = true;
+    }
+
+    pub fn active_card(&self) -> Option<ActiveTourCard> {
+        if !self.active {
+            return None;
+        }
+        if let Some(ref ad_hoc) = self.ad_hoc {
+            return Some(ActiveTourCard {
+                target_id: ad_hoc.target_id.clone(),
+                title: ad_hoc.title.clone(),
+                body: ad_hoc.body.clone(),
+                step_num: 1,
+                total_steps: 1,
+                is_ad_hoc: true,
+            });
+        }
+        let step = BUILT_IN_TOUR_STEPS.get(self.step_index)?;
+        Some(ActiveTourCard {
+            target_id: step.target_id.to_owned(),
+            title: step.title.to_owned(),
+            body: step.body.to_owned(),
+            step_num: self.step_index + 1,
+            total_steps: BUILT_IN_TOUR_STEPS.len(),
+            is_ad_hoc: false,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Setup Checklist (5 ordered milestones)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MilestoneStatus {
+    Pending,
+    Done,
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChecklistMilestone {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub page: Page,
+    pub settings_section: Option<SettingsSection>,
+    pub spotlight_target: Option<&'static str>,
+}
+
+pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
+    ChecklistMilestone {
+        id: "mic_quiz",
+        title: "Test your mic (Mic Quiz)",
+        subtitle: "Calibrate room noise floor & Quiet Mode in 15 seconds",
+        page: Page::Dictate,
+        settings_section: None,
+        spotlight_target: None,
+    },
+    ChecklistMilestone {
+        id: "first_dictation",
+        title: "Try your first dictation",
+        subtitle: "Hold your hotkey or press Dictate on Home",
+        page: Page::Dictate,
+        settings_section: None,
+        spotlight_target: Some("dictate.puck"),
+    },
+    ChecklistMilestone {
+        id: "local_ai",
+        title: "Set up Built-in AI (optional)",
+        subtitle: "Enable 0-VRAM-idle local polish, transforms & meeting Q&A",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        spotlight_target: Some("settings.local_ai"),
+    },
+    ChecklistMilestone {
+        id: "dict_or_snippet",
+        title: "Add a Dictionary word or Snippet",
+        subtitle: "Teach Draftr custom spellings or voice shortcuts",
+        page: Page::Dictionary,
+        settings_section: None,
+        spotlight_target: Some("nav.dictionary"),
+    },
+    ChecklistMilestone {
+        id: "meeting_or_lab",
+        title: "Try a Meeting or Prompt Lab",
+        subtitle: "Record bot-free meeting notes or refine a draft in Lab",
+        page: Page::Meetings,
+        settings_section: None,
+        spotlight_target: Some("meetings.record"),
+    },
+];
+
+pub fn is_known_milestone_id(id: &str) -> bool {
+    CHECKLIST_MILESTONES.iter().any(|m| m.id == id)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetupChecklist {
+    pub completed: HashSet<String>,
+    pub skipped: HashSet<String>,
+    pub dismissed: bool,
+}
+
+impl SetupChecklist {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let mut completed = HashSet::new();
+        for id in &settings.checklist_completed {
+            if is_known_milestone_id(id) {
+                completed.insert(id.clone());
+            }
+        }
+        let mut skipped = HashSet::new();
+        for id in &settings.checklist_skipped {
+            if is_known_milestone_id(id) && !completed.contains(id) {
+                skipped.insert(id.clone());
+            }
+        }
+        Self {
+            completed,
+            skipped,
+            dismissed: settings.checklist_dismissed,
+        }
+    }
+
+    pub fn sync_to_settings(&self, settings: &mut Settings) {
+        let mut comp: Vec<String> = CHECKLIST_MILESTONES
+            .iter()
+            .filter(|m| self.completed.contains(m.id))
+            .map(|m| m.id.to_owned())
+            .collect();
+        comp.dedup();
+        let mut skip: Vec<String> = CHECKLIST_MILESTONES
+            .iter()
+            .filter(|m| self.skipped.contains(m.id) && !self.completed.contains(m.id))
+            .map(|m| m.id.to_owned())
+            .collect();
+        skip.dedup();
+        settings.checklist_completed = comp;
+        settings.checklist_skipped = skip;
+        settings.checklist_dismissed = self.dismissed;
+    }
+
+    pub fn status(&self, id: &str) -> MilestoneStatus {
+        if self.completed.contains(id) {
+            MilestoneStatus::Done
+        } else if self.skipped.contains(id) {
+            MilestoneStatus::Skipped
+        } else {
+            MilestoneStatus::Pending
+        }
+    }
+
+    pub fn mark_done(&mut self, id: &str) -> bool {
+        if !is_known_milestone_id(id) {
+            return false;
+        }
+        self.skipped.remove(id);
+        self.completed.insert(id.to_owned())
+    }
+
+    pub fn mark_skipped(&mut self, id: &str) -> bool {
+        if !is_known_milestone_id(id) {
+            return false;
+        }
+        self.completed.remove(id);
+        self.skipped.insert(id.to_owned())
+    }
+
+    pub fn undo(&mut self, id: &str) -> bool {
+        let a = self.completed.remove(id);
+        let b = self.skipped.remove(id);
+        a || b
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+    }
+
+    pub fn restore(&mut self) {
+        self.dismissed = false;
+    }
+
+    pub fn completed_count(&self) -> usize {
+        CHECKLIST_MILESTONES
+            .iter()
+            .filter(|m| self.completed.contains(m.id))
+            .count()
+    }
+
+    pub fn skipped_count(&self) -> usize {
+        CHECKLIST_MILESTONES
+            .iter()
+            .filter(|m| self.skipped.contains(m.id) && !self.completed.contains(m.id))
+            .count()
+    }
+
+    pub fn resolved_count(&self) -> usize {
+        self.completed_count() + self.skipped_count()
+    }
+
+    pub fn total_count(&self) -> usize {
+        CHECKLIST_MILESTONES.len()
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        let total = self.total_count().max(1) as f32;
+        (self.resolved_count() as f32 / total).clamp(0.0, 1.0)
+    }
+
+    /// True once all 5 milestones are resolved (done or skipped) and at least one is completed.
+    pub fn is_celebration(&self) -> bool {
+        !self.dismissed
+            && self.resolved_count() == self.total_count()
+            && self.completed_count() > 0
+    }
+
+    pub fn next_pending(&self) -> Option<&'static ChecklistMilestone> {
+        CHECKLIST_MILESTONES
+            .iter()
+            .find(|m| self.status(m.id) == MilestoneStatus::Pending)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 3-step Interactive Mic / Quiet-Room Calibration Quiz
+// ---------------------------------------------------------------------------
+
+pub const NOISE_FLOOR_DURATION_SECS: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicQuizStep {
+    #[default]
+    NoiseFloor,
+    WhisperTest,
+    Recommendations,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MicQuizState {
+    pub open: bool,
+    pub step: MicQuizStep,
+    pub selected_mic: String,
+    pub sampling: bool,
+    pub elapsed_secs: f32,
+    pub noise_samples: Vec<f32>,
+    pub speech_samples: Vec<f32>,
+    pub noise_floor_rms: f32,
+    pub speech_peak_rms: f32,
+    pub recommended_quiet_mode: bool,
+    pub recommendation_summary: String,
+    pub sample_transcript: String,
+    pub applied: bool,
+}
+
+impl MicQuizState {
+    pub fn open_with_mic(&mut self, mic: String) {
+        self.open = true;
+        self.step = MicQuizStep::NoiseFloor;
+        self.selected_mic = mic;
+        self.sampling = false;
+        self.elapsed_secs = 0.0;
+        self.noise_samples.clear();
+        self.speech_samples.clear();
+        self.noise_floor_rms = 0.0;
+        self.speech_peak_rms = 0.0;
+        self.recommended_quiet_mode = false;
+        self.recommendation_summary.clear();
+        self.sample_transcript.clear();
+        self.applied = false;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.sampling = false;
+    }
+
+    pub fn begin_noise_floor(&mut self) {
+        self.step = MicQuizStep::NoiseFloor;
+        self.sampling = true;
+        self.elapsed_secs = 0.0;
+        self.noise_samples.clear();
+        self.noise_floor_rms = 0.0;
+    }
+
+    pub fn begin_whisper_test(&mut self) {
+        self.step = MicQuizStep::WhisperTest;
+        self.sampling = true;
+        self.elapsed_secs = 0.0;
+        self.speech_samples.clear();
+        self.speech_peak_rms = 0.0;
+        self.sample_transcript.clear();
+    }
+
+    /// Feed a live RMS level sample (`0.0..=1.0`) with frame delta `dt_secs`.
+    /// Automatically completes Step 1 (Noise Floor) once `NOISE_FLOOR_DURATION_SECS` elapses.
+    pub fn push_rms_sample(&mut self, rms: f32, dt_secs: f32) {
+        if !self.open || !self.sampling {
+            return;
+        }
+        let clean = rms.clamp(0.0, 1.0);
+        self.elapsed_secs += dt_secs.max(0.0);
+        match self.step {
+            MicQuizStep::NoiseFloor => {
+                self.noise_samples.push(clean);
+                if self.elapsed_secs >= NOISE_FLOOR_DURATION_SECS {
+                    self.finish_noise_floor();
+                }
+            }
+            MicQuizStep::WhisperTest => {
+                self.speech_samples.push(clean);
+                if clean > self.speech_peak_rms {
+                    self.speech_peak_rms = clean;
+                }
+            }
+            MicQuizStep::Recommendations => {
+                self.sampling = false;
+            }
+        }
+    }
+
+    pub fn finish_noise_floor(&mut self) {
+        self.sampling = false;
+        if self.noise_samples.is_empty() {
+            self.noise_floor_rms = 0.002;
+        } else {
+            let sum: f32 = self.noise_samples.iter().copied().sum();
+            self.noise_floor_rms = (sum / self.noise_samples.len() as f32).clamp(0.0001, 1.0);
+        }
+        self.step = MicQuizStep::WhisperTest;
+        self.elapsed_secs = 0.0;
+    }
+
+    pub fn finish_whisper_test(&mut self) {
+        self.sampling = false;
+        if self.speech_peak_rms <= 0.0 && !self.speech_samples.is_empty() {
+            self.speech_peak_rms = self
+                .speech_samples
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+        }
+        self.compute_recommendations();
+        self.step = MicQuizStep::Recommendations;
+    }
+
+    pub fn noise_floor_db(&self) -> f32 {
+        rms_to_dbfs(self.noise_floor_rms.max(0.0001))
+    }
+
+    pub fn speech_peak_db(&self) -> f32 {
+        rms_to_dbfs(self.speech_peak_rms.max(0.0001))
+    }
+
+    pub fn snr_db(&self) -> f32 {
+        (self.speech_peak_db() - self.noise_floor_db()).max(0.0)
+    }
+
+    pub fn compute_recommendations(&mut self) {
+        let floor = self.noise_floor_rms.max(0.0001);
+        let peak = self.speech_peak_rms;
+        let snr = self.snr_db();
+
+        if peak < 0.005 {
+            self.recommended_quiet_mode = true;
+            self.recommendation_summary =
+                "Very soft signal detected — Quiet Mode ON is recommended, and check your microphone input level in Windows Sound settings."
+                    .into();
+        } else if peak < 0.032 && floor < 0.012 {
+            self.recommended_quiet_mode = true;
+            self.recommendation_summary = format!(
+                "Quiet room ({:.0} dBFS floor) with soft speech ({:.0} dB SNR) — Quiet Mode ON will give crisp whisper transcription.",
+                self.noise_floor_db(),
+                snr
+            );
+        } else if floor >= 0.025 && snr < 12.0 {
+            self.recommended_quiet_mode = false;
+            self.recommendation_summary = format!(
+                "Elevated background noise ({:.0} dBFS) — keep Quiet Mode OFF and position the microphone closer for cleaner separation.",
+                self.noise_floor_db()
+            );
+        } else {
+            self.recommended_quiet_mode = false;
+            self.recommendation_summary = format!(
+                "Clean voice signal ({:.0} dB SNR, {:.0} dBFS noise floor) — standard dictation mode is ready to go.",
+                snr,
+                self.noise_floor_db()
+            );
+        }
+    }
+}
+
+fn rms_to_dbfs(rms: f32) -> f32 {
+    20.0 * rms.clamp(1e-5, 1.0).log10()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tour_registry_tracks_and_clears_per_frame_while_preserving_reveal() {
+        let reg = TourRegistry::new();
+        reg.request_reveal("dictate.puck");
+        assert_eq!(reg.requested_reveal(), Some("dictate.puck"));
+
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(80.0, 40.0));
+        reg.register("dictate.puck", rect);
+        assert_eq!(reg.rect_of("dictate.puck"), Some(rect));
+        assert_eq!(reg.len(), 1);
+
+        reg.begin_frame();
+        assert!(reg.is_empty());
+        assert_eq!(reg.requested_reveal(), Some("dictate.puck"));
+    }
+
+    #[test]
+    fn guided_tour_navigates_all_9_steps_forward_backward_and_completes() {
+        assert_eq!(BUILT_IN_TOUR_STEPS.len(), 9);
+        let mut tour = TourState::default();
+        let nav0 = tour.start_guided();
+        assert!(tour.active);
+        assert_eq!(nav0.page, Some(Page::Dictate));
+        assert_eq!(nav0.reveal_target, Some("dictate.puck"));
+        assert_eq!(tour.active_card().unwrap().step_num, 1);
+        assert_eq!(tour.active_card().unwrap().total_steps, 9);
+
+        // Prev at step 0 is a no-op.
+        assert!(tour.prev().is_none());
+
+        // Advance through remaining 8 steps.
+        let mut visited_pages = vec![nav0.page.unwrap()];
+        for expected_step in 2..=9 {
+            let nav = tour.next().expect("expected next tour step");
+            visited_pages.push(nav.page.unwrap());
+            let card = tour.active_card().unwrap();
+            assert_eq!(card.step_num, expected_step);
+            assert_eq!(card.total_steps, 9);
+        }
+        assert_eq!(visited_pages.last(), Some(&Page::Settings));
+
+        // Step back once from 9 -> 8.
+        let back = tour.prev().expect("expected step 8");
+        assert_eq!(back.page, Some(Page::Dictionary));
+        assert_eq!(tour.active_card().unwrap().step_num, 8);
+
+        // Advance 8 -> 9 -> finish.
+        assert!(tour.next().is_some());
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(tour.completed_once);
+    }
+
+    #[test]
+    fn ad_hoc_spotlight_maps_known_targets_and_dismisses_on_next() {
+        let mut tour = TourState::default();
+        let nav = tour.spotlight_target("settings.local_ai");
+        assert!(tour.active);
+        assert_eq!(nav.page, Some(Page::Settings));
+        assert_eq!(nav.settings_section, Some(SettingsSection::VoiceAi));
+        assert_eq!(nav.reveal_target, Some("settings.local_ai"));
+        let card = tour.active_card().unwrap();
+        assert!(card.is_ad_hoc);
+        assert_eq!(card.target_id, "settings.local_ai");
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+    }
+
+    #[test]
+    fn setup_checklist_supports_done_skip_undo_dismiss_celebration_and_settings_sync() {
+        let mut settings = Settings::default();
+        let mut cl = SetupChecklist::from_settings(&settings);
+        assert_eq!(cl.total_count(), 5);
+        assert_eq!(cl.completed_count(), 0);
+        assert_eq!(cl.progress_fraction(), 0.0);
+        assert!(!cl.is_celebration());
+        assert_eq!(cl.next_pending().map(|m| m.id), Some("mic_quiz"));
+
+        assert!(cl.mark_done("mic_quiz"));
+        assert!(cl.mark_skipped("local_ai"));
+        assert_eq!(cl.status("mic_quiz"), MilestoneStatus::Done);
+        assert_eq!(cl.status("local_ai"), MilestoneStatus::Skipped);
+        assert_eq!(cl.completed_count(), 1);
+        assert_eq!(cl.skipped_count(), 1);
+        assert_eq!(cl.resolved_count(), 2);
+        assert!((cl.progress_fraction() - 0.4).abs() < 1e-4);
+
+        // Undo clears skipped/done cleanly.
+        assert!(cl.undo("local_ai"));
+        assert_eq!(cl.status("local_ai"), MilestoneStatus::Pending);
+
+        // Complete all remaining -> celebration triggers.
+        for m in CHECKLIST_MILESTONES {
+            cl.mark_done(m.id);
+        }
+        assert!(cl.is_celebration());
+        assert_eq!(cl.progress_fraction(), 1.0);
+        assert!(cl.next_pending().is_none());
+
+        cl.sync_to_settings(&mut settings);
+        assert_eq!(settings.checklist_completed.len(), 5);
+        assert!(settings.checklist_skipped.is_empty());
+
+        cl.dismiss();
+        assert!(!cl.is_celebration());
+        cl.sync_to_settings(&mut settings);
+        assert!(settings.checklist_dismissed);
+
+        let reloaded = SetupChecklist::from_settings(&settings);
+        assert_eq!(reloaded, cl);
+    }
+
+    #[test]
+    fn mic_quiz_calibrates_noise_floor_whisper_and_standard_profiles() {
+        let mut quiz = MicQuizState::default();
+        quiz.open_with_mic("USB Studio Mic".into());
+        quiz.begin_noise_floor();
+        for _ in 0..20 {
+            quiz.push_rms_sample(0.002, 0.1);
+        }
+        assert_eq!(quiz.step, MicQuizStep::WhisperTest);
+        assert!(!quiz.sampling);
+        assert!((quiz.noise_floor_rms - 0.002).abs() < 0.0005);
+
+        // Soft whisper speech in a quiet room -> recommends Quiet Mode ON.
+        quiz.begin_whisper_test();
+        quiz.push_rms_sample(0.015, 0.1);
+        quiz.push_rms_sample(0.022, 0.1);
+        quiz.finish_whisper_test();
+        assert_eq!(quiz.step, MicQuizStep::Recommendations);
+        assert!(quiz.recommended_quiet_mode);
+        assert!(quiz.snr_db() > 15.0);
+
+        // Strong normal speech -> recommends Quiet Mode OFF.
+        quiz.open_with_mic("USB Studio Mic".into());
+        quiz.noise_floor_rms = 0.003;
+        quiz.begin_whisper_test();
+        quiz.push_rms_sample(0.12, 0.1);
+        quiz.finish_whisper_test();
+        assert!(!quiz.recommended_quiet_mode);
+        assert!(quiz.recommendation_summary.contains("Clean voice signal"));
+    }
+}

@@ -1,7 +1,8 @@
 //! Pure-Rust native egui dashboard UI for Draftr (zero JS/HTML/CSS/WebView2).
 //!
 //! Modular split:
-//! - `widgets`: shared visual primitives (border-inline frames, pill toggles, 3-band theme tiles, sparklines, icons)
+//! - `widgets`: shared visual primitives (border-inline frames, pill toggles, 3-band theme tiles, sparklines, icons, info banner card)
+//! - `tour_overlay`: 4-rect cutout Spotlight tour overlay + floating callout card
 //! - `dictate_lab`: Dictate page + Prompt Lab page
 //! - `meetings_history`: Local Meeting Notetaker page + History & 4-week stats page
 //! - `settings`: Direction A filterable split-pane Settings + interactive Hotkey Picker modal
@@ -9,18 +10,48 @@
 pub mod dictate_lab;
 pub mod meetings_history;
 pub mod settings;
+pub mod tour_overlay;
 pub mod widgets;
 
 use crate::app::{Page, Snap};
 use crate::app_tone::TonePreset;
+use crate::call_detect::DetectedCall;
+use crate::dictionary::DictionaryStore;
+use crate::engine::{MeetingQaState, TransformRunState};
+use crate::insights::InsightsSnapshot;
+use crate::local_llm::LocalLlmStatus;
 use crate::meeting::MeetingNote;
+use crate::meeting_qa::{MeetingSkill, MeetingTemplate};
 use crate::models::SavedBenchmarks;
+use crate::scratchpad::{FolderScope, FolderStore, ScratchpadStore};
+use crate::snippets::SnippetFormat;
 use crate::storage::{
-    Destination, Favorite, HistoryEntry, Hotkey, PromptProvider, PromptTarget, Settings,
-    SpeechChoice, Style,
+    Destination, Favorite, HistoryEntry, Hotkey, LocalAiBackend, PromptProvider, PromptTarget,
+    Settings, SpeechChoice, Style,
 };
+use crate::style_profile::{AutoCleanupLevel, StyleCategory, StyleLevel, StyleProfileStore};
+use crate::tasks::{TaskFilter, TaskPriority, TaskStore, UnifiedTask};
 use crate::theme::{LayoutId, ThemeId};
+use crate::tour::{MicQuizState, SetupChecklist, TourRegistry};
+use crate::transforms::TransformStore;
+use crate::vibe_code::VibeIndexStats;
+use crate::voice_profile::{VoiceProfile, VoiceProfileCache};
 use std::collections::{HashSet, VecDeque};
+
+/// Shared egui widget IDs for multiline editors across Wave 4 screens so global shortcuts
+/// (`Ctrl+B`, `Ctrl+K`, `Ctrl+Enter`, `Ctrl+1..9`) and in-app dictation routing stay guarded.
+#[allow(dead_code)]
+pub const SCRATCHPAD_BODY_ID: &str = "draftr-scratchpad-body";
+#[allow(dead_code)]
+pub const TRANSFORMS_INPUT_ID: &str = "draftr-transforms-input";
+#[allow(dead_code)]
+pub const STYLE_SAMPLE_ID: &str = "draftr-style-sample";
+#[allow(dead_code)]
+pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
+#[allow(dead_code)]
+pub const MEETING_TEMPLATE_INSTR_ID: &str = "draftr-meeting-template-instr";
+#[allow(dead_code)]
+pub const DICT_SNIPPET_EXPANSION_ID: &str = "draftr-dict-snippet-expansion";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SettingsSection {
@@ -31,16 +62,18 @@ pub enum SettingsSection {
     Appearance,
     PromptLab,
     System,
+    Integrations,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::VoiceAi,
         Self::Snippets,
         Self::Appearance,
         Self::PromptLab,
         Self::System,
+        Self::Integrations,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,17 +84,32 @@ impl SettingsSection {
             Self::Appearance => "Appearance",
             Self::PromptLab => "Prompt Lab",
             Self::System => "System",
+            Self::Integrations => "Integrations",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "general" => Some(Self::General),
+            "voice" | "voice-ai" | "voice_ai" | "ai" => Some(Self::VoiceAi),
+            "snippets" => Some(Self::Snippets),
+            "appearance" | "themes" => Some(Self::Appearance),
+            "lab" | "prompt" | "prompt-lab" | "prompt_lab" => Some(Self::PromptLab),
+            "system" => Some(Self::System),
+            "integrations" | "mcp" | "cli" => Some(Self::Integrations),
+            _ => None,
         }
     }
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck",
-            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install ollama formatting style benchmark app tone casual polished technical rules",
-            Self::Snippets => "snippets voice triggers expansion templates email signature",
-            Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom",
+            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages",
+            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits",
+            Self::Snippets => "snippets voice triggers expansion templates email signature rich html dynamic variables",
+            Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto",
+            Self::Integrations => "integrations mcp model context protocol claude desktop cursor antigravity vscode cli command line deep links protocol hkcu vibe coding workspace symbols call auto detect zoom teams discord slack capture exclusion screen share",
         }
     }
 }
@@ -71,6 +119,152 @@ pub enum HistoryGrouping {
     #[default]
     Day,
     App,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum InsightsTab {
+    #[default]
+    Overview,
+    VoiceProfile,
+    History,
+}
+
+impl InsightsTab {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::VoiceProfile, Self::History];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::VoiceProfile => "Voice Profile",
+            Self::History => "History",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct InsightsUiState {
+    pub tab: InsightsTab,
+    pub range_days: u32,
+    pub selected_day: Option<String>,
+    pub generating_narrative: bool,
+    pub narrative_error: Option<String>,
+    pub export_status: Option<String>,
+}
+
+impl Default for InsightsUiState {
+    fn default() -> Self {
+        Self {
+            tab: InsightsTab::Overview,
+            range_days: 112,
+            selected_day: None,
+            generating_narrative: false,
+            narrative_error: None,
+            export_status: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct ScratchpadUiState {
+    pub selected_note_id: Option<u64>,
+    pub selected_folder_id: Option<String>,
+    pub filter: String,
+    pub new_folder_name: String,
+    pub new_folder_color: u8,
+    pub show_folder_creator: bool,
+    pub show_versions: bool,
+    pub editor_title: String,
+    pub editor_body: String,
+    pub dirty: bool,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct TasksUiState {
+    pub filter: TaskFilter,
+    pub search: String,
+    pub new_task_text: String,
+    pub new_task_priority: TaskPriority,
+    pub new_task_due: String,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct TransformsUiState {
+    pub selected_recipe_id: String,
+    pub input_text: String,
+    pub output_text: String,
+    pub show_diff: bool,
+    pub creating_custom: bool,
+    pub custom_name: String,
+    pub custom_desc: String,
+    pub custom_prompt: String,
+    pub auto_apply_app_input: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DictionaryTab {
+    #[default]
+    Dictionary,
+    Snippets,
+}
+
+impl DictionaryTab {
+    pub const ALL: [Self; 2] = [Self::Dictionary, Self::Snippets];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dictionary => "Dictionary",
+            Self::Snippets => "Snippets",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct DictionaryUiState {
+    pub tab: DictionaryTab,
+    pub search: String,
+    pub wrong_input: String,
+    pub right_input: String,
+    pub case_sensitive: bool,
+    pub only_starred: bool,
+    pub error: Option<String>,
+    pub snippet_trigger: String,
+    pub snippet_expansion: String,
+    pub snippet_category: String,
+    pub snippet_format: SnippetFormat,
+    pub editing_snippet_idx: Option<usize>,
+    pub snippet_error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct StyleUiState {
+    pub selected_category: StyleCategory,
+    pub new_sample_text: String,
+    pub preview_input: String,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct HelpUiState {
+    pub search: String,
+    pub active_topic: String,
+    pub mcp_test_result: Option<Result<String, String>>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct CallBannerState {
+    pub detected: Option<DetectedCall>,
+    pub snoozed_until_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -90,10 +284,12 @@ pub struct ArchivedDraftItem {
     pub text: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct DictateUiState {
     pub sandbox_text: String,
     pub focus_vocab_pending: bool,
+    pub active_info_card_idx: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +339,7 @@ pub struct LabUiState {
     pub annotation_draft: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct MeetingUiState {
     pub active: bool,
@@ -153,6 +350,21 @@ pub struct MeetingUiState {
     pub notes: Vec<MeetingNote>,
     pub expanded_transcripts: HashSet<String>,
     pub filter: String,
+    // Wave 4 upgrades: folders, templates, skills, Ask-a-Meeting drawer & speaker rename
+    pub selected_folder_id: Option<String>,
+    pub selected_template_id: String,
+    pub selected_meeting_id: Option<u64>,
+    pub ask_drawer_open: bool,
+    pub ask_all_meetings: bool,
+    pub ask_input: String,
+    pub skill_output: Option<(String, String)>,
+    pub skill_running: bool,
+    pub jump_to_timestamp_secs: Option<u64>,
+    pub custom_template_open: bool,
+    pub custom_template_name: String,
+    pub custom_template_sections: String,
+    pub custom_template_instructions: String,
+    pub renaming_speaker: Option<(u64, String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -194,6 +406,7 @@ pub struct HotkeyModalState {
     pub controller_mode: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SettingsUiState {
     pub section: SettingsSection,
@@ -212,6 +425,11 @@ pub struct SettingsUiState {
     pub confirm_clear_drafts: bool,
     pub confirm_clear_logs: bool,
     pub diagnostics_summary: String,
+    // Wave 4 upgrades: Vibe Coding roots & Integrations MCP client config/handshake
+    pub vibe_root_input: String,
+    pub vibe_root_error: Option<String>,
+    pub mcp_client_tab: String,
+    pub mcp_test_status: Option<Result<String, String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -262,6 +480,101 @@ pub struct UiView<'a> {
     pub file_import: &'a crate::engine::FileImportSnapshot,
     pub toast: Option<&'a str>,
     pub time_secs: f64,
+
+    // Wave 3/4 locked read-only stores, status snapshots & tour registry
+    pub dictionary: &'a DictionaryStore,
+    pub folders: &'a FolderStore,
+    pub scratchpad: &'a ScratchpadStore,
+    pub tasks_store: &'a TaskStore,
+    pub unified_tasks: &'a [UnifiedTask],
+    pub transforms: &'a TransformStore,
+    pub transform_run: &'a TransformRunState,
+    pub style_profile: &'a StyleProfileStore,
+    pub insights_report: &'a InsightsSnapshot,
+    pub voice_profile: &'a VoiceProfile,
+    pub voice_profile_cache: &'a VoiceProfileCache,
+    pub meeting_templates: &'a [MeetingTemplate],
+    pub meeting_skills: &'a [MeetingSkill],
+    pub meeting_qa: &'a MeetingQaState,
+    pub local_llm_status: &'a LocalLlmStatus,
+    pub installed_local_llm_ids: &'a HashSet<String>,
+    pub vibe_stats: &'a VibeIndexStats,
+    pub active_call: Option<&'a DetectedCall>,
+    pub tour_registry: &'a TourRegistry,
+    pub checklist: &'a SetupChecklist,
+    pub mic_quiz: &'a MicQuizState,
+    pub stacked_in_flight: usize,
+    pub deeplink_os_registered: bool,
+}
+
+/// Convenience holder for unit tests constructing `UiView` snapshots.
+#[cfg(test)]
+#[allow(dead_code)]
+pub struct TestUiStores {
+    pub dictionary: DictionaryStore,
+    pub folders: FolderStore,
+    pub scratchpad: ScratchpadStore,
+    pub tasks_store: TaskStore,
+    pub unified_tasks: Vec<UnifiedTask>,
+    pub transforms: TransformStore,
+    pub transform_run: TransformRunState,
+    pub style_profile: StyleProfileStore,
+    pub insights_report: InsightsSnapshot,
+    pub voice_profile: VoiceProfile,
+    pub voice_profile_cache: VoiceProfileCache,
+    pub meeting_templates: Vec<MeetingTemplate>,
+    pub meeting_skills: Vec<MeetingSkill>,
+    pub meeting_qa: MeetingQaState,
+    pub local_llm_status: LocalLlmStatus,
+    pub installed_local_llm_ids: HashSet<String>,
+    pub vibe_stats: VibeIndexStats,
+    pub tour_registry: TourRegistry,
+    pub checklist: SetupChecklist,
+    pub mic_quiz: MicQuizState,
+}
+
+#[cfg(test)]
+impl Default for TestUiStores {
+    fn default() -> Self {
+        Self {
+            dictionary: DictionaryStore::default(),
+            folders: FolderStore::default(),
+            scratchpad: ScratchpadStore::default(),
+            tasks_store: TaskStore::default(),
+            unified_tasks: Vec::new(),
+            transforms: TransformStore::default(),
+            transform_run: TransformRunState::default(),
+            style_profile: StyleProfileStore::default(),
+            insights_report: InsightsSnapshot::default(),
+            voice_profile: VoiceProfile::default(),
+            voice_profile_cache: VoiceProfileCache::default(),
+            meeting_templates: crate::meeting_qa::builtin_templates(),
+            meeting_skills: crate::meeting_qa::builtin_skills(),
+            meeting_qa: MeetingQaState::default(),
+            local_llm_status: LocalLlmStatus {
+                runtime_installed: false,
+                running: false,
+                model_id: None,
+                port: None,
+                cpu_fallback: false,
+                in_flight: 0,
+                idle_secs: 0,
+                idle_unload_secs: crate::local_llm::DEFAULT_IDLE_UNLOAD_SECS,
+                last_error: None,
+            },
+            installed_local_llm_ids: HashSet::new(),
+            vibe_stats: VibeIndexStats::default(),
+            tour_registry: TourRegistry::new(),
+            checklist: SetupChecklist::default(),
+            mic_quiz: MicQuizState::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_stores() -> &'static TestUiStores {
+    static STORES: std::sync::OnceLock<TestUiStores> = std::sync::OnceLock::new();
+    STORES.get_or_init(TestUiStores::default)
 }
 
 /// Actions emitted by UI screens and handled by `DraftrApp`.
@@ -270,13 +583,49 @@ pub struct UiView<'a> {
 pub enum UiAction {
     // Navigation & lifecycle
     GoPage(Page),
+    GoInsightsTab(InsightsTab),
+    GoDictionaryTab(DictionaryTab),
     OpenSettingsSection(SettingsSection),
+    ToggleSidebarCollapsed,
+    JumpToMeeting {
+        meeting_id: u64,
+        timestamp_secs: Option<u64>,
+    },
+    JumpToScratchNote(u64),
     RequestQuit,
     CopyText(String, &'static str), // (text, toast label)
     RestoreClipboard,
     DiscardClipboard,
     DismissRetained(usize),
     DismissStorageWarning(usize),
+
+    // Guided Tour, Info Cards, Setup Checklist & Mic Quiz
+    TourStart,
+    TourNext,
+    TourPrev,
+    TourSkip,
+    TourFinish,
+    TourSpotlight(String),
+    DismissInfoBanner(String),
+    RestoreAllInfoBanners,
+    ChecklistComplete(String),
+    ChecklistSkip(String),
+    ChecklistUndo(String),
+    ChecklistDismiss,
+    ChecklistRestore,
+    ChecklistOpenItem(String),
+    MicQuizOpen,
+    MicQuizClose,
+    MicQuizSelectMic(String),
+    MicQuizStartNoiseFloor,
+    MicQuizStartWhisperTest,
+    MicQuizFinishWhisperTest,
+    MicQuizApplyRecommendations,
+
+    // Call Auto-Detect banner
+    CallRecordNow,
+    CallSnooze30m,
+    CallDismiss,
 
     // Dictate & Screen Assistant
     OpenHotkeyPicker,
@@ -321,7 +670,7 @@ pub enum UiAction {
     LabRestoreArchived(String),
     LabDeleteArchived(String),
 
-    // Meetings
+    // Meetings & Meeting Intelligence
     MeetingToggleSystemAudio(bool),
     MeetingStart,
     MeetingStopAndSummarize,
@@ -332,9 +681,173 @@ pub enum UiAction {
         note_id: u64,
         seg_indices: Vec<usize>,
     },
+    MeetingSetFolder {
+        note_id: u64,
+        folder_id: Option<String>,
+    },
+    MeetingSetTemplate {
+        note_id: u64,
+        template_id: String,
+    },
+    MeetingToggleActionItem {
+        note_id: u64,
+        item_index: usize,
+    },
+    MeetingRenameSpeaker {
+        note_id: u64,
+        default_label: String,
+        display_name: String,
+    },
+    MeetingRunSkill {
+        note_id: u64,
+        skill_id: String,
+    },
+    MeetingAsk {
+        meeting_id: Option<u64>,
+        question: String,
+    },
+    MeetingAddCustomTemplate {
+        name: String,
+        sections: Vec<String>,
+        instructions: String,
+    },
+    MeetingDeleteCustomTemplate(String),
 
-    // History
+    // Scratchpad & Folders
+    FolderCreate {
+        name: String,
+        scope: FolderScope,
+        color_slot: u8,
+    },
+    FolderRename {
+        id: String,
+        name: String,
+    },
+    FolderDelete(String),
+    ScratchpadCreate {
+        folder_id: Option<String>,
+    },
+    ScratchpadSelect(u64),
+    ScratchpadUpdate {
+        id: u64,
+        title: String,
+        body: String,
+    },
+    ScratchpadDelete(u64),
+    ScratchpadTogglePin(u64),
+    ScratchpadMoveFolder {
+        id: u64,
+        folder_id: Option<String>,
+    },
+    ScratchpadRestoreVersion {
+        id: u64,
+        version_index: usize,
+    },
+    ScratchpadSendToLab(u64),
+    ScratchpadRunTransform {
+        note_id: u64,
+        recipe_id: String,
+    },
+    ScratchpadExportMarkdown(u64),
+
+    // Unified Tasks
+    TaskAdd {
+        text: String,
+        priority: TaskPriority,
+        due_date: Option<String>,
+    },
+    TaskToggle(String), // stable key: "manual:<id>" | "scratch:<note_id>:<line>" | "meeting:<id>:<idx>"
+    TaskSetPriority {
+        id: u64,
+        priority: TaskPriority,
+    },
+    TaskSetDueDate {
+        id: u64,
+        due_date: Option<String>,
+    },
+    TaskDelete(u64),
+
+    // Insights, Voice Profile & History
     ClearHistory,
+    VoiceProfileGenerateNarrative,
+    InsightsExportCardPng,
+
+    // Transforms / Polish
+    TransformRun {
+        recipe_id: String,
+        text: String,
+    },
+    TransformAddCustom {
+        name: String,
+        description: String,
+        prompt: String,
+    },
+    TransformDeleteCustom(String),
+    TransformToggleFavorite(String),
+    TransformSetHotkeySlot {
+        recipe_id: String,
+        slot: Option<u8>,
+    },
+    TransformAddAutoApplyApp {
+        recipe_id: String,
+        app: String,
+    },
+    TransformRemoveAutoApplyApp {
+        recipe_id: String,
+        app: String,
+    },
+    TransformPasteOutput(String),
+    TransformSendToLab(String),
+
+    // Dictionary & Rich Snippets
+    DictAddEntry {
+        wrong: String,
+        right: String,
+        case_sensitive: bool,
+    },
+    DictRemoveEntry(u64),
+    DictToggleStar(u64),
+    DictAcceptSuggestion(u64),
+    DictDismissSuggestion(u64),
+    AddRichSnippet {
+        trigger: String,
+        expansion: String,
+        category: String,
+        format: SnippetFormat,
+    },
+    UpdateRichSnippet {
+        index: usize,
+        trigger: String,
+        expansion: String,
+        category: String,
+        format: SnippetFormat,
+        enabled: bool,
+    },
+
+    // Style & Writing Samples
+    StyleSetLevel {
+        category: StyleCategory,
+        level: StyleLevel,
+    },
+    StyleSetAutoCleanup {
+        category: StyleCategory,
+        level: AutoCleanupLevel,
+    },
+    StyleSetFlags {
+        category: StyleCategory,
+        lowercase_start: bool,
+        drop_trailing_period: bool,
+        keep_contractions: bool,
+    },
+    StyleAddSample {
+        category: StyleCategory,
+        text: String,
+    },
+    StyleRemoveSample(u64),
+    StyleImportSampleFromHistory {
+        category: StyleCategory,
+        text: String,
+    },
 
     // Settings
     SetCommandHotkey(Option<Hotkey>),
@@ -394,6 +907,26 @@ pub enum UiAction {
     DismissAppUpdate(String),
     SetAutoCheckUpdates(bool),
 
+    // Local AI, Privacy & Integrations Settings
+    SetLocalAiBackend(LocalAiBackend),
+    SetLocalAiModelId(String),
+    SetLocalAiIdleUnloadSecs(u64),
+    InstallLocalLlm(String),
+    UnloadLocalAiNow,
+    SetExcludeFromCapture(bool),
+    SetCallAutoDetect(bool),
+    SetVibeCodingEnabled(bool),
+    AddVibeCodingRoot(String),
+    RemoveVibeCodingRoot(usize),
+    RefreshVibeIndex,
+    SetAutoLearnEdits(bool),
+    SetMcpAllowWrites(bool),
+    CopyMcpConfig(String),
+    TestMcpHandshake,
+    SetDeeplinkRegistered(bool),
+    SetStackedMessages(bool),
+    SetCreatorMode(bool),
+
     // Hotkey modal
     HotkeyModalCaptureKey(String),
     HotkeyModalBeginController,
@@ -429,7 +962,7 @@ pub(crate) fn provider_warning(
 
 #[cfg(test)]
 mod tests {
-    use super::provider_warning;
+    use super::{provider_warning, SettingsSection};
     use crate::storage::PromptProvider;
 
     #[test]
@@ -455,5 +988,14 @@ mod tests {
             provider_warning(PromptProvider::Anthropic, true, (true, false, false)),
             None
         );
+    }
+
+    #[test]
+    fn settings_section_includes_integrations_and_parses_keys() {
+        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert_eq!(SettingsSection::from_key("integrations"), Some(SettingsSection::Integrations));
+        assert_eq!(SettingsSection::from_key("voice-ai"), Some(SettingsSection::VoiceAi));
+        assert_eq!(SettingsSection::from_key("prompt_lab"), Some(SettingsSection::PromptLab));
+        assert_eq!(SettingsSection::from_key("mcp"), Some(SettingsSection::Integrations));
     }
 }

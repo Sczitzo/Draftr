@@ -450,13 +450,14 @@ impl ThemeId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum LayoutId {
     /// Top rail with page tabs, like the original "Writer's Desk".
     /// Accepts legacy saved `"Focus"` values so existing settings files migrate cleanly.
     #[serde(alias = "Focus")]
     Desk,
-    /// Navigation in a left sidebar with quick theme dots.
+    /// Collapsible icon ↔ label navigation rail on the left (new default for fresh installs).
+    #[default]
     Sidebar,
     /// Small single-column window.
     Compact,
@@ -562,6 +563,64 @@ impl Palette {
         } else {
             self.surface
         }
+    }
+
+    /// Quantile intensity color (`level` in `0..=4`) for the Insights activity heatmap,
+    /// interpolating cleanly from `self.surface2` (0) to `self.accent` (4).
+    #[allow(dead_code)]
+    pub fn heatmap_color(&self, level: u8) -> Color32 {
+        let t = match level {
+            0 => 0.0,
+            1 => 0.28,
+            2 => 0.52,
+            3 => 0.76,
+            _ => 1.0,
+        };
+        blend(self.surface2, self.accent, t)
+    }
+
+    /// WCAG-AA UI-contrast (`>= 3.0:1`) folder badge dot color for slots `0..=4`.
+    #[allow(dead_code)]
+    pub fn folder_dot(&self, slot: u8) -> Color32 {
+        let base = match slot % 5 {
+            0 => self.accent,
+            1 => self.blue,
+            2 => self.green,
+            3 => self.amber,
+            _ => self.rec,
+        };
+        let card_bg = self.card_composite_bg();
+        if contrast_ratio(base, card_bg) >= 3.0 && contrast_ratio(base, self.nav) >= 3.0 {
+            return base;
+        }
+        for step in 1..=20 {
+            let cand = blend(base, self.fg, step as f32 * 0.05);
+            if contrast_ratio(cand, card_bg) >= 3.1 && contrast_ratio(cand, self.nav) >= 3.1 {
+                return cand;
+            }
+        }
+        self.fg
+    }
+
+    /// Dark translucent cutout scrim painted around Spotlight tour targets.
+    pub fn spotlight_scrim(&self) -> Color32 {
+        Color32::from_black_alpha(if self.dark { 176 } else { 156 })
+    }
+
+    /// Opaque subtle accent-tinted surface fill for dismissible Info Banner cards,
+    /// preserving `>= 4.5:1` contrast with `self.fg` and `self.muted` across all 18 themes.
+    pub fn info_banner_fill(&self) -> Color32 {
+        blend(self.surface, self.accent, if self.dark { 0.11 } else { 0.08 })
+    }
+
+    /// Active navigation row/tile fill inside the collapsible left sidebar rail.
+    pub fn sidebar_active_fill(&self) -> Color32 {
+        blend(self.nav, self.accent, if self.dark { 0.16 } else { 0.11 })
+    }
+
+    /// Floating Spotlight tour callout card background.
+    pub fn tour_callout_fill(&self) -> Color32 {
+        self.surface
     }
 
     /// Theme-aware `(label_fg, ts_fg, dot, fill, stroke)` colors for Asymmetric Dialogue Thread
@@ -849,6 +908,57 @@ mod tests {
             assert!(slot_on_cr >= 3.0, "{name}: toggle slot_on_stroke vs card_composite_bg = {slot_on_cr:.2} (< 3.0)");
             assert!(slot_off_cr >= 3.0, "{name}: toggle slot_off_stroke vs card_composite_bg = {slot_off_cr:.2} (< 3.0)");
 
+            // Sidebar active states: fg/muted text >= 4.5:1 on active fill, accent bar >= 3.0:1 on nav & active fill.
+            let sb_fill = p.sidebar_active_fill();
+            let sb_fg_cr = contrast_ratio(p.fg, sb_fill);
+            let sb_muted_cr = contrast_ratio(p.muted, sb_fill);
+            let sb_bar_nav_cr = contrast_ratio(p.accent, p.nav);
+            let sb_bar_act_cr = contrast_ratio(p.accent, sb_fill);
+            assert!(sb_fg_cr >= 4.5, "{name}: sidebar active fg vs fill = {sb_fg_cr:.2} (< 4.5)");
+            assert!(sb_muted_cr >= 4.5, "{name}: sidebar active muted vs fill = {sb_muted_cr:.2} (< 4.5)");
+            assert!(sb_bar_nav_cr >= 3.0, "{name}: sidebar accent bar vs nav = {sb_bar_nav_cr:.2} (< 3.0)");
+            assert!(sb_bar_act_cr >= 3.0, "{name}: sidebar accent bar vs active fill = {sb_bar_act_cr:.2} (< 3.0)");
+
+            // Heatmap legend: level 0 == surface2, level 4 == accent, peak cell >= 3.0:1 vs card & empty cell.
+            let hm0 = p.heatmap_color(0);
+            let hm4 = p.heatmap_color(4);
+            assert_eq!(hm0, p.surface2, "{name}: heatmap level 0 must equal surface2");
+            assert_eq!(hm4, p.accent, "{name}: heatmap level 4 must equal accent");
+            assert_eq!(p.heatmap_color(99), hm4, "{name}: heatmap clamps > 4 to level 4");
+            let hm_vs_card = contrast_ratio(hm4, p.card_composite_bg());
+            let hm_vs_empty = contrast_ratio(hm4, hm0);
+            assert!(hm_vs_card >= 3.0, "{name}: heatmap level 4 vs card = {hm_vs_card:.2} (< 3.0)");
+            assert!(hm_vs_empty >= 3.0, "{name}: heatmap level 4 vs level 0 = {hm_vs_empty:.2} (< 3.0)");
+
+            // Folder dots (slots 0..=4): >= 3.0:1 UI contrast on cards and sidebar nav.
+            for slot in 0u8..=4 {
+                let dot = p.folder_dot(slot);
+                let dot_card_cr = contrast_ratio(dot, p.card_composite_bg());
+                let dot_nav_cr = contrast_ratio(dot, p.nav);
+                assert!(dot_card_cr >= 3.0, "{name}: folder_dot({slot}) vs card = {dot_card_cr:.2} (< 3.0)");
+                assert!(dot_nav_cr >= 3.0, "{name}: folder_dot({slot}) vs nav = {dot_nav_cr:.2} (< 3.0)");
+            }
+
+            // Info banner card text & CTA readability.
+            let banner_bg = p.info_banner_fill();
+            let banner_fg_cr = contrast_ratio(p.fg, banner_bg);
+            let banner_muted_cr = contrast_ratio(p.muted, banner_bg);
+            let banner_accent_cr = contrast_ratio(p.accent, banner_bg);
+            assert!(banner_fg_cr >= 4.5, "{name}: info banner fg vs fill = {banner_fg_cr:.2} (< 4.5)");
+            assert!(banner_muted_cr >= 4.5, "{name}: info banner muted vs fill = {banner_muted_cr:.2} (< 4.5)");
+            assert!(banner_accent_cr >= 3.0, "{name}: info banner accent vs fill = {banner_accent_cr:.2} (< 3.0)");
+
+            // Spotlight scrim opacity + tour callout card readability.
+            let scrim = p.spotlight_scrim();
+            assert!(scrim.a() >= 140 && scrim.a() <= 210, "{name}: spotlight_scrim alpha out of range ({})", scrim.a());
+            let callout_bg = p.tour_callout_fill();
+            let callout_fg_cr = contrast_ratio(p.fg, callout_bg);
+            let callout_muted_cr = contrast_ratio(p.muted, callout_bg);
+            let callout_border_cr = contrast_ratio(p.accent, callout_bg);
+            assert!(callout_fg_cr >= 4.5, "{name}: tour callout fg vs fill = {callout_fg_cr:.2} (< 4.5)");
+            assert!(callout_muted_cr >= 4.5, "{name}: tour callout muted vs fill = {callout_muted_cr:.2} (< 4.5)");
+            assert!(callout_border_cr >= 3.0, "{name}: tour callout border vs fill = {callout_border_cr:.2} (< 3.0)");
+
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);
             match theme {
@@ -902,5 +1012,20 @@ mod tests {
             let parsed: ThemeId = serde_json::from_str(raw).unwrap();
             assert_eq!(ThemeId::from_key(parsed.key()), Some(parsed));
         }
+    }
+
+    #[test]
+    fn default_layout_is_sidebar_while_saved_layouts_preserve() {
+        assert_eq!(LayoutId::default(), LayoutId::Sidebar);
+        assert_eq!(crate::storage::Settings::default().layout, LayoutId::Sidebar);
+        let legacy_desk: crate::storage::Settings =
+            serde_json::from_str(r#"{"layout":"Desk"}"#).unwrap();
+        assert_eq!(legacy_desk.layout, LayoutId::Desk);
+        let legacy_focus: crate::storage::Settings =
+            serde_json::from_str(r#"{"layout":"Focus"}"#).unwrap();
+        assert_eq!(legacy_focus.layout, LayoutId::Desk);
+        let saved_compact: crate::storage::Settings =
+            serde_json::from_str(r#"{"layout":"Compact"}"#).unwrap();
+        assert_eq!(saved_compact.layout, LayoutId::Compact);
     }
 }

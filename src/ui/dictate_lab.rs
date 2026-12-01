@@ -1,5 +1,6 @@
 //! Pure-Rust egui screens for Draftr's Dictate and Prompt Lab views.
 
+#[allow(unused_imports)]
 use crate::app::Page;
 use crate::engine::{EngineState, Phase};
 use crate::storage::{PromptProvider, PromptTarget};
@@ -1017,7 +1018,7 @@ fn render_recent_card(
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if all_resp.clicked() {
-                        actions.push(UiAction::GoPage(Page::History));
+                        actions.push(UiAction::GoInsightsTab(crate::ui::InsightsTab::History));
                     }
 
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -5046,6 +5047,29 @@ mod tests {
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
 
         state.status_note = "Pass kept v2 — rewrite scored lower (7.5 vs 8/10).".into();
@@ -5159,6 +5183,29 @@ mod tests {
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
         let long_draft = (1..=18)
             .map(|i| format!("Line {i}: keep this detailed coding requirement intact in the draft."))
@@ -5367,6 +5414,29 @@ mod tests {
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
 
         let mut state = LabUiState {
@@ -5512,6 +5582,29 @@ mod tests {
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
 
         // 1. Right-click drag across the draft text highlights and opens floating_annotation on release.
@@ -5761,6 +5854,29 @@ mod tests {
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
         let mut assessment = sample_assessment(Some(8.5));
         assessment.gaps = vec![
@@ -6040,6 +6156,29 @@ mod tests {
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
         let mut dictate_ui = DictateUiState::default();
         let mut vocab_buf = String::new();

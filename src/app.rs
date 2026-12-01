@@ -1,25 +1,46 @@
 //! Pure-Rust native `egui` desktop shell for Draftr.
 //!
-//! Coordinates the 5 pages (`Dictate`, `Prompt Lab`, `Meetings`, `History`, `Settings`),
-//! 3 layouts (`Writer's desk`, `Sidebar`, `Compact`), 18 WCAG AA themes, Command Palette (`Ctrl+K`),
-//! native floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
+//! Coordinates all 11 pages (`Home`, `Prompt Lab`, `Meetings`, `Scratchpad`, `Tasks`, `Insights`,
+//! `Transforms`, `Dictionary & Snippets`, `Style`, `Settings`, `Help & Tour`), 3 layouts
+//! (`Sidebar` collapsible icon ↔ label rail, `Writer's desk`, `Compact` 480×760), 18 WCAG AA
+//! themes, Command Palette (`Ctrl+K`), Spotlight guided tour, `draftr://` deep links, native
+//! floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
+use crate::call_detect::DetectedCall;
 use crate::cleanup;
-use crate::engine::{Cmd, Core, EngineState, FileImportSnapshot, Phase, UiEvent};
+use crate::deeplink::DeepLinkTarget;
+use crate::dictionary::{DictSource, DictionaryStore};
+use crate::engine::{
+    Cmd, Core, EngineState, FileImportSnapshot, MeetingQaState, Phase, TransformRunState, UiEvent,
+};
 use crate::file_import;
+use crate::insights::{self, InsightsSnapshot};
+use crate::local_llm::{self, LocalLlmStatus};
 use crate::meeting::MeetingNote;
+use crate::meeting_qa::{self, MeetingSkill, MeetingTemplate};
 use crate::models::SavedBenchmarks;
+use crate::scratchpad::{self, FolderStore, ScratchpadStore};
 use crate::storage::{
     self, Destination, Favorite, HistoryEntry, PromptProvider, Settings,
 };
+use crate::style_profile::{self, StyleProfileStore};
+use crate::tasks::{self, TaskStore, UnifiedTask};
 use crate::theme::{self, blend, LayoutId, Palette, ThemeId};
-use crate::ui::{
-    self, ArchivedDraftItem, DictateUiState, HistoryStatsView, HistoryUiState, HotkeyModalState,
-    LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, SettingsSection,
-    SettingsUiState, UiAction, UiView,
+use crate::tour::{
+    MicQuizState, SetupChecklist, TourNavigation, TourRegistry, TourState, CHECKLIST_MILESTONES,
 };
+use crate::transforms::{self, TransformStore};
+use crate::ui::{
+    self, ArchivedDraftItem, CallBannerState, DictateUiState, DictionaryTab, DictionaryUiState,
+    HelpUiState, HistoryStatsView, HistoryUiState, HotkeyModalState, InsightsTab, InsightsUiState,
+    LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, ScratchpadUiState,
+    SettingsSection, SettingsUiState, StyleUiState, TasksUiState, TransformsUiState, UiAction,
+    UiView,
+};
+use crate::vibe_code::VibeIndexStats;
+use crate::voice_profile::{self, VoiceProfile, VoiceProfileCache};
 use crate::workspace::StageKind;
-use crate::{audio, lantern, models, updater, winput};
+use crate::{audio, automation, deeplink, lantern, models, updater, winput};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Sense, Stroke, Ui, ViewportCommand,
@@ -29,7 +50,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,34 +58,155 @@ pub enum Page {
     Dictate,
     Lab,
     Meetings,
-    History,
+    Scratchpad,
+    Tasks,
+    Insights,
+    Transforms,
+    Dictionary,
+    Style,
     Settings,
+    Help,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [
+    #[allow(dead_code)]
+    pub const ALL: [Page; 11] = [
         Page::Dictate,
         Page::Lab,
         Page::Meetings,
-        Page::History,
+        Page::Scratchpad,
+        Page::Tasks,
+        Page::Insights,
+        Page::Transforms,
+        Page::Dictionary,
+        Page::Style,
+        Page::Settings,
+        Page::Help,
+    ];
+
+    pub const WORKSPACE_GROUP: [Page; 5] = [
+        Page::Dictate,
+        Page::Lab,
+        Page::Meetings,
+        Page::Scratchpad,
+        Page::Tasks,
+    ];
+
+    pub const PERSONALIZE_GROUP: [Page; 4] = [
+        Page::Insights,
+        Page::Transforms,
+        Page::Dictionary,
+        Page::Style,
+    ];
+
+    pub const DESK_PRIMARY: [Page; 5] = [
+        Page::Dictate,
+        Page::Lab,
+        Page::Meetings,
+        Page::Insights,
         Page::Settings,
     ];
+
+    pub const DESK_MORE: [Page; 6] = [
+        Page::Scratchpad,
+        Page::Tasks,
+        Page::Transforms,
+        Page::Dictionary,
+        Page::Style,
+        Page::Help,
+    ];
+
+    pub const COMPACT_DOCK: [Page; 4] = [
+        Page::Dictate,
+        Page::Lab,
+        Page::Meetings,
+        Page::Insights,
+    ];
+
+    pub const COMPACT_MORE: [Page; 7] = [
+        Page::Scratchpad,
+        Page::Tasks,
+        Page::Transforms,
+        Page::Dictionary,
+        Page::Style,
+        Page::Settings,
+        Page::Help,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
-            Page::Dictate => "Dictate",
+            Page::Dictate => "Home",
             Page::Lab => "Prompt Lab",
             Page::Meetings => "Meetings",
-            Page::History => "History",
+            Page::Scratchpad => "Scratchpad",
+            Page::Tasks => "Tasks",
+            Page::Insights => "Insights",
+            Page::Transforms => "Transforms",
+            Page::Dictionary => "Dictionary & Snippets",
+            Page::Style => "Style",
             Page::Settings => "Settings",
+            Page::Help => "Help & Tour",
         }
     }
+
+    pub fn short_sidebar_label(self) -> &'static str {
+        match self {
+            Page::Dictionary => "Dictionary",
+            other => other.label(),
+        }
+    }
+
+    pub fn shortcut_hint(self) -> Option<&'static str> {
+        match self {
+            Page::Dictate => Some("Ctrl+1"),
+            Page::Lab => Some("Ctrl+2"),
+            Page::Meetings => Some("Ctrl+3"),
+            Page::Scratchpad => Some("Ctrl+4"),
+            Page::Tasks => Some("Ctrl+5"),
+            Page::Insights => Some("Ctrl+6"),
+            Page::Transforms => Some("Ctrl+7"),
+            Page::Dictionary => Some("Ctrl+8"),
+            Page::Style => Some("Ctrl+9"),
+            Page::Settings | Page::Help => None,
+        }
+    }
+
+    pub fn tour_target_id(self) -> &'static str {
+        match self {
+            Page::Dictate => "nav.home",
+            Page::Lab => "nav.lab",
+            Page::Meetings => "nav.meetings",
+            Page::Scratchpad => "nav.scratchpad",
+            Page::Tasks => "nav.tasks",
+            Page::Insights => "nav.insights",
+            Page::Transforms => "nav.transforms",
+            Page::Dictionary => "nav.dictionary",
+            Page::Style => "nav.style",
+            Page::Settings => "nav.settings",
+            Page::Help => "nav.help",
+        }
+    }
+
     pub fn from_key(k: &str) -> Option<Page> {
-        match k.to_ascii_lowercase().as_str() {
-            "dictate" => Some(Page::Dictate),
-            "lab" | "prompt" | "promptlab" | "workspace" => Some(Page::Lab),
-            "meetings" | "meeting" => Some(Page::Meetings),
-            "history" => Some(Page::History),
-            "settings" => Some(Page::Settings),
+        Self::from_key_with_tab(k).map(|(p, _)| p)
+    }
+
+    /// Parse a CLI `--page` or `draftr://page/<key>` segment into `(Page, optional InsightsTab)`.
+    /// Preserves backward compatibility for `"history"` -> `(Page::Insights, Some(InsightsTab::History))`.
+    pub fn from_key_with_tab(k: &str) -> Option<(Page, Option<InsightsTab>)> {
+        match k.trim().to_ascii_lowercase().as_str() {
+            "dictate" | "home" => Some((Page::Dictate, None)),
+            "lab" | "prompt" | "promptlab" | "workspace" => Some((Page::Lab, None)),
+            "meetings" | "meeting" => Some((Page::Meetings, None)),
+            "scratchpad" | "notes" | "note" => Some((Page::Scratchpad, None)),
+            "tasks" | "task" => Some((Page::Tasks, None)),
+            "insights" | "profile" => Some((Page::Insights, None)),
+            "history" => Some((Page::Insights, Some(InsightsTab::History))),
+            "transforms" | "transform" | "polish" => Some((Page::Transforms, None)),
+            "dictionary" | "dict" | "snippets" => Some((Page::Dictionary, None)),
+            "style" => Some((Page::Style, None)),
+            "settings" => Some((Page::Settings, None)),
+            "help" | "tour" => Some((Page::Help, None)),
             _ => None,
         }
     }
@@ -179,6 +321,7 @@ enum FocusedDraftrField {
     LabDraft,
     LabAnnotationNote,
     LabFloatingAnnotation,
+    ScratchpadEditor,
     HistorySearch,
     MeetingsSearch,
     SnippetTrigger,
@@ -188,12 +331,18 @@ enum FocusedDraftrField {
 #[derive(Clone)]
 enum PCmd {
     Go(Page),
+    GoInsightsTab(InsightsTab),
     SettingsSection(SettingsSection),
     Theme(ThemeId),
     Layout(LayoutId),
+    ToggleSidebar,
     ToggleCleanup,
     ToggleQuietMode,
     ToggleDestination,
+    ToggleExcludeFromCapture,
+    UnloadLocalAi,
+    StartTour,
+    OpenMicQuiz,
     Start,
     Finish,
     Cancel,
@@ -207,6 +356,27 @@ enum PCmd {
     CopyHistory(String),
     JumpMeeting(u64),
     LoadFavorite(usize),
+}
+
+#[derive(Default)]
+struct CallDetectShared {
+    enabled: bool,
+    meeting_recording: bool,
+    active_call: Option<DetectedCall>,
+    snooze_requested: bool,
+    dismiss_requested: bool,
+}
+
+const SIDEBAR_EXPANDED_W: f32 = 216.0;
+const SIDEBAR_COLLAPSED_W: f32 = 60.0;
+const SIDEBAR_AUTOCOLLAPSE_MIN_W: f32 = 760.0;
+
+pub(crate) fn effective_sidebar_collapsed(saved_collapsed: bool, viewport_width: f32) -> bool {
+    saved_collapsed || viewport_width < SIDEBAR_AUTOCOLLAPSE_MIN_W
+}
+
+pub(crate) fn effective_capture_exclusion(exclude_setting: bool, preview: bool) -> bool {
+    !preview && exclude_setting
 }
 
 pub struct DraftrApp {
@@ -261,6 +431,48 @@ pub struct DraftrApp {
     hotkey_modal: HotkeyModalState,
     hotkey_lease: Option<(String, Instant)>,
     lease_count: u64,
+
+    // Wave 3/4 stores, caches, shell overlays, tour & background monitors
+    dictionary: DictionaryStore,
+    folders: FolderStore,
+    scratchpad: ScratchpadStore,
+    tasks_store: TaskStore,
+    unified_tasks: Vec<UnifiedTask>,
+    transforms: TransformStore,
+    transform_run: TransformRunState,
+    last_transform_run_ver: u64,
+    style_profile: StyleProfileStore,
+    insights_report: InsightsSnapshot,
+    insights_dirty: bool,
+    voice_profile: VoiceProfile,
+    voice_profile_cache: VoiceProfileCache,
+    meeting_templates: Vec<MeetingTemplate>,
+    meeting_skills: Vec<MeetingSkill>,
+    meeting_qa: MeetingQaState,
+    local_llm_status: LocalLlmStatus,
+    installed_local_llm_ids: HashSet<String>,
+    vibe_stats: VibeIndexStats,
+    deeplink_os_registered: bool,
+    capture_excluded_applied: Option<bool>,
+    insights_ui: InsightsUiState,
+    scratchpad_ui: ScratchpadUiState,
+    tasks_ui: TasksUiState,
+    transforms_ui: TransformsUiState,
+    dictionary_ui: DictionaryUiState,
+    style_ui: StyleUiState,
+    help_ui: HelpUiState,
+    call_banner: CallBannerState,
+    desk_more_open: bool,
+    compact_more_open: bool,
+    tour_state: TourState,
+    tour_registry: TourRegistry,
+    checklist: SetupChecklist,
+    mic_quiz: MicQuizState,
+    last_frame_time: Option<f64>,
+    skill_rx: Option<Receiver<(String, Result<String, String>)>>,
+    narrative_rx: Option<Receiver<Result<String, String>>>,
+    call_detect_shared: Arc<Mutex<CallDetectShared>>,
+    call_detect_stop: Arc<AtomicBool>,
 
     draft_change_stamp: u64,
     launch_target: Option<winput::Target>,
@@ -423,21 +635,16 @@ impl DraftrApp {
         let mut settings_ui = SettingsUiState {
             claude_model_input: settings.claude_model.clone(),
             assistant_live_model_input: settings.assistant_live_model.clone(),
+            mcp_client_tab: "claude-desktop".into(),
             ..Default::default()
         };
         if let Some(sec) = opts.settings_section.as_deref() {
-            settings_ui.section = match sec.to_ascii_lowercase().as_str() {
-                "voice" | "voice_ai" | "ai" => SettingsSection::VoiceAi,
-                "snippets" => SettingsSection::Snippets,
-                "appearance" | "themes" => SettingsSection::Appearance,
-                "lab" | "prompt" | "prompt_lab" => SettingsSection::PromptLab,
-                "system" => SettingsSection::System,
-                _ => SettingsSection::General,
-            };
+            settings_ui.section = SettingsSection::from_key(sec).unwrap_or(SettingsSection::General);
         }
 
         let mut meeting_ui = MeetingUiState {
             include_system_audio: true,
+            selected_template_id: "general-sync".into(),
             ..Default::default()
         };
         if preview {
@@ -458,6 +665,89 @@ impl DraftrApp {
             }];
         }
 
+        let (mut dictionary, dict_warn) = if preview {
+            (DictionaryStore::default(), None)
+        } else {
+            crate::dictionary::load()
+        };
+        if let Some(w) = dict_warn {
+            storage_warnings.push(w);
+        }
+        if !preview && !dictionary.migrated_vocab && !settings.vocab.trim().is_empty() {
+            let added = crate::dictionary::migrate_from_vocab_csv(&mut dictionary, &settings.vocab);
+            if added > 0 || dictionary.migrated_vocab {
+                let _ = crate::dictionary::save(&dictionary);
+            }
+        }
+        let folders = if preview {
+            FolderStore::default()
+        } else {
+            scratchpad::load_folders()
+        };
+        let scratchpad_store = if preview {
+            ScratchpadStore::default()
+        } else {
+            scratchpad::load_scratchpad()
+        };
+        let tasks_store = if preview {
+            TaskStore::default()
+        } else {
+            tasks::load_tasks()
+        };
+        let transforms_store = if preview {
+            TransformStore::default()
+        } else {
+            transforms::load_transforms()
+        };
+        let style_profile = if preview {
+            StyleProfileStore::default()
+        } else {
+            style_profile::load_style_profile()
+        };
+        let voice_profile_cache = if preview {
+            VoiceProfileCache::default()
+        } else {
+            voice_profile::load_cache()
+        };
+        let meeting_templates = if preview {
+            meeting_qa::builtin_templates()
+        } else {
+            meeting_qa::all_templates()
+        };
+        let meeting_skills = if preview {
+            meeting_qa::builtin_skills()
+        } else {
+            meeting_qa::all_skills()
+        };
+        let unified_tasks =
+            tasks::aggregate_tasks(&tasks_store, &scratchpad_store.notes, &meeting_ui.notes);
+        let checklist = SetupChecklist::from_settings(&settings);
+        let local_llm_status = local_llm::supervisor().status();
+        let installed_local_llm_ids: HashSet<String> = if preview {
+            HashSet::new()
+        } else {
+            local_llm::LOCAL_LLM_CATALOG
+                .iter()
+                .filter(|e| local_llm::is_installed(e.id))
+                .map(|e| e.id.to_owned())
+                .collect()
+        };
+        let deeplink_os_registered = if preview {
+            false
+        } else {
+            deeplink::is_protocol_registered()
+        };
+        let mut transforms_ui = TransformsUiState::default();
+        if let Some(first) = transforms_store.recipes.first() {
+            transforms_ui.selected_recipe_id = first.id.clone();
+        }
+        let mut scratchpad_ui = ScratchpadUiState::default();
+        if let Some(first_note) = scratchpad_store.notes.first() {
+            scratchpad_ui.selected_note_id = Some(first_note.id);
+            scratchpad_ui.editor_title = first_note.title.clone();
+            scratchpad_ui.editor_body = first_note.body.clone();
+        }
+
         let vocab_buf = settings.vocab.clone();
         let layout = settings.layout;
         let lab_app_context = if preview {
@@ -475,6 +765,28 @@ impl DraftrApp {
         if !preview && settings.auto_check_updates {
             updater.check_async(Duration::from_secs(3), true);
         }
+
+        let call_detect_shared = Arc::new(Mutex::new(CallDetectShared {
+            enabled: settings.call_auto_detect,
+            meeting_recording: false,
+            active_call: None,
+            snooze_requested: false,
+            dismiss_requested: false,
+        }));
+        let call_detect_stop = Arc::new(AtomicBool::new(false));
+        if !preview {
+            spawn_call_detect_thread(
+                Arc::clone(&call_detect_shared),
+                Arc::clone(&call_detect_stop),
+                cc.egui_ctx.clone(),
+            );
+            #[cfg(windows)]
+            win_ipc::install(hwnd, cc.egui_ctx.clone());
+        }
+
+        let mut lantern_state = lantern::State::default();
+        lantern_state.set_demo_mode(preview);
+        lantern_state.set_exclude_from_capture(settings.exclude_from_capture);
 
         let mut app = DraftrApp {
             core,
@@ -529,6 +841,46 @@ impl DraftrApp {
             hotkey_modal: HotkeyModalState::default(),
             hotkey_lease: None,
             lease_count: 0,
+            dictionary,
+            folders,
+            scratchpad: scratchpad_store,
+            tasks_store,
+            unified_tasks,
+            transforms: transforms_store,
+            transform_run: TransformRunState::default(),
+            last_transform_run_ver: 0,
+            style_profile,
+            insights_report: InsightsSnapshot::default(),
+            insights_dirty: true,
+            voice_profile: VoiceProfile::default(),
+            voice_profile_cache,
+            meeting_templates,
+            meeting_skills,
+            meeting_qa: MeetingQaState::default(),
+            local_llm_status,
+            installed_local_llm_ids,
+            vibe_stats: VibeIndexStats::default(),
+            deeplink_os_registered,
+            capture_excluded_applied: None,
+            insights_ui: InsightsUiState::default(),
+            scratchpad_ui,
+            tasks_ui: TasksUiState::default(),
+            transforms_ui,
+            dictionary_ui: DictionaryUiState::default(),
+            style_ui: StyleUiState::default(),
+            help_ui: HelpUiState::default(),
+            call_banner: CallBannerState::default(),
+            desk_more_open: false,
+            compact_more_open: false,
+            tour_state: TourState::default(),
+            tour_registry: TourRegistry::new(),
+            checklist,
+            mic_quiz: MicQuizState::default(),
+            last_frame_time: None,
+            skill_rx: None,
+            narrative_rx: None,
+            call_detect_shared,
+            call_detect_stop,
             draft_change_stamp: 0,
             launch_target: opts.launch_target,
             palette_open: false,
@@ -560,16 +912,23 @@ impl DraftrApp {
             demo_recording: preview && opts.demo_recording,
             demo_lantern: preview && opts.demo_lantern,
             demo_score_tooltip: preview && opts.demo_score_tooltip,
-            lantern: lantern::State::default(),
+            lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
             hwnd,
             tray,
             quitting: false,
             hide_test: None,
         };
+        app.apply_capture_exclusion();
+        app.refresh_insights_cache();
         app.sync_lab_ui();
         if app.demo_score_tooltip {
             app.seed_demo_score_tooltip();
+        }
+        if let Some(pending_uri) = automation::take_pending_deeplink() {
+            if let Ok(target) = deeplink::parse_deeplink(&pending_uri) {
+                app.handle_deeplink_target(target);
+            }
         }
         app
     }
@@ -971,6 +1330,7 @@ impl DraftrApp {
 
     fn invalidate_history_cache(&mut self) {
         self.cached_history_stats = None;
+        self.insights_dirty = true;
     }
 
     fn invalidate_model_cache(&mut self) {
@@ -1403,7 +1763,182 @@ impl DraftrApp {
         self.run_workspace_stage(request, settings, checking, false);
     }
 
+    fn apply_capture_exclusion(&mut self) {
+        let preview = self.preview();
+        let effective = effective_capture_exclusion(self.settings.exclude_from_capture, preview);
+        self.lantern.set_demo_mode(preview);
+        self.lantern
+            .set_exclude_from_capture(self.settings.exclude_from_capture);
+        if self.capture_excluded_applied != Some(effective) {
+            if !preview && self.hwnd != 0 {
+                let _ = winput::set_window_exclude_from_capture(self.hwnd, effective);
+            }
+            self.capture_excluded_applied = Some(effective);
+        }
+    }
+
+    fn refresh_insights_cache(&mut self) {
+        if !self.insights_dirty {
+            return;
+        }
+        let dict_hits: u64 = self.dictionary.entries.iter().map(|e| u64::from(e.hits)).sum();
+        let fixes_override = insights::FixesOverride {
+            per_entry: Vec::new(),
+            total_dictionary_hits: dict_hits,
+        };
+        self.insights_report = insights::compute_insights_now(
+            &self.history,
+            &self.meeting_ui.notes,
+            Some(&fixes_override),
+        );
+        let dict_pairs: Vec<(String, String, u32)> = self
+            .dictionary
+            .entries
+            .iter()
+            .filter(|e| !e.wrong.trim().is_empty() && e.hits > 0)
+            .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
+            .collect();
+        self.voice_profile = voice_profile::compute_voice_profile(&self.history, &dict_pairs);
+        self.insights_dirty = false;
+    }
+
+    fn refresh_unified_tasks(&mut self) {
+        self.unified_tasks = tasks::aggregate_tasks(
+            &self.tasks_store,
+            &self.scratchpad.notes,
+            &self.meeting_ui.notes,
+        );
+    }
+
+    fn refresh_local_llm_installed(&mut self) {
+        self.local_llm_status = local_llm::supervisor().status();
+        if !self.preview() {
+            self.installed_local_llm_ids = local_llm::LOCAL_LLM_CATALOG
+                .iter()
+                .filter(|e| local_llm::is_installed(e.id))
+                .map(|e| e.id.to_owned())
+                .collect();
+        }
+    }
+
+    fn sync_selected_scratchpad_editor(&mut self) {
+        if let Some(id) = self.scratchpad_ui.selected_note_id {
+            if let Some(note) = self.scratchpad.get(id) {
+                self.scratchpad_ui.editor_title = note.title.clone();
+                self.scratchpad_ui.editor_body = note.body.clone();
+                self.scratchpad_ui.dirty = false;
+                return;
+            }
+        }
+        self.scratchpad_ui.selected_note_id = self.scratchpad.notes.first().map(|n| n.id);
+        if let Some(note) = self.scratchpad.notes.first() {
+            self.scratchpad_ui.editor_title = note.title.clone();
+            self.scratchpad_ui.editor_body = note.body.clone();
+        } else {
+            self.scratchpad_ui.editor_title.clear();
+            self.scratchpad_ui.editor_body.clear();
+        }
+        self.scratchpad_ui.dirty = false;
+    }
+
+    fn apply_tour_nav(&mut self, nav: TourNavigation) {
+        if let Some(sec) = nav.settings_section {
+            self.settings_ui.section = sec;
+            self.settings_ui.filter.clear();
+        }
+        if let Some(pg) = nav.page {
+            self.switch_page(pg);
+        }
+        if let Some(target) = nav.reveal_target {
+            self.tour_registry.request_reveal(target);
+        }
+    }
+
+    fn handle_deeplink_target(&mut self, target: DeepLinkTarget) {
+        match target {
+            DeepLinkTarget::Page(name) => {
+                if let Some((page, tab)) = Page::from_key_with_tab(&name) {
+                    if let Some(t) = tab {
+                        self.insights_ui.tab = t;
+                    }
+                    self.switch_page(page);
+                }
+            }
+            DeepLinkTarget::Settings(section) => {
+                if let Some(sec) = SettingsSection::from_key(&section) {
+                    self.settings_ui.section = sec;
+                    self.settings_ui.filter.clear();
+                }
+                self.switch_page(Page::Settings);
+            }
+            DeepLinkTarget::Meeting(id_str) => {
+                self.meeting_ui.filter.clear();
+                if let Ok(id) = id_str.parse::<u64>() {
+                    self.meeting_ui.selected_meeting_id = Some(id);
+                    self.meeting_ui.expanded_transcripts.insert(id.to_string());
+                } else {
+                    self.meeting_ui.filter = id_str;
+                }
+                self.switch_page(Page::Meetings);
+            }
+            DeepLinkTarget::Note(id_str) => {
+                if let Ok(id) = id_str.parse::<u64>() {
+                    if self.scratchpad.get(id).is_some() {
+                        self.scratchpad_ui.selected_note_id = Some(id);
+                        self.sync_selected_scratchpad_editor();
+                    }
+                }
+                self.switch_page(Page::Scratchpad);
+            }
+            DeepLinkTarget::TourStart => {
+                let nav = self.tour_state.start_guided();
+                self.apply_tour_nav(nav);
+            }
+            DeepLinkTarget::TourMicQuiz => {
+                self.mic_quiz.open_with_mic(self.settings.microphone.clone());
+                self.switch_page(Page::Dictate);
+            }
+            DeepLinkTarget::TourSpotlight(target_id) => {
+                let nav = self.tour_state.spotlight_target(&target_id);
+                self.apply_tour_nav(nav);
+            }
+            DeepLinkTarget::DictateStart => {
+                self.core
+                    .send(Cmd::Start { target: winput::capture_target(), hands_free: true });
+            }
+            DeepLinkTarget::DictateStop => {
+                self.core.send(Cmd::Finish);
+            }
+        }
+    }
+
+    fn reload_external_stores(&mut self) {
+        if self.preview() {
+            return;
+        }
+        let (dict, _) = crate::dictionary::load();
+        self.dictionary = dict;
+        self.folders = scratchpad::load_folders();
+        self.scratchpad = scratchpad::load_scratchpad();
+        if !self.scratchpad_ui.dirty {
+            self.sync_selected_scratchpad_editor();
+        }
+        self.tasks_store = tasks::load_tasks();
+        self.transforms = transforms::load_transforms();
+        self.style_profile = style_profile::load_style_profile();
+        self.voice_profile_cache = voice_profile::load_cache();
+        self.meeting_templates = meeting_qa::all_templates();
+        self.meeting_skills = meeting_qa::all_skills();
+        self.meeting_ui.notes = crate::meeting::load_meetings();
+        self.history = storage::load_history();
+        self.invalidate_history_cache();
+        self.refresh_unified_tasks();
+        self.refresh_insights_cache();
+    }
+
     fn switch_page(&mut self, next: Page) {
+        self.desk_more_open = false;
+        self.compact_more_open = false;
         if self.page != next {
             self.flush_all_debounced();
             if self.page == Page::Lab {
@@ -1415,6 +1950,13 @@ impl DraftrApp {
             }
             if next == Page::Settings {
                 self.invalidate_model_cache();
+                self.refresh_local_llm_installed();
+            }
+            if next == Page::Insights {
+                self.refresh_insights_cache();
+            }
+            if next == Page::Tasks {
+                self.refresh_unified_tasks();
             }
             self.page = next;
         }
@@ -2442,6 +2984,1093 @@ impl DraftrApp {
                 UiAction::HotkeyModalCancel => {
                     self.cancel_hotkey_modal();
                 }
+
+                // Wave 3/4 Navigation
+                UiAction::GoInsightsTab(tab) => {
+                    self.insights_ui.tab = tab;
+                    self.switch_page(Page::Insights);
+                }
+                UiAction::GoDictionaryTab(tab) => {
+                    self.dictionary_ui.tab = tab;
+                    self.switch_page(Page::Dictionary);
+                }
+                UiAction::ToggleSidebarCollapsed => {
+                    self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+                }
+                UiAction::JumpToMeeting {
+                    meeting_id,
+                    timestamp_secs,
+                } => {
+                    self.meeting_ui.filter.clear();
+                    self.meeting_ui.selected_meeting_id = Some(meeting_id);
+                    self.meeting_ui.expanded_transcripts.insert(meeting_id.to_string());
+                    self.meeting_ui.jump_to_timestamp_secs = timestamp_secs;
+                    self.switch_page(Page::Meetings);
+                }
+                UiAction::JumpToScratchNote(note_id) => {
+                    if self.scratchpad.get(note_id).is_some() {
+                        self.scratchpad_ui.selected_note_id = Some(note_id);
+                        self.sync_selected_scratchpad_editor();
+                    }
+                    self.switch_page(Page::Scratchpad);
+                }
+
+                // Guided Tour, Info Cards, Setup Checklist & Mic Quiz
+                UiAction::TourStart => {
+                    let nav = self.tour_state.start_guided();
+                    self.apply_tour_nav(nav);
+                }
+                UiAction::TourNext => {
+                    if let Some(nav) = self.tour_state.next() {
+                        self.apply_tour_nav(nav);
+                    }
+                }
+                UiAction::TourPrev => {
+                    if let Some(nav) = self.tour_state.prev() {
+                        self.apply_tour_nav(nav);
+                    }
+                }
+                UiAction::TourSkip => {
+                    self.tour_state.skip();
+                    self.tour_registry.clear_reveal();
+                }
+                UiAction::TourFinish => {
+                    self.tour_state.finish();
+                    self.tour_registry.clear_reveal();
+                }
+                UiAction::TourSpotlight(target) => {
+                    let nav = self.tour_state.spotlight_target(&target);
+                    self.apply_tour_nav(nav);
+                }
+                UiAction::DismissInfoBanner(id) => {
+                    if !self.settings.dismissed_banners.iter().any(|x| x == &id) {
+                        self.settings.dismissed_banners.push(id);
+                    }
+                }
+                UiAction::RestoreAllInfoBanners => {
+                    self.settings.dismissed_banners.clear();
+                    self.toast("Restored all Home tip cards");
+                }
+                UiAction::ChecklistComplete(id) => {
+                    if self.checklist.mark_done(&id) {
+                        self.checklist.sync_to_settings(&mut self.settings);
+                    }
+                }
+                UiAction::ChecklistSkip(id) => {
+                    if self.checklist.mark_skipped(&id) {
+                        self.checklist.sync_to_settings(&mut self.settings);
+                    }
+                }
+                UiAction::ChecklistUndo(id) => {
+                    if self.checklist.undo(&id) {
+                        self.checklist.sync_to_settings(&mut self.settings);
+                    }
+                }
+                UiAction::ChecklistDismiss => {
+                    self.checklist.dismiss();
+                    self.checklist.sync_to_settings(&mut self.settings);
+                }
+                UiAction::ChecklistRestore => {
+                    self.checklist.restore();
+                    self.checklist.sync_to_settings(&mut self.settings);
+                }
+                UiAction::ChecklistOpenItem(id) => {
+                    if id == "mic_quiz" {
+                        self.mic_quiz.open_with_mic(self.settings.microphone.clone());
+                        self.switch_page(Page::Dictate);
+                    } else if let Some(m) = CHECKLIST_MILESTONES.iter().find(|m| m.id == id) {
+                        if let Some(sec) = m.settings_section {
+                            self.settings_ui.section = sec;
+                            self.settings_ui.filter.clear();
+                        }
+                        self.switch_page(m.page);
+                        if let Some(target) = m.spotlight_target {
+                            let nav = self.tour_state.spotlight_target(target);
+                            self.apply_tour_nav(nav);
+                        }
+                    }
+                }
+                UiAction::MicQuizOpen => {
+                    self.mic_quiz.open_with_mic(self.settings.microphone.clone());
+                }
+                UiAction::MicQuizClose => {
+                    self.mic_quiz.close();
+                }
+                UiAction::MicQuizSelectMic(mic) => {
+                    self.mic_quiz.selected_mic = mic;
+                }
+                UiAction::MicQuizStartNoiseFloor => {
+                    self.mic_quiz.begin_noise_floor();
+                }
+                UiAction::MicQuizStartWhisperTest => {
+                    self.mic_quiz.begin_whisper_test();
+                }
+                UiAction::MicQuizFinishWhisperTest => {
+                    self.mic_quiz.finish_whisper_test();
+                }
+                UiAction::MicQuizApplyRecommendations => {
+                    self.settings.microphone = self.mic_quiz.selected_mic.clone();
+                    self.settings.quiet_mode = self.mic_quiz.recommended_quiet_mode;
+                    self.mic_quiz.applied = true;
+                    self.mic_quiz.close();
+                    self.checklist.mark_done("mic_quiz");
+                    self.checklist.sync_to_settings(&mut self.settings);
+                    self.toast(if self.settings.quiet_mode {
+                        "Applied mic & Quiet Mode ON"
+                    } else {
+                        "Applied mic & standard dictation mode"
+                    });
+                }
+
+                // Call Auto-Detect
+                UiAction::CallRecordNow => {
+                    if let Ok(mut g) = self.call_detect_shared.lock() {
+                        g.dismiss_requested = true;
+                        g.active_call = None;
+                    }
+                    self.call_banner.detected = None;
+                    self.switch_page(Page::Meetings);
+                    self.handle_actions(ctx, vec![UiAction::MeetingStart]);
+                }
+                UiAction::CallSnooze30m => {
+                    if let Ok(mut g) = self.call_detect_shared.lock() {
+                        g.snooze_requested = true;
+                        g.active_call = None;
+                    }
+                    self.call_banner.detected = None;
+                    self.call_banner.snoozed_until_label = Some("Snoozed 30m".into());
+                    self.toast("Call auto-detect snoozed for 30 minutes");
+                }
+                UiAction::CallDismiss => {
+                    if let Ok(mut g) = self.call_detect_shared.lock() {
+                        g.dismiss_requested = true;
+                        g.active_call = None;
+                    }
+                    self.call_banner.detected = None;
+                }
+
+                // Meetings Upgrades
+                UiAction::MeetingSetFolder { note_id, folder_id } => {
+                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                        note.folder_id = folder_id;
+                        if !self.preview() {
+                            if let Err(e) = crate::meeting::save_meetings(&self.meeting_ui.notes) {
+                                self.push_storage_warning(format!("Could not save meeting folder: {e}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::MeetingSetTemplate {
+                    note_id,
+                    template_id,
+                } => {
+                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                        note.template_id = Some(template_id);
+                        if !self.preview() {
+                            if let Err(e) = crate::meeting::save_meetings(&self.meeting_ui.notes) {
+                                self.push_storage_warning(format!("Could not save meeting template: {e}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::MeetingToggleActionItem {
+                    note_id,
+                    item_index,
+                } => {
+                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                        let _ = note.toggle_action_item(item_index);
+                        if !self.preview() {
+                            let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                        }
+                        self.refresh_unified_tasks();
+                    }
+                }
+                UiAction::MeetingRenameSpeaker {
+                    note_id,
+                    default_label,
+                    display_name,
+                } => {
+                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                        let clean = display_name.trim().to_owned();
+                        if clean.is_empty() {
+                            note.speaker_names.remove(&default_label);
+                        } else {
+                            note.speaker_names.insert(default_label, clean);
+                        }
+                        if !self.preview() {
+                            let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                        }
+                    }
+                    self.meeting_ui.renaming_speaker = None;
+                }
+                UiAction::MeetingRunSkill { note_id, skill_id } => {
+                    let note = self
+                        .meeting_ui
+                        .notes
+                        .iter()
+                        .find(|n| n.id == note_id)
+                        .cloned();
+                    let skill = self
+                        .meeting_skills
+                        .iter()
+                        .find(|s| s.id == skill_id)
+                        .cloned();
+                    if let (Some(note), Some(skill)) = (note, skill) {
+                        if self.preview() {
+                            self.meeting_ui.skill_output = Some((
+                                skill.name,
+                                format!("Preview output for {} on \"{}\".", skill.id, note.title),
+                            ));
+                        } else {
+                            let prompt = meeting_qa::build_skill_prompt(&skill, &note);
+                            let settings = self.settings.clone();
+                            let skill_name = skill.name.clone();
+                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                            let repaint_ctx = ctx.clone();
+                            self.meeting_ui.skill_running = true;
+                            self.skill_rx = Some(rx);
+                            let _ = std::thread::Builder::new()
+                                .name("meeting-skill".into())
+                                .spawn(move || {
+                                    let res = run_local_text_prompt(
+                                        &settings,
+                                        &prompt.system,
+                                        &prompt.user,
+                                        900,
+                                        Duration::from_secs(45),
+                                    )
+                                    .or_else(|_| {
+                                        Ok(format!(
+                                            "{}\n\n(Built-in local AI is not installed yet — showing meeting summary excerpt:\n{})",
+                                            skill_name, note.summary
+                                        ))
+                                    });
+                                    let _ = tx.send((skill_name, res));
+                                    repaint_ctx.request_repaint();
+                                });
+                        }
+                    }
+                }
+                UiAction::MeetingAsk {
+                    meeting_id,
+                    question,
+                } => {
+                    let q = question.trim().to_owned();
+                    if !q.is_empty() {
+                        self.core.ask_meeting(meeting_id, q);
+                        self.meeting_qa = self.core.meeting_qa_snapshot();
+                    }
+                }
+                UiAction::MeetingAddCustomTemplate {
+                    name,
+                    sections,
+                    instructions,
+                } => {
+                    let clean_name = name.trim().to_owned();
+                    if !clean_name.is_empty() {
+                        let mut custom = if self.preview() {
+                            Vec::new()
+                        } else {
+                            meeting_qa::load_custom_templates()
+                        };
+                        let id = format!(
+                            "custom-{}",
+                            clean_name
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>()
+                                .trim_matches('-')
+                        );
+                        custom.push(MeetingTemplate {
+                            id: if id == "custom-" {
+                                format!("custom-{}", storage::now_stamp().1)
+                            } else {
+                                id
+                            },
+                            name: clean_name,
+                            description: "Custom summary template".into(),
+                            sections,
+                            instructions: instructions.trim().to_owned(),
+                            builtin: false,
+                        });
+                        if !self.preview() {
+                            let _ = meeting_qa::save_custom_templates(&custom);
+                            self.meeting_templates = meeting_qa::all_templates();
+                        } else {
+                            let mut all = meeting_qa::builtin_templates();
+                            all.extend(custom);
+                            self.meeting_templates = all;
+                        }
+                        self.meeting_ui.custom_template_open = false;
+                        self.meeting_ui.custom_template_name.clear();
+                        self.meeting_ui.custom_template_sections.clear();
+                        self.meeting_ui.custom_template_instructions.clear();
+                        self.toast("Saved custom meeting template");
+                    }
+                }
+                UiAction::MeetingDeleteCustomTemplate(id) => {
+                    if !self.preview() {
+                        let mut custom = meeting_qa::load_custom_templates();
+                        custom.retain(|t| t.id != id);
+                        let _ = meeting_qa::save_custom_templates(&custom);
+                        self.meeting_templates = meeting_qa::all_templates();
+                    } else {
+                        self.meeting_templates.retain(|t| t.id != id || t.builtin);
+                    }
+                }
+
+                // Scratchpad & Folders
+                UiAction::FolderCreate {
+                    name,
+                    scope,
+                    color_slot,
+                } => match self.folders.create_folder(&name, scope, color_slot) {
+                    Ok(folder) => {
+                        let label = folder.name.clone();
+                        if !self.preview() {
+                            if let Err(e) = scratchpad::save_folders(&self.folders) {
+                                self.push_storage_warning(format!("Could not save folders: {e}"));
+                            }
+                        }
+                        self.scratchpad_ui.new_folder_name.clear();
+                        self.scratchpad_ui.show_folder_creator = false;
+                        self.scratchpad_ui.error = None;
+                        self.toast(format!("Created folder “{label}”"));
+                    }
+                    Err(e) => {
+                        self.scratchpad_ui.error = Some(e);
+                    }
+                },
+                UiAction::FolderRename { id, name } => {
+                    match self.folders.rename_folder(&id, &name) {
+                        Ok(()) => {
+                            if !self.preview() {
+                                let _ = scratchpad::save_folders(&self.folders);
+                            }
+                            self.scratchpad_ui.error = None;
+                        }
+                        Err(e) => self.scratchpad_ui.error = Some(e),
+                    }
+                }
+                UiAction::FolderDelete(id) => {
+                    if self.folders.delete_folder(&id) {
+                        self.scratchpad.unassign_folder(&id);
+                        if self.scratchpad_ui.selected_folder_id.as_deref() == Some(id.as_str()) {
+                            self.scratchpad_ui.selected_folder_id = None;
+                        }
+                        if self.meeting_ui.selected_folder_id.as_deref() == Some(id.as_str()) {
+                            self.meeting_ui.selected_folder_id = None;
+                        }
+                        let mut meetings_changed = false;
+                        for note in &mut self.meeting_ui.notes {
+                            if note.folder_id.as_deref() == Some(id.as_str()) {
+                                note.folder_id = None;
+                                meetings_changed = true;
+                            }
+                        }
+                        if !self.preview() {
+                            let _ = scratchpad::save_folders(&self.folders);
+                            let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                            if meetings_changed {
+                                let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                            }
+                        }
+                    }
+                }
+                UiAction::ScratchpadCreate { folder_id } => {
+                    let (_, now_unix) = storage::now_stamp();
+                    let note = self
+                        .scratchpad
+                        .create_note("", "", folder_id, "manual", now_unix);
+                    let id = note.id;
+                    if !self.preview() {
+                        let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                    }
+                    self.scratchpad_ui.selected_note_id = Some(id);
+                    self.sync_selected_scratchpad_editor();
+                    self.refresh_unified_tasks();
+                }
+                UiAction::ScratchpadSelect(id) => {
+                    if self.scratchpad.get(id).is_some() {
+                        self.scratchpad_ui.selected_note_id = Some(id);
+                        self.sync_selected_scratchpad_editor();
+                    }
+                }
+                UiAction::ScratchpadUpdate { id, title, body } => {
+                    let (_, now_unix) = storage::now_stamp();
+                    if self.scratchpad.update_note(id, &title, &body, None, now_unix) {
+                        if !self.preview() {
+                            let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                        }
+                        self.scratchpad_ui.dirty = false;
+                        self.refresh_unified_tasks();
+                    }
+                }
+                UiAction::ScratchpadDelete(id) => {
+                    if self.scratchpad.delete_note(id) {
+                        if !self.preview() {
+                            let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                        }
+                        if self.scratchpad_ui.selected_note_id == Some(id) {
+                            self.scratchpad_ui.selected_note_id = None;
+                            self.sync_selected_scratchpad_editor();
+                        }
+                        self.refresh_unified_tasks();
+                    }
+                }
+                UiAction::ScratchpadTogglePin(id) => {
+                    if self.scratchpad.toggle_pin(id).is_some() && !self.preview() {
+                        let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                    }
+                }
+                UiAction::ScratchpadMoveFolder { id, folder_id } => {
+                    if self.scratchpad.move_to_folder(id, folder_id) && !self.preview() {
+                        let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                    }
+                }
+                UiAction::ScratchpadRestoreVersion { id, version_index } => {
+                    let (_, now_unix) = storage::now_stamp();
+                    if self.scratchpad.restore_version(id, version_index, now_unix) {
+                        if !self.preview() {
+                            let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                        }
+                        self.sync_selected_scratchpad_editor();
+                        self.refresh_unified_tasks();
+                        self.toast("Restored note snapshot");
+                    }
+                }
+                UiAction::ScratchpadSendToLab(id) => {
+                    if let Some(note) = self.scratchpad.get(id).cloned() {
+                        let _ = self.send_text_to_lab(
+                            note.body,
+                            "Sent Scratchpad note to Prompt Lab",
+                            "Prompt Lab is read-only. Copy the note instead.",
+                            "Could not save your current Prompt Lab draft.",
+                            "Could not archive your current Prompt Lab draft.",
+                        );
+                    }
+                }
+                UiAction::ScratchpadRunTransform { note_id, recipe_id } => {
+                    if let Some(note) = self.scratchpad.get(note_id).cloned() {
+                        self.transforms_ui.selected_recipe_id = recipe_id.clone();
+                        self.transforms_ui.input_text = note.body.clone();
+                        self.switch_page(Page::Transforms);
+                        self.core.run_transform(recipe_id, note.body);
+                    }
+                }
+                UiAction::ScratchpadExportMarkdown(id) => {
+                    if let Some(note) = self.scratchpad.get(id) {
+                        let folder_name = note
+                            .folder_id
+                            .as_deref()
+                            .and_then(|fid| self.folders.find(fid))
+                            .map(|f| f.name.as_str());
+                        let md = scratchpad::export_markdown(note, folder_name);
+                        self.handle_actions(
+                            ctx,
+                            vec![UiAction::CopyText(md, "Copied Markdown note")],
+                        );
+                    }
+                }
+
+                // Unified Tasks
+                UiAction::TaskAdd {
+                    text,
+                    priority,
+                    due_date,
+                } => {
+                    let (_, now_unix) = storage::now_stamp();
+                    match self.tasks_store.add_task(&text, priority, due_date, now_unix) {
+                        Ok(_) => {
+                            if !self.preview() {
+                                let _ = tasks::save_tasks(&self.tasks_store);
+                            }
+                            self.tasks_ui.new_task_text.clear();
+                            self.tasks_ui.new_task_due.clear();
+                            self.tasks_ui.error = None;
+                            self.refresh_unified_tasks();
+                        }
+                        Err(e) => self.tasks_ui.error = Some(e),
+                    }
+                }
+                UiAction::TaskToggle(key) => {
+                    let (_, now_unix) = storage::now_stamp();
+                    if tasks::toggle_task_by_key(
+                        &key,
+                        &mut self.tasks_store,
+                        &mut self.scratchpad,
+                        &mut self.meeting_ui.notes,
+                        now_unix,
+                    )
+                    .is_some()
+                    {
+                        if !self.preview() {
+                            if key.starts_with("manual:") {
+                                let _ = tasks::save_tasks(&self.tasks_store);
+                            } else if key.starts_with("scratch:") {
+                                let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                                self.sync_selected_scratchpad_editor();
+                            } else if key.starts_with("meeting:") {
+                                let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                            }
+                        }
+                        self.refresh_unified_tasks();
+                    }
+                }
+                UiAction::TaskSetPriority { id, priority } => {
+                    if self.tasks_store.set_priority(id, priority) {
+                        if !self.preview() {
+                            let _ = tasks::save_tasks(&self.tasks_store);
+                        }
+                        self.refresh_unified_tasks();
+                    }
+                }
+                UiAction::TaskSetDueDate { id, due_date } => {
+                    if self.tasks_store.set_due_date(id, due_date) {
+                        if !self.preview() {
+                            let _ = tasks::save_tasks(&self.tasks_store);
+                        }
+                        self.refresh_unified_tasks();
+                    }
+                }
+                UiAction::TaskDelete(id) => {
+                    if self.tasks_store.delete_standalone(id) {
+                        if !self.preview() {
+                            let _ = tasks::save_tasks(&self.tasks_store);
+                        }
+                        self.refresh_unified_tasks();
+                    }
+                }
+
+                // Insights & Voice Profile
+                UiAction::VoiceProfileGenerateNarrative => {
+                    self.refresh_insights_cache();
+                    if self.preview() {
+                        self.voice_profile_cache.narrative =
+                            "Sample Voice Profile narrative: crisp, structured dictation with strong technical cadence."
+                                .into();
+                        self.toast("Generated Voice Profile narrative");
+                    } else {
+                        let (sys, usr) = voice_profile::build_narrative_prompt(&self.voice_profile);
+                        let settings = self.settings.clone();
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let repaint_ctx = ctx.clone();
+                        self.insights_ui.generating_narrative = true;
+                        self.insights_ui.narrative_error = None;
+                        self.narrative_rx = Some(rx);
+                        let _ = std::thread::Builder::new()
+                            .name("voice-profile-narrative".into())
+                            .spawn(move || {
+                                let res = run_local_text_prompt(
+                                    &settings,
+                                    &sys,
+                                    &usr,
+                                    260,
+                                    Duration::from_secs(30),
+                                );
+                                let _ = tx.send(res);
+                                repaint_ctx.request_repaint();
+                            });
+                    }
+                }
+                UiAction::InsightsExportCardPng => {
+                    self.refresh_insights_cache();
+                    match insights::render_insights_card_png(
+                        &self.insights_report,
+                        &self.voice_profile,
+                    ) {
+                        Ok(bytes) => {
+                            if self.preview() {
+                                self.insights_ui.export_status =
+                                    Some(format!("Preview card ready ({} bytes)", bytes.len()));
+                                self.toast("Rendered blueprint share card");
+                            } else {
+                                let dest = storage::data_dir().join("insights-card.png");
+                                match storage::atomic_write(&dest, &bytes) {
+                                    Ok(()) => {
+                                        let label = redacted_data_dir_label(&dest);
+                                        self.insights_ui.export_status =
+                                            Some(format!("Saved to {label}"));
+                                        self.toast(format!("Saved share card to {label}"));
+                                    }
+                                    Err(e) => {
+                                        self.insights_ui.export_status =
+                                            Some(format!("Could not save PNG: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.insights_ui.export_status = Some(e);
+                        }
+                    }
+                }
+
+                // Transforms / Polish
+                UiAction::TransformRun { recipe_id, text } => {
+                    self.transforms_ui.selected_recipe_id = recipe_id.clone();
+                    self.transforms_ui.error = None;
+                    if text.trim().is_empty() {
+                        self.transforms_ui.error = Some("Enter or dictate text to transform.".into());
+                    } else {
+                        self.transforms.record_use(&recipe_id);
+                        if !self.preview() {
+                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = transforms::save_transforms(&self.transforms);
+                        }
+                        self.core.run_transform(recipe_id, text);
+                        self.transform_run = self.core.transform_snapshot();
+                    }
+                }
+                UiAction::TransformAddCustom {
+                    name,
+                    description,
+                    prompt,
+                } => match self.transforms.add_custom(&name, &description, &prompt) {
+                    Ok(rec) => {
+                        let id = rec.id.clone();
+                        if !self.preview() {
+                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = transforms::save_transforms(&self.transforms);
+                        }
+                        self.transforms_ui.selected_recipe_id = id;
+                        self.transforms_ui.creating_custom = false;
+                        self.transforms_ui.custom_name.clear();
+                        self.transforms_ui.custom_desc.clear();
+                        self.transforms_ui.custom_prompt.clear();
+                        self.transforms_ui.error = None;
+                        self.toast("Saved custom Transform recipe");
+                    }
+                    Err(e) => self.transforms_ui.error = Some(e),
+                },
+                UiAction::TransformDeleteCustom(id) => {
+                    if self.transforms.delete_custom(&id) {
+                        if !self.preview() {
+                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = transforms::save_transforms(&self.transforms);
+                        }
+                        if self.transforms_ui.selected_recipe_id == id {
+                            self.transforms_ui.selected_recipe_id = self
+                                .transforms
+                                .recipes
+                                .first()
+                                .map(|r| r.id.clone())
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+                UiAction::TransformToggleFavorite(id) => {
+                    if self.transforms.toggle_favorite(&id).is_some() && !self.preview() {
+                        let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = transforms::save_transforms(&self.transforms);
+                    }
+                }
+                UiAction::TransformSetHotkeySlot { recipe_id, slot } => {
+                    match self.transforms.set_hotkey_slot(&recipe_id, slot) {
+                        Ok(()) => {
+                            if !self.preview() {
+                                let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = transforms::save_transforms(&self.transforms);
+                            }
+                        }
+                        Err(e) => self.transforms_ui.error = Some(e),
+                    }
+                }
+                UiAction::TransformAddAutoApplyApp { recipe_id, app } => {
+                    let clean = app.trim().to_owned();
+                    if !clean.is_empty() {
+                        if let Some(rec) = self.transforms.get_mut(&recipe_id) {
+                            if !rec
+                                .auto_apply_apps
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(&clean))
+                            {
+                                rec.auto_apply_apps.push(clean);
+                                if !self.preview() {
+                                    let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = transforms::save_transforms(&self.transforms);
+                                }
+                            }
+                        }
+                        self.transforms_ui.auto_apply_app_input.clear();
+                    }
+                }
+                UiAction::TransformRemoveAutoApplyApp { recipe_id, app } => {
+                    if let Some(rec) = self.transforms.get_mut(&recipe_id) {
+                        rec.auto_apply_apps
+                            .retain(|a| !a.eq_ignore_ascii_case(&app));
+                        if !self.preview() {
+                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = transforms::save_transforms(&self.transforms);
+                        }
+                    }
+                }
+                UiAction::TransformPasteOutput(text) => {
+                    let trimmed = text.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        let fg_target = winput::capture_target();
+                        let last_target = self.core.shared.lock().unwrap().last_target;
+                        if let Some(target) =
+                            resolve_paste_target(fg_target, last_target, self.launch_target)
+                        {
+                            if !self.preview() && self.core.queue_draft_delivery(trimmed.clone(), target) {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                                continue;
+                            }
+                        }
+                        self.handle_actions(
+                            ctx,
+                            vec![UiAction::CopyText(trimmed, "Copied transformed output")],
+                        );
+                    }
+                }
+                UiAction::TransformSendToLab(text) => {
+                    let _ = self.send_text_to_lab(
+                        text,
+                        "Sent transformed text to Prompt Lab",
+                        "Prompt Lab is read-only. Copy the text instead.",
+                        "Could not save your current Prompt Lab draft.",
+                        "Could not archive your current Prompt Lab draft.",
+                    );
+                }
+
+                // Dictionary & Rich Snippets
+                UiAction::DictAddEntry {
+                    wrong,
+                    right,
+                    case_sensitive,
+                } => match self
+                    .dictionary
+                    .add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
+                {
+                    Ok(_) => {
+                        if !self.preview() {
+                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = crate::dictionary::save(&self.dictionary);
+                        }
+                        let csv = self.dictionary.to_vocab_csv();
+                        if !csv.is_empty() {
+                            self.settings.vocab = csv.clone();
+                            self.vocab_buf = csv;
+                        }
+                        self.dictionary_ui.wrong_input.clear();
+                        self.dictionary_ui.right_input.clear();
+                        self.dictionary_ui.error = None;
+                        self.checklist.mark_done("dict_or_snippet");
+                        self.checklist.sync_to_settings(&mut self.settings);
+                        self.insights_dirty = true;
+                        self.toast("Added to Dictionary");
+                    }
+                    Err(e) => self.dictionary_ui.error = Some(e),
+                },
+                UiAction::DictRemoveEntry(id) => {
+                    if self.dictionary.remove_entry(id) {
+                        if !self.preview() {
+                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = crate::dictionary::save(&self.dictionary);
+                        }
+                        self.insights_dirty = true;
+                    }
+                }
+                UiAction::DictToggleStar(id) => {
+                    if self.dictionary.toggle_star(id).is_some() && !self.preview() {
+                        let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = crate::dictionary::save(&self.dictionary);
+                    }
+                }
+                UiAction::DictAcceptSuggestion(id) => {
+                    if self.dictionary.accept_suggestion(id).is_some() {
+                        if !self.preview() {
+                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = crate::dictionary::save(&self.dictionary);
+                        }
+                        self.checklist.mark_done("dict_or_snippet");
+                        self.checklist.sync_to_settings(&mut self.settings);
+                        self.insights_dirty = true;
+                        self.toast("Added learned correction to Dictionary");
+                    }
+                }
+                UiAction::DictDismissSuggestion(id) => {
+                    if self.dictionary.dismiss_suggestion(id) && !self.preview() {
+                        let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = crate::dictionary::save(&self.dictionary);
+                    }
+                }
+                UiAction::AddRichSnippet {
+                    trigger,
+                    expansion,
+                    category,
+                    format,
+                } => match crate::snippets::validate_snippet(&trigger, &expansion) {
+                    Ok(mut snip) => {
+                        if self
+                            .settings
+                            .snippets
+                            .iter()
+                            .any(|s| crate::snippets::triggers_equal(&s.trigger, &snip.trigger))
+                        {
+                            self.dictionary_ui.snippet_error =
+                                Some(format!("A snippet named “{}” already exists.", snip.trigger));
+                        } else {
+                            snip.category = category.trim().to_owned();
+                            snip.format = format;
+                            snip.enabled = true;
+                            self.settings.snippets.push(snip);
+                            self.dictionary_ui.snippet_trigger.clear();
+                            self.dictionary_ui.snippet_expansion.clear();
+                            self.dictionary_ui.snippet_error = None;
+                            self.checklist.mark_done("dict_or_snippet");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                            self.toast("Snippet added");
+                        }
+                    }
+                    Err(e) => self.dictionary_ui.snippet_error = Some(e),
+                },
+                UiAction::UpdateRichSnippet {
+                    index,
+                    trigger,
+                    expansion,
+                    category,
+                    format,
+                    enabled,
+                } => match update_snippet_at(&mut self.settings.snippets, index, &trigger, &expansion) {
+                    Ok(()) => {
+                        if let Some(snip) = self.settings.snippets.get_mut(index) {
+                            snip.category = category.trim().to_owned();
+                            snip.format = format;
+                            snip.enabled = enabled;
+                        }
+                        self.dictionary_ui.editing_snippet_idx = None;
+                        self.dictionary_ui.snippet_error = None;
+                        self.toast("Snippet updated");
+                    }
+                    Err(e) => self.dictionary_ui.snippet_error = Some(e),
+                },
+
+                // Style & Writing Samples
+                UiAction::StyleSetLevel { category, level } => {
+                    self.style_profile.config_for_mut(category).level = level;
+                    if !self.preview() {
+                        let _ = style_profile::save_style_profile(&self.style_profile);
+                    }
+                }
+                UiAction::StyleSetAutoCleanup { category, level } => {
+                    self.style_profile.config_for_mut(category).auto_cleanup = level;
+                    if !self.preview() {
+                        let _ = style_profile::save_style_profile(&self.style_profile);
+                    }
+                }
+                UiAction::StyleSetFlags {
+                    category,
+                    lowercase_start,
+                    drop_trailing_period,
+                    keep_contractions,
+                } => {
+                    let cfg = self.style_profile.config_for_mut(category);
+                    cfg.lowercase_start = lowercase_start;
+                    cfg.drop_trailing_period = drop_trailing_period;
+                    cfg.keep_contractions = keep_contractions;
+                    if !self.preview() {
+                        let _ = style_profile::save_style_profile(&self.style_profile);
+                    }
+                }
+                UiAction::StyleAddSample { category, text }
+                | UiAction::StyleImportSampleFromHistory { category, text } => {
+                    let (_, now_unix) = storage::now_stamp();
+                    match self.style_profile.add_sample(category, &text, now_unix) {
+                        Ok(_) => {
+                            if !self.preview() {
+                                let _ = style_profile::save_style_profile(&self.style_profile);
+                            }
+                            self.style_ui.new_sample_text.clear();
+                            self.style_ui.error = None;
+                            self.toast("Added writing sample");
+                        }
+                        Err(e) => self.style_ui.error = Some(e),
+                    }
+                }
+                UiAction::StyleRemoveSample(id) => {
+                    if self.style_profile.remove_sample(id) && !self.preview() {
+                        let _ = style_profile::save_style_profile(&self.style_profile);
+                    }
+                }
+
+                // Local AI, Privacy & Integrations Settings
+                UiAction::SetLocalAiBackend(b) => {
+                    self.settings.local_ai_backend = b;
+                }
+                UiAction::SetLocalAiModelId(id) => {
+                    self.settings.local_ai_model_id = id;
+                    self.refresh_local_llm_installed();
+                }
+                UiAction::SetLocalAiIdleUnloadSecs(secs) => {
+                    self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
+                }
+                UiAction::InstallLocalLlm(model_id) => {
+                    let res = self.installer.start(
+                        "local_llm",
+                        &model_id,
+                        self.settings.ollama_url.clone(),
+                        self.preview(),
+                    );
+                    if !res["ok"].as_bool().unwrap_or(false) {
+                        if let Some(msg) = res["message"].as_str() {
+                            self.toast(msg);
+                        }
+                    } else {
+                        self.checklist.mark_done("local_ai");
+                        self.checklist.sync_to_settings(&mut self.settings);
+                    }
+                    self.invalidate_model_cache();
+                }
+                UiAction::UnloadLocalAiNow => {
+                    self.core.unload_local_ai();
+                    local_llm::supervisor().unload_now();
+                    self.local_llm_status = local_llm::supervisor().status();
+                    self.toast("Local AI unloaded (0 MB VRAM)");
+                }
+                UiAction::SetExcludeFromCapture(v) => {
+                    self.settings.exclude_from_capture = v;
+                    self.apply_capture_exclusion();
+                    self.toast(if v {
+                        "Hidden from screen share (Draftr + Lantern)"
+                    } else {
+                        "Visible in screen share"
+                    });
+                }
+                UiAction::SetCallAutoDetect(v) => {
+                    self.settings.call_auto_detect = v;
+                    if let Ok(mut g) = self.call_detect_shared.lock() {
+                        g.enabled = v;
+                        if !v {
+                            g.active_call = None;
+                        }
+                    }
+                    if !v {
+                        self.call_banner.detected = None;
+                    }
+                }
+                UiAction::SetVibeCodingEnabled(v) => {
+                    self.settings.vibe_coding_enabled = v;
+                    if v {
+                        self.core.refresh_vibe_index();
+                    }
+                }
+                UiAction::AddVibeCodingRoot(path) => {
+                    let clean = path.trim().to_owned();
+                    if clean.is_empty() {
+                        self.settings_ui.vibe_root_error = Some("Enter a workspace folder path.".into());
+                    } else if self
+                        .settings
+                        .vibe_coding_roots
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(&clean))
+                    {
+                        self.settings_ui.vibe_root_error = Some("That folder is already listed.".into());
+                    } else {
+                        self.settings.vibe_coding_roots.push(clean);
+                        self.settings_ui.vibe_root_input.clear();
+                        self.settings_ui.vibe_root_error = None;
+                        self.persist();
+                        self.core.refresh_vibe_index();
+                        self.toast("Workspace folder added for Vibe Coding");
+                    }
+                }
+                UiAction::RemoveVibeCodingRoot(idx) => {
+                    if idx < self.settings.vibe_coding_roots.len() {
+                        self.settings.vibe_coding_roots.remove(idx);
+                        self.persist();
+                        self.core.refresh_vibe_index();
+                    }
+                }
+                UiAction::RefreshVibeIndex => {
+                    self.persist();
+                    self.core.refresh_vibe_index();
+                    self.toast("Refreshing workspace file & symbol index…");
+                }
+                UiAction::SetAutoLearnEdits(v) => {
+                    self.settings.auto_learn_edits = v;
+                }
+                UiAction::SetMcpAllowWrites(v) => {
+                    self.settings.mcp_allow_writes = v;
+                }
+                UiAction::CopyMcpConfig(client) => {
+                    let exe = std::env::current_exe()
+                        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\Draftr\Draftr.exe"));
+                    let json_cfg = automation::mcp_client_config_json(&client, &exe);
+                    self.handle_actions(
+                        ctx,
+                        vec![UiAction::CopyText(json_cfg, "Copied MCP JSON config")],
+                    );
+                }
+                UiAction::TestMcpHandshake => {
+                    let test_ctx = automation::AutomationContext::for_dir(
+                        storage::data_dir(),
+                        Some(self.settings.mcp_allow_writes),
+                    );
+                    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
+                    let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+                    let init_ok = crate::mcp::handle_message(init_req, &test_ctx)
+                        .and_then(|v| v.get("result").and_then(|r| r.get("serverInfo")).cloned())
+                        .is_some();
+                    let tool_count = crate::mcp::handle_message(list_req, &test_ctx)
+                        .and_then(|v| {
+                            v.get("result")
+                                .and_then(|r| r.get("tools"))
+                                .and_then(|t| t.as_array())
+                                .map(Vec::len)
+                        })
+                        .unwrap_or(0);
+                    let result: Result<String, String> = if init_ok && tool_count > 0 {
+                        Ok(format!("MCP handshake OK ({tool_count} tools ready)"))
+                    } else {
+                        Err("MCP handshake did not return expected tools.".into())
+                    };
+                    let toast_msg = match &result {
+                        Ok(m) => m.clone(),
+                        Err(e) => e.clone(),
+                    };
+                    self.settings_ui.mcp_test_status = Some(result.clone());
+                    self.help_ui.mcp_test_result = Some(result);
+                    self.toast(toast_msg);
+                }
+                UiAction::SetDeeplinkRegistered(enable) => {
+                    if self.preview() {
+                        self.settings.deeplink_registered = enable;
+                        self.deeplink_os_registered = enable;
+                        self.toast(if enable {
+                            "Deep links enabled (preview)"
+                        } else {
+                            "Deep links disabled (preview)"
+                        });
+                    } else if enable {
+                        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Draftr.exe"));
+                        match deeplink::register_protocol(&exe) {
+                            Ok(()) => {
+                                self.settings.deeplink_registered = true;
+                                self.deeplink_os_registered = true;
+                                self.toast("Registered draftr:// links for this user");
+                            }
+                            Err(e) => self.toast(e),
+                        }
+                    } else {
+                        match deeplink::unregister_protocol() {
+                            Ok(()) => {
+                                self.settings.deeplink_registered = false;
+                                self.deeplink_os_registered = false;
+                                self.toast("Unregistered draftr:// links");
+                            }
+                            Err(e) => self.toast(e),
+                        }
+                    }
+                }
+                UiAction::SetStackedMessages(v) => {
+                    self.settings.stacked_messages = v;
+                }
+                UiAction::SetCreatorMode(v) => {
+                    self.settings.creator_mode = v;
+                }
             }
         }
     }
@@ -2680,6 +4309,7 @@ impl DraftrApp {
             }
             self.last_layout = layout;
         }
+        self.apply_capture_exclusion();
     }
 
     fn persist(&mut self) {
@@ -2697,6 +4327,27 @@ impl DraftrApp {
         }
     }
 
+    fn is_non_draft_multiline_focused(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| {
+            m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID))
+                || m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID))
+                || m.has_focus(egui::Id::new(crate::ui::dictate_lab::DICTATE_SANDBOX_ID))
+                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_TRIGGER_ID))
+                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_EXPANSION_ID))
+                || m.has_focus(egui::Id::new(crate::ui::SCRATCHPAD_BODY_ID))
+                || m.has_focus(egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID))
+                || m.has_focus(egui::Id::new(crate::ui::STYLE_SAMPLE_ID))
+                || m.has_focus(egui::Id::new(crate::ui::MEETING_ASK_INPUT_ID))
+                || m.has_focus(egui::Id::new(crate::ui::MEETING_TEMPLATE_INSTR_ID))
+                || m.has_focus(egui::Id::new(crate::ui::DICT_SNIPPET_EXPANSION_ID))
+        })
+    }
+
+    fn is_any_multiline_focused(ctx: &egui::Context) -> bool {
+        Self::is_non_draft_multiline_focused(ctx)
+            || ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_DRAFT_ID)))
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.hotkey_modal.open {
             return;
@@ -2711,45 +4362,76 @@ impl DraftrApp {
                 || self.lab_ui.show_more_menu
                 || self.lab_ui.show_models_popover
                 || self.lab_ui.score_breakdown_pinned);
-        let handles_esc = self.palette_open
+        let handles_esc = self.tour_state.active
+            || self.mic_quiz.open
+            || self.desk_more_open
+            || self.compact_more_open
+            || self.palette_open
             || self.snap.phase == Phase::Recording
             || self.core.tts_speaking()
             || self.history_ui.confirm_clear
             || has_lab_overlay;
-        let note_focused = ctx.memory(|m| {
-            m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID))
-                || m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID))
-                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_TRIGGER_ID))
-                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_EXPANSION_ID))
-        });
-        let can_find = !self.palette_open && matches!(self.page, Page::History | Page::Meetings);
+        let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
+        let any_multiline_focused = Self::is_any_multiline_focused(ctx);
+        let can_find = !self.palette_open && matches!(self.page, Page::Insights | Page::Meetings);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-        let (p1, p2, p3, p4, p5, k, find, paste_shortcut, enter, t, l, esc) = ctx.input_mut(|i| {
+        let (
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            p8,
+            p9,
+            toggle_sidebar,
+            k,
+            find,
+            paste_shortcut,
+            enter,
+            t,
+            l,
+            esc,
+        ) = ctx.input_mut(|i| {
+            let nav_ok = !any_multiline_focused && !self.palette_open;
             (
-                i.consume_key(c, Key::Num1),
-                i.consume_key(c, Key::Num2),
-                i.consume_key(c, Key::Num3),
-                i.consume_key(c, Key::Num4),
-                i.consume_key(c, Key::Num5),
-                i.consume_key(c, Key::K),
+                nav_ok && i.consume_key(c, Key::Num1),
+                nav_ok && i.consume_key(c, Key::Num2),
+                nav_ok && i.consume_key(c, Key::Num3),
+                nav_ok && i.consume_key(c, Key::Num4),
+                nav_ok && i.consume_key(c, Key::Num5),
+                nav_ok && i.consume_key(c, Key::Num6),
+                nav_ok && i.consume_key(c, Key::Num7),
+                nav_ok && i.consume_key(c, Key::Num8),
+                nav_ok && i.consume_key(c, Key::Num9),
+                !any_multiline_focused && !self.palette_open && i.consume_key(c, Key::B),
+                !any_multiline_focused && i.consume_key(c, Key::K),
                 can_find && i.consume_key(c, Key::F),
                 !self.palette_open
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
                 !self.palette_open
-                    && !note_focused
+                    && !non_draft_multiline_focused
                     && (i.consume_key(c, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)),
-                i.consume_key(c, Key::T),
-                i.consume_key(c, Key::L),
+                !any_multiline_focused && !self.palette_open && i.consume_key(c, Key::T),
+                !any_multiline_focused && !self.palette_open && i.consume_key(c, Key::L),
                 handles_esc && i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
         if p1 { self.switch_page(Page::Dictate); }
         if p2 { self.switch_page(Page::Lab); }
         if p3 { self.switch_page(Page::Meetings); }
-        if p4 { self.switch_page(Page::History); }
-        if p5 { self.switch_page(Page::Settings); }
+        if p4 { self.switch_page(Page::Scratchpad); }
+        if p5 { self.switch_page(Page::Tasks); }
+        if p6 { self.switch_page(Page::Insights); }
+        if p7 { self.switch_page(Page::Transforms); }
+        if p8 { self.switch_page(Page::Dictionary); }
+        if p9 { self.switch_page(Page::Style); }
+        if toggle_sidebar {
+            self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+        }
         if k {
             self.palette_open = !self.palette_open;
             self.palette_query.clear();
@@ -2757,7 +4439,10 @@ impl DraftrApp {
         }
         if find {
             let target_id = match self.page {
-                Page::History => Some(egui::Id::new(crate::ui::meetings_history::HISTORY_SEARCH_ID)),
+                Page::Insights => {
+                    self.insights_ui.tab = InsightsTab::History;
+                    Some(egui::Id::new(crate::ui::meetings_history::HISTORY_SEARCH_ID))
+                }
                 Page::Meetings => Some(egui::Id::new(crate::ui::meetings_history::MEETINGS_SEARCH_ID)),
                 _ => None,
             };
@@ -2794,7 +4479,15 @@ impl DraftrApp {
         if t { self.settings.theme = self.settings.theme.next(); }
         if l { self.settings.layout = self.settings.layout.next(); }
         if esc {
-            if self.palette_open {
+            if self.tour_state.active {
+                self.tour_state.skip();
+                self.tour_registry.clear_reveal();
+            } else if self.mic_quiz.open {
+                self.mic_quiz.close();
+            } else if self.desk_more_open || self.compact_more_open {
+                self.desk_more_open = false;
+                self.compact_more_open = false;
+            } else if self.palette_open {
                 self.palette_open = false;
             } else if self.snap.phase == Phase::Recording {
                 self.core.send(Cmd::Cancel);
@@ -2887,6 +4580,13 @@ impl DraftrApp {
                     self.persist();
                     self.toast(if on { "Quiet mode enabled" } else { "Quiet mode disabled" });
                 }
+                TrayAction::UnloadLocalAi => {
+                    self.handle_actions(ctx, vec![UiAction::UnloadLocalAiNow]);
+                }
+                TrayAction::ToggleExcludeFromCapture => {
+                    let next = !self.settings.exclude_from_capture;
+                    self.handle_actions(ctx, vec![UiAction::SetExcludeFromCapture(next)]);
+                }
                 TrayAction::CopyFavorite(i) => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
                         self.toast("Resolve clipboard recovery in Draftr first");
@@ -2937,6 +4637,8 @@ impl DraftrApp {
                 self.meeting_ui.active,
                 self.meeting_ui.summarizing,
                 self.settings.quiet_mode,
+                self.local_llm_status.running,
+                self.settings.exclude_from_capture,
             );
         }
         if let Ok(path) = std::env::var("DRAFTR_HIDE_TEST") {
@@ -3111,6 +4813,8 @@ impl DraftrApp {
             return reject(&self.core, "Clipboard recovery is pending. Open Draftr and resolve it before quitting.");
         }
         self.quitting = true;
+        self.call_detect_stop.store(true, Ordering::Release);
+        local_llm::supervisor().unload_now();
         self.benchmarker.cancel();
         self.core
             .benchmark_active
@@ -3127,12 +4831,304 @@ impl DraftrApp {
 
     // ---------------------------------------------------------------- layouts & chrome
 
+    fn open_tasks_count(&self) -> usize {
+        self.unified_tasks.iter().filter(|t| !t.done).count()
+    }
+
+    fn render_sidebar_nav_item(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        page: Page,
+        collapsed: bool,
+        open_tasks: usize,
+        time_secs: f64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let active = self.page == page;
+        let icon = ui::widgets::page_icon(page);
+        let tip = match page.shortcut_hint() {
+            Some(sc) => format!("{} ({sc})", page.label()),
+            None => page.label().to_owned(),
+        };
+        let resp = if collapsed {
+            let avail_w = ui.available_width();
+            let (row_rect, resp) = ui.allocate_exact_size(vec2(avail_w, 36.0), Sense::click());
+            let tile_rect = egui::Rect::from_center_size(row_rect.center(), vec2(36.0, 36.0));
+            let fill = if active {
+                p.sidebar_active_fill()
+            } else if resp.hovered() {
+                if p.dark { p.surface } else { p.surface2 }
+            } else {
+                Color32::TRANSPARENT
+            };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(tile_rect, CornerRadius::same(8), fill);
+            }
+            if active {
+                // Crisp 2.5px left accent bar
+                let bar = egui::Rect::from_min_max(
+                    pos2(tile_rect.left(), tile_rect.top() + 6.0),
+                    pos2(tile_rect.left() + 2.5, tile_rect.bottom() - 6.0),
+                );
+                ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+            }
+            let icon_col = if active || resp.hovered() { p.fg } else { p.muted };
+            let icon_r = egui::Rect::from_center_size(tile_rect.center(), vec2(16.0, 16.0));
+            ui::widgets::draw_icon(ui.painter(), icon_r, icon, icon_col);
+            // Status badges on Meetings (pulsing dot) and Tasks (open count dot)
+            if page == Page::Meetings && (self.meeting_ui.active || self.meeting_ui.summarizing) {
+                let tone = if self.meeting_ui.active { p.rec } else { p.amber };
+                let alpha = if self.lantern_animation && self.meeting_ui.active {
+                    0.55 + 0.45 * ((time_secs * 3.6).sin() as f32 * 0.5 + 0.5)
+                } else {
+                    1.0
+                };
+                ui.painter().circle_filled(
+                    pos2(tile_rect.right() - 6.0, tile_rect.top() + 6.0),
+                    3.5,
+                    tone.gamma_multiply(alpha),
+                );
+            } else if page == Page::Tasks && open_tasks > 0 {
+                ui.painter().circle_filled(
+                    pos2(tile_rect.right() - 6.0, tile_rect.top() + 6.0),
+                    3.5,
+                    p.accent,
+                );
+            }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    tile_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(2.0_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            resp.on_hover_text(tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            let avail_w = ui.available_width();
+            let (row_rect, resp) = ui.allocate_exact_size(vec2(avail_w, 32.0), Sense::click());
+            let fill = if active {
+                p.sidebar_active_fill()
+            } else if resp.hovered() {
+                if p.dark { p.surface } else { p.surface2 }
+            } else {
+                Color32::TRANSPARENT
+            };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(row_rect, CornerRadius::same(8), fill);
+            }
+            if active {
+                let bar = egui::Rect::from_min_max(
+                    pos2(row_rect.left(), row_rect.top() + 6.0),
+                    pos2(row_rect.left() + 2.5, row_rect.bottom() - 6.0),
+                );
+                ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+            }
+            let icon_col = if active { p.accent } else if resp.hovered() { p.fg } else { p.muted };
+            let text_col = if active || resp.hovered() { p.fg } else { p.muted };
+            let icon_r = egui::Rect::from_center_size(
+                pos2(row_rect.left() + 17.0, row_rect.center().y),
+                vec2(15.0, 15.0),
+            );
+            ui::widgets::draw_icon(ui.painter(), icon_r, icon, icon_col);
+            ui.painter().text(
+                pos2(row_rect.left() + 33.0, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                page.short_sidebar_label(),
+                FontId::proportional(13.2),
+                text_col,
+            );
+            // Optional right-side indicator (Meetings rec dot or Tasks open count badge)
+            if page == Page::Meetings && (self.meeting_ui.active || self.meeting_ui.summarizing) {
+                let tone = if self.meeting_ui.active { p.rec } else { p.amber };
+                let alpha = if self.lantern_animation && self.meeting_ui.active {
+                    0.55 + 0.45 * ((time_secs * 3.6).sin() as f32 * 0.5 + 0.5)
+                } else {
+                    1.0
+                };
+                ui.painter().circle_filled(
+                    pos2(row_rect.right() - 11.0, row_rect.center().y),
+                    4.0,
+                    tone.gamma_multiply(alpha),
+                );
+            } else if page == Page::Tasks && open_tasks > 0 {
+                let count_str = if open_tasks > 99 { "99+".to_owned() } else { open_tasks.to_string() };
+                let pill_w = if count_str.len() > 2 { 26.0 } else { 20.0 };
+                let pill_r = egui::Rect::from_center_size(
+                    pos2(row_rect.right() - pill_w * 0.5 - 6.0, row_rect.center().y),
+                    vec2(pill_w, 17.0),
+                );
+                ui.painter().rect_filled(pill_r, CornerRadius::same(6), p.accent);
+                ui.painter().text(
+                    pill_r.center(),
+                    Align2::CENTER_CENTER,
+                    count_str,
+                    FontId::proportional(10.5),
+                    p.accent_fg,
+                );
+            }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    row_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(2.0_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let r = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if page == Page::Dictionary || page.shortcut_hint().is_some() {
+                r.on_hover_text(tip)
+            } else {
+                r
+            }
+        };
+        self.tour_registry.track(page.tour_target_id(), &resp);
+        if resp.clicked() {
+            actions.push(UiAction::GoPage(page));
+        }
+    }
+
+    fn render_sidebar_checklist_card(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        collapsed: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if self.checklist.dismissed {
+            return;
+        }
+        let done = self.checklist.completed_count();
+        let total = self.checklist.total_count();
+        let frac = self.checklist.progress_fraction();
+        let next_item = self.checklist.next_pending();
+
+        if collapsed {
+            let label = format!("{done}/{total}");
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+            let pill = egui::Rect::from_center_size(r.center(), vec2(40.0, 24.0));
+            ui.painter().rect_filled(pill, CornerRadius::same(7), p.info_banner_fill());
+            ui.painter().rect_stroke(
+                pill,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(11.0),
+                p.fg,
+            );
+            let resp = resp
+                .on_hover_text(format!("Setup Checklist: {done}/{total} complete"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            self.tour_registry.track("sidebar.checklist", &resp);
+            if resp.clicked() {
+                if let Some(m) = next_item {
+                    actions.push(UiAction::ChecklistOpenItem(m.id.to_owned()));
+                } else {
+                    actions.push(UiAction::GoPage(Page::Help));
+                }
+            }
+        } else {
+            let mut open_clicked = false;
+            let mut dismiss_clicked = false;
+            let frame_resp = Frame::default()
+                .fill(p.info_banner_fill())
+                .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.45)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let title = if self.checklist.is_celebration() {
+                            format!("Setup complete ({done}/{total})")
+                        } else {
+                            format!("Setup · {done}/{total}")
+                        };
+                        let lbl_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(title).size(12.0).strong().color(p.fg),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if lbl_resp.clicked() {
+                            open_clicked = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (xr, xresp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            ui::widgets::draw_close_x(
+                                ui.painter(),
+                                xr,
+                                if xresp.hovered() { p.fg } else { p.muted },
+                            );
+                            if xresp
+                                .on_hover_text("Dismiss setup checklist")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                dismiss_clicked = true;
+                            }
+                        });
+                    });
+                    if let Some(next) = next_item {
+                        let next_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("Next: {}", next.title))
+                                        .size(11.0)
+                                        .color(p.muted),
+                                )
+                                .truncate()
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if next_resp.clicked() {
+                            open_clicked = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let (bar_r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_r, CornerRadius::same(2), p.surface2);
+                    if frac > 0.0 {
+                        let fill_r = egui::Rect::from_min_size(
+                            bar_r.min,
+                            vec2((bar_r.width() * frac).max(4.0), bar_r.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill_r, CornerRadius::same(2), p.accent);
+                    }
+                })
+                .response;
+            self.tour_registry.track("sidebar.checklist", &frame_resp);
+            if dismiss_clicked {
+                actions.push(UiAction::ChecklistDismiss);
+            } else if open_clicked {
+                if let Some(m) = next_item {
+                    actions.push(UiAction::ChecklistOpenItem(m.id.to_owned()));
+                } else {
+                    actions.push(UiAction::GoPage(Page::Help));
+                }
+            }
+        }
+    }
+
     fn render_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
         let mut actions = Vec::new();
+        let time_secs = ctx.input(|i| i.time);
         match self.settings.layout {
             LayoutId::Desk => {
                 let win_w = ctx.screen_rect().width();
                 let nav = desk_nav_metrics(win_w);
+                let mut more_anchor_rect: Option<egui::Rect> = None;
                 egui::TopBottomPanel::top("rail")
                     .exact_height(RAIL_H)
                     .show_separator_line(false)
@@ -3189,13 +5185,13 @@ impl DraftrApp {
                                                     .show(ui, |ui| {
                                                         ui.horizontal(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 2.0;
-                                                            for pg in Page::ALL {
+                                                            for pg in Page::DESK_PRIMARY {
                                                                 let lbl = if nav.short_lab && pg == Page::Lab {
                                                                     "Lab"
                                                                 } else {
                                                                     pg.label()
                                                                 };
-                                                                if nav_pill_sized(
+                                                                let resp = nav_pill_sized(
                                                                     ui,
                                                                     p,
                                                                     lbl,
@@ -3203,11 +5199,25 @@ impl DraftrApp {
                                                                     false,
                                                                     nav.font_size,
                                                                     nav.btn_pad_x,
-                                                                )
-                                                                .clicked()
-                                                                {
+                                                                );
+                                                                self.tour_registry.track(pg.tour_target_id(), &resp);
+                                                                if resp.clicked() {
                                                                     actions.push(UiAction::GoPage(pg));
                                                                 }
+                                                            }
+                                                            // Crisp `More` dropdown pill with Painter chevron (zero Unicode tofu)
+                                                            let more_active =
+                                                                self.desk_more_open || Page::DESK_MORE.contains(&self.page);
+                                                            let more_resp = desk_more_pill(
+                                                                ui,
+                                                                p,
+                                                                more_active,
+                                                                nav.font_size,
+                                                                nav.btn_pad_x,
+                                                            );
+                                                            more_anchor_rect = Some(more_resp.rect);
+                                                            if more_resp.clicked() {
+                                                                self.desk_more_open = !self.desk_more_open;
                                                             }
                                                         });
                                                     });
@@ -3217,42 +5227,360 @@ impl DraftrApp {
                             );
                         });
                     });
+
+                if self.desk_more_open {
+                    let anchor = more_anchor_rect
+                        .map(|r| pos2((r.left() - 40.0).max(12.0), r.bottom() + 6.0))
+                        .unwrap_or_else(|| pos2(360.0, RAIL_H + 6.0));
+                    let open_tasks = self.open_tasks_count();
+                    egui::Area::new(egui::Id::new("desk-more-popover"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(anchor)
+                        .constrain(true)
+                        .show(ctx, |ui| {
+                            Frame::default()
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.7)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(8))
+                                .shadow(egui::epaint::Shadow {
+                                    offset: [0, 6],
+                                    blur: 14,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(if p.dark { 110 } else { 36 }),
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(210.0);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for pg in Page::DESK_MORE {
+                                        let active = self.page == pg;
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(vec2(210.0, 32.0), Sense::click());
+                                        let fill = if active {
+                                            p.sidebar_active_fill()
+                                        } else if resp.hovered() {
+                                            p.surface2
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if fill != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(r, CornerRadius::same(7), fill);
+                                        }
+                                        let icon_r = egui::Rect::from_center_size(
+                                            pos2(r.left() + 16.0, r.center().y),
+                                            vec2(15.0, 15.0),
+                                        );
+                                        ui::widgets::draw_icon(
+                                            ui.painter(),
+                                            icon_r,
+                                            ui::widgets::page_icon(pg),
+                                            if active { p.accent } else { p.muted },
+                                        );
+                                        ui.painter().text(
+                                            pos2(r.left() + 32.0, r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            pg.label(),
+                                            FontId::proportional(13.0),
+                                            if active || resp.hovered() { p.fg } else { p.muted },
+                                        );
+                                        if pg == Page::Tasks && open_tasks > 0 {
+                                            ui.painter().text(
+                                                pos2(r.right() - 10.0, r.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                open_tasks.to_string(),
+                                                FontId::proportional(11.5),
+                                                p.accent,
+                                            );
+                                        }
+                                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                            self.desk_more_open = false;
+                                            actions.push(UiAction::GoPage(pg));
+                                        }
+                                    }
+                                });
+                        });
+                }
+
                 self.render_central(ctx, p, 920.0, Margin::symmetric(28, 20), &mut actions);
             }
             LayoutId::Sidebar => {
+                let win_w = ctx.screen_rect().width();
+                let effective_collapsed =
+                    effective_sidebar_collapsed(self.settings.sidebar_collapsed, win_w);
+                let target_w = if effective_collapsed {
+                    SIDEBAR_COLLAPSED_W
+                } else {
+                    SIDEBAR_EXPANDED_W
+                };
+                let anim_secs = if self.lantern_animation { 0.14 } else { 0.0 };
+                let rail_w = ctx.animate_value_with_time(
+                    egui::Id::new("draftr_sidebar_width"),
+                    target_w,
+                    anim_secs,
+                );
+                let draw_collapsed = rail_w < 120.0;
+                let pad_x: i8 = if draw_collapsed { 8 } else { 12 };
+                let open_tasks = self.open_tasks_count();
+
                 egui::SidePanel::left("sidebar-rail")
-                    .exact_width(190.0)
+                    .exact_width(rail_w)
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(14, 18)))
+                    .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(pad_x, 12)))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
                         ui.painter().line_segment(
-                            [pos2(rect.right() + 14.0, rect.top() - 18.0), pos2(rect.right() + 14.0, rect.bottom() + 18.0)],
+                            [
+                                pos2(rect.right() + f32::from(pad_x), rect.top() - 12.0),
+                                pos2(rect.right() + f32::from(pad_x), rect.bottom() + 12.0),
+                            ],
                             Stroke::new(1.0_f32, p.line_soft()),
                         );
+
+                        // 1. Header (Draftr mark + wordmark + Collapse/Expand button)
                         ui.horizontal(|ui| {
-                            ui::widgets::brand_mark(ui, p, 28.0);
-                            ui.add_space(4.0);
-                            ui::widgets::brand_wordmark(ui, p, 19.0);
-                        });
-                        ui.add_space(18.0);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for pg in Page::ALL {
-                            if nav_pill(ui, p, pg.label(), self.page == pg, true).clicked() {
-                                actions.push(UiAction::GoPage(pg));
+                            ui.set_height(36.0);
+                            if draw_collapsed {
+                                ui::widgets::brand_mark(ui, p, 22.0);
+                                let (btn_r, btn_resp) =
+                                    ui.allocate_exact_size(vec2(20.0, 24.0), Sense::click());
+                                if btn_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        btn_r,
+                                        CornerRadius::same(6),
+                                        if p.dark { p.surface } else { p.surface2 },
+                                    );
+                                }
+                                ui::widgets::draw_icon(
+                                    ui.painter(),
+                                    btn_r.shrink(3.0),
+                                    ui::widgets::Icon::CollapseRight,
+                                    if btn_resp.hovered() { p.fg } else { p.muted },
+                                );
+                                if btn_resp
+                                    .on_hover_text("Expand sidebar (Ctrl+B)")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::ToggleSidebarCollapsed);
+                                }
+                            } else {
+                                ui::widgets::brand_mark(ui, p, 26.0);
+                                ui.add_space(4.0);
+                                ui::widgets::brand_wordmark(ui, p, 18.5);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (btn_r, btn_resp) =
+                                        ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                    if btn_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            btn_r,
+                                            CornerRadius::same(6),
+                                            if p.dark { p.surface } else { p.surface2 },
+                                        );
+                                    }
+                                    ui::widgets::draw_icon(
+                                        ui.painter(),
+                                        btn_r.shrink(5.0),
+                                        ui::widgets::Icon::CollapseLeft,
+                                        if btn_resp.hovered() { p.fg } else { p.muted },
+                                    );
+                                    if btn_resp
+                                        .on_hover_text("Collapse sidebar (Ctrl+B)")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::ToggleSidebarCollapsed);
+                                    }
+                                });
                             }
-                        }
+                        });
+
+                        ui.add_space(8.0);
+                        ui::widgets::hline_soft(ui, p);
+                        ui.add_space(6.0);
+
+                        // Reserve footer height cleanly so middle nav never overlaps pinned footer
+                        let footer_h = if self.meeting_ui.active || self.meeting_ui.summarizing {
+                            if draw_collapsed { 154.0 } else { 196.0 }
+                        } else if !self.checklist.dismissed {
+                            if draw_collapsed { 150.0 } else { 184.0 }
+                        } else {
+                            if draw_collapsed { 118.0 } else { 114.0 }
+                        };
+                        let mid_h = (ui.available_height() - footer_h).max(110.0);
+
+                        // 2. Middle scrollable navigation groups (WORKSPACE + PERSONALIZE)
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_nav_scroll")
+                            .max_height(mid_h)
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                if !draw_collapsed {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new("WORKSPACE")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(p.faint),
+                                    );
+                                    ui.add_space(2.0);
+                                }
+                                for pg in Page::WORKSPACE_GROUP {
+                                    self.render_sidebar_nav_item(
+                                        ui,
+                                        p,
+                                        pg,
+                                        draw_collapsed,
+                                        open_tasks,
+                                        time_secs,
+                                        &mut actions,
+                                    );
+                                }
+
+                                ui.add_space(8.0);
+                                if draw_collapsed {
+                                    ui::widgets::hline_soft(ui, p);
+                                    ui.add_space(6.0);
+                                } else {
+                                    ui.label(
+                                        RichText::new("PERSONALIZE")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(p.faint),
+                                    );
+                                    ui.add_space(2.0);
+                                }
+                                for pg in Page::PERSONALIZE_GROUP {
+                                    self.render_sidebar_nav_item(
+                                        ui,
+                                        p,
+                                        pg,
+                                        draw_collapsed,
+                                        open_tasks,
+                                        time_secs,
+                                        &mut actions,
+                                    );
+                                }
+                            });
+
+                        // 3. Pinned bottom utility region: Setup Checklist / Live Meeting + Settings + Help + Quit
                         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                            if nav_pill(ui, p, "Quit", false, true).clicked() {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+
+                            // Quit row
+                            let quit_resp = if draw_collapsed {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                                let tile = egui::Rect::from_center_size(r.center(), vec2(36.0, 34.0));
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        tile,
+                                        CornerRadius::same(8),
+                                        if p.dark { p.surface } else { p.surface2 },
+                                    );
+                                }
+                                ui::widgets::draw_icon(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(tile.center(), vec2(15.0, 15.0)),
+                                    ui::widgets::Icon::Power,
+                                    if resp.hovered() { p.fg } else { p.muted },
+                                );
+                                resp.on_hover_text("Quit Draftr completely")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            } else {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(8),
+                                        if p.dark { p.surface } else { p.surface2 },
+                                    );
+                                }
+                                ui::widgets::draw_icon(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(
+                                        pos2(r.left() + 17.0, r.center().y),
+                                        vec2(15.0, 15.0),
+                                    ),
+                                    ui::widgets::Icon::Power,
+                                    if resp.hovered() { p.fg } else { p.muted },
+                                );
+                                ui.painter().text(
+                                    pos2(r.left() + 33.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "Quit",
+                                    FontId::proportional(13.0),
+                                    if resp.hovered() { p.fg } else { p.muted },
+                                );
+                                resp.on_hover_text("Quit Draftr completely")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            };
+                            if quit_resp.clicked() {
                                 actions.push(UiAction::RequestQuit);
                             }
+
+                            self.render_sidebar_nav_item(
+                                ui,
+                                p,
+                                Page::Help,
+                                draw_collapsed,
+                                open_tasks,
+                                time_secs,
+                                &mut actions,
+                            );
+                            self.render_sidebar_nav_item(
+                                ui,
+                                p,
+                                Page::Settings,
+                                draw_collapsed,
+                                open_tasks,
+                                time_secs,
+                                &mut actions,
+                            );
+                            ui.add_space(4.0);
+                            ui::widgets::hline_soft(ui, p);
+                            ui.add_space(4.0);
+
                             if self.meeting_ui.active || self.meeting_ui.summarizing {
-                                ui.add_space(8.0);
-                                self.render_live_meeting_sidebar_card(ui, p, &mut actions);
+                                if draw_collapsed {
+                                    let tone = if self.meeting_ui.active { p.rec } else { p.amber };
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 28.0),
+                                        Sense::click(),
+                                    );
+                                    let pill = egui::Rect::from_center_size(r.center(), vec2(36.0, 24.0));
+                                    ui.painter().rect_filled(
+                                        pill,
+                                        CornerRadius::same(7),
+                                        blend(p.surface, tone, 0.18),
+                                    );
+                                    ui.painter().circle_filled(pill.center(), 4.5, tone);
+                                    if resp
+                                        .on_hover_text("Live meeting in progress — open Meetings")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::GoPage(Page::Meetings));
+                                    }
+                                } else {
+                                    self.render_live_meeting_sidebar_card(ui, p, &mut actions);
+                                }
+                            } else {
+                                self.render_sidebar_checklist_card(
+                                    ui,
+                                    p,
+                                    draw_collapsed,
+                                    &mut actions,
+                                );
                             }
                         });
                     });
+
                 self.render_central(ctx, p, 920.0, Margin::symmetric(28, 22), &mut actions);
             }
             LayoutId::Compact => {
@@ -3305,77 +5633,146 @@ impl DraftrApp {
                             Stroke::new(1.0_f32, p.line_soft()),
                         );
                         let avail_w = ui.available_width();
-                        let col_w = (avail_w / Page::ALL.len() as f32).floor().max(52.0);
+                        // Exact 5-column bottom dock: Home | Lab | Meet | Insights | More
+                        let col_w = (avail_w / 5.0).floor().max(52.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            for pg in Page::ALL {
+                            for pg in Page::COMPACT_DOCK {
                                 let short = match pg {
+                                    Page::Dictate => "Home",
                                     Page::Lab => "Lab",
                                     Page::Meetings => "Meet",
+                                    Page::Insights => "Insights",
                                     _ => pg.label(),
                                 };
-                                let active = self.page == pg;
-                                let (btn_rect, resp) = ui.allocate_exact_size(vec2(col_w, 46.0), Sense::click());
-                                let tile_rect = btn_rect.shrink2(vec2(2.0, 2.0));
-                                let painter = ui.painter();
-                                let active_fill = if p.dark { p.surface2 } else { p.surface };
-                                let hover_fill = if p.dark { p.surface } else { p.surface2 };
-                                let fill = if active {
-                                    active_fill
-                                } else if resp.hovered() {
-                                    hover_fill
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                if fill != Color32::TRANSPARENT {
-                                    painter.rect_filled(tile_rect, CornerRadius::same(8), fill);
-                                }
-                                if active {
-                                    painter.rect_stroke(
-                                        tile_rect,
-                                        CornerRadius::same(8),
-                                        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    painter.line_segment(
-                                        [
-                                            pos2(tile_rect.center().x - 9.0, tile_rect.top() + 2.0),
-                                            pos2(tile_rect.center().x + 9.0, tile_rect.top() + 2.0),
-                                        ],
-                                        Stroke::new(2.0_f32, p.accent),
-                                    );
-                                }
-                                let col = if active || resp.hovered() {
-                                    p.fg
-                                } else {
-                                    p.muted
-                                };
-                                let icon_rect = egui::Rect::from_center_size(
-                                    pos2(btn_rect.center().x, btn_rect.top() + 14.0),
-                                    vec2(16.0, 16.0),
-                                );
-                                ui::widgets::draw_icon(painter, icon_rect, ui::widgets::page_icon(pg), col);
-                                painter.text(
-                                    pos2(btn_rect.center().x, btn_rect.bottom() - 10.0),
-                                    Align2::CENTER_CENTER,
+                                let active = self.page == pg && !self.compact_more_open;
+                                let resp = compact_dock_tile(
+                                    ui,
+                                    p,
+                                    col_w,
                                     short,
-                                    FontId::proportional(11.0),
-                                    col,
+                                    ui::widgets::page_icon(pg),
+                                    active,
                                 );
-                                if resp.has_focus() {
-                                    painter.rect_stroke(
-                                        btn_rect.shrink2(vec2(2.0, 1.0)),
-                                        CornerRadius::same(8),
-                                        Stroke::new(2.0_f32, p.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.tour_registry.track(pg.tour_target_id(), &resp);
+                                if resp.clicked() {
+                                    self.compact_more_open = false;
                                     actions.push(UiAction::GoPage(pg));
                                 }
                             }
+                            let more_active =
+                                self.compact_more_open || Page::COMPACT_MORE.contains(&self.page);
+                            let more_resp = compact_dock_tile(
+                                ui,
+                                p,
+                                col_w,
+                                "More",
+                                ui::widgets::Icon::More,
+                                more_active,
+                            );
+                            if more_resp.clicked() {
+                                self.compact_more_open = !self.compact_more_open;
+                            }
                         });
                     });
+
+                if self.compact_more_open {
+                    let screen = ctx.screen_rect();
+                    let sheet_w = (screen.width() - 20.0).clamp(240.0, 460.0);
+                    let open_tasks = self.open_tasks_count();
+                    egui::Area::new(egui::Id::new("compact-more-sheet"))
+                        .order(egui::Order::Foreground)
+                        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -64.0))
+                        .constrain(true)
+                        .show(ctx, |ui| {
+                            Frame::default()
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.2_f32, p.accent.gamma_multiply(0.75)))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .shadow(egui::epaint::Shadow {
+                                    offset: [0, -4],
+                                    blur: 16,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(if p.dark { 130 } else { 42 }),
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(sheet_w - 24.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("More destinations")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.muted),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let (xr, xresp) =
+                                                ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                            ui::widgets::draw_close_x(
+                                                ui.painter(),
+                                                xr,
+                                                if xresp.hovered() { p.fg } else { p.muted },
+                                            );
+                                            if xresp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.compact_more_open = false;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for pg in Page::COMPACT_MORE {
+                                        let active = self.page == pg;
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 34.0),
+                                            Sense::click(),
+                                        );
+                                        let fill = if active {
+                                            p.sidebar_active_fill()
+                                        } else if resp.hovered() {
+                                            p.surface2
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if fill != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+                                        }
+                                        let icon_r = egui::Rect::from_center_size(
+                                            pos2(r.left() + 16.0, r.center().y),
+                                            vec2(15.0, 15.0),
+                                        );
+                                        ui::widgets::draw_icon(
+                                            ui.painter(),
+                                            icon_r,
+                                            ui::widgets::page_icon(pg),
+                                            if active { p.accent } else { p.muted },
+                                        );
+                                        ui.painter().text(
+                                            pos2(r.left() + 34.0, r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            pg.label(),
+                                            FontId::proportional(13.5),
+                                            if active || resp.hovered() { p.fg } else { p.muted },
+                                        );
+                                        if pg == Page::Tasks && open_tasks > 0 {
+                                            ui.painter().text(
+                                                pos2(r.right() - 10.0, r.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                open_tasks.to_string(),
+                                                FontId::proportional(11.5),
+                                                p.accent,
+                                            );
+                                        }
+                                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                            self.compact_more_open = false;
+                                            actions.push(UiAction::GoPage(pg));
+                                        }
+                                    }
+                                });
+                        });
+                }
 
                 self.render_central(ctx, p, 480.0, Margin::symmetric(14, 14), &mut actions);
             }
@@ -3393,6 +5790,9 @@ impl DraftrApp {
         let _ = self.vocab_suggestions_cached();
         let _ = self.history_stats_cached();
         let _ = self.model_status_cached();
+        self.refresh_insights_cache();
+        self.local_llm_status = local_llm::supervisor().status();
+        self.vibe_stats = self.core.vibe_index_stats();
         self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
     }
 
@@ -3442,6 +5842,29 @@ impl DraftrApp {
             file_import: &self.file_import,
             toast: toast_str,
             time_secs,
+            dictionary: &self.dictionary,
+            folders: &self.folders,
+            scratchpad: &self.scratchpad,
+            tasks_store: &self.tasks_store,
+            unified_tasks: &self.unified_tasks,
+            transforms: &self.transforms,
+            transform_run: &self.transform_run,
+            style_profile: &self.style_profile,
+            insights_report: &self.insights_report,
+            voice_profile: &self.voice_profile,
+            voice_profile_cache: &self.voice_profile_cache,
+            meeting_templates: &self.meeting_templates,
+            meeting_skills: &self.meeting_skills,
+            meeting_qa: &self.meeting_qa,
+            local_llm_status: &self.local_llm_status,
+            installed_local_llm_ids: &self.installed_local_llm_ids,
+            vibe_stats: &self.vibe_stats,
+            active_call: self.call_banner.detected.as_ref(),
+            tour_registry: &self.tour_registry,
+            checklist: &self.checklist,
+            mic_quiz: &self.mic_quiz,
+            stacked_in_flight: self.core.stacked_in_flight(),
+            deeplink_os_registered: self.deeplink_os_registered,
         };
 
         let pin_lab_footer = self.page == Page::Lab
@@ -3529,6 +5952,9 @@ impl DraftrApp {
                             if !self.storage_warnings.is_empty() {
                                 render_storage_warning_banners(ui, p, &self.storage_warnings, actions);
                             }
+                            if let Some(call) = self.call_banner.detected.as_ref() {
+                                render_call_detect_banner(ui, p, call, actions);
+                            }
                             match self.page {
                                 Page::Dictate => ui::dictate_lab::render_dictate(
                                     ui,
@@ -3551,11 +5977,58 @@ impl DraftrApp {
                                 Page::Meetings => ui::meetings_history::render_meetings(
                                     ui, p, &view, &mut self.meeting_ui, actions,
                                 ),
-                                Page::History => ui::meetings_history::render_history(
-                                    ui, p, &view, &mut self.history_ui, actions,
+                                Page::Scratchpad => render_scratchpad_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.scratchpad_ui,
+                                    actions,
+                                ),
+                                Page::Tasks => render_tasks_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.tasks_ui,
+                                    actions,
+                                ),
+                                Page::Insights => render_insights_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.insights_ui,
+                                    &mut self.history_ui,
+                                    actions,
+                                ),
+                                Page::Transforms => render_transforms_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.transforms_ui,
+                                    actions,
+                                ),
+                                Page::Dictionary => render_dictionary_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.dictionary_ui,
+                                    actions,
+                                ),
+                                Page::Style => render_style_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.style_ui,
+                                    actions,
                                 ),
                                 Page::Settings => ui::settings::render_settings(
                                     ui, p, &view, &mut self.settings_ui, actions,
+                                ),
+                                Page::Help => render_help_default_view(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.help_ui,
+                                    actions,
                                 ),
                             }
                         });
@@ -3565,6 +6038,21 @@ impl DraftrApp {
 
         if self.hotkey_modal.open {
             ui::settings::render_hotkey_modal(ctx, p, &mut self.hotkey_modal, actions);
+        }
+
+        if self.mic_quiz.open {
+            render_mic_quiz_modal(ctx, p, &self.mic_quiz, &self.mics, actions);
+        }
+
+        if self.tour_state.active {
+            ui::tour_overlay::render_tour_overlay(
+                ctx,
+                p,
+                &self.tour_state,
+                &self.tour_registry,
+                self.lantern_animation,
+                actions,
+            );
         }
 
         // Toast pill at bottom-right
@@ -3616,6 +6104,7 @@ impl DraftrApp {
         let Some(fid) = focused else {
             self.focused_draftr_field = FocusedDraftrField::None;
             let has_in_app_target = self.page == Page::Dictate
+                || (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
                 || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
             self.core.set_in_app_dictation_target(has_in_app_target);
             return;
@@ -3630,6 +6119,8 @@ impl DraftrApp {
             FocusedDraftrField::LabAnnotationNote
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID) {
             FocusedDraftrField::LabFloatingAnnotation
+        } else if fid == egui::Id::new(ui::SCRATCHPAD_BODY_ID) {
+            FocusedDraftrField::ScratchpadEditor
         } else if fid == egui::Id::new(ui::meetings_history::HISTORY_SEARCH_ID) {
             FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
@@ -3644,6 +6135,7 @@ impl DraftrApp {
         self.focused_draftr_field = next;
         let has_in_app_target = self.focused_draftr_field != FocusedDraftrField::None
             || self.page == Page::Dictate
+            || (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
             || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
         self.core.set_in_app_dictation_target(has_in_app_target);
     }
@@ -3671,6 +6163,33 @@ impl DraftrApp {
             }
             FocusedDraftrField::DictateSandbox => {
                 append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
+                return true;
+            }
+            FocusedDraftrField::ScratchpadEditor => {
+                let (_, now_unix) = storage::now_stamp();
+                let note_id = if let Some(id) = self.scratchpad_ui.selected_note_id {
+                    id
+                } else {
+                    let created = self.scratchpad.create_note(
+                        "",
+                        "",
+                        self.scratchpad_ui.selected_folder_id.clone(),
+                        "voice",
+                        now_unix,
+                    );
+                    let id = created.id;
+                    self.scratchpad_ui.selected_note_id = Some(id);
+                    id
+                };
+                append_block_text(&mut self.scratchpad_ui.editor_body, trimmed);
+                let title = self.scratchpad_ui.editor_title.clone();
+                let body = self.scratchpad_ui.editor_body.clone();
+                let _ = self.scratchpad.update_note(note_id, &title, &body, None, now_unix);
+                if !self.preview() {
+                    let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                }
+                self.scratchpad_ui.dirty = false;
+                self.refresh_unified_tasks();
                 return true;
             }
             FocusedDraftrField::Vocab => {
@@ -3711,6 +6230,22 @@ impl DraftrApp {
                     append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                     return true;
                 }
+                if self.page == Page::Scratchpad {
+                    if let Some(note_id) = self.scratchpad_ui.selected_note_id {
+                        append_block_text(&mut self.scratchpad_ui.editor_body, trimmed);
+                        let (_, now_unix) = storage::now_stamp();
+                        let title = self.scratchpad_ui.editor_title.clone();
+                        let body = self.scratchpad_ui.editor_body.clone();
+                        let _ = self
+                            .scratchpad
+                            .update_note(note_id, &title, &body, None, now_unix);
+                        if !self.preview() {
+                            let _ = scratchpad::save_scratchpad(&self.scratchpad);
+                        }
+                        self.refresh_unified_tasks();
+                        return true;
+                    }
+                }
                 if self.page == Page::Lab {
                     if let Some(ref mut floating) = self.lab_ui.floating_annotation {
                         append_inline_text(&mut floating.note, trimmed);
@@ -3728,11 +6263,24 @@ impl DraftrApp {
             self.palette_selected = 0;
         }
         let mut cmds: Vec<(&str, String, PCmd)> = vec![
-            ("Go", "Dictate".into(), PCmd::Go(Page::Dictate)),
+            ("Go", "Home (Dictate)".into(), PCmd::Go(Page::Dictate)),
             ("Go", "Prompt Lab".into(), PCmd::Go(Page::Lab)),
             ("Go", "Meetings".into(), PCmd::Go(Page::Meetings)),
-            ("Go", "History".into(), PCmd::Go(Page::History)),
+            ("Go", "Scratchpad".into(), PCmd::Go(Page::Scratchpad)),
+            ("Go", "Tasks".into(), PCmd::Go(Page::Tasks)),
+            ("Go", "Insights".into(), PCmd::Go(Page::Insights)),
+            ("Go", "History (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::History)),
+            ("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)),
+            ("Go", "Transforms".into(), PCmd::Go(Page::Transforms)),
+            ("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)),
+            ("Go", "Style".into(), PCmd::Go(Page::Style)),
             ("Go", "Settings".into(), PCmd::Go(Page::Settings)),
+            ("Go", "Help & Tour".into(), PCmd::Go(Page::Help)),
+            ("Action", "Start Guided Tour".into(), PCmd::StartTour),
+            ("Action", "Open Mic / Quiet-Room Quiz".into(), PCmd::OpenMicQuiz),
+            ("Action", "Toggle Sidebar Collapse (Ctrl+B)".into(), PCmd::ToggleSidebar),
+            ("Action", "Unload local AI (free VRAM)".into(), PCmd::UnloadLocalAi),
+            ("Action", "Toggle Hide from screen share".into(), PCmd::ToggleExcludeFromCapture),
             ("Action", "New Prompt Lab draft".into(), PCmd::NewLabDraft),
             (
                 "Action",
@@ -3934,11 +6482,17 @@ impl DraftrApp {
     fn run_palette_cmd(&mut self, ctx: &egui::Context, cmd: PCmd) {
             match cmd {
                 PCmd::Go(pg) => self.switch_page(pg),
+                PCmd::GoInsightsTab(tab) => {
+                    self.handle_actions(ctx, vec![UiAction::GoInsightsTab(tab)]);
+                }
                 PCmd::SettingsSection(sec) => {
                     self.handle_actions(ctx, vec![UiAction::OpenSettingsSection(sec)]);
                 }
                 PCmd::Theme(t) => self.settings.theme = t,
                 PCmd::Layout(l) => self.settings.layout = l,
+                PCmd::ToggleSidebar => {
+                    self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+                }
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
                 PCmd::ToggleQuietMode => self.settings.quiet_mode = !self.settings.quiet_mode,
                 PCmd::ToggleDestination => {
@@ -3946,6 +6500,19 @@ impl DraftrApp {
                         Destination::LastApp => Destination::Workspace,
                         Destination::Workspace => Destination::LastApp,
                     };
+                }
+                PCmd::ToggleExcludeFromCapture => {
+                    let next = !self.settings.exclude_from_capture;
+                    self.handle_actions(ctx, vec![UiAction::SetExcludeFromCapture(next)]);
+                }
+                PCmd::UnloadLocalAi => {
+                    self.handle_actions(ctx, vec![UiAction::UnloadLocalAiNow]);
+                }
+                PCmd::StartTour => {
+                    self.handle_actions(ctx, vec![UiAction::TourStart]);
+                }
+                PCmd::OpenMicQuiz => {
+                    self.handle_actions(ctx, vec![UiAction::MicQuizOpen]);
                 }
                 PCmd::Start => self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true }),
                 PCmd::StartAssistant => self.core.send(Cmd::StartAssistant { target: winput::capture_target(), hands_free: true }),
@@ -4363,36 +6930,54 @@ impl DraftrApp {
 
     fn ui_check_step(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.ui_check.clone() else { return };
-        let steps: &[(Page, SettingsSection, ThemeId, LayoutId)] = &[
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk),
-            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Desk),
-            (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk),
-            (Page::History, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Desk),
-            (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk),
-            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk),
-            (Page::Settings, SettingsSection::Snippets, ThemeId::Plum, LayoutId::Desk),
-            (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk),
-            (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar),
-            (Page::Settings, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact),
+        // Covers every page (all 11), Sidebar expanded & collapsed, Desk, Compact 480x760,
+        // SettingsSection::Integrations, and Spotlight tour overlay.
+        let steps: &[(Page, SettingsSection, ThemeId, LayoutId, bool, bool)] = &[
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false),
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true),
+            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false),
+            (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk, false, false),
+            (Page::Scratchpad, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Sidebar, false, false),
+            (Page::Tasks, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Sidebar, false, false),
+            (Page::Insights, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk, false, false),
+            (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Sidebar, false, false),
+            (Page::Dictionary, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false),
+            (Page::Style, SettingsSection::General, ThemeId::Blossom, LayoutId::Sidebar, false, false),
+            (Page::Help, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false),
+            (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false),
+            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false),
+            (Page::Settings, SettingsSection::Snippets, ThemeId::Plum, LayoutId::Desk, false, false),
+            (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false),
+            (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false),
+            (Page::Settings, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false),
+            (Page::Settings, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false),
         ];
         ctx.request_repaint();
         if self.ui_check_step_idx < steps.len() {
-            let (pg, sec, th, lay) = steps[self.ui_check_step_idx];
+            let (pg, sec, th, lay, collapsed, tour_on) = steps[self.ui_check_step_idx];
             self.page = pg;
             self.settings_ui.section = sec;
             self.settings.theme = th;
             self.settings.layout = lay;
+            self.settings.sidebar_collapsed = collapsed;
+            if tour_on {
+                let _ = self.tour_state.start_guided();
+            } else {
+                self.tour_state.skip();
+            }
             self.ui_check_step_idx += 1;
             return;
         }
         let report = json!({
             "passed": true,
             "mode": "pure-rust-egui",
-            "checks": steps.iter().map(|(pg, sec, th, lay)| json!({
+            "checks": steps.iter().map(|(pg, sec, th, lay, collapsed, tour_on)| json!({
                 "page": pg.label(),
                 "section": sec.label(),
                 "theme": th.label(),
                 "layout": lay.label(),
+                "sidebar_collapsed": collapsed,
+                "tour_overlay": tour_on,
                 "ok": true
             })).collect::<Vec<_>>(),
         });
@@ -4455,11 +7040,113 @@ impl eframe::App for DraftrApp {
             return;
         }
 
+        self.tour_registry.begin_frame();
+        let now_t = ctx.input(|i| i.time);
+        let dt_secs = self
+            .last_frame_time
+            .map(|prev| (now_t - prev).clamp(0.0, 0.25) as f32)
+            .unwrap_or(0.016);
+        self.last_frame_time = Some(now_t);
+
+        // Drain live Win32 WM_COPYDATA deep links and external MCP/CLI data-change broadcasts.
+        #[cfg(windows)]
+        if !self.preview() {
+            for target in win_ipc::drain_deeplinks() {
+                winput::show_window(self.hwnd);
+                self.handle_deeplink_target(target);
+            }
+            if win_ipc::take_data_changed() {
+                self.reload_external_stores();
+            }
+        }
+
+        // Sync Call Auto-Detect monitor state without blocking the UI thread.
+        if let Ok(mut g) = self.call_detect_shared.try_lock() {
+            g.enabled = self.settings.call_auto_detect;
+            g.meeting_recording = self.meeting_ui.active || self.meeting_ui.summarizing;
+            self.call_banner.detected = g.active_call.clone();
+        }
+
+        // Sync asynchronous Transform and Meeting Q&A results from Core.
+        let tf_snap = self.core.transform_snapshot();
+        if tf_snap.version != self.last_transform_run_ver {
+            self.last_transform_run_ver = tf_snap.version;
+            if let Some(Ok(ref res)) = tf_snap.result {
+                self.transforms_ui.output_text = res.output.clone();
+                self.transforms_ui.error = None;
+            } else if let Some(Err(ref err)) = tf_snap.result {
+                self.transforms_ui.error = Some(err.clone());
+            }
+        }
+        self.transform_run = tf_snap;
+        self.meeting_qa = self.core.meeting_qa_snapshot();
+
+        // Poll optional background Meeting Skill and Voice Profile narrative completions.
+        if let Some(rx) = &self.skill_rx {
+            match rx.try_recv() {
+                Ok((name, Ok(output))) => {
+                    self.skill_rx = None;
+                    self.meeting_ui.skill_running = false;
+                    self.meeting_ui.skill_output = Some((name, output));
+                }
+                Ok((name, Err(err))) => {
+                    self.skill_rx = None;
+                    self.meeting_ui.skill_running = false;
+                    self.meeting_ui.skill_output = Some((name, format!("Could not run skill: {err}")));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.skill_rx = None;
+                    self.meeting_ui.skill_running = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.narrative_rx {
+            match rx.try_recv() {
+                Ok(Ok(text)) => {
+                    self.narrative_rx = None;
+                    self.insights_ui.generating_narrative = false;
+                    self.insights_ui.narrative_error = None;
+                    let (_, now_unix) = storage::now_stamp();
+                    self.voice_profile_cache.narrative = text.trim().to_owned();
+                    self.voice_profile_cache.generated_unix = now_unix;
+                    self.voice_profile_cache.based_on_words = self.voice_profile.total_words;
+                    self.voice_profile_cache.archetype_id =
+                        self.voice_profile.archetype.id().to_owned();
+                    if !self.preview() {
+                        let _ = voice_profile::save_cache(&self.voice_profile_cache);
+                    }
+                    self.toast("Voice Profile narrative updated");
+                }
+                Ok(Err(err)) => {
+                    self.narrative_rx = None;
+                    self.insights_ui.generating_narrative = false;
+                    self.insights_ui.narrative_error = Some(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.narrative_rx = None;
+                    self.insights_ui.generating_narrative = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Feed live RMS level to Mic Quiz while sampling.
+        if self.mic_quiz.open && self.mic_quiz.sampling {
+            let live_rms = if self.preview() { 0.014 } else { self.core.level() };
+            self.mic_quiz.push_rms_sample(live_rms, dt_secs);
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
         self.core
             .benchmark_active
             .store(self.benchmarker.is_active(), Ordering::Relaxed);
         self.refresh_snap();
+        let prev_history_len = self.history.len();
         self.drain_events();
+        if self.history.len() > prev_history_len && self.checklist.mark_done("first_dictation") {
+            self.checklist.sync_to_settings(&mut self.settings);
+        }
         if let Some(note) = self.core.tts.take_note() {
             if let Some(reply) = self.assistant_reply.as_mut() {
                 reply.tts_note = Some(note.clone());
@@ -4539,10 +7226,912 @@ impl eframe::App for DraftrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.call_detect_stop.store(true, Ordering::Release);
+        #[cfg(windows)]
+        win_ipc::uninstall();
+        local_llm::supervisor().unload_now();
         winput::shutdown_clipboard();
         self.core.shutdown_media_duck();
         self.core.shutdown_speech();
     }
+}
+
+fn run_local_text_prompt(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: Duration,
+) -> Result<String, String> {
+    let prefer_builtin = settings.local_ai_backend != storage::LocalAiBackend::Ollama;
+    let model_id = match settings.local_ai_backend {
+        storage::LocalAiBackend::Ollama => settings.local_model.as_str(),
+        _ => settings.local_ai_model_id.as_str(),
+    };
+    let resolved = cleanup::resolve_local_endpoint(
+        prefer_builtin,
+        &settings.ollama_url,
+        model_id,
+        settings.local_ai_idle_unload_secs,
+    );
+    if matches!(
+        resolved,
+        cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }
+    ) {
+        return Err("No local AI model is installed or running yet.".into());
+    }
+    cleanup::run_resolved_local_chat(
+        &resolved,
+        system,
+        user,
+        timeout,
+        max_tokens,
+        None,
+        false,
+        None,
+        None,
+    )
+}
+
+fn spawn_call_detect_thread(
+    shared: Arc<Mutex<CallDetectShared>>,
+    stop: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    let _ = std::thread::Builder::new()
+        .name("call-detect-poll".into())
+        .spawn(move || {
+            let mut monitor = crate::call_detect::CallDetectMonitor::new();
+            let mut last_emitted: Option<DetectedCall> = None;
+            while !stop.load(Ordering::Acquire) {
+                let (enabled, meeting_recording, snooze_req, dismiss_req) = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let s = g.snooze_requested;
+                    let d = g.dismiss_requested;
+                    g.snooze_requested = false;
+                    g.dismiss_requested = false;
+                    (g.enabled, g.meeting_recording, s, d)
+                };
+                if snooze_req {
+                    monitor.snooze_30m();
+                }
+                if dismiss_req {
+                    monitor.dismiss_current();
+                }
+                let detected = monitor.poll_if_due(enabled, meeting_recording).cloned();
+                if detected != last_emitted {
+                    last_emitted = detected.clone();
+                    if let Ok(mut g) = shared.lock() {
+                        g.active_call = detected;
+                    }
+                    ctx.request_repaint();
+                }
+                for _ in 0..10 {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        });
+}
+
+#[cfg(windows)]
+mod win_ipc {
+    use crate::deeplink::{self, DeepLinkTarget};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_COPYDATA, WNDPROC,
+    };
+
+    static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static DATA_CHANGED_MSG: AtomicU32 = AtomicU32::new(0);
+    static DATA_CHANGED_PENDING: AtomicBool = AtomicBool::new(false);
+    static DEEPLINK_QUEUE: OnceLock<Mutex<VecDeque<DeepLinkTarget>>> = OnceLock::new();
+    static REPAINT_CTX: OnceLock<Mutex<Option<eframe::egui::Context>>> = OnceLock::new();
+
+    fn queue() -> &'static Mutex<VecDeque<DeepLinkTarget>> {
+        DEEPLINK_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+    }
+
+    fn repaint_ctx() -> &'static Mutex<Option<eframe::egui::Context>> {
+        REPAINT_CTX.get_or_init(|| Mutex::new(None))
+    }
+
+    fn request_ui_repaint() {
+        if let Ok(guard) = repaint_ctx().try_lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    unsafe extern "system" fn subclass_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_COPYDATA {
+            if let Some(decoded) = unsafe { deeplink::decode_copydata_lparam(lparam) } {
+                return match decoded {
+                    Ok(target) => {
+                        if let Ok(mut q) = queue().lock() {
+                            if q.len() < 16 {
+                                q.push_back(target);
+                            }
+                        }
+                        request_ui_repaint();
+                        1
+                    }
+                    Err(_) => 0,
+                };
+            }
+        } else {
+            let changed_msg = DATA_CHANGED_MSG.load(Ordering::Acquire);
+            if changed_msg != 0 && msg == changed_msg {
+                DATA_CHANGED_PENDING.store(true, Ordering::Release);
+                request_ui_repaint();
+                return 0;
+            }
+        }
+        let prev = PREV_WNDPROC.load(Ordering::Acquire);
+        if prev != 0 {
+            let proc: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(prev) };
+            unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+        } else {
+            0
+        }
+    }
+
+    pub fn install(hwnd: isize, ctx: eframe::egui::Context) {
+        if hwnd == 0 {
+            return;
+        }
+        if INSTALLED_HWND
+            .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(mut g) = repaint_ctx().lock() {
+            *g = Some(ctx);
+        }
+        let changed_msg = crate::automation::data_changed_window_message();
+        DATA_CHANGED_MSG.store(changed_msg, Ordering::Release);
+        let prev = unsafe {
+            SetWindowLongPtrW(
+                hwnd as HWND,
+                GWLP_WNDPROC,
+                subclass_wndproc as *const () as usize as isize,
+            )
+        };
+        if prev != 0 {
+            PREV_WNDPROC.store(prev, Ordering::Release);
+        } else {
+            INSTALLED_HWND.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn uninstall() {
+        let hwnd = INSTALLED_HWND.swap(0, Ordering::AcqRel);
+        let prev = PREV_WNDPROC.swap(0, Ordering::AcqRel);
+        if hwnd != 0 && prev != 0 {
+            unsafe {
+                SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, prev);
+            }
+        }
+        if let Ok(mut g) = repaint_ctx().lock() {
+            *g = None;
+        }
+    }
+
+    pub fn drain_deeplinks() -> Vec<DeepLinkTarget> {
+        let Ok(mut q) = queue().lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
+    }
+
+    pub fn take_data_changed() -> bool {
+        DATA_CHANGED_PENDING.swap(false, Ordering::AcqRel)
+    }
+}
+
+fn desk_more_pill(
+    ui: &mut Ui,
+    p: &Palette,
+    active: bool,
+    font_size: f32,
+    pad_x: f32,
+) -> egui::Response {
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap("More".into(), FontId::proportional(font_size), p.fg)
+            .size()
+            .x
+    });
+    let total_w = text_w + pad_x * 2.0 + 16.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 30.0), Sense::click());
+    let fill = if active {
+        p.surface2
+    } else if resp.hovered() {
+        p.surface
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    }
+    if active {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let col = if active || resp.hovered() { p.fg } else { p.muted };
+    ui.painter().text(
+        pos2(rect.left() + pad_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        "More",
+        FontId::proportional(font_size),
+        col,
+    );
+    let chev_r = egui::Rect::from_center_size(
+        pos2(rect.right() - pad_x * 0.5 - 6.0, rect.center().y + 0.5),
+        vec2(12.0, 12.0),
+    );
+    ui::widgets::draw_icon(ui.painter(), chev_r, ui::widgets::Icon::ChevronDown, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn compact_dock_tile(
+    ui: &mut Ui,
+    p: &Palette,
+    col_w: f32,
+    short: &str,
+    icon: ui::widgets::Icon,
+    active: bool,
+) -> egui::Response {
+    let (btn_rect, resp) = ui.allocate_exact_size(vec2(col_w, 46.0), Sense::click());
+    let tile_rect = btn_rect.shrink2(vec2(2.0, 2.0));
+    let painter = ui.painter();
+    let active_fill = if p.dark { p.surface2 } else { p.surface };
+    let hover_fill = if p.dark { p.surface } else { p.surface2 };
+    let fill = if active {
+        active_fill
+    } else if resp.hovered() {
+        hover_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(tile_rect, CornerRadius::same(8), fill);
+    }
+    if active {
+        painter.rect_stroke(
+            tile_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                pos2(tile_rect.center().x - 9.0, tile_rect.top() + 2.0),
+                pos2(tile_rect.center().x + 9.0, tile_rect.top() + 2.0),
+            ],
+            Stroke::new(2.0_f32, p.accent),
+        );
+    }
+    let col = if active || resp.hovered() { p.fg } else { p.muted };
+    let icon_rect = egui::Rect::from_center_size(
+        pos2(btn_rect.center().x, btn_rect.top() + 14.0),
+        vec2(16.0, 16.0),
+    );
+    ui::widgets::draw_icon(painter, icon_rect, icon, col);
+    painter.text(
+        pos2(btn_rect.center().x, btn_rect.bottom() - 10.0),
+        Align2::CENTER_CENTER,
+        short,
+        FontId::proportional(11.0),
+        col,
+    );
+    if resp.has_focus() {
+        painter.rect_stroke(
+            btn_rect.shrink2(vec2(2.0, 1.0)),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_call_detect_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    call: &DetectedCall,
+    actions: &mut Vec<UiAction>,
+) {
+    let title = format!("Active call in {} — Record meeting?", call.app_name);
+    let body = call
+        .window_title
+        .as_deref()
+        .unwrap_or("Capture mic + system audio locally with zero meeting bots.");
+    Frame::default()
+        .fill(p.info_banner_fill())
+        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(title).size(13.0).strong().color(p.fg));
+                ui.label(RichText::new(body).size(12.0).color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        actions.push(UiAction::CallDismiss);
+                    }
+                    if ui::widgets::secondary_btn(ui, p, "Snooze 30m", true).clicked() {
+                        actions.push(UiAction::CallSnooze30m);
+                    }
+                    if ui::widgets::primary_btn(ui, p, "Record", true).clicked() {
+                        actions.push(UiAction::CallRecordNow);
+                    }
+                });
+            });
+        });
+    ui.add_space(10.0);
+}
+
+fn render_mic_quiz_modal(
+    ctx: &egui::Context,
+    p: &Palette,
+    quiz: &MicQuizState,
+    mics: &[String],
+    actions: &mut Vec<UiAction>,
+) {
+    let win_w = (ctx.screen_rect().width() - 32.0).clamp(280.0, 440.0);
+    egui::Window::new("Mic & Quiet-Room Calibration")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .default_width(win_w)
+        .min_width(win_w)
+        .max_width(win_w)
+        .frame(
+            Frame::default()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.5_f32, p.accent))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Mic & Quiet-Room Quiz")
+                        .size(16.0)
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui::widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                        actions.push(UiAction::MicQuizClose);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if !mics.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Microphone:").size(12.5).color(p.muted));
+                    let current = if quiz.selected_mic.is_empty() {
+                        "System default"
+                    } else {
+                        quiz.selected_mic.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("mic_quiz_device_combo")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(quiz.selected_mic.is_empty(), "System default").clicked() {
+                                actions.push(UiAction::MicQuizSelectMic(String::new()));
+                            }
+                            for m in mics {
+                                if ui.selectable_label(quiz.selected_mic == *m, m).clicked() {
+                                    actions.push(UiAction::MicQuizSelectMic(m.clone()));
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+            }
+            match quiz.step {
+                crate::tour::MicQuizStep::NoiseFloor => {
+                    ui.label(RichText::new("Step 1 of 3 · Room Noise Floor").size(13.5).strong().color(p.fg));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Stay quiet for 2 seconds so Draftr can measure ambient room noise.")
+                                .size(12.5)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+                    if quiz.sampling {
+                        let frac = (quiz.elapsed_secs / crate::tour::NOISE_FLOOR_DURATION_SECS).clamp(0.0, 1.0);
+                        ui.add(egui::ProgressBar::new(frac).text("Measuring room noise…"));
+                    } else if ui::widgets::primary_btn(ui, p, "Measure Noise Floor (2s)", true).clicked() {
+                        actions.push(UiAction::MicQuizStartNoiseFloor);
+                    }
+                }
+                crate::tour::MicQuizStep::WhisperTest => {
+                    ui.label(RichText::new("Step 2 of 3 · Voice / Whisper Test").size(13.5).strong().color(p.fg));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Room noise floor: {:.0} dBFS. Speak a short sentence at your usual volume (or softly for late-night Quiet Mode).",
+                                quiz.noise_floor_db()
+                            ))
+                            .size(12.5)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if !quiz.sampling {
+                            if ui::widgets::primary_btn(ui, p, "Start Voice Test", true).clicked() {
+                                actions.push(UiAction::MicQuizStartWhisperTest);
+                            }
+                        } else if ui::widgets::primary_btn(ui, p, "Finish & Analyze", true).clicked() {
+                            actions.push(UiAction::MicQuizFinishWhisperTest);
+                        }
+                    });
+                }
+                crate::tour::MicQuizStep::Recommendations => {
+                    ui.label(RichText::new("Step 3 of 3 · Recommendations").size(13.5).strong().color(p.fg));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&quiz.recommendation_summary)
+                                .size(12.5)
+                                .color(p.fg),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui::widgets::primary_btn(ui, p, "Apply Recommended Settings", true).clicked() {
+                            actions.push(UiAction::MicQuizApplyRecommendations);
+                        }
+                        if ui::widgets::secondary_btn(ui, p, "Retest", true).clicked() {
+                            actions.push(UiAction::MicQuizStartNoiseFloor);
+                        }
+                    });
+                }
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Clean Wave 4 Default / Shell Views (filled out in parallel by Wave 4 workers)
+// ---------------------------------------------------------------------------
+
+fn render_insights_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut InsightsUiState,
+    history_ui: &mut HistoryUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for tab in InsightsTab::ALL {
+            let active = state.tab == tab;
+            let resp = if active {
+                ui::widgets::primary_btn(ui, p, tab.label(), true)
+            } else {
+                ui::widgets::secondary_btn(ui, p, tab.label(), true)
+            };
+            if resp.clicked() {
+                state.tab = tab;
+            }
+        }
+    });
+    ui.add_space(12.0);
+    match state.tab {
+        InsightsTab::History => {
+            ui::meetings_history::render_history(ui, p, view, history_ui, actions);
+        }
+        InsightsTab::Overview => {
+            ui::widgets::frame_titled(ui, p, "Insights Overview", None, false, |ui| {
+                let rep = view.insights_report;
+                ui.horizontal_wrapped(|ui| {
+                    ui::widgets::badge(ui, p, &format!("{} words", rep.total_words), Some(p.accent));
+                    ui::widgets::badge(ui, p, &format!("{} dictations", rep.total_dictations), None);
+                    ui::widgets::badge(ui, p, &format!("{:.0} WPM", rep.avg_wpm), Some(p.green));
+                    ui::widgets::badge(
+                        ui,
+                        p,
+                        &format!("{:.1} min saved", rep.time_saved_minutes),
+                        Some(p.blue),
+                    );
+                    ui::widgets::badge(
+                        ui,
+                        p,
+                        &format!("{} day streak", rep.current_streak_days),
+                        Some(p.amber),
+                    );
+                });
+                ui.add_space(10.0);
+                if ui::widgets::secondary_btn(ui, p, "Export Blueprint Share Card (PNG)", true).clicked() {
+                    actions.push(UiAction::InsightsExportCardPng);
+                }
+            });
+        }
+        InsightsTab::VoiceProfile => {
+            ui::widgets::frame_titled(ui, p, "Voice Profile", None, false, |ui| {
+                ui.label(
+                    RichText::new(view.voice_profile.archetype.label())
+                        .size(18.0)
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(view.voice_profile.archetype.tagline())
+                            .size(13.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                if !view.voice_profile_cache.narrative.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&view.voice_profile_cache.narrative)
+                                .size(13.0)
+                                .color(p.fg),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                }
+                if ui::widgets::secondary_btn(
+                    ui,
+                    p,
+                    if state.generating_narrative {
+                        "Generating narrative…"
+                    } else {
+                        "Generate narrative"
+                    },
+                    !state.generating_narrative,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::VoiceProfileGenerateNarrative);
+                }
+            });
+        }
+    }
+}
+
+fn render_scratchpad_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut ScratchpadUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui::widgets::frame_titled(ui, p, "Scratchpad", None, false, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{} notes", view.scratchpad.notes.len()))
+                    .size(13.0)
+                    .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui::widgets::primary_btn(ui, p, "New Note", true).clicked() {
+                    actions.push(UiAction::ScratchpadCreate {
+                        folder_id: state.selected_folder_id.clone(),
+                    });
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if let Some(id) = state.selected_note_id {
+            let title_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.editor_title)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Note title"),
+            );
+            ui.add_space(6.0);
+            let body_resp = ui.add(
+                egui::TextEdit::multiline(&mut state.editor_body)
+                    .id(egui::Id::new(ui::SCRATCHPAD_BODY_ID))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(8)
+                    .hint_text("Type or hold your dictation hotkey to capture a quick note…"),
+            );
+            if title_resp.changed() || body_resp.changed() {
+                state.dirty = true;
+                actions.push(UiAction::ScratchpadUpdate {
+                    id,
+                    title: state.editor_title.clone(),
+                    body: state.editor_body.clone(),
+                });
+            }
+        } else {
+            ui.label(
+                RichText::new("Create a note to start capturing voice or text thoughts.")
+                    .size(13.0)
+                    .color(p.muted),
+            );
+        }
+    });
+}
+
+fn render_tasks_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut TasksUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui::widgets::frame_titled(ui, p, "My Tasks", None, false, |ui| {
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.new_task_text)
+                    .desired_width((ui.available_width() - 96.0).max(120.0))
+                    .hint_text("Add a task…"),
+            );
+            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                || ui::widgets::primary_btn(ui, p, "Add", !state.new_task_text.trim().is_empty())
+                    .clicked();
+            if submit && !state.new_task_text.trim().is_empty() {
+                actions.push(UiAction::TaskAdd {
+                    text: state.new_task_text.clone(),
+                    priority: state.new_task_priority,
+                    due_date: (!state.new_task_due.trim().is_empty())
+                        .then(|| state.new_task_due.clone()),
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if view.unified_tasks.is_empty() {
+            ui.label(
+                RichText::new("No tasks yet. Meeting action items and Scratchpad checkboxes appear here automatically.")
+                    .size(13.0)
+                    .color(p.muted),
+            );
+        } else {
+            for t in view.unified_tasks.iter().take(25) {
+                ui.horizontal(|ui| {
+                    let mut done = t.done;
+                    if ui.checkbox(&mut done, &t.text).changed() {
+                        actions.push(UiAction::TaskToggle(t.key.clone()));
+                    }
+                    ui.label(RichText::new(&t.source_label).size(11.5).color(p.faint));
+                });
+            }
+        }
+    });
+}
+
+fn render_transforms_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut TransformsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui::widgets::frame_titled(ui, p, "Transforms & Polish", None, false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for rec in &view.transforms.recipes {
+                let active = state.selected_recipe_id == rec.id;
+                let resp = if active {
+                    ui::widgets::primary_btn(ui, p, &rec.name, true)
+                } else {
+                    ui::widgets::secondary_btn(ui, p, &rec.name, true)
+                };
+                if resp.clicked() {
+                    state.selected_recipe_id = rec.id.clone();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut state.input_text)
+                .id(egui::Id::new(ui::TRANSFORMS_INPUT_ID))
+                .desired_width(f32::INFINITY)
+                .desired_rows(5)
+                .hint_text("Paste or dictate text to transform…"),
+        );
+        ui.add_space(8.0);
+        if ui::widgets::primary_btn(
+            ui,
+            p,
+            if view.transform_run.running {
+                "Running…"
+            } else {
+                "Run Transform"
+            },
+            !view.transform_run.running && !state.selected_recipe_id.is_empty(),
+        )
+        .clicked()
+        {
+            actions.push(UiAction::TransformRun {
+                recipe_id: state.selected_recipe_id.clone(),
+                text: state.input_text.clone(),
+            });
+        }
+        if !state.output_text.is_empty() {
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(RichText::new(&state.output_text).size(13.0).color(p.fg)).wrap(),
+            );
+        }
+    });
+}
+
+fn render_dictionary_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut DictionaryUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        for tab in DictionaryTab::ALL {
+            let active = state.tab == tab;
+            let resp = if active {
+                ui::widgets::primary_btn(ui, p, tab.label(), true)
+            } else {
+                ui::widgets::secondary_btn(ui, p, tab.label(), true)
+            };
+            if resp.clicked() {
+                state.tab = tab;
+            }
+        }
+    });
+    ui.add_space(10.0);
+    match state.tab {
+        DictionaryTab::Dictionary => {
+            ui::widgets::frame_titled(ui, p, "Dictionary", None, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.wrong_input)
+                            .desired_width(150.0)
+                            .hint_text("Heard (optional)"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.right_input)
+                            .desired_width(150.0)
+                            .hint_text("Correct spelling"),
+                    );
+                    if ui::widgets::primary_btn(
+                        ui,
+                        p,
+                        "Add",
+                        !state.right_input.trim().is_empty(),
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::DictAddEntry {
+                            wrong: state.wrong_input.clone(),
+                            right: state.right_input.clone(),
+                            case_sensitive: state.case_sensitive,
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} rules · {} auto-learned suggestions",
+                        view.dictionary.entries.len(),
+                        view.dictionary.suggestions.len()
+                    ))
+                    .size(12.5)
+                    .color(p.muted),
+                );
+            });
+        }
+        DictionaryTab::Snippets => {
+            ui::widgets::frame_titled(ui, p, "Rich Snippets", None, false, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} voice snippets configured. Supports {{{{date}}}}, {{{{time}}}}, {{{{clipboard}}}}, and {{{{app}}}}.",
+                        view.settings.snippets.len()
+                    ))
+                    .size(13.0)
+                    .color(p.muted),
+                );
+            });
+        }
+    }
+}
+
+fn render_style_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut StyleUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui::widgets::frame_titled(ui, p, "Style & Writing Samples", None, false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for cat in style_profile::StyleCategory::ALL {
+                let active = state.selected_category == cat;
+                let resp = if active {
+                    ui::widgets::primary_btn(ui, p, cat.label(), true)
+                } else {
+                    ui::widgets::secondary_btn(ui, p, cat.label(), true)
+                };
+                if resp.clicked() {
+                    state.selected_category = cat;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let cfg = view.style_profile.config_for(state.selected_category);
+        ui.horizontal_wrapped(|ui| {
+            for lvl in style_profile::StyleLevel::ALL {
+                let active = cfg.level == lvl;
+                let resp = if active {
+                    ui::widgets::primary_btn(ui, p, lvl.label(), true)
+                } else {
+                    ui::widgets::secondary_btn(ui, p, lvl.label(), true)
+                };
+                if resp.clicked() {
+                    actions.push(UiAction::StyleSetLevel {
+                        category: state.selected_category,
+                        level: lvl,
+                    });
+                }
+            }
+        });
+    });
+}
+
+fn render_help_default_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut HelpUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui::widgets::frame_titled(ui, p, "Help, Tour & Calibration", None, false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui::widgets::primary_btn(ui, p, "Start Guided Tour", true).clicked() {
+                actions.push(UiAction::TourStart);
+            }
+            if ui::widgets::secondary_btn(ui, p, "Open Mic Quiz", true).clicked() {
+                actions.push(UiAction::MicQuizOpen);
+            }
+            if ui::widgets::secondary_btn(ui, p, "Restore Home Tips", true).clicked() {
+                actions.push(UiAction::RestoreAllInfoBanners);
+            }
+            if view.checklist.dismissed
+                && ui::widgets::secondary_btn(ui, p, "Show Setup Checklist", true).clicked()
+            {
+                actions.push(UiAction::ChecklistRestore);
+            }
+            if ui::widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
+                actions.push(UiAction::TestMcpHandshake);
+            }
+        });
+        if let Some(res) = &state.mcp_test_result {
+            ui.add_space(8.0);
+            let (msg, col) = match res {
+                Ok(m) => (m.as_str(), p.green),
+                Err(e) => (e.as_str(), p.rec),
+            };
+            ui.label(RichText::new(msg).size(12.5).color(col));
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4861,6 +8450,7 @@ fn render_update_banner(
     }
 }
 
+#[allow(dead_code)]
 fn nav_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool, full_width: bool) -> egui::Response {
     nav_pill_sized(ui, p, label, active, full_width, 13.5, 10.0)
 }
@@ -5475,6 +9065,48 @@ mod close_policy_tests {
             hotkey_modal: crate::ui::HotkeyModalState::default(),
             hotkey_lease: None,
             lease_count: 0,
+            dictionary: crate::dictionary::DictionaryStore::default(),
+            folders: crate::scratchpad::FolderStore::default(),
+            scratchpad: crate::scratchpad::ScratchpadStore::default(),
+            tasks_store: crate::tasks::TaskStore::default(),
+            unified_tasks: Vec::new(),
+            transforms: crate::transforms::TransformStore::default(),
+            transform_run: crate::engine::TransformRunState::default(),
+            last_transform_run_ver: 0,
+            style_profile: crate::style_profile::StyleProfileStore::default(),
+            insights_report: crate::insights::InsightsSnapshot::default(),
+            insights_dirty: true,
+            voice_profile: crate::voice_profile::VoiceProfile::default(),
+            voice_profile_cache: crate::voice_profile::VoiceProfileCache::default(),
+            meeting_templates: crate::meeting_qa::builtin_templates(),
+            meeting_skills: crate::meeting_qa::builtin_skills(),
+            meeting_qa: crate::engine::MeetingQaState::default(),
+            local_llm_status: crate::local_llm::supervisor().status(),
+            installed_local_llm_ids: std::collections::HashSet::new(),
+            vibe_stats: crate::vibe_code::VibeIndexStats::default(),
+            deeplink_os_registered: false,
+            capture_excluded_applied: None,
+            insights_ui: crate::ui::InsightsUiState::default(),
+            scratchpad_ui: crate::ui::ScratchpadUiState::default(),
+            tasks_ui: crate::ui::TasksUiState::default(),
+            transforms_ui: crate::ui::TransformsUiState::default(),
+            dictionary_ui: crate::ui::DictionaryUiState::default(),
+            style_ui: crate::ui::StyleUiState::default(),
+            help_ui: crate::ui::HelpUiState::default(),
+            call_banner: crate::ui::CallBannerState::default(),
+            desk_more_open: false,
+            compact_more_open: false,
+            tour_state: crate::tour::TourState::default(),
+            tour_registry: crate::tour::TourRegistry::new(),
+            checklist: crate::tour::SetupChecklist::default(),
+            mic_quiz: crate::tour::MicQuizState::default(),
+            last_frame_time: None,
+            skill_rx: None,
+            narrative_rx: None,
+            call_detect_shared: std::sync::Arc::new(std::sync::Mutex::new(
+                super::CallDetectShared::default(),
+            )),
+            call_detect_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             draft_change_stamp: 0,
             launch_target: None,
             palette_open: false,
@@ -5960,6 +9592,29 @@ mod close_policy_tests {
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
         // Frame 1: render with focus on `settings_claude_model` so `was_focused` is recorded.
         let _ = ctx.run(raw_input.clone(), |ctx| {
@@ -6084,6 +9739,29 @@ mod close_policy_tests {
                     file_import: &file_import,
                     toast: None,
                     time_secs: 0.0,
+                    dictionary: &crate::ui::test_stores().dictionary,
+                    folders: &crate::ui::test_stores().folders,
+                    scratchpad: &crate::ui::test_stores().scratchpad,
+                    tasks_store: &crate::ui::test_stores().tasks_store,
+                    unified_tasks: &crate::ui::test_stores().unified_tasks,
+                    transforms: &crate::ui::test_stores().transforms,
+                    transform_run: &crate::ui::test_stores().transform_run,
+                    style_profile: &crate::ui::test_stores().style_profile,
+                    insights_report: &crate::ui::test_stores().insights_report,
+                    voice_profile: &crate::ui::test_stores().voice_profile,
+                    voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                    meeting_templates: &crate::ui::test_stores().meeting_templates,
+                    meeting_skills: &crate::ui::test_stores().meeting_skills,
+                    meeting_qa: &crate::ui::test_stores().meeting_qa,
+                    local_llm_status: &crate::ui::test_stores().local_llm_status,
+                    installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+                    vibe_stats: &crate::ui::test_stores().vibe_stats,
+                    active_call: None,
+                    tour_registry: &crate::ui::test_stores().tour_registry,
+                    checklist: &crate::ui::test_stores().checklist,
+                    mic_quiz: &crate::ui::test_stores().mic_quiz,
+                    stacked_in_flight: 0,
+                    deeplink_os_registered: false,
                 };
                 let mut actions = Vec::new();
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
@@ -6144,6 +9822,29 @@ mod close_policy_tests {
                     file_import: &file_import,
                     toast: None,
                     time_secs: 0.0,
+                    dictionary: &crate::ui::test_stores().dictionary,
+                    folders: &crate::ui::test_stores().folders,
+                    scratchpad: &crate::ui::test_stores().scratchpad,
+                    tasks_store: &crate::ui::test_stores().tasks_store,
+                    unified_tasks: &crate::ui::test_stores().unified_tasks,
+                    transforms: &crate::ui::test_stores().transforms,
+                    transform_run: &crate::ui::test_stores().transform_run,
+                    style_profile: &crate::ui::test_stores().style_profile,
+                    insights_report: &crate::ui::test_stores().insights_report,
+                    voice_profile: &crate::ui::test_stores().voice_profile,
+                    voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                    meeting_templates: &crate::ui::test_stores().meeting_templates,
+                    meeting_skills: &crate::ui::test_stores().meeting_skills,
+                    meeting_qa: &crate::ui::test_stores().meeting_qa,
+                    local_llm_status: &crate::ui::test_stores().local_llm_status,
+                    installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+                    vibe_stats: &crate::ui::test_stores().vibe_stats,
+                    active_call: None,
+                    tour_registry: &crate::ui::test_stores().tour_registry,
+                    checklist: &crate::ui::test_stores().checklist,
+                    mic_quiz: &crate::ui::test_stores().mic_quiz,
+                    stacked_in_flight: 0,
+                    deeplink_os_registered: false,
                 };
                 let mut actions = Vec::new();
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
@@ -6531,6 +10232,7 @@ mod close_policy_tests {
         for (layout, size) in [
             (crate::theme::LayoutId::Compact, eframe::egui::vec2(480.0, 760.0)),
             (crate::theme::LayoutId::Desk, eframe::egui::vec2(920.0, 760.0)),
+            (crate::theme::LayoutId::Sidebar, eframe::egui::vec2(920.0, 720.0)),
         ] {
             app.settings.layout = layout;
             for theme in [
@@ -6542,6 +10244,9 @@ mod close_policy_tests {
                 let p = theme.palette();
                 for page in super::Page::ALL {
                     app.page = page;
+                    if page == super::Page::Insights {
+                        app.insights_ui.tab = crate::ui::InsightsTab::History;
+                    }
                     let sections: &[crate::ui::SettingsSection] = if page == super::Page::Settings {
                         &crate::ui::SettingsSection::ALL
                     } else {
@@ -6572,7 +10277,7 @@ mod close_policy_tests {
                             );
                         }
                         if layout == crate::theme::LayoutId::Compact {
-                            for expected in ["Dictate", "Lab", "Meet", "History", "Settings"] {
+                            for expected in ["Home", "Lab", "Meet", "Insights", "More"] {
                                 assert!(
                                     texts.iter().any(|(pos, txt)| txt == expected && pos.y >= 700.0),
                                     "{theme:?}/{page:?}: Compact bottom dock missing '{expected}'"
@@ -6588,7 +10293,7 @@ mod close_policy_tests {
                             if page == super::Page::Meetings {
                                 assert!(texts.iter().any(|(_, txt)| txt == "Meeting archive"));
                             }
-                            if page == super::Page::History {
+                            if page == super::Page::Insights {
                                 for kpi in ["Today", "This week", "Pace", "Avg speed"] {
                                     assert!(texts.iter().any(|(_, txt)| txt == kpi), "Missing KPI '{kpi}'");
                                 }
@@ -7244,6 +10949,236 @@ mod close_policy_tests {
             Some("New assistant answer".into()),
         );
         assert_eq!(app.retained.len(), 1);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn wave3_page_routing_history_compat_and_deeplinks_work() {
+        let path = test_profile("wave3-deeplinks");
+        let mut app = make_test_app(&path);
+
+        assert_eq!(
+            super::Page::from_key_with_tab("history"),
+            Some((super::Page::Insights, Some(crate::ui::InsightsTab::History)))
+        );
+        assert_eq!(super::Page::from_key("home"), Some(super::Page::Dictate));
+        assert_eq!(super::Page::from_key("scratchpad"), Some(super::Page::Scratchpad));
+        assert_eq!(super::Page::from_key("tasks"), Some(super::Page::Tasks));
+        assert_eq!(super::Page::from_key("transforms"), Some(super::Page::Transforms));
+        assert_eq!(super::Page::from_key("dictionary"), Some(super::Page::Dictionary));
+        assert_eq!(super::Page::from_key("style"), Some(super::Page::Style));
+        assert_eq!(super::Page::from_key("help"), Some(super::Page::Help));
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page("history".into()));
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.insights_ui.tab, crate::ui::InsightsTab::History);
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("integrations".into()));
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::Integrations);
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Meeting("42".into()));
+        assert_eq!(app.page, super::Page::Meetings);
+        assert_eq!(app.meeting_ui.selected_meeting_id, Some(42));
+        assert!(app.meeting_ui.expanded_transcripts.contains("42"));
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::TourStart);
+        assert!(app.tour_state.active);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.tour_registry.requested_reveal(), Some("dictate.puck"));
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::TourMicQuiz);
+        assert!(app.mic_quiz.open);
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::TourSpotlight(
+            "settings.local_ai".into(),
+        ));
+        assert!(app.tour_state.active);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn wave3_sidebar_autocollapse_and_multiline_shortcut_guards() {
+        assert!(!super::effective_sidebar_collapsed(false, 920.0));
+        assert!(super::effective_sidebar_collapsed(false, 759.0));
+        assert!(super::effective_sidebar_collapsed(true, 920.0));
+
+        // Capture exclusion is explicitly bypassed in preview/screenshot/ui-check mode.
+        assert!(!super::effective_capture_exclusion(true, true));
+        assert!(super::effective_capture_exclusion(true, false));
+        assert!(!super::effective_capture_exclusion(false, false));
+
+        let path = test_profile("wave3-shortcut-guards");
+        let mut app = make_test_app(&path);
+        app.page = super::Page::Scratchpad;
+        app.settings.sidebar_collapsed = false;
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let body_id = eframe::egui::Id::new(crate::ui::SCRATCHPAD_BODY_ID);
+
+        // When multiline Scratchpad editor is focused, Ctrl+B, Ctrl+K, and Ctrl+1..9 MUST NOT fire.
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                modifiers: eframe::egui::Modifiers::COMMAND,
+                events: vec![
+                    eframe::egui::Event::Key {
+                        key: eframe::egui::Key::B,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: eframe::egui::Modifiers::COMMAND,
+                    },
+                    eframe::egui::Event::Key {
+                        key: eframe::egui::Key::K,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: eframe::egui::Modifiers::COMMAND,
+                    },
+                    eframe::egui::Event::Key {
+                        key: eframe::egui::Key::Num1,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: eframe::egui::Modifiers::COMMAND,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|m| m.request_focus(body_id));
+                app.shortcuts(ctx);
+            },
+        );
+        assert!(!app.settings.sidebar_collapsed, "Ctrl+B must not fire in focused multiline editor");
+        assert!(!app.palette_open, "Ctrl+K must not fire in focused multiline editor");
+        assert_eq!(app.page, super::Page::Scratchpad, "Ctrl+1 must not fire in focused multiline editor");
+
+        // When unfocused, Ctrl+B toggles sidebar_collapsed cleanly.
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                modifiers: eframe::egui::Modifiers::COMMAND,
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|m| m.surrender_focus(body_id));
+                app.shortcuts(ctx);
+            },
+        );
+        assert!(app.settings.sidebar_collapsed, "Ctrl+B should toggle sidebar when unfocused");
+
+        // Auto-collapse at narrow width (<760px) does not mutate settings.sidebar_collapsed.
+        app.settings.sidebar_collapsed = false;
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        let p = app.settings.theme.palette();
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(700.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        assert!(
+            !app.settings.sidebar_collapsed,
+            "narrow viewport auto-collapse must not mutate persisted sidebar_collapsed"
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn wave3_sidebar_collapsed_desk_more_compact_more_and_tour_render_cleanly() {
+        let path = test_profile("wave3-shell-render");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = app.settings.theme.palette();
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        app.settings.sidebar_collapsed = true;
+        let _ = app.tour_state.start_guided();
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(920.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+
+        app.tour_state.skip();
+        app.settings.layout = crate::theme::LayoutId::Desk;
+        app.desk_more_open = true;
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(920.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+
+        app.desk_more_open = false;
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.compact_more_open = true;
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(480.0, 760.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
 
         remove_test_profile(&path);
     }

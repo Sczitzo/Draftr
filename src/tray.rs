@@ -18,6 +18,8 @@ pub enum TrayAction {
     CopyLastDictation,
     ToggleMeeting,
     ToggleQuietMode,
+    UnloadLocalAi,
+    ToggleExcludeFromCapture,
     Settings,
     CopyFavorite(usize),
     Quit,
@@ -52,6 +54,8 @@ pub struct Tray {
     meeting_active: bool,
     meeting_summarizing: bool,
     quiet_mode: bool,
+    local_ai_loaded: bool,
+    exclude_from_capture: bool,
     rx: Receiver<TrayAction>,
 }
 
@@ -72,6 +76,8 @@ fn build_menu(
     meeting_active: bool,
     meeting_summarizing: bool,
     quiet_mode: bool,
+    local_ai_loaded: bool,
+    exclude_from_capture: bool,
 ) -> Menu {
     let menu = Menu::new();
     let _ = menu.append(&MenuItem::with_id("open", "Open Draftr", true, None));
@@ -101,6 +107,18 @@ fn build_menu(
         "Quiet mode: Off"
     };
     let _ = menu.append(&MenuItem::with_id("toggle_quiet", quiet_label, true, None));
+    let _ = menu.append(&MenuItem::with_id(
+        "unload_local_ai",
+        "Unload local AI (free VRAM)",
+        local_ai_loaded,
+        None,
+    ));
+    let hide_label = if exclude_from_capture {
+        "Hide from screen share: On"
+    } else {
+        "Hide from screen share: Off"
+    };
+    let _ = menu.append(&MenuItem::with_id("toggle_capture_exclude", hide_label, true, None));
     let sub = Submenu::new("Copy favourite", true);
     if favs.is_empty() {
         let _ = sub.append(&MenuItem::new("(none saved yet)", false, None));
@@ -132,6 +150,8 @@ impl Tray {
                     "copy_last" => Some(TrayAction::CopyLastDictation),
                     "toggle_meeting" => Some(TrayAction::ToggleMeeting),
                     "toggle_quiet" => Some(TrayAction::ToggleQuietMode),
+                    "unload_local_ai" => Some(TrayAction::UnloadLocalAi),
+                    "toggle_capture_exclude" => Some(TrayAction::ToggleExcludeFromCapture),
                     "settings" => Some(TrayAction::Settings),
                     "quit" => Some(TrayAction::Quit),
                     s => s.strip_prefix("fav:").and_then(|n| n.parse().ok()).map(TrayAction::CopyFavorite),
@@ -158,7 +178,7 @@ impl Tray {
             }));
         }
         let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(build_menu(favs, false, false, false, false)))
+            .with_menu(Box::new(build_menu(favs, false, false, false, false, false, false)))
             .with_menu_on_left_click(false)
             .with_tooltip("Draftr: loading")
             .with_icon(make_icon(TrayState::Loading).ok_or("icon")?)
@@ -173,6 +193,8 @@ impl Tray {
             meeting_active: false,
             meeting_summarizing: false,
             quiet_mode: false,
+            local_ai_loaded: false,
+            exclude_from_capture: false,
             rx,
         })
     }
@@ -182,6 +204,7 @@ impl Tray {
     }
 
     /// Recolour the icon, retitle the tooltip and rebuild the favourites menu only when they change.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         state: TrayState,
@@ -191,6 +214,8 @@ impl Tray {
         meeting_active: bool,
         meeting_summarizing: bool,
         quiet_mode: bool,
+        local_ai_loaded: bool,
+        exclude_from_capture: bool,
     ) {
         if self.state != Some(state) {
             let _ = self.icon.set_icon(make_icon(state));
@@ -208,6 +233,8 @@ impl Tray {
             || meeting_active != self.meeting_active
             || meeting_summarizing != self.meeting_summarizing
             || quiet_mode != self.quiet_mode
+            || local_ai_loaded != self.local_ai_loaded
+            || exclude_from_capture != self.exclude_from_capture
         {
             self.icon.set_menu(Some(Box::new(build_menu(
                 favs,
@@ -215,12 +242,16 @@ impl Tray {
                 meeting_active,
                 meeting_summarizing,
                 quiet_mode,
+                local_ai_loaded,
+                exclude_from_capture,
             ))));
             self.fav_key = key;
             self.has_last_dictation = has_last_dictation;
             self.meeting_active = meeting_active;
             self.meeting_summarizing = meeting_summarizing;
             self.quiet_mode = quiet_mode;
+            self.local_ai_loaded = local_ai_loaded;
+            self.exclude_from_capture = exclude_from_capture;
         }
     }
 }

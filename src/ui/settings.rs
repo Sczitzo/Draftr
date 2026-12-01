@@ -388,7 +388,45 @@ fn render_section_content(
         SettingsSection::Appearance => render_appearance(ui, p, view, actions),
         SettingsSection::PromptLab => render_prompt_lab(ui, p, view, state, actions),
         SettingsSection::System => render_system(ui, p, view, state, actions),
+        SettingsSection::Integrations => render_integrations_fallback(ui, p, view, actions),
     }
+}
+
+fn render_integrations_fallback(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let scope = ui.scope(|ui| {
+        widgets::frame_titled(ui, p, "Integrations (MCP, CLI & Deep Links)", None, false, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Connect AI agents via local MCP stdio, register draftr:// links, configure Vibe Coding roots, Call Auto-Detect, and screen-share exclusion.",
+                    )
+                    .size(13.0)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::secondary_btn(ui, p, "Copy Claude MCP Config", true).clicked() {
+                    actions.push(UiAction::CopyMcpConfig("claude-desktop".into()));
+                }
+                if widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
+                    actions.push(UiAction::TestMcpHandshake);
+                }
+                let mut hide = view.settings.exclude_from_capture;
+                if widgets::pill_toggle(ui, p, &mut hide).changed() {
+                    actions.push(UiAction::SetExcludeFromCapture(hide));
+                }
+                ui.label(RichText::new("Hide from screen share").size(13.0).color(p.fg));
+            });
+        });
+    });
+    view.tour_registry.track("settings.integrations", &scope.response);
 }
 
 fn section_overline(ui: &mut Ui, p: &Palette, text: &str) {
@@ -3085,6 +3123,29 @@ mod tests {
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
 
         let mut actions = Vec::new();
@@ -3241,6 +3302,29 @@ mod tests {
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
         };
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
             match shape {

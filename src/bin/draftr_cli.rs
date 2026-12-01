@@ -26,8 +26,10 @@ mod theme {
     pub struct LayoutId(pub Cow<'static, str>);
 
     impl LayoutId {
-        #[allow(non_upper_case_globals)]
+        #[allow(non_upper_case_globals, dead_code)]
         pub const Desk: Self = Self(Cow::Borrowed("Desk"));
+        #[allow(non_upper_case_globals)]
+        pub const Sidebar: Self = Self(Cow::Borrowed("Sidebar"));
     }
 }
 

@@ -474,7 +474,7 @@ impl Default for Settings {
             auto_check_updates: true,
             learn: true,
             theme: ThemeId::ClassicBlueprint,
-            layout: LayoutId::Desk,
+            layout: LayoutId::Sidebar,
             zoom: 1.0,
             sidebar_collapsed: false,
             local_ai_backend: LocalAiBackend::Auto,

@@ -17,7 +17,7 @@ use std::collections::{hash_map::DefaultHasher, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Mic,
     Lab,
@@ -26,6 +26,25 @@ pub enum Icon {
     Settings,
     Power,
     Search,
+    Scratchpad,
+    Tasks,
+    Insights,
+    Transforms,
+    Dictionary,
+    Style,
+    Help,
+    CollapseLeft,
+    CollapseRight,
+    Folder,
+    Sparkle,
+    Check,
+    ChevronDown,
+    More,
+    Star,
+    Pin,
+    Play,
+    Copy,
+    Plug,
 }
 
 #[allow(dead_code)]
@@ -34,8 +53,14 @@ pub fn page_icon(page: crate::app::Page) -> Icon {
         crate::app::Page::Dictate => Icon::Mic,
         crate::app::Page::Lab => Icon::Lab,
         crate::app::Page::Meetings => Icon::Meetings,
-        crate::app::Page::History => Icon::History,
+        crate::app::Page::Scratchpad => Icon::Scratchpad,
+        crate::app::Page::Tasks => Icon::Tasks,
+        crate::app::Page::Insights => Icon::Insights,
+        crate::app::Page::Transforms => Icon::Transforms,
+        crate::app::Page::Dictionary => Icon::Dictionary,
+        crate::app::Page::Style => Icon::Style,
         crate::app::Page::Settings => Icon::Settings,
+        crate::app::Page::Help => Icon::Help,
     }
 }
 
@@ -106,7 +131,331 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             painter.circle_stroke(pos2(c.x - 1.2 * s, c.y - 1.2 * s), 4.2 * s, st);
             painter.line_segment([pos2(c.x + 1.9 * s, c.y + 1.9 * s), pos2(c.x + 5.6 * s, c.y + 5.6 * s)], st);
         }
+        Icon::Scratchpad => {
+            let pad = Rect::from_center_size(c, vec2(10.0 * s, 11.6 * s));
+            painter.rect_stroke(pad, CornerRadius::same((2.0 * s).round() as u8), st, StrokeKind::Inside);
+            painter.line_segment([pos2(pad.left() + 2.4 * s, c.y - 2.6 * s), pos2(pad.right() - 2.4 * s, c.y - 2.6 * s)], st);
+            painter.line_segment([pos2(pad.left() + 2.4 * s, c.y + 0.2 * s), pos2(pad.right() - 2.4 * s, c.y + 0.2 * s)], st);
+            painter.line_segment([pos2(pad.left() + 2.4 * s, c.y + 3.0 * s), pos2(pad.right() - 4.4 * s, c.y + 3.0 * s)], st);
+        }
+        Icon::Tasks => {
+            let box_r = Rect::from_center_size(c, vec2(10.8 * s, 10.8 * s));
+            painter.rect_stroke(box_r, CornerRadius::same((2.2 * s).round() as u8), st, StrokeKind::Inside);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 2.8 * s, c.y + 0.2 * s),
+                    pos2(c.x - 0.6 * s, c.y + 2.5 * s),
+                    pos2(c.x + 3.2 * s, c.y - 2.4 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::Insights => {
+            painter.line_segment([pos2(c.x - 5.6 * s, c.y + 5.4 * s), pos2(c.x + 5.8 * s, c.y + 5.4 * s)], st);
+            let bar_w = 2.4 * s;
+            let b1 = Rect::from_min_max(pos2(c.x - 4.8 * s, c.y + 0.6 * s), pos2(c.x - 4.8 * s + bar_w, c.y + 5.0 * s));
+            let b2 = Rect::from_min_max(pos2(c.x - 1.2 * s, c.y - 2.4 * s), pos2(c.x - 1.2 * s + bar_w, c.y + 5.0 * s));
+            let b3 = Rect::from_min_max(pos2(c.x + 2.4 * s, c.y - 5.2 * s), pos2(c.x + 2.4 * s + bar_w, c.y + 5.0 * s));
+            for b in [b1, b2, b3] {
+                painter.rect_stroke(b, CornerRadius::same(1), st, StrokeKind::Inside);
+            }
+        }
+        Icon::Transforms => {
+            // Diagonal wand shaft + small 4-point glint at top-right.
+            painter.line_segment([pos2(c.x - 5.2 * s, c.y + 5.2 * s), pos2(c.x + 1.8 * s, c.y - 1.8 * s)], st);
+            painter.line_segment([pos2(c.x + 3.6 * s, c.y - 6.0 * s), pos2(c.x + 3.6 * s, c.y - 1.8 * s)], st);
+            painter.line_segment([pos2(c.x + 1.5 * s, c.y - 3.9 * s), pos2(c.x + 5.7 * s, c.y - 3.9 * s)], st);
+            painter.line_segment([pos2(c.x - 3.2 * s, c.y - 4.2 * s), pos2(c.x - 3.2 * s, c.y - 1.8 * s)], st);
+            painter.line_segment([pos2(c.x - 4.4 * s, c.y - 3.0 * s), pos2(c.x - 2.0 * s, c.y - 3.0 * s)], st);
+        }
+        Icon::Dictionary => {
+            // Open book: two symmetric pages meeting at center spine.
+            let left_page = vec![
+                pos2(c.x, c.y - 4.0 * s),
+                pos2(c.x - 5.4 * s, c.y - 4.8 * s),
+                pos2(c.x - 5.4 * s, c.y + 4.4 * s),
+                pos2(c.x, c.y + 5.2 * s),
+            ];
+            let right_page = vec![
+                pos2(c.x, c.y - 4.0 * s),
+                pos2(c.x + 5.4 * s, c.y - 4.8 * s),
+                pos2(c.x + 5.4 * s, c.y + 4.4 * s),
+                pos2(c.x, c.y + 5.2 * s),
+            ];
+            painter.add(Shape::line(left_page, st));
+            painter.add(Shape::line(right_page, st));
+            painter.line_segment([pos2(c.x, c.y - 4.0 * s), pos2(c.x, c.y + 5.2 * s)], st);
+        }
+        Icon::Style => {
+            // Fountain nib / pen stroke.
+            let nib = vec![
+                pos2(c.x + 4.8 * s, c.y - 4.8 * s),
+                pos2(c.x - 2.4 * s, c.y + 2.4 * s),
+                pos2(c.x - 5.2 * s, c.y + 5.2 * s),
+                pos2(c.x - 2.4 * s, c.y + 5.2 * s),
+                pos2(c.x + 4.8 * s, c.y - 2.0 * s),
+                pos2(c.x + 4.8 * s, c.y - 4.8 * s),
+            ];
+            painter.add(Shape::line(nib, st));
+            painter.line_segment([pos2(c.x + 1.4 * s, c.y - 3.6 * s), pos2(c.x + 3.6 * s, c.y - 1.4 * s)], st);
+        }
+        Icon::Help => {
+            painter.circle_stroke(c, 5.8 * s, st);
+            let q = vec![
+                pos2(c.x - 1.8 * s, c.y - 1.8 * s),
+                pos2(c.x - 1.2 * s, c.y - 3.2 * s),
+                pos2(c.x + 0.8 * s, c.y - 3.2 * s),
+                pos2(c.x + 1.8 * s, c.y - 1.8 * s),
+                pos2(c.x + 0.2 * s, c.y - 0.1 * s),
+                pos2(c.x, c.y + 1.2 * s),
+            ];
+            painter.add(Shape::line(q, st));
+            painter.circle_filled(pos2(c.x, c.y + 3.3 * s), (1.0 * s).clamp(0.9, 1.6), color);
+        }
+        Icon::CollapseLeft => {
+            // Double left chevron «
+            for dx in [-1.8 * s, 2.4 * s] {
+                painter.add(Shape::line(
+                    vec![
+                        pos2(c.x + dx + 2.2 * s, c.y - 3.6 * s),
+                        pos2(c.x + dx - 1.4 * s, c.y),
+                        pos2(c.x + dx + 2.2 * s, c.y + 3.6 * s),
+                    ],
+                    st,
+                ));
+            }
+        }
+        Icon::CollapseRight => {
+            // Double right chevron »
+            for dx in [-2.4 * s, 1.8 * s] {
+                painter.add(Shape::line(
+                    vec![
+                        pos2(c.x + dx - 2.2 * s, c.y - 3.6 * s),
+                        pos2(c.x + dx + 1.4 * s, c.y),
+                        pos2(c.x + dx - 2.2 * s, c.y + 3.6 * s),
+                    ],
+                    st,
+                ));
+            }
+        }
+        Icon::Folder => {
+            let pts = vec![
+                pos2(c.x - 5.6 * s, c.y - 4.4 * s),
+                pos2(c.x - 1.2 * s, c.y - 4.4 * s),
+                pos2(c.x + 0.4 * s, c.y - 2.6 * s),
+                pos2(c.x + 5.6 * s, c.y - 2.6 * s),
+                pos2(c.x + 5.6 * s, c.y + 4.8 * s),
+                pos2(c.x - 5.6 * s, c.y + 4.8 * s),
+                pos2(c.x - 5.6 * s, c.y - 4.4 * s),
+            ];
+            painter.add(Shape::line(pts, st));
+        }
+        Icon::Sparkle => {
+            // Crisp 4-point architectural star/sparkle.
+            let pts = vec![
+                pos2(c.x, c.y - 6.0 * s),
+                pos2(c.x + 1.6 * s, c.y - 1.6 * s),
+                pos2(c.x + 6.0 * s, c.y),
+                pos2(c.x + 1.6 * s, c.y + 1.6 * s),
+                pos2(c.x, c.y + 6.0 * s),
+                pos2(c.x - 1.6 * s, c.y + 1.6 * s),
+                pos2(c.x - 6.0 * s, c.y),
+                pos2(c.x - 1.6 * s, c.y - 1.6 * s),
+                pos2(c.x, c.y - 6.0 * s),
+            ];
+            painter.add(Shape::line(pts, st));
+        }
+        Icon::Check => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 4.6 * s, c.y + 0.4 * s),
+                    pos2(c.x - 1.2 * s, c.y + 3.8 * s),
+                    pos2(c.x + 5.0 * s, c.y - 3.6 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::ChevronDown => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 4.0 * s, c.y - 2.0 * s),
+                    pos2(c.x, c.y + 2.4 * s),
+                    pos2(c.x + 4.0 * s, c.y - 2.0 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::More => {
+            let r = (1.35 * s).clamp(1.1, 2.0);
+            painter.circle_filled(pos2(c.x - 4.2 * s, c.y), r, color);
+            painter.circle_filled(c, r, color);
+            painter.circle_filled(pos2(c.x + 4.2 * s, c.y), r, color);
+        }
+        Icon::Star => {
+            let mut pts = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+                let radius = if i % 2 == 0 { 5.8 * s } else { 2.5 * s };
+                pts.push(pos2(c.x + angle.cos() * radius, c.y + angle.sin() * radius));
+            }
+            painter.add(Shape::line(pts, st));
+        }
+        Icon::Pin => {
+            painter.line_segment([pos2(c.x - 3.0 * s, c.y - 5.2 * s), pos2(c.x + 3.0 * s, c.y - 5.2 * s)], st);
+            let body = vec![
+                pos2(c.x - 2.2 * s, c.y - 5.0 * s),
+                pos2(c.x - 2.2 * s, c.y - 0.8 * s),
+                pos2(c.x - 4.0 * s, c.y + 1.4 * s),
+                pos2(c.x + 4.0 * s, c.y + 1.4 * s),
+                pos2(c.x + 2.2 * s, c.y - 0.8 * s),
+                pos2(c.x + 2.2 * s, c.y - 5.0 * s),
+            ];
+            painter.add(Shape::line(body, st));
+            painter.line_segment([pos2(c.x, c.y + 1.4 * s), pos2(c.x, c.y + 6.0 * s)], st);
+        }
+        Icon::Play => {
+            let tri = vec![
+                pos2(c.x - 3.6 * s, c.y - 4.8 * s),
+                pos2(c.x + 5.0 * s, c.y),
+                pos2(c.x - 3.6 * s, c.y + 4.8 * s),
+                pos2(c.x - 3.6 * s, c.y - 4.8 * s),
+            ];
+            painter.add(Shape::line(tri, st));
+        }
+        Icon::Copy => {
+            let front = Rect::from_min_max(
+                pos2(c.x - 4.8 * s, c.y - 1.6 * s),
+                pos2(c.x + 2.2 * s, c.y + 5.4 * s),
+            );
+            painter.rect_stroke(front, CornerRadius::same((1.5 * s).round() as u8), st, StrokeKind::Inside);
+            let back = vec![
+                pos2(c.x - 1.8 * s, c.y - 1.6 * s),
+                pos2(c.x - 1.8 * s, c.y - 5.0 * s),
+                pos2(c.x + 5.0 * s, c.y - 5.0 * s),
+                pos2(c.x + 5.0 * s, c.y + 2.2 * s),
+                pos2(c.x + 2.2 * s, c.y + 2.2 * s),
+            ];
+            painter.add(Shape::line(back, st));
+        }
+        Icon::Plug => {
+            // Two prongs + plug body + cord tail.
+            painter.line_segment([pos2(c.x - 2.4 * s, c.y - 5.8 * s), pos2(c.x - 2.4 * s, c.y - 2.2 * s)], st);
+            painter.line_segment([pos2(c.x + 2.4 * s, c.y - 5.8 * s), pos2(c.x + 2.4 * s, c.y - 2.2 * s)], st);
+            let body = Rect::from_min_max(
+                pos2(c.x - 4.2 * s, c.y - 2.2 * s),
+                pos2(c.x + 4.2 * s, c.y + 2.6 * s),
+            );
+            painter.rect_stroke(body, CornerRadius::same((2.0 * s).round() as u8), st, StrokeKind::Inside);
+            painter.line_segment([pos2(c.x, c.y + 2.6 * s), pos2(c.x, c.y + 6.0 * s)], st);
+        }
     }
+}
+
+/// Draw a crisp Painter `×` close/dismiss icon (zero Unicode dingbats).
+pub fn draw_close_x(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.28).clamp(3.0, 6.0);
+    let st = Stroke::new(1.5_f32, color);
+    painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], st);
+    painter.line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], st);
+}
+
+/// Shared Blueprint-styled dismissible info / tutorial banner card.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn info_banner_card(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    title: &str,
+    body: &str,
+    cta_label: &str,
+    on_cta: impl FnOnce(),
+    on_dismiss: impl FnOnce(),
+) -> Response {
+    let mut cta_clicked = false;
+    let mut dismissed = false;
+    let fill = p.info_banner_fill();
+    let border = blend(p.line_soft(), p.accent, if p.dark { 0.45 } else { 0.38 });
+    let resp = Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.push_id(id, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // Left accent icon tile
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        icon_r,
+                        CornerRadius::same(7),
+                        blend(fill, p.accent, if p.dark { 0.18 } else { 0.14 }),
+                    );
+                    draw_icon(ui.painter(), icon_r.shrink(5.0), Icon::Sparkle, p.accent);
+                    ui.add_space(6.0);
+
+                    // Claim right-side actions first so body wraps cleanly at all widths
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (x_rect, x_resp) =
+                            ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        let x_col = if x_resp.hovered() { p.fg } else { p.muted };
+                        if x_resp.hovered() {
+                            ui.painter().rect_filled(
+                                x_rect,
+                                CornerRadius::same(6),
+                                blend(fill, p.surface2, 0.7),
+                            );
+                        }
+                        draw_close_x(ui.painter(), x_rect, x_col);
+                        if x_resp
+                            .on_hover_text("Dismiss tip")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            dismissed = true;
+                        }
+                        if !cta_label.trim().is_empty() {
+                            ui.add_space(4.0);
+                            if secondary_btn(ui, p, cta_label, true).clicked() {
+                                cta_clicked = true;
+                            }
+                        }
+                        ui.add_space(6.0);
+                        let text_w = ui.available_width().max(110.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(text_w);
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(p.fg),
+                                );
+                                if !body.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(body).size(12.2).color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            },
+                        );
+                    });
+                });
+            });
+        })
+        .response;
+    if cta_clicked {
+        on_cta();
+    }
+    if dismissed {
+        on_dismiss();
+    }
+    resp
 }
 
 /// Paint the embedded Draftr Option B brand icon (cached on GPU) in header / dock slots.
@@ -1964,5 +2313,70 @@ mod tests {
             find_rects_of_size(&clipped.shape, TOGGLE_WIDTH + 5.0, 25.0, &mut focus_rings);
         }
         assert!(!focus_rings.is_empty(), "focused pill_toggle must paint a 47x25 outer focus ring");
+    }
+
+    #[test]
+    fn all_painter_icons_and_info_banner_card_render_cleanly() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let all_icons = [
+            Icon::Mic,
+            Icon::Lab,
+            Icon::Meetings,
+            Icon::History,
+            Icon::Settings,
+            Icon::Power,
+            Icon::Search,
+            Icon::Scratchpad,
+            Icon::Tasks,
+            Icon::Insights,
+            Icon::Transforms,
+            Icon::Dictionary,
+            Icon::Style,
+            Icon::Help,
+            Icon::CollapseLeft,
+            Icon::CollapseRight,
+            Icon::Folder,
+            Icon::Sparkle,
+            Icon::Check,
+            Icon::ChevronDown,
+            Icon::More,
+            Icon::Star,
+            Icon::Pin,
+            Icon::Play,
+            Icon::Copy,
+            Icon::Plug,
+        ];
+        let mut cta_hits = 0usize;
+        let mut dismiss_hits = 0usize;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 240.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for icon in all_icons {
+                            let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                            draw_icon(ui.painter(), r, icon, p.fg);
+                        }
+                    });
+                    info_banner_card(
+                        ui,
+                        &p,
+                        "test_tip",
+                        "Quiet Mode late at night",
+                        "Whisper softly and still get crisp local transcripts.",
+                        "Show me",
+                        || cta_hits += 1,
+                        || dismiss_hits += 1,
+                    );
+                });
+            },
+        );
+        assert!(!out.shapes.is_empty());
+        assert_eq!(cta_hits, 0);
+        assert_eq!(dismiss_hits, 0);
     }
 }

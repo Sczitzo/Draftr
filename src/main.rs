@@ -39,6 +39,7 @@ mod storage;
 mod style_profile;
 mod tasks;
 mod theme;
+mod tour;
 mod transforms;
 mod tray;
 mod tts;
