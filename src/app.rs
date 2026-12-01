@@ -31,7 +31,7 @@ use crate::tour::{
 };
 use crate::transforms::{self, TransformStore};
 use crate::ui::{
-    self, ArchivedDraftItem, CallBannerState, DictateUiState, DictionaryTab, DictionaryUiState,
+    self, ArchivedDraftItem, CallBannerState, DictateUiState, DictionaryUiState,
     HelpUiState, HistoryStatsView, HistoryUiState, HotkeyModalState, InsightsTab, InsightsUiState,
     LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, ScratchpadUiState,
     SettingsSection, SettingsUiState, StyleUiState, TasksUiState, TransformsUiState, UiAction,
@@ -2654,6 +2654,12 @@ impl DraftrApp {
                 UiAction::SetLivePreview(v) => self.settings.live_preview = v,
                 UiAction::SetFloatingCard(v) => self.settings.floating_card = v,
                 UiAction::SetSounds(v) => self.settings.sounds = v,
+                UiAction::SetSoundPack(pack) => {
+                    let normalized = pack.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "default" | "soft" | "crisp" | "minimal") {
+                        self.settings.sound_pack = normalized;
+                    }
+                }
                 UiAction::SetRestoreClipboard(v) => self.settings.restore_clipboard = v,
                 UiAction::SetQuietMode(v) => self.settings.quiet_mode = v,
                 UiAction::SetAutoPauseMedia(v) => self.settings.auto_pause_media = v,
@@ -5957,8 +5963,10 @@ impl DraftrApp {
                             if !self.storage_warnings.is_empty() {
                                 render_storage_warning_banners(ui, p, &self.storage_warnings, actions);
                             }
-                            if let Some(call) = self.call_banner.detected.as_ref() {
-                                render_call_detect_banner(ui, p, call, actions);
+                            if self.page != Page::Dictate {
+                                if let Some(call) = self.call_banner.detected.as_ref() {
+                                    ui::dictate_lab::render_active_call_banner(ui, p, call, actions);
+                                }
                             }
                             match self.page {
                                 Page::Dictate => ui::dictate_lab::render_dictate(
@@ -5982,21 +5990,21 @@ impl DraftrApp {
                                 Page::Meetings => ui::meetings_history::render_meetings(
                                     ui, p, &view, &mut self.meeting_ui, actions,
                                 ),
-                                Page::Scratchpad => render_scratchpad_default_view(
+                                Page::Scratchpad => ui::scratchpad_tasks::render_scratchpad(
                                     ui,
                                     p,
                                     &view,
                                     &mut self.scratchpad_ui,
                                     actions,
                                 ),
-                                Page::Tasks => render_tasks_default_view(
+                                Page::Tasks => ui::scratchpad_tasks::render_tasks(
                                     ui,
                                     p,
                                     &view,
                                     &mut self.tasks_ui,
                                     actions,
                                 ),
-                                Page::Insights => render_insights_default_view(
+                                Page::Insights => ui::insights_view::render_insights(
                                     ui,
                                     p,
                                     &view,
@@ -6004,21 +6012,21 @@ impl DraftrApp {
                                     &mut self.history_ui,
                                     actions,
                                 ),
-                                Page::Transforms => render_transforms_default_view(
+                                Page::Transforms => ui::personalize::render_transforms(
                                     ui,
                                     p,
                                     &view,
                                     &mut self.transforms_ui,
                                     actions,
                                 ),
-                                Page::Dictionary => render_dictionary_default_view(
+                                Page::Dictionary => ui::personalize::render_dictionary_and_snippets(
                                     ui,
                                     p,
                                     &view,
                                     &mut self.dictionary_ui,
                                     actions,
                                 ),
-                                Page::Style => render_style_default_view(
+                                Page::Style => ui::personalize::render_style(
                                     ui,
                                     p,
                                     &view,
@@ -6028,7 +6036,7 @@ impl DraftrApp {
                                 Page::Settings => ui::settings::render_settings(
                                     ui, p, &view, &mut self.settings_ui, actions,
                                 ),
-                                Page::Help => render_help_default_view(
+                                Page::Help => ui::help::render_help(
                                     ui,
                                     p,
                                     &view,
@@ -6046,7 +6054,7 @@ impl DraftrApp {
         }
 
         if self.mic_quiz.open {
-            render_mic_quiz_modal(ctx, p, &self.mic_quiz, &self.mics, actions);
+            ui::dictate_lab::render_mic_quiz_modal(ctx, p, &view, actions);
         }
 
         if self.tour_state.active {
@@ -7560,588 +7568,6 @@ fn compact_dock_tile(
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn render_call_detect_banner(
-    ui: &mut Ui,
-    p: &Palette,
-    call: &DetectedCall,
-    actions: &mut Vec<UiAction>,
-) {
-    let title = format!("Active call in {} — Record meeting?", call.app_name);
-    let body = call
-        .window_title
-        .as_deref()
-        .unwrap_or("Capture mic + system audio locally with zero meeting bots.");
-    Frame::default()
-        .fill(p.info_banner_fill())
-        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(title).size(13.0).strong().color(p.fg));
-                ui.label(RichText::new(body).size(12.0).color(p.muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
-                        actions.push(UiAction::CallDismiss);
-                    }
-                    if ui::widgets::secondary_btn(ui, p, "Snooze 30m", true).clicked() {
-                        actions.push(UiAction::CallSnooze30m);
-                    }
-                    if ui::widgets::primary_btn(ui, p, "Record", true).clicked() {
-                        actions.push(UiAction::CallRecordNow);
-                    }
-                });
-            });
-        });
-    ui.add_space(10.0);
-}
-
-fn render_mic_quiz_modal(
-    ctx: &egui::Context,
-    p: &Palette,
-    quiz: &MicQuizState,
-    mics: &[String],
-    actions: &mut Vec<UiAction>,
-) {
-    let win_w = (ctx.screen_rect().width() - 32.0).clamp(280.0, 440.0);
-    egui::Window::new("Mic & Quiet-Room Calibration")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .default_width(win_w)
-        .min_width(win_w)
-        .max_width(win_w)
-        .frame(
-            Frame::default()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.5_f32, p.accent))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Mic & Quiet-Room Quiz")
-                        .size(16.0)
-                        .strong()
-                        .color(p.fg),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui::widgets::ghost_btn(ui, p, "Close", true).clicked() {
-                        actions.push(UiAction::MicQuizClose);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            if !mics.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Microphone:").size(12.5).color(p.muted));
-                    let current = if quiz.selected_mic.is_empty() {
-                        "System default"
-                    } else {
-                        quiz.selected_mic.as_str()
-                    };
-                    egui::ComboBox::from_id_salt("mic_quiz_device_combo")
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(quiz.selected_mic.is_empty(), "System default").clicked() {
-                                actions.push(UiAction::MicQuizSelectMic(String::new()));
-                            }
-                            for m in mics {
-                                if ui.selectable_label(quiz.selected_mic == *m, m).clicked() {
-                                    actions.push(UiAction::MicQuizSelectMic(m.clone()));
-                                }
-                            }
-                        });
-                });
-                ui.add_space(8.0);
-            }
-            match quiz.step {
-                crate::tour::MicQuizStep::NoiseFloor => {
-                    ui.label(RichText::new("Step 1 of 3 · Room Noise Floor").size(13.5).strong().color(p.fg));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Stay quiet for 2 seconds so Draftr can measure ambient room noise.")
-                                .size(12.5)
-                                .color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(10.0);
-                    if quiz.sampling {
-                        let frac = (quiz.elapsed_secs / crate::tour::NOISE_FLOOR_DURATION_SECS).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(frac).text("Measuring room noise…"));
-                    } else if ui::widgets::primary_btn(ui, p, "Measure Noise Floor (2s)", true).clicked() {
-                        actions.push(UiAction::MicQuizStartNoiseFloor);
-                    }
-                }
-                crate::tour::MicQuizStep::WhisperTest => {
-                    ui.label(RichText::new("Step 2 of 3 · Voice / Whisper Test").size(13.5).strong().color(p.fg));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "Room noise floor: {:.0} dBFS. Speak a short sentence at your usual volume (or softly for late-night Quiet Mode).",
-                                quiz.noise_floor_db()
-                            ))
-                            .size(12.5)
-                            .color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if !quiz.sampling {
-                            if ui::widgets::primary_btn(ui, p, "Start Voice Test", true).clicked() {
-                                actions.push(UiAction::MicQuizStartWhisperTest);
-                            }
-                        } else if ui::widgets::primary_btn(ui, p, "Finish & Analyze", true).clicked() {
-                            actions.push(UiAction::MicQuizFinishWhisperTest);
-                        }
-                    });
-                }
-                crate::tour::MicQuizStep::Recommendations => {
-                    ui.label(RichText::new("Step 3 of 3 · Recommendations").size(13.5).strong().color(p.fg));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&quiz.recommendation_summary)
-                                .size(12.5)
-                                .color(p.fg),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui::widgets::primary_btn(ui, p, "Apply Recommended Settings", true).clicked() {
-                            actions.push(UiAction::MicQuizApplyRecommendations);
-                        }
-                        if ui::widgets::secondary_btn(ui, p, "Retest", true).clicked() {
-                            actions.push(UiAction::MicQuizStartNoiseFloor);
-                        }
-                    });
-                }
-            }
-        });
-}
-
-// ---------------------------------------------------------------------------
-// Clean Wave 4 Default / Shell Views (filled out in parallel by Wave 4 workers)
-// ---------------------------------------------------------------------------
-
-fn render_insights_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut InsightsUiState,
-    history_ui: &mut HistoryUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.horizontal_wrapped(|ui| {
-        for tab in InsightsTab::ALL {
-            let active = state.tab == tab;
-            let resp = if active {
-                ui::widgets::primary_btn(ui, p, tab.label(), true)
-            } else {
-                ui::widgets::secondary_btn(ui, p, tab.label(), true)
-            };
-            if resp.clicked() {
-                state.tab = tab;
-            }
-        }
-    });
-    ui.add_space(12.0);
-    match state.tab {
-        InsightsTab::History => {
-            ui::meetings_history::render_history(ui, p, view, history_ui, actions);
-        }
-        InsightsTab::Overview => {
-            ui::widgets::frame_titled(ui, p, "Insights Overview", None, false, |ui| {
-                let rep = view.insights_report;
-                ui.horizontal_wrapped(|ui| {
-                    ui::widgets::badge(ui, p, &format!("{} words", rep.total_words), Some(p.accent));
-                    ui::widgets::badge(ui, p, &format!("{} dictations", rep.total_dictations), None);
-                    ui::widgets::badge(ui, p, &format!("{:.0} WPM", rep.avg_wpm), Some(p.green));
-                    ui::widgets::badge(
-                        ui,
-                        p,
-                        &format!("{:.1} min saved", rep.time_saved_minutes),
-                        Some(p.blue),
-                    );
-                    ui::widgets::badge(
-                        ui,
-                        p,
-                        &format!("{} day streak", rep.current_streak_days),
-                        Some(p.amber),
-                    );
-                });
-                ui.add_space(10.0);
-                if ui::widgets::secondary_btn(ui, p, "Export Blueprint Share Card (PNG)", true).clicked() {
-                    actions.push(UiAction::InsightsExportCardPng);
-                }
-            });
-        }
-        InsightsTab::VoiceProfile => {
-            ui::widgets::frame_titled(ui, p, "Voice Profile", None, false, |ui| {
-                ui.label(
-                    RichText::new(view.voice_profile.archetype.label())
-                        .size(18.0)
-                        .strong()
-                        .color(p.fg),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(view.voice_profile.archetype.tagline())
-                            .size(13.0)
-                            .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.0);
-                if !view.voice_profile_cache.narrative.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&view.voice_profile_cache.narrative)
-                                .size(13.0)
-                                .color(p.fg),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(8.0);
-                }
-                if ui::widgets::secondary_btn(
-                    ui,
-                    p,
-                    if state.generating_narrative {
-                        "Generating narrative…"
-                    } else {
-                        "Generate narrative"
-                    },
-                    !state.generating_narrative,
-                )
-                .clicked()
-                {
-                    actions.push(UiAction::VoiceProfileGenerateNarrative);
-                }
-            });
-        }
-    }
-}
-
-fn render_scratchpad_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut ScratchpadUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui::widgets::frame_titled(ui, p, "Scratchpad", None, false, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{} notes", view.scratchpad.notes.len()))
-                    .size(13.0)
-                    .color(p.muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui::widgets::primary_btn(ui, p, "New Note", true).clicked() {
-                    actions.push(UiAction::ScratchpadCreate {
-                        folder_id: state.selected_folder_id.clone(),
-                    });
-                }
-            });
-        });
-        ui.add_space(8.0);
-        if let Some(id) = state.selected_note_id {
-            let title_resp = ui.add(
-                egui::TextEdit::singleline(&mut state.editor_title)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Note title"),
-            );
-            ui.add_space(6.0);
-            let body_resp = ui.add(
-                egui::TextEdit::multiline(&mut state.editor_body)
-                    .id(egui::Id::new(ui::SCRATCHPAD_BODY_ID))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(8)
-                    .hint_text("Type or hold your dictation hotkey to capture a quick note…"),
-            );
-            if title_resp.changed() || body_resp.changed() {
-                state.dirty = true;
-                actions.push(UiAction::ScratchpadUpdate {
-                    id,
-                    title: state.editor_title.clone(),
-                    body: state.editor_body.clone(),
-                });
-            }
-        } else {
-            ui.label(
-                RichText::new("Create a note to start capturing voice or text thoughts.")
-                    .size(13.0)
-                    .color(p.muted),
-            );
-        }
-    });
-}
-
-fn render_tasks_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut TasksUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui::widgets::frame_titled(ui, p, "My Tasks", None, false, |ui| {
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut state.new_task_text)
-                    .desired_width((ui.available_width() - 96.0).max(120.0))
-                    .hint_text("Add a task…"),
-            );
-            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                || ui::widgets::primary_btn(ui, p, "Add", !state.new_task_text.trim().is_empty())
-                    .clicked();
-            if submit && !state.new_task_text.trim().is_empty() {
-                actions.push(UiAction::TaskAdd {
-                    text: state.new_task_text.clone(),
-                    priority: state.new_task_priority,
-                    due_date: (!state.new_task_due.trim().is_empty())
-                        .then(|| state.new_task_due.clone()),
-                });
-            }
-        });
-        ui.add_space(8.0);
-        if view.unified_tasks.is_empty() {
-            ui.label(
-                RichText::new("No tasks yet. Meeting action items and Scratchpad checkboxes appear here automatically.")
-                    .size(13.0)
-                    .color(p.muted),
-            );
-        } else {
-            for t in view.unified_tasks.iter().take(25) {
-                ui.horizontal(|ui| {
-                    let mut done = t.done;
-                    if ui.checkbox(&mut done, &t.text).changed() {
-                        actions.push(UiAction::TaskToggle(t.key.clone()));
-                    }
-                    ui.label(RichText::new(&t.source_label).size(11.5).color(p.faint));
-                });
-            }
-        }
-    });
-}
-
-fn render_transforms_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut TransformsUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui::widgets::frame_titled(ui, p, "Transforms & Polish", None, false, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for rec in &view.transforms.recipes {
-                let active = state.selected_recipe_id == rec.id;
-                let resp = if active {
-                    ui::widgets::primary_btn(ui, p, &rec.name, true)
-                } else {
-                    ui::widgets::secondary_btn(ui, p, &rec.name, true)
-                };
-                if resp.clicked() {
-                    state.selected_recipe_id = rec.id.clone();
-                }
-            }
-        });
-        ui.add_space(8.0);
-        ui.add(
-            egui::TextEdit::multiline(&mut state.input_text)
-                .id(egui::Id::new(ui::TRANSFORMS_INPUT_ID))
-                .desired_width(f32::INFINITY)
-                .desired_rows(5)
-                .hint_text("Paste or dictate text to transform…"),
-        );
-        ui.add_space(8.0);
-        if ui::widgets::primary_btn(
-            ui,
-            p,
-            if view.transform_run.running {
-                "Running…"
-            } else {
-                "Run Transform"
-            },
-            !view.transform_run.running && !state.selected_recipe_id.is_empty(),
-        )
-        .clicked()
-        {
-            actions.push(UiAction::TransformRun {
-                recipe_id: state.selected_recipe_id.clone(),
-                text: state.input_text.clone(),
-            });
-        }
-        if !state.output_text.is_empty() {
-            ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(RichText::new(&state.output_text).size(13.0).color(p.fg)).wrap(),
-            );
-        }
-    });
-}
-
-fn render_dictionary_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut DictionaryUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.horizontal(|ui| {
-        for tab in DictionaryTab::ALL {
-            let active = state.tab == tab;
-            let resp = if active {
-                ui::widgets::primary_btn(ui, p, tab.label(), true)
-            } else {
-                ui::widgets::secondary_btn(ui, p, tab.label(), true)
-            };
-            if resp.clicked() {
-                state.tab = tab;
-            }
-        }
-    });
-    ui.add_space(10.0);
-    match state.tab {
-        DictionaryTab::Dictionary => {
-            ui::widgets::frame_titled(ui, p, "Dictionary", None, false, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.wrong_input)
-                            .desired_width(150.0)
-                            .hint_text("Heard (optional)"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.right_input)
-                            .desired_width(150.0)
-                            .hint_text("Correct spelling"),
-                    );
-                    if ui::widgets::primary_btn(
-                        ui,
-                        p,
-                        "Add",
-                        !state.right_input.trim().is_empty(),
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::DictAddEntry {
-                            wrong: state.wrong_input.clone(),
-                            right: state.right_input.clone(),
-                            case_sensitive: state.case_sensitive,
-                        });
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{} rules · {} auto-learned suggestions",
-                        view.dictionary.entries.len(),
-                        view.dictionary.suggestions.len()
-                    ))
-                    .size(12.5)
-                    .color(p.muted),
-                );
-            });
-        }
-        DictionaryTab::Snippets => {
-            ui::widgets::frame_titled(ui, p, "Rich Snippets", None, false, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} voice snippets configured. Supports {{{{date}}}}, {{{{time}}}}, {{{{clipboard}}}}, and {{{{app}}}}.",
-                        view.settings.snippets.len()
-                    ))
-                    .size(13.0)
-                    .color(p.muted),
-                );
-            });
-        }
-    }
-}
-
-fn render_style_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut StyleUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui::widgets::frame_titled(ui, p, "Style & Writing Samples", None, false, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for cat in style_profile::StyleCategory::ALL {
-                let active = state.selected_category == cat;
-                let resp = if active {
-                    ui::widgets::primary_btn(ui, p, cat.label(), true)
-                } else {
-                    ui::widgets::secondary_btn(ui, p, cat.label(), true)
-                };
-                if resp.clicked() {
-                    state.selected_category = cat;
-                }
-            }
-        });
-        ui.add_space(8.0);
-        let cfg = view.style_profile.config_for(state.selected_category);
-        ui.horizontal_wrapped(|ui| {
-            for lvl in style_profile::StyleLevel::ALL {
-                let active = cfg.level == lvl;
-                let resp = if active {
-                    ui::widgets::primary_btn(ui, p, lvl.label(), true)
-                } else {
-                    ui::widgets::secondary_btn(ui, p, lvl.label(), true)
-                };
-                if resp.clicked() {
-                    actions.push(UiAction::StyleSetLevel {
-                        category: state.selected_category,
-                        level: lvl,
-                    });
-                }
-            }
-        });
-    });
-}
-
-fn render_help_default_view(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut HelpUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui::widgets::frame_titled(ui, p, "Help, Tour & Calibration", None, false, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if ui::widgets::primary_btn(ui, p, "Start Guided Tour", true).clicked() {
-                actions.push(UiAction::TourStart);
-            }
-            if ui::widgets::secondary_btn(ui, p, "Open Mic Quiz", true).clicked() {
-                actions.push(UiAction::MicQuizOpen);
-            }
-            if ui::widgets::secondary_btn(ui, p, "Restore Home Tips", true).clicked() {
-                actions.push(UiAction::RestoreAllInfoBanners);
-            }
-            if view.checklist.dismissed
-                && ui::widgets::secondary_btn(ui, p, "Show Setup Checklist", true).clicked()
-            {
-                actions.push(UiAction::ChecklistRestore);
-            }
-            if ui::widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
-                actions.push(UiAction::TestMcpHandshake);
-            }
-        });
-        if let Some(res) = &state.mcp_test_result {
-            ui.add_space(8.0);
-            let (msg, col) = match res {
-                Ok(m) => (m.as_str(), p.green),
-                Err(e) => (e.as_str(), p.rec),
-            };
-            ui.label(RichText::new(msg).size(12.5).color(col));
-        }
-    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

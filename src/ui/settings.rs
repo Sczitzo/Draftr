@@ -1389,16 +1389,11 @@ fn render_general_behavior_card(
                         "Sound pack",
                         Some("Chime profile (default, soft, crisp, or minimal)."),
                         |ui| {
-                            let pack_mem_id = Id::new("settings_sound_pack_preview");
                             let saved_pack = view.settings.sound_pack.trim();
-                            let initial_pack = SOUND_PACK_OPTIONS
+                            let mut selected_pack = SOUND_PACK_OPTIONS
                                 .iter()
                                 .find(|&&(id, _)| id.eq_ignore_ascii_case(saved_pack))
                                 .map_or("default", |&(id, _)| id);
-                            let mut selected_pack = ui
-                                .ctx()
-                                .data(|d| d.get_temp::<&'static str>(pack_mem_id))
-                                .unwrap_or(initial_pack);
                             let sel_lbl = SOUND_PACK_OPTIONS
                                 .iter()
                                 .find_map(|&(id, lbl)| (id == selected_pack).then_some(lbl))
@@ -1411,7 +1406,7 @@ fn render_general_behavior_card(
                                 145.0,
                                 SOUND_PACK_OPTIONS,
                             ) {
-                                ui.ctx().data_mut(|d| d.insert_temp(pack_mem_id, selected_pack));
+                                actions.push(UiAction::SetSoundPack(selected_pack.to_owned()));
                             }
                         },
                     );

@@ -36,6 +36,7 @@ set "STAGE=dist\_stage_Draftr"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
 mkdir "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" "%STAGE%\models" || exit /b 1
 copy /y "target\release\draftr.exe" "%STAGE%\Draftr.exe" >nul || exit /b 1
+copy /y "target\release\draftr-cli.exe" "%STAGE%\draftr-cli.exe" >nul || exit /b 1
 xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" >nul || exit /b 1
 copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
 copy /y NOTICE.md "%STAGE%\" >nul
@@ -56,7 +57,7 @@ if exist "%OLD_OUT%" rmdir /s /q "%OLD_OUT%" >nul 2>nul
 rem Also copy standalone Draftr.exe, verify SHA-256 against target\release\draftr.exe,
 rem and sign update-manifest.json for GitHub Releases when a release signing key is available.
 copy /y "%OUT%\Draftr.exe" "dist\Draftr.exe" >nul || exit /b 1
-powershell -NoProfile -Command "$src = (Get-FileHash -Algorithm SHA256 'target\release\draftr.exe').Hash; $pkg = (Get-FileHash -Algorithm SHA256 '%OUT%\Draftr.exe').Hash; $standalone = (Get-FileHash -Algorithm SHA256 'dist\Draftr.exe').Hash; if ($src -ne $pkg -or $src -ne $standalone) { Write-Error 'SHA-256 mismatch against target\release\draftr.exe'; exit 1 }" || exit /b 1
+powershell -NoProfile -Command "$src = (Get-FileHash -Algorithm SHA256 'target\release\draftr.exe').Hash; $pkg = (Get-FileHash -Algorithm SHA256 '%OUT%\Draftr.exe').Hash; $standalone = (Get-FileHash -Algorithm SHA256 'dist\Draftr.exe').Hash; $cliSrc = (Get-FileHash -Algorithm SHA256 'target\release\draftr-cli.exe').Hash; $cliPkg = (Get-FileHash -Algorithm SHA256 '%OUT%\draftr-cli.exe').Hash; if ($src -ne $pkg -or $src -ne $standalone -or $cliSrc -ne $cliPkg) { Write-Error 'SHA-256 mismatch against target\release binaries'; exit 1 }" || exit /b 1
 
 set "KEY_FILE=%USERPROFILE%\.draftr-release-key.b64"
 if defined DRAFTR_UPDATE_SIGNING_KEY (

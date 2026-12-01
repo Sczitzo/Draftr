@@ -219,6 +219,7 @@ pub enum DictionaryTab {
 }
 
 impl DictionaryTab {
+    #[allow(dead_code)]
     pub const ALL: [Self; 2] = [Self::Dictionary, Self::Snippets];
 
     pub fn label(self) -> &'static str {
@@ -871,6 +872,7 @@ pub enum UiAction {
     SetLivePreview(bool),
     SetFloatingCard(bool),
     SetSounds(bool),
+    SetSoundPack(String),
     SetRestoreClipboard(bool),
     SetQuietMode(bool),
     SetAutoPauseMedia(bool),
