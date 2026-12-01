@@ -24,6 +24,7 @@ mod mark;
 mod mechanics;
 mod media_duck;
 mod meeting;
+mod meeting_qa;
 mod models;
 mod scratchpad;
 mod screen_capture;

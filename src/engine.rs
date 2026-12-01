@@ -199,6 +199,7 @@ fn sample_meeting_notes() -> Vec<crate::meeting::MeetingNote> {
             "Verify dark and light theme contrast in Meetings".into(),
             "Run full offline verification suite before tagging".into(),
         ],
+        ..Default::default()
     }]
 }
 
@@ -835,6 +836,7 @@ impl Core {
                         segments: Vec::new(),
                         summary: String::new(),
                         action_items: Vec::new(),
+                        ..Default::default()
                     },
                 );
                 true
@@ -2389,6 +2391,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
                     segments: segments.clone(),
                     summary: chunk_warning.clone().unwrap_or_default(),
                     action_items: Vec::new(),
+                    ..Default::default()
                 },
             );
             true
@@ -2600,6 +2603,7 @@ where
             segments: draft.segments,
             summary: String::new(),
             action_items: Vec::new(),
+            ..Default::default()
         },
     );
     candidate.truncate(crate::meeting::MAX_MEETINGS);
@@ -5641,6 +5645,7 @@ mod tests {
             segments: Vec::new(),
             summary: "Team agreed to ship Friday.".into(),
             action_items: vec!["Alice to tag release".into()],
+            ..Default::default()
         }
     }
 

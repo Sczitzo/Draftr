@@ -2068,6 +2068,7 @@ mod tests {
             action_items: vec!["Verify ed25519 signature".into()],
             transcript: "Let's test Parakeet latency locally.".into(),
             segments: Vec::new(),
+            ..Default::default()
         };
         assert!(meeting_matches_query(&note, "architecture ed25519 parakeet"));
         assert!(!meeting_matches_query(&note, "architecture billing"));
@@ -2125,6 +2126,7 @@ mod tests {
             ],
             summary: "Decided to ship today.".into(),
             action_items: vec!["Run final tests".into()],
+            ..Default::default()
         };
         let legacy_note = MeetingNote {
             id: 102,
@@ -2136,6 +2138,7 @@ mod tests {
             segments: Vec::new(),
             summary: "Legacy summary.".into(),
             action_items: Vec::new(),
+            ..Default::default()
         };
 
         let mut state = MeetingUiState {

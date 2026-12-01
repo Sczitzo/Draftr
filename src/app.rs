@@ -454,6 +454,7 @@ impl DraftrApp {
                 ],
                 transcript: "We reviewed the release checklist, verified local Parakeet latency, and confirmed zero WebView2 dependencies.".into(),
                 segments: Vec::new(),
+                ..Default::default()
             }];
         }
 
@@ -6510,6 +6511,7 @@ mod close_policy_tests {
             segments: Vec::new(),
             summary: "Verified layout across Desk and Compact.".into(),
             action_items: vec!["Check dark and light contrast".into()],
+            ..Default::default()
         });
 
         let ctx = eframe::egui::Context::default();

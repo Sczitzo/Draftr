@@ -5,10 +5,13 @@ use crate::speech::SAMPLE_RATE;
 use crate::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Maximum number of saved meeting notes retained locally in `meetings.json`.
-pub const MAX_MEETINGS: usize = 100;
+pub const MAX_MEETINGS: usize = 500;
 /// Filename for incremental crash-recovery meeting transcripts in `data_dir()`.
 const DRAFT_FILENAME: &str = "meeting-draft.json";
 
@@ -80,6 +83,19 @@ impl TranscriptTurn {
         }
     }
 
+    /// Resolve display label against custom `MeetingNote::speaker_names` overrides
+    /// (for example `"Speaker 1" -> "Alex"`), falling back to `display_label()`.
+    #[allow(dead_code)]
+    pub fn display_label_with_names(&self, speaker_names: &HashMap<String, String>) -> String {
+        let base = self.display_label();
+        speaker_names
+            .get(&base)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(base)
+    }
+
     pub fn color_slot(&self) -> u8 {
         match self.speaker_id {
             None | Some(1) => 0,
@@ -133,6 +149,69 @@ pub struct MeetingNote {
     pub segments: Vec<TranscriptSegment>,
     pub summary: String,
     pub action_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_action_items: Vec<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub my_notes: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub speaker_names: HashMap<String, String>,
+}
+
+impl MeetingNote {
+    /// Ensure `completed_action_items` has the exact same length as `action_items`.
+    #[allow(dead_code)]
+    pub fn sync_completed_action_items(&mut self) {
+        self.completed_action_items
+            .resize(self.action_items.len(), false);
+    }
+
+    /// Return whether `action_items[idx]` is marked completed.
+    #[allow(dead_code)]
+    pub fn is_action_item_completed(&self, idx: usize) -> bool {
+        idx < self.action_items.len()
+            && self.completed_action_items.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Toggle completion state of `action_items[idx]`, syncing `completed_action_items`
+    /// to `action_items.len()`. Returns the new completion state (`false` if unchecked or
+    /// if `idx` is out of bounds).
+    #[allow(dead_code)]
+    pub fn toggle_action_item(&mut self, idx: usize) -> bool {
+        if idx >= self.action_items.len() {
+            return false;
+        }
+        self.sync_completed_action_items();
+        let next = !self.completed_action_items[idx];
+        self.completed_action_items[idx] = next;
+        next
+    }
+
+    /// Explicitly set completion state of `action_items[idx]`. Returns `false` if `idx` is out of bounds.
+    #[allow(dead_code)]
+    pub fn set_action_item_completed(&mut self, idx: usize, done: bool) -> bool {
+        if idx >= self.action_items.len() {
+            return false;
+        }
+        self.sync_completed_action_items();
+        self.completed_action_items[idx] = done;
+        true
+    }
+
+    /// Resolve a default speaker label (e.g. `"Speaker 1"`, `"System"`, `"You"`)
+    /// through `speaker_names`, returning the custom display name if non-empty.
+    #[allow(dead_code)]
+    pub fn resolve_speaker_name(&self, default_label: &str) -> String {
+        self.speaker_names
+            .get(default_label)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_label.to_owned())
+    }
 }
 
 /// Crash-recovery draft persisted incrementally to `meeting-draft.json` in `data_dir()`.
@@ -191,8 +270,8 @@ pub fn load_meetings() -> Vec<MeetingNote> {
     load_meetings_from(&storage::data_dir().join("meetings.json"))
 }
 
-/// Save meeting notes atomically to `%APPDATA%\Draftr\meetings.json`, capped at 100 notes.
-/// Notes are stored in caller order (newest first recommended); entries beyond 100 are dropped.
+/// Save meeting notes atomically to `%APPDATA%\Draftr\meetings.json`, capped at `MAX_MEETINGS` (500) notes.
+/// Notes are stored in caller order (newest first recommended); entries beyond `MAX_MEETINGS` are dropped.
 pub fn save_meetings(notes: &[MeetingNote]) -> std::io::Result<()> {
     save_meetings_to(&storage::data_dir().join("meetings.json"), notes)
 }
@@ -452,6 +531,22 @@ pub fn format_segments_transcript(segments: &[TranscriptSegment]) -> String {
                 (Speaker::SystemAudio, Some(n)) => format!("Speaker {n}"),
             };
             format!("{prefix}: {}", turn.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render speaker-labeled segments using custom `speaker_names` display overrides when set.
+#[allow(dead_code)]
+pub fn format_segments_transcript_with_names(
+    segments: &[TranscriptSegment],
+    speaker_names: &HashMap<String, String>,
+) -> String {
+    coalesce_transcript_turns(segments)
+        .into_iter()
+        .map(|turn| {
+            let label = turn.display_label_with_names(speaker_names);
+            format!("{label}: {}", turn.text)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -817,6 +912,531 @@ fn contains_case_insensitive_phrase(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Minimum remote clip duration for acoustic speaker clustering: 1.2 s at 16 kHz.
+#[allow(dead_code)]
+pub const SPEAKER_CLUSTER_MIN_SAMPLES: usize = (SAMPLE_RATE * 12) / 10;
+/// Maximum distinct remote speakers tracked automatically (`Speaker 1` ..= `Speaker 4`).
+#[allow(dead_code)]
+pub const SPEAKER_CLUSTER_MAX_SPEAKERS: usize = 4;
+/// Default cosine-distance threshold for assigning a remote clip to an existing speaker cluster.
+#[allow(dead_code)]
+pub const SPEAKER_CLUSTER_DEFAULT_THRESHOLD: f32 = 0.28;
+
+const MFCC_FRAME_LEN: usize = 400; // 25 ms at 16 kHz
+const MFCC_FRAME_HOP: usize = 160; // 10 ms at 16 kHz
+const MFCC_FFT_SIZE: usize = 512;
+const MFCC_SPECTRUM_BINS: usize = MFCC_FFT_SIZE / 2 + 1; // 257
+const MFCC_NUM_MEL_FILTERS: usize = 26;
+const MFCC_NUM_COEFFS: usize = 13;
+const MFCC_MAX_FRAMES: usize = 200;
+const PITCH_MIN_LAG: usize = 40; // 400 Hz at 16 kHz
+const PITCH_MAX_LAG: usize = 228; // ~70.2 Hz at 16 kHz
+const PITCH_MAX_SAMPLED_FRAMES: usize = 30;
+
+struct MfccTables {
+    hamming: [f64; MFCC_FRAME_LEN],
+    mel_filters: Vec<Vec<(usize, f64)>>,
+    dct_cos: [[f64; MFCC_NUM_MEL_FILTERS]; MFCC_NUM_COEFFS],
+}
+
+fn mfcc_tables() -> &'static MfccTables {
+    static TABLES: OnceLock<MfccTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut hamming = [0.0f64; MFCC_FRAME_LEN];
+        let denom = (MFCC_FRAME_LEN - 1) as f64;
+        for (i, w) in hamming.iter_mut().enumerate() {
+            *w = 0.54 - 0.46 * (2.0 * PI * i as f64 / denom).cos();
+        }
+
+        let hz_to_mel = |hz: f64| 2595.0 * (1.0 + hz / 700.0).log10();
+        let mel_to_hz = |mel: f64| 700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0);
+
+        let mel_lo = hz_to_mel(80.0);
+        let mel_hi = hz_to_mel(7600.0);
+        let points = MFCC_NUM_MEL_FILTERS + 2;
+        let mut bin_points = Vec::with_capacity(points);
+        for i in 0..points {
+            let frac = i as f64 / (points - 1) as f64;
+            let hz = mel_to_hz(mel_lo + frac * (mel_hi - mel_lo));
+            let bin = ((hz * MFCC_FFT_SIZE as f64) / SAMPLE_RATE as f64)
+                .round()
+                .clamp(0.0, (MFCC_SPECTRUM_BINS - 1) as f64) as usize;
+            bin_points.push(bin);
+        }
+
+        let mut mel_filters = Vec::with_capacity(MFCC_NUM_MEL_FILTERS);
+        for m in 0..MFCC_NUM_MEL_FILTERS {
+            let left = bin_points[m];
+            let center = bin_points[m + 1];
+            let right = bin_points[m + 2];
+            let mut weights = Vec::new();
+            if right <= left {
+                weights.push((center.min(MFCC_SPECTRUM_BINS - 1), 1.0));
+            } else {
+                for bin in left..=right {
+                    let w = if bin == center {
+                        1.0
+                    } else if bin < center && center > left {
+                        (bin - left) as f64 / (center - left) as f64
+                    } else if bin > center && right > center {
+                        (right - bin) as f64 / (right - center) as f64
+                    } else {
+                        0.0
+                    };
+                    if w > 0.0 {
+                        weights.push((bin, w));
+                    }
+                }
+                if weights.is_empty() {
+                    weights.push((center.min(MFCC_SPECTRUM_BINS - 1), 1.0));
+                }
+            }
+            mel_filters.push(weights);
+        }
+
+        let mut dct_cos = [[0.0f64; MFCC_NUM_MEL_FILTERS]; MFCC_NUM_COEFFS];
+        for (c_idx, row) in dct_cos.iter_mut().enumerate() {
+            let c = (c_idx + 1) as f64; // Skip c0 loudness term; capture spectral shape c1..=c13
+            for (m, cell) in row.iter_mut().enumerate() {
+                *cell = (PI * c * (m as f64 + 0.5) / MFCC_NUM_MEL_FILTERS as f64).cos();
+            }
+        }
+
+        MfccTables {
+            hamming,
+            mel_filters,
+            dct_cos,
+        }
+    })
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT (`N` must be a power of 2).
+fn fft_radix2_inplace(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert_eq!(n, im.len());
+    debug_assert!(n.is_power_of_two());
+
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = -2.0 * PI / len as f64;
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+        let mut start = 0usize;
+        while start < n {
+            let mut w_re = 1.0;
+            let mut w_im = 0.0;
+            for k in 0..half {
+                let u_idx = start + k;
+                let v_idx = u_idx + half;
+                let v_re = re[v_idx] * w_re - im[v_idx] * w_im;
+                let v_im = re[v_idx] * w_im + im[v_idx] * w_re;
+                let u_re = re[u_idx];
+                let u_im = im[u_idx];
+                re[u_idx] = u_re + v_re;
+                im[u_idx] = u_im + v_im;
+                re[v_idx] = u_re - v_re;
+                im[v_idx] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                let next_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+                w_im = next_im;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// Estimate fundamental pitch (Hz) on a single 25 ms frame via normalized autocorrelation,
+/// preferring the first strong local peak to avoid octave-halving errors.
+fn estimate_frame_pitch_hz(frame: &[f64; MFCC_FRAME_LEN]) -> Option<f64> {
+    let mut corr = [0.0f64; PITCH_MAX_LAG + 1];
+    let mut global_max = 0.0f64;
+
+    for lag in PITCH_MIN_LAG..=PITCH_MAX_LAG {
+        let len = MFCC_FRAME_LEN - lag;
+        let mut dot = 0.0f64;
+        let mut e1 = 0.0f64;
+        let mut e2 = 0.0f64;
+        for i in 0..len {
+            let a = frame[i];
+            let b = frame[i + lag];
+            dot += a * b;
+            e1 += a * a;
+            e2 += b * b;
+        }
+        let denom = (e1 * e2).sqrt();
+        let r = if denom > 1e-12 { dot / denom } else { 0.0 };
+        corr[lag] = r;
+        if r > global_max {
+            global_max = r;
+        }
+    }
+
+    if global_max < 0.35 {
+        return None;
+    }
+
+    let peak_floor = (global_max * 0.90).max(0.35);
+    let mut best_lag = None;
+    for lag in (PITCH_MIN_LAG + 1)..PITCH_MAX_LAG {
+        let r = corr[lag];
+        if r >= peak_floor && r >= corr[lag - 1] && r >= corr[lag + 1] {
+            best_lag = Some(lag);
+            break;
+        }
+    }
+    let lag = best_lag.or_else(|| {
+        (PITCH_MIN_LAG..=PITCH_MAX_LAG)
+            .max_by(|&a, &b| corr[a].total_cmp(&corr[b]))
+    })?;
+    Some(SAMPLE_RATE as f64 / lag as f64)
+}
+
+/// Pure-Rust acoustic voice embedding: 13-dim CMN MFCC spectral shape + pitch proxy.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct VoiceEmbedding {
+    pub mfcc: [f32; MFCC_NUM_COEFFS],
+    pub pitch_hz: Option<f32>,
+    /// L2-normalized 14-dimensional feature vector (13 CMN MFCCs + weighted log-pitch proxy).
+    pub vector: [f32; MFCC_NUM_COEFFS + 1],
+}
+
+#[derive(Clone, Debug)]
+struct SpeakerCentroid {
+    vector: [f32; MFCC_NUM_COEFFS + 1],
+    count: u32,
+}
+
+/// Zero-dependency pure-Rust online remote speaker clusterer (0 MB VRAM, <2 ms/clip).
+///
+/// Extracts 13-dim MFCC features (radix-2 FFT + triangular Mel filterbank + DCT-II + CMN)
+/// plus a normalized autocorrelation pitch proxy on `Speaker::SystemAudio` clips (`>= 1.2 s`
+/// at 16 kHz) and clusters them into up to 4 remote speakers (`Speaker 1` ..= `Speaker 4`)
+/// via online cosine-distance centroids while preserving manual click-to-cycle overrides.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct SpeakerClusterer {
+    centroids: Vec<SpeakerCentroid>,
+    threshold: f32,
+    max_speakers: usize,
+}
+
+impl Default for SpeakerClusterer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl SpeakerClusterer {
+    pub fn new() -> Self {
+        Self::with_config(
+            SPEAKER_CLUSTER_DEFAULT_THRESHOLD,
+            SPEAKER_CLUSTER_MAX_SPEAKERS,
+        )
+    }
+
+    pub fn with_config(threshold: f32, max_speakers: usize) -> Self {
+        let safe_threshold = if threshold.is_finite() {
+            threshold.clamp(0.05, 1.5)
+        } else {
+            SPEAKER_CLUSTER_DEFAULT_THRESHOLD
+        };
+        Self {
+            centroids: Vec::new(),
+            threshold: safe_threshold,
+            max_speakers: max_speakers.clamp(1, SPEAKER_CLUSTER_MAX_SPEAKERS),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.centroids.clear();
+    }
+
+    pub fn speaker_count(&self) -> usize {
+        self.centroids.len()
+    }
+
+    /// Cosine distance (`1.0 - dot(a, b)`) in `[0.0, 2.0]` for L2-normalized vectors.
+    pub fn cosine_distance(a: &[f32; MFCC_NUM_COEFFS + 1], b: &[f32; MFCC_NUM_COEFFS + 1]) -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for i in 0..(MFCC_NUM_COEFFS + 1) {
+            let x = a[i] as f64;
+            let y = b[i] as f64;
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        let denom = (na * nb).sqrt();
+        if denom <= 1e-12 {
+            return 1.0;
+        }
+        (1.0 - (dot / denom).clamp(-1.0, 1.0)) as f32
+    }
+
+    /// Extract a 13-dim MFCC + pitch proxy `VoiceEmbedding` from 16 kHz mono PCM.
+    /// Returns `None` if the clip is shorter than 1.2 s (`SPEAKER_CLUSTER_MIN_SAMPLES`)
+    /// or contains insufficient voiced/active speech energy.
+    pub fn extract_embedding(samples_16k: &[f32]) -> Option<VoiceEmbedding> {
+        if samples_16k.len() < SPEAKER_CLUSTER_MIN_SAMPLES {
+            return None;
+        }
+
+        let total_frames = (samples_16k.len() - MFCC_FRAME_LEN) / MFCC_FRAME_HOP + 1;
+        if total_frames < 8 {
+            return None;
+        }
+
+        let stride = (total_frames / MFCC_MAX_FRAMES).max(1);
+        let mut candidate_starts = Vec::with_capacity(total_frames.min(MFCC_MAX_FRAMES + 1));
+        let mut candidate_rms = Vec::with_capacity(total_frames.min(MFCC_MAX_FRAMES + 1));
+        let mut peak_rms = 0.0f64;
+
+        let mut f_idx = 0usize;
+        while f_idx < total_frames {
+            let start = f_idx * MFCC_FRAME_HOP;
+            let rms = window_energy(&samples_16k[start..start + MFCC_FRAME_LEN]).sqrt();
+            if rms > peak_rms {
+                peak_rms = rms;
+            }
+            candidate_starts.push(start);
+            candidate_rms.push(rms);
+            f_idx += stride;
+        }
+
+        if peak_rms < 0.004 {
+            return None;
+        }
+        let active_floor = (peak_rms * 0.15).max(0.004);
+        let active_starts: Vec<usize> = candidate_starts
+            .into_iter()
+            .zip(candidate_rms)
+            .filter_map(|(start, rms)| (rms >= active_floor).then_some(start))
+            .collect();
+
+        if active_starts.len() < 8 {
+            return None;
+        }
+
+        let tables = mfcc_tables();
+        let mut mfcc_sum = [0.0f64; MFCC_NUM_COEFFS];
+        let mut re = [0.0f64; MFCC_FFT_SIZE];
+        let mut im = [0.0f64; MFCC_FFT_SIZE];
+        let mut frame_dc = [0.0f64; MFCC_FRAME_LEN];
+        let mut log_mel = [0.0f64; MFCC_NUM_MEL_FILTERS];
+
+        let pitch_stride = (active_starts.len() / PITCH_MAX_SAMPLED_FRAMES).max(1);
+        let mut pitch_samples = Vec::with_capacity(PITCH_MAX_SAMPLED_FRAMES);
+
+        for (idx, &start) in active_starts.iter().enumerate() {
+            let slice = &samples_16k[start..start + MFCC_FRAME_LEN];
+            let mut mean = 0.0f64;
+            for (dst, &s) in frame_dc.iter_mut().zip(slice.iter()) {
+                let v = if s.is_finite() { s as f64 } else { 0.0 };
+                *dst = v;
+                mean += v;
+            }
+            mean /= MFCC_FRAME_LEN as f64;
+            for v in &mut frame_dc {
+                *v -= mean;
+            }
+
+            if idx % pitch_stride == 0 && pitch_samples.len() < PITCH_MAX_SAMPLED_FRAMES {
+                if let Some(f0) = estimate_frame_pitch_hz(&frame_dc) {
+                    pitch_samples.push(f0);
+                }
+            }
+
+            // Pre-emphasis (0.97) + Hamming window into zero-padded 512-pt FFT buffer.
+            re.fill(0.0);
+            im.fill(0.0);
+            let mut prev = 0.0f64;
+            for i in 0..MFCC_FRAME_LEN {
+                let cur = frame_dc[i];
+                let pre = cur - 0.97 * prev;
+                prev = cur;
+                re[i] = pre * tables.hamming[i];
+            }
+
+            fft_radix2_inplace(&mut re, &mut im);
+
+            let mut log_sum = 0.0f64;
+            for (m, weights) in tables.mel_filters.iter().enumerate() {
+                let mut energy = 0.0f64;
+                for &(bin, w) in weights {
+                    let p = re[bin] * re[bin] + im[bin] * im[bin];
+                    energy += w * p;
+                }
+                let l = energy.max(1e-12).ln();
+                log_mel[m] = l;
+                log_sum += l;
+            }
+
+            // Per-frame log-Mel mean removal for gain/volume invariance.
+            let log_mean = log_sum / MFCC_NUM_MEL_FILTERS as f64;
+            for v in &mut log_mel {
+                *v -= log_mean;
+            }
+
+            // DCT-II into 13 MFCC coefficients.
+            for c in 0..MFCC_NUM_COEFFS {
+                let mut acc = 0.0f64;
+                let row = &tables.dct_cos[c];
+                for m in 0..MFCC_NUM_MEL_FILTERS {
+                    acc += log_mel[m] * row[m];
+                }
+                mfcc_sum[c] += acc;
+            }
+        }
+
+        let inv_n = 1.0 / active_starts.len() as f64;
+        let mut mfcc_mean = [0.0f64; MFCC_NUM_COEFFS];
+        let mut cmn_avg = 0.0f64;
+        for c in 0..MFCC_NUM_COEFFS {
+            let v = mfcc_sum[c] * inv_n;
+            mfcc_mean[c] = v;
+            cmn_avg += v;
+        }
+        // Cepstral Mean Normalization across the 13 cepstral coefficients.
+        cmn_avg /= MFCC_NUM_COEFFS as f64;
+        let mut mfcc_norm_sq = 0.0f64;
+        for v in &mut mfcc_mean {
+            *v -= cmn_avg;
+            mfcc_norm_sq += *v * *v;
+        }
+
+        let pitch_hz = if pitch_samples.is_empty() {
+            None
+        } else {
+            pitch_samples.sort_by(|a, b| a.total_cmp(b));
+            Some(pitch_samples[pitch_samples.len() / 2] as f32)
+        };
+
+        let mfcc_norm = mfcc_norm_sq.sqrt();
+        if mfcc_norm <= 1e-9 && pitch_hz.is_none() {
+            return None;
+        }
+
+        let mut mfcc_out = [0.0f32; MFCC_NUM_COEFFS];
+        let mut vector = [0.0f32; MFCC_NUM_COEFFS + 1];
+        if mfcc_norm > 1e-9 {
+            for c in 0..MFCC_NUM_COEFFS {
+                let unit = (mfcc_mean[c] / mfcc_norm) as f32;
+                mfcc_out[c] = unit;
+                vector[c] = unit;
+            }
+        }
+
+        // Append bounded log-pitch proxy relative to 160 Hz reference and L2-normalize the 14-dim vector.
+        let pitch_feature = pitch_hz
+            .map(|f0| (((f0 as f64 / 160.0).log2() / 1.5).clamp(-1.0, 1.0) * 0.65) as f32)
+            .unwrap_or(0.0);
+        vector[MFCC_NUM_COEFFS] = pitch_feature;
+
+        let total_norm = vector
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            .sqrt();
+        if total_norm <= 1e-9 {
+            return None;
+        }
+        for v in &mut vector {
+            *v = (*v as f64 / total_norm) as f32;
+        }
+
+        Some(VoiceEmbedding {
+            mfcc: mfcc_out,
+            pitch_hz,
+            vector,
+        })
+    }
+
+    /// Assign a remote `Speaker::SystemAudio` PCM clip (`>= 1.2 s` at 16 kHz) to a speaker ID
+    /// (`Some(1..=4)`). Returns `None` for local `Speaker::Microphone` clips, clips shorter
+    /// than 1.2 s, or silent audio.
+    pub fn assign_clip(&mut self, speaker: Speaker, samples_16k: &[f32]) -> Option<u8> {
+        if speaker != Speaker::SystemAudio {
+            return None;
+        }
+        let emb = Self::extract_embedding(samples_16k)?;
+        let mut best_idx = None;
+        let mut best_dist = f32::MAX;
+        for (idx, centroid) in self.centroids.iter().enumerate() {
+            let d = Self::cosine_distance(&emb.vector, &centroid.vector);
+            if d < best_dist {
+                best_dist = d;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            if best_dist <= self.threshold {
+                self.update_centroid(idx, &emb.vector);
+                return Some((idx + 1) as u8);
+            }
+        }
+
+        if self.centroids.len() < self.max_speakers {
+            self.centroids.push(SpeakerCentroid {
+                vector: emb.vector,
+                count: 1,
+            });
+            return Some(self.centroids.len() as u8);
+        }
+
+        let idx = best_idx?;
+        if best_dist <= self.threshold * 1.5 {
+            self.update_centroid(idx, &emb.vector);
+        }
+        Some((idx + 1) as u8)
+    }
+
+    /// Convenience wrapper for clustering a remote system-audio clip directly.
+    pub fn assign_remote_samples(&mut self, samples_16k: &[f32]) -> Option<u8> {
+        self.assign_clip(Speaker::SystemAudio, samples_16k)
+    }
+
+    fn update_centroid(&mut self, idx: usize, sample_vec: &[f32; MFCC_NUM_COEFFS + 1]) {
+        let c = &mut self.centroids[idx];
+        let weight = c.count.min(20) as f64;
+        let mut norm_sq = 0.0f64;
+        let mut updated = [0.0f64; MFCC_NUM_COEFFS + 1];
+        for i in 0..(MFCC_NUM_COEFFS + 1) {
+            let v = (c.vector[i] as f64 * weight + sample_vec[i] as f64) / (weight + 1.0);
+            updated[i] = v;
+            norm_sq += v * v;
+        }
+        let norm = norm_sq.sqrt();
+        if norm > 1e-9 {
+            for i in 0..(MFCC_NUM_COEFFS + 1) {
+                c.vector[i] = (updated[i] / norm) as f32;
+            }
+        }
+        c.count = c.count.saturating_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,7 +1461,7 @@ mod tests {
         assert!(load_meetings_from(&path).is_empty());
 
         let mut notes = Vec::new();
-        for i in 0..115u64 {
+        for i in 0..515u64 {
             notes.push(MeetingNote {
                 id: i + 1,
                 ts: format!("2026-11-25 10:{:02}", i % 60),
@@ -852,9 +1472,11 @@ mod tests {
                 segments: Vec::new(),
                 summary: format!("Summary body {i}"),
                 action_items: vec![format!("Follow up #{i}")],
+                ..Default::default()
             });
         }
 
+        assert_eq!(MAX_MEETINGS, 500);
         save_meetings_to(&path, &notes).unwrap();
         let loaded = load_meetings_from(&path);
         assert_eq!(loaded.len(), MAX_MEETINGS);
@@ -1241,6 +1863,7 @@ mod tests {
             ],
             summary: String::new(),
             action_items: Vec::new(),
+            ..Default::default()
         };
         let seg_json = serde_json::to_string(&seg_note).unwrap();
         assert!(seg_json.contains("\"segments\""));
@@ -1376,6 +1999,7 @@ mod tests {
             ],
             summary: String::new(),
             action_items: Vec::new(),
+            ..Default::default()
         };
         let turns = coalesce_transcript_turns(&multi_note.segments);
         assert_eq!(turns.len(), 3);
@@ -1407,5 +2031,194 @@ mod tests {
         assert!(sys.contains("System audio:"));
         assert!(sys.contains("NOT person names"));
         assert!(sys.contains("action-item owner"));
+    }
+
+    #[test]
+    fn legacy_meetings_json_deserializes_cleanly_and_omits_empty_new_fields() {
+        let legacy_json = r#"[{
+            "id": 101,
+            "ts": "2026-10-15 14:30",
+            "title": "Q4 Planning",
+            "duration_secs": 1800,
+            "loopback_used": true,
+            "transcript": "Microphone: Ready.\nSystem audio: Let's begin.",
+            "summary": "Aligned on Q4 milestones.",
+            "action_items": ["Send roadmap", "Book design review"]
+        }]"#;
+        let notes: Vec<MeetingNote> = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(notes.len(), 1);
+        let n = &notes[0];
+        assert_eq!(n.id, 101);
+        assert!(n.folder_id.is_none());
+        assert!(n.template_id.is_none());
+        assert!(n.completed_action_items.is_empty());
+        assert!(n.my_notes.is_empty());
+        assert!(n.speaker_names.is_empty());
+
+        let serialized = serde_json::to_string(n).unwrap();
+        for omitted in [
+            "\"folder_id\"",
+            "\"template_id\"",
+            "\"completed_action_items\"",
+            "\"my_notes\"",
+            "\"speaker_names\"",
+        ] {
+            assert!(!serialized.contains(omitted), "expected {omitted} to be skipped when empty");
+        }
+
+        let mut enriched = n.clone();
+        enriched.folder_id = Some("eng-team".into());
+        enriched.template_id = Some("engineering-design".into());
+        enriched.my_notes = "Remember to ask about latency budget.".into();
+        enriched.speaker_names.insert("Speaker 1".into(), "Alex".into());
+        assert!(enriched.toggle_action_item(1));
+        let enriched_json = serde_json::to_string(&enriched).unwrap();
+        let round_trip: MeetingNote = serde_json::from_str(&enriched_json).unwrap();
+        assert_eq!(round_trip, enriched);
+    }
+
+    #[test]
+    fn meeting_note_action_item_toggle_and_speaker_names() {
+        let mut note = MeetingNote {
+            id: 5,
+            action_items: vec!["Draft RFC".into(), "Share metrics".into()],
+            segments: vec![
+                TranscriptSegment {
+                    speaker: Speaker::Microphone,
+                    speaker_id: None,
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: "Opening notes.".into(),
+                },
+                TranscriptSegment {
+                    speaker: Speaker::SystemAudio,
+                    speaker_id: Some(1),
+                    start_ms: 1200,
+                    end_ms: 2500,
+                    text: "Sounds good.".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(!note.is_action_item_completed(0));
+        assert!(!note.is_action_item_completed(1));
+        assert!(!note.is_action_item_completed(99));
+
+        // Out-of-bounds toggle returns false and does not mutate.
+        assert!(!note.toggle_action_item(5));
+        assert!(note.completed_action_items.is_empty());
+
+        // Toggle item 1 -> true, syncing Vec length to 2.
+        assert!(note.toggle_action_item(1));
+        assert_eq!(note.completed_action_items, vec![false, true]);
+        assert!(note.is_action_item_completed(1));
+
+        // Toggle item 1 back -> false.
+        assert!(!note.toggle_action_item(1));
+        assert_eq!(note.completed_action_items, vec![false, false]);
+
+        // Explicit set works and out-of-bounds returns false.
+        assert!(note.set_action_item_completed(0, true));
+        assert!(!note.set_action_item_completed(2, true));
+        assert_eq!(note.completed_action_items, vec![true, false]);
+
+        // Custom speaker name resolution and transcript formatting.
+        note.speaker_names.insert("Speaker 1".into(), "Alex".into());
+        note.speaker_names.insert("You".into(), "   ".into()); // blank falls back
+        assert_eq!(note.resolve_speaker_name("Speaker 1"), "Alex");
+        assert_eq!(note.resolve_speaker_name("You"), "You");
+        assert_eq!(note.resolve_speaker_name("Speaker 2"), "Speaker 2");
+        assert_eq!(
+            format_segments_transcript_with_names(&note.segments, &note.speaker_names),
+            "You: Opening notes.\nAlex: Sounds good."
+        );
+    }
+
+    fn synth_voice_16k(
+        duration_secs: f32,
+        f0_hz: f32,
+        formants: &[(f32, f32)],
+        gain: f32,
+    ) -> Vec<f32> {
+        let len = (duration_secs * SAMPLE_RATE as f32) as usize;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let mut s = 0.45 * (2.0 * PI * f0_hz as f64 * t).sin()
+                + 0.25 * (2.0 * PI * (f0_hz as f64 * 2.0) * t).sin();
+            for &(freq, weight) in formants {
+                s += weight as f64 * (2.0 * PI * freq as f64 * t).sin();
+            }
+            out.push((s * gain as f64) as f32);
+        }
+        out
+    }
+
+    #[test]
+    fn speaker_clusterer_separates_synthetic_voices_and_caps_at_four() {
+        let mut clusterer = SpeakerClusterer::new();
+
+        // Short clips (< 1.2s), local microphone clips, silence, and NaN clips return None.
+        let short_clip = synth_voice_16k(0.9, 120.0, &[(480.0, 0.4), (1250.0, 0.25)], 0.3);
+        assert_eq!(clusterer.assign_clip(Speaker::SystemAudio, &short_clip), None);
+
+        let voice_a_loud = synth_voice_16k(1.5, 115.0, &[(450.0, 0.5), (1200.0, 0.3), (2400.0, 0.15)], 0.45);
+        let voice_a_quiet = synth_voice_16k(1.5, 118.0, &[(460.0, 0.5), (1210.0, 0.3), (2420.0, 0.15)], 0.12);
+        let voice_b = synth_voice_16k(1.5, 245.0, &[(780.0, 0.55), (2250.0, 0.35), (3300.0, 0.2)], 0.35);
+        let voice_c = synth_voice_16k(1.5, 175.0, &[(320.0, 0.5), (2900.0, 0.45), (4200.0, 0.25)], 0.35);
+        let voice_d = synth_voice_16k(1.5, 310.0, &[(1500.0, 0.6), (3800.0, 0.4), (5400.0, 0.3)], 0.35);
+        let voice_e = synth_voice_16k(1.5, 95.0, &[(600.0, 0.4), (4800.0, 0.5), (6500.0, 0.3)], 0.35);
+
+        assert_eq!(clusterer.assign_clip(Speaker::Microphone, &voice_a_loud), None);
+        assert_eq!(clusterer.assign_clip(Speaker::SystemAudio, &vec![0.0; 24_000]), None);
+        assert_eq!(clusterer.assign_clip(Speaker::SystemAudio, &vec![f32::NAN; 24_000]), None);
+
+        // Speaker A assigned Speaker 1; quieter second clip of Speaker A stays Speaker 1 (gain invariant).
+        let id_a1 = clusterer.assign_clip(Speaker::SystemAudio, &voice_a_loud);
+        let id_a2 = clusterer.assign_clip(Speaker::SystemAudio, &voice_a_quiet);
+        assert_eq!(id_a1, Some(1));
+        assert_eq!(id_a2, Some(1));
+
+        // Distinct Voice B separates cleanly into Speaker 2.
+        let id_b1 = clusterer.assign_clip(Speaker::SystemAudio, &voice_b);
+        let id_b2 = clusterer.assign_remote_samples(&voice_b);
+        assert_eq!(id_b1, Some(2));
+        assert_eq!(id_b2, Some(2));
+
+        // Voices C and D fill Speakers 3 and 4; Voice E never exceeds max 4 remote speakers.
+        let id_c = clusterer.assign_remote_samples(&voice_c);
+        let id_d = clusterer.assign_remote_samples(&voice_d);
+        let id_e = clusterer.assign_remote_samples(&voice_e);
+        assert_eq!(id_c, Some(3));
+        assert_eq!(id_d, Some(4));
+        assert!(matches!(id_e, Some(1..=4)));
+        assert_eq!(clusterer.speaker_count(), 4);
+
+        // Embeddings verify pitch proxy accuracy & distinct cosine distance.
+        let emb_a = SpeakerClusterer::extract_embedding(&voice_a_loud).unwrap();
+        let emb_b = SpeakerClusterer::extract_embedding(&voice_b).unwrap();
+        assert!(emb_a.pitch_hz.is_some_and(|hz| (hz - 115.0).abs() < 15.0));
+        assert!(emb_b.pitch_hz.is_some_and(|hz| (hz - 245.0).abs() < 20.0));
+        assert!(
+            SpeakerClusterer::cosine_distance(&emb_a.vector, &emb_b.vector)
+                > SPEAKER_CLUSTER_DEFAULT_THRESHOLD
+        );
+
+        // Manual click-to-cycle override stays intact after automatic clustering.
+        let mut note = MeetingNote {
+            segments: vec![TranscriptSegment {
+                speaker: Speaker::SystemAudio,
+                speaker_id: id_a1,
+                start_ms: 0,
+                end_ms: 1500,
+                text: "Hello from remote.".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(cycle_note_turn_speaker(&mut note, &[0]));
+        assert_eq!(note.segments[0].speaker_id, None);
+        assert!(cycle_note_turn_speaker(&mut note, &[0]));
+        assert_eq!(note.segments[0].speaker_id, Some(2));
     }
 }
