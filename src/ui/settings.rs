@@ -2,7 +2,7 @@
 //! and interactive Hotkey Picker modal.
 
 use crate::app_tone::TonePreset;
-use crate::models::{self, PARAKEET_ID, SPEECH_CATALOG};
+use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
 use crate::storage::{Destination, Hotkey, PromptProvider, PromptTarget, SpeechChoice, Style};
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use crate::ui::widgets;
@@ -812,7 +812,7 @@ fn render_voice_speech_card(
         ui.add_space(6.0);
 
         let ms = view.model_status;
-        if ms.install_active {
+        if ms.install_active && ms.install_kind != "cleanup" {
             Frame::default()
                 .fill(blend(p.surface, p.accent, 0.08))
                 .corner_radius(CornerRadius::same(8))
@@ -848,7 +848,11 @@ fn render_voice_speech_card(
             ui.add_space(8.0);
         }
 
-        if let Some(err) = ms.install_error.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(err) = ms
+            .install_error
+            .as_deref()
+            .filter(|s| !s.is_empty() && ms.install_kind != "cleanup")
+        {
             ui.label(RichText::new(err).size(12.5).color(p.rec));
             ui.add_space(6.0);
         }
@@ -1009,6 +1013,113 @@ fn render_voice_formatting_card(
         ui.add_space(8.0);
 
         let ms = view.model_status;
+        section_overline(ui, p, "Recommended Ollama models");
+        ui.add_space(6.0);
+        if ms.install_active && ms.install_kind == "cleanup" {
+            Frame::default()
+                .fill(blend(p.surface, p.accent, 0.08))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let target_name = models::find_cleanup_entry(&ms.install_target_id)
+                        .map_or(ms.install_target_id.as_str(), |e| e.name);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Downloading {target_name}"))
+                                .size(13.0)
+                                .strong()
+                                .color(p.fg),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
+                                actions.push(UiAction::CancelModelInstall);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        ProgressBar::new(ms.install_progress.clamp(0.0, 1.0))
+                            .show_percentage()
+                            .animate(true),
+                    );
+                    if !ms.install_stage.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(&ms.install_stage).size(11.5).color(p.muted));
+                    }
+                });
+            ui.add_space(8.0);
+        }
+        if let Some(err) = ms
+            .install_error
+            .as_deref()
+            .filter(|s| !s.is_empty() && ms.install_kind == "cleanup")
+        {
+            ui.label(RichText::new(err).size(12.5).color(p.rec));
+            ui.add_space(6.0);
+        }
+        for (idx, entry) in CLEANUP_CATALOG.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(6.0);
+                widgets::hline_soft(ui, p);
+                ui.add_space(6.0);
+            }
+            let installed_name = find_installed_ollama_model(view.models, entry.id);
+            let active = installed_name.is_some()
+                && find_installed_ollama_model(
+                    std::slice::from_ref(&view.settings.local_model),
+                    entry.id,
+                )
+                .is_some();
+            let downloading_this =
+                ms.install_active && ms.install_kind == "cleanup" && ms.install_target_id == entry.id;
+
+            ui.horizontal(|ui| {
+                let info_w = (ui.available_width() - 145.0).max(140.0);
+                ui.allocate_ui_with_layout(
+                    vec2(info_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(entry.name).size(13.0).strong().color(p.fg));
+                            widgets::badge(ui, p, entry.tier, None);
+                        });
+                        ui.label(
+                            RichText::new(format!("{} · {}", entry.size_gb, entry.note))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                    },
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if downloading_this {
+                        widgets::badge(ui, p, "Downloading…", Some(p.amber));
+                    } else if active {
+                        widgets::badge(ui, p, "Active", Some(p.green));
+                    } else if let Some(exact_name) = installed_name {
+                        if widgets::secondary_btn(ui, p, "Use", !ms.install_active).clicked() {
+                            actions.push(UiAction::SetLocalModel(exact_name.to_owned()));
+                        }
+                        widgets::badge(ui, p, "Installed", Some(p.accent));
+                    } else {
+                        let can_download = view.ollama_available && !ms.install_active;
+                        let mut btn = widgets::secondary_btn(ui, p, "Download", can_download);
+                        if !view.ollama_available {
+                            btn = btn.on_hover_text("Start Ollama to download models");
+                        }
+                        if btn.clicked() {
+                            actions.push(UiAction::InstallCleanupModel(entry.id.to_owned()));
+                        }
+                    }
+                });
+            });
+        }
+
+        ui.add_space(10.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
         setting_row(
             ui,
             p,
@@ -2541,4 +2652,194 @@ fn egui_key_to_hotkey_value(key: Key, modifiers: Modifiers) -> Option<String> {
     };
 
     Some(format!("{}+{trigger}", mods.join("+")))
+}
+
+pub(crate) fn find_installed_ollama_model<'a>(models: &'a [String], id: &str) -> Option<&'a str> {
+    let want = id.trim();
+    models
+        .iter()
+        .map(String::as_str)
+        .find(|raw| {
+            let m = raw.trim();
+            m.eq_ignore_ascii_case(want)
+                || m.strip_suffix(":latest")
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(want))
+                || want
+                    .strip_suffix(":latest")
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(m))
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn is_ollama_model_installed(models: &[String], id: &str) -> bool {
+    find_installed_ollama_model(models, id).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Settings;
+    use crate::ui::ModelStatusSnapshot;
+
+    #[test]
+    fn ollama_model_installed_matches_exact_and_latest_tag() {
+        let installed = vec!["qwen3.5:4b".to_owned(), "llama3.2:latest".to_owned()];
+        assert!(is_ollama_model_installed(&installed, "qwen3.5:4b"));
+        assert!(is_ollama_model_installed(&installed, "qwen3.5:4b:latest"));
+        assert!(is_ollama_model_installed(&installed, "llama3.2"));
+        assert!(!is_ollama_model_installed(&installed, "gemma3:4b"));
+    }
+
+    #[test]
+    fn voice_formatting_card_renders_ollama_download_buttons_and_emits_install_action() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::WarmCharcoal.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let models = vec!["qwen3.5:2b".to_owned()];
+        // `settings.local_model` is defaulted/missing (`"qwen3.5:4b"` not in `view.models`),
+        // so it must NOT display a false green "Active" badge instead of "Download".
+        let settings = Settings {
+            local_model: "qwen3.5:4b".into(),
+            ..Settings::default()
+        };
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let view = UiView {
+            page: crate::app::Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &models,
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+        };
+
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_formatting_card(ui, &p, &view, &mut actions);
+                    });
+                });
+            },
+        );
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|(t, _)| t == "Recommended Ollama models"));
+        assert!(texts.iter().any(|(t, _)| t == "Qwen 3.5 2B"));
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Active"),
+            "Saved-but-uninstalled local_model must show Download rather than a false Active badge"
+        );
+        let download_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Download")
+            .map(|(_, r)| *r)
+            .expect("Download button must render for uninstalled cleanup models");
+
+        let click_pos = download_rect.center();
+        for events in [
+            vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_formatting_card(ui, &p, &view, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::InstallCleanupModel(_))),
+            "Clicking Download must emit UiAction::InstallCleanupModel, got {actions:?}"
+        );
+    }
 }

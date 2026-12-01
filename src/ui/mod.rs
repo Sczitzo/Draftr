@@ -87,6 +87,7 @@ pub struct LabAssessmentView {
 pub struct ArchivedDraftItem {
     pub id: String,
     pub label: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,6 +218,7 @@ pub struct ModelStatusSnapshot {
     pub parakeet_installed: bool,
     pub installed_whisper_ids: HashSet<String>,
     pub install_active: bool,
+    pub install_kind: String,
     pub install_target_id: String,
     pub install_stage: String,
     pub install_progress: f32,
@@ -341,6 +343,7 @@ pub enum UiAction {
     SetLocalModel(String),
     RefreshModels,
     InstallSpeechModel(String),
+    InstallCleanupModel(String),
     SelectSpeechModel(String),
     CancelModelInstall,
     StartBenchmark,

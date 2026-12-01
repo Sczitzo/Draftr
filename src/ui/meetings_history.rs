@@ -625,6 +625,15 @@ fn render_meeting_note_card(
                 "Copied summary",
             ));
         }
+        let action_items_copy = format_meeting_action_items_copy(note);
+        if !action_items_copy.is_empty()
+            && widgets::ghost_btn(ui, p, "Copy action items", true).clicked()
+        {
+            actions.push(UiAction::CopyText(
+                action_items_copy,
+                "Copied action items",
+            ));
+        }
         let has_transcript = !note.transcript.trim().is_empty();
         if widgets::ghost_btn(ui, p, "Copy transcript", has_transcript).clicked() {
             actions.push(UiAction::CopyText(
@@ -1758,21 +1767,22 @@ fn format_meeting_summary_copy(note: &MeetingNote) -> String {
         out.push_str("\n\nSummary:\n");
         out.push_str(note.summary.trim());
     }
-    if !note.action_items.is_empty() {
+    let items_txt = format_meeting_action_items_copy(note);
+    if !items_txt.is_empty() {
         out.push_str("\n\nAction items:\n");
-        for item in &note.action_items {
-            let clean = item.trim();
-            if !clean.is_empty() {
-                out.push_str("- ");
-                out.push_str(clean);
-                out.push('\n');
-            }
-        }
-        if out.ends_with('\n') {
-            out.pop();
-        }
+        out.push_str(&items_txt);
     }
     out
+}
+
+pub(crate) fn format_meeting_action_items_copy(note: &MeetingNote) -> String {
+    note.action_items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|clean| format!("- {clean}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn meeting_matches_query(note: &MeetingNote, query: &str) -> bool {
@@ -2227,9 +2237,18 @@ mod tests {
             rendered_texts.iter().any(|(t, _)| t.contains("Let me run tests.")),
             "Missing Speaker 2 body text in rendered_texts: {rendered_texts:?}"
         );
+        assert!(rendered_texts.iter().any(|(t, _)| t == "Copy action items"));
         for (txt, _) in &rendered_texts {
             assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
         }
+        assert_eq!(
+            format_meeting_action_items_copy(&state.notes[0]),
+            "- Run final tests"
+        );
+        assert_eq!(
+            format_meeting_action_items_copy(&MeetingNote::default()),
+            ""
+        );
 
         // Clicking remote speaker label ("System") emits MeetingCycleTurnSpeaker for note 101.
         let click_pos = pos2(sys_pos.x + 12.0, sys_pos.y + 6.0);
@@ -2302,6 +2321,7 @@ mod tests {
             })
             .collect();
         assert!(legacy_texts.iter().any(|t| t.contains("Plain legacy transcript body.")));
+        assert!(!legacy_texts.iter().any(|t| t == "Copy action items"));
         for txt in &legacy_texts {
             assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
         }

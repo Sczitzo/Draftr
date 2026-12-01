@@ -1724,7 +1724,7 @@ impl Workspace {
                     .state
                     .archived
                     .iter()
-                    .map(|draft| json!({"id": draft.id.to_string(), "title": draft.title()}))
+                    .map(|draft| json!({"id": draft.id.to_string(), "title": draft.title(), "text": draft.text()}))
                     .collect();
                 json!(rows)
             }

@@ -3479,16 +3479,29 @@ fn render_archived_panel(
     }
     let count_badge = format!("{} saved", state.archived.len());
     widgets::frame_titled(ui, p, "Archived drafts", Some(&count_badge), true, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let selected_label = state
-                .archived
-                .iter()
-                .find(|item| item.id == state.selected_archived)
-                .map(|item| item.label.as_str())
-                .unwrap_or("Select archived draft");
+        let selected_item = state
+            .archived
+            .iter()
+            .find(|item| item.id == state.selected_archived)
+            .cloned();
+        let selected_label = selected_item
+            .as_ref()
+            .map(|item| item.label.as_str())
+            .unwrap_or("Select archived draft");
+        let selected_text = selected_item
+            .as_ref()
+            .map(|item| item.text.trim())
+            .unwrap_or("");
 
+        ui.horizontal_wrapped(|ui| {
+            let combo_w = if ui.available_width() < 460.0 {
+                ui.available_width().clamp(150.0, 420.0)
+            } else {
+                (ui.available_width() - 265.0).clamp(150.0, 340.0)
+            };
             ComboBox::from_id_salt("lab_archived_drafts")
-                .width((ui.available_width() - 220.0).clamp(160.0, 360.0))
+                .width(combo_w)
+                .truncate()
                 .selected_text(selected_label)
                 .show_ui(ui, |ui| {
                     for item in &state.archived {
@@ -3501,6 +3514,12 @@ fn render_archived_panel(
                 });
 
             let has_sel = !state.selected_archived.is_empty();
+            if widgets::ghost_btn(ui, p, "Copy", has_sel && !selected_text.is_empty()).clicked() {
+                actions.push(UiAction::CopyText(
+                    selected_item.as_ref().map(|i| i.text.clone()).unwrap_or_default(),
+                    "Copied archived draft",
+                ));
+            }
             if widgets::secondary_btn(ui, p, "Restore", has_sel && !busy).clicked() {
                 state.show_archived = false;
                 actions.push(UiAction::LabRestoreArchived(
@@ -3512,12 +3531,44 @@ fn render_archived_panel(
                     state.selected_archived.clone(),
                 ));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::ghost_btn(ui, p, "Close", true).clicked() {
-                    state.show_archived = false;
-                }
-            });
+            if ui.available_width() >= 70.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                        state.show_archived = false;
+                    }
+                });
+            } else if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                state.show_archived = false;
+            }
         });
+
+        if !selected_text.is_empty() {
+            ui.add_space(8.0);
+            Frame::default()
+                .fill(p.bg)
+                .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ScrollArea::vertical()
+                        .id_salt("lab_archived_preview_scroll")
+                        .max_height(130.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(selected_text)
+                                        .size(12.5)
+                                        .line_height(Some(18.0))
+                                        .color(p.muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                });
+        }
     });
 }
 
@@ -4778,6 +4829,7 @@ mod tests {
             archived: vec![crate::ui::ArchivedDraftItem {
                 id: "1".into(),
                 label: "Archived draft".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -4986,6 +5038,7 @@ mod tests {
             archived: vec![crate::ui::ArchivedDraftItem {
                 id: "99".into(),
                 label: "Old unrelated archive".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -5633,6 +5686,143 @@ mod tests {
         assert!(
             r3.bottom() - r1.top() > 90.0,
             "Three optional polish cards must expand vertically instead of clipping to a single row"
+        );
+    }
+
+    #[test]
+    fn archived_panel_previews_full_text_without_overwriting_active_draft_and_copies() {
+        let mut state = LabUiState {
+            draft: "Current active prompt draft".into(),
+            show_archived: true,
+            archived: vec![crate::ui::ArchivedDraftItem {
+                id: "42".into(),
+                label: "Old archived title".into(),
+                text: "Full archived body line 1.\nFull archived body line 2 with details.".into(),
+            }],
+            ..Default::default()
+        };
+        let (ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 500.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_archived_panel(ui, &p, &mut state, false, &mut actions);
+                });
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect(&c.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Full archived body line 2 with details.")),
+            "Archived panel must display full read-only preview"
+        );
+        assert_eq!(state.draft, "Current active prompt draft");
+
+        let copy_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Copy")
+            .map(|(_, r)| *r)
+            .expect("Copy button must appear in archived panel");
+        let click_pos = copy_rect.center();
+        for events in [
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 500.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_archived_panel(ui, &p, &mut state, false, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::CopyText(txt, "Copied archived draft") if txt.contains("Full archived body line 2 with details.")
+        )));
+
+        // Compact 448px bottom sheet width with an 80-char draft title must keep Delete and Close non-overlapping.
+        let mut long_state = LabUiState {
+            draft: "Current".into(),
+            show_archived: true,
+            archived: vec![crate::ui::ArchivedDraftItem {
+                id: "99".into(),
+                label: "Long archived draft title that runs up to eighty characters without stretching buttons".into(),
+                text: "Preview body".into(),
+            }],
+            ..Default::default()
+        };
+        let compact_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(448.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_archived_panel(ui, &p, &mut long_state, false, &mut actions);
+                });
+            },
+        );
+        let mut compact_texts = Vec::new();
+        for c in &compact_out.shapes {
+            collect(&c.shape, &mut compact_texts);
+        }
+        let del_rect = compact_texts
+            .iter()
+            .find(|(t, _)| t == "Delete")
+            .map(|(_, r)| *r)
+            .expect("Delete must render in Compact archived panel");
+        let close_rect = compact_texts
+            .iter()
+            .find(|(t, _)| t == "Close")
+            .map(|(_, r)| *r)
+            .expect("Close must render in Compact archived panel");
+        assert!(
+            !del_rect.intersects(close_rect),
+            "Delete {:?} and Close {:?} must not overlap at 448px Compact width",
+            del_rect,
+            close_rect
         );
     }
 }

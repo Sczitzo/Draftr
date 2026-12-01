@@ -246,6 +246,7 @@ pub struct ListenApp {
     cached_history_stats: Option<(String, HistoryStatsView)>,
     cached_disk_models: Option<CachedDiskModels>,
     cached_model_status: Option<ModelStatusSnapshot>,
+    last_cleanup_install_run_id: u64,
     cached_api_keys: (bool, bool, bool),
     was_window_focused: bool,
     cached_diagnostics_summary: Option<String>,
@@ -508,6 +509,7 @@ impl ListenApp {
             cached_history_stats: None,
             cached_disk_models: None,
             cached_model_status: None,
+            last_cleanup_install_run_id: 0,
             cached_api_keys,
             was_window_focused: true,
             cached_diagnostics_summary: None,
@@ -827,6 +829,11 @@ impl ListenApp {
                     self.lab_ui.archived.push(ArchivedDraftItem {
                         id: id.to_owned(),
                         label: title.to_owned(),
+                        text: row
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
                     });
                 }
             }
@@ -1003,6 +1010,19 @@ impl ListenApp {
 
     fn model_status_cached(&mut self) -> &ModelStatusSnapshot {
         let install_active = self.installer.is_active();
+        if !install_active {
+            let inst = self.installer.status();
+            let run_id = inst["run_id"].as_u64().unwrap_or(0);
+            if inst["kind"].as_str() == Some("cleanup")
+                && inst["done"].as_bool() == Some(true)
+                && run_id != 0
+                && run_id != self.last_cleanup_install_run_id
+            {
+                self.last_cleanup_install_run_id = run_id;
+                self.refresh_local_models_async();
+                self.cached_model_status = None;
+            }
+        }
         let benchmark_active = self.benchmarker.is_active();
         let any_busy = install_active || benchmark_active;
         let speech_dir = if self.preview() {
@@ -1139,6 +1159,7 @@ impl ListenApp {
             parakeet_installed: disk.parakeet_installed,
             installed_whisper_ids: disk.installed_whisper_ids.clone(),
             install_active: self.installer.is_active(),
+            install_kind: inst["kind"].as_str().unwrap_or("").to_owned(),
             install_target_id: inst["id"].as_str().unwrap_or("").to_owned(),
             install_stage: inst["status"].as_str().unwrap_or("").to_owned(),
             install_progress: inst["percent"]
@@ -2005,6 +2026,22 @@ impl ListenApp {
                         self.invalidate_model_cache();
                         if res["ok"].as_bool() != Some(true) {
                             self.toast(res["message"].as_str().unwrap_or("Could not start install"));
+                        }
+                    }
+                }
+                UiAction::InstallCleanupModel(id) => {
+                    if self.core.meeting_active()
+                        || self.core.file_import_active()
+                        || self.benchmarker.is_active()
+                    {
+                        self.toast("Stop the active meeting, audio import, or benchmark before downloading an Ollama model.");
+                    } else if !self.ollama_available && !self.preview() {
+                        self.toast("Start Ollama first to download formatting models.");
+                    } else {
+                        let res = self.installer.start("cleanup", &id, self.settings.ollama_url.clone(), self.preview());
+                        self.invalidate_model_cache();
+                        if res["ok"].as_bool() != Some(true) {
+                            self.toast(res["message"].as_str().unwrap_or("Could not start Ollama download"));
                         }
                     }
                 }
@@ -5192,6 +5229,7 @@ mod close_policy_tests {
             cached_history_stats: None,
             cached_disk_models: None,
             cached_model_status: None,
+            last_cleanup_install_run_id: 0,
             cached_api_keys: (false, false, false),
             was_window_focused: true,
             cached_diagnostics_summary: None,
