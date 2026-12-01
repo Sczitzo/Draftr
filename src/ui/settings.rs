@@ -382,7 +382,7 @@ fn render_section_content(
     }
 
     match state.section {
-        SettingsSection::General => render_general(ui, p, view, actions),
+        SettingsSection::General => render_general(ui, p, view, state, actions),
         SettingsSection::VoiceAi => render_voice_ai(ui, p, view, state, actions),
         SettingsSection::Snippets => render_snippets(ui, p, view, state, actions),
         SettingsSection::Appearance => render_appearance(ui, p, view, actions),
@@ -438,6 +438,7 @@ fn render_general(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let avail_w = ui.available_width();
@@ -450,7 +451,7 @@ fn render_general(
                 ui.set_width(col_w);
                 render_general_dictation_card(ui, p, view, actions);
                 ui.add_space(12.0);
-                render_general_screen_assistant_card(ui, p, view, actions);
+                render_general_screen_assistant_card(ui, p, view, state, actions);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
@@ -462,7 +463,7 @@ fn render_general(
         ui.add_space(12.0);
         render_general_behavior_card(ui, p, view, actions);
         ui.add_space(12.0);
-        render_general_screen_assistant_card(ui, p, view, actions);
+        render_general_screen_assistant_card(ui, p, view, state, actions);
     }
 }
 
@@ -763,6 +764,7 @@ fn render_general_screen_assistant_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
@@ -819,32 +821,38 @@ fn render_general_screen_assistant_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        let provider_opts: [(PromptProvider, &str); 4] = [
-            (PromptProvider::Local, "Local model (vision)"),
-            (PromptProvider::Gemini, "Gemini"),
-            (PromptProvider::Anthropic, "Claude"),
-            (PromptProvider::OpenAi, "OpenAI"),
+        let is_live = view.settings.assistant_provider == PromptProvider::Gemini
+            && view.settings.assistant_live_mode;
+        let engine_opts: [((PromptProvider, bool), &str); 5] = [
+            ((PromptProvider::Gemini, true), "Gemini Live (Instant voice)"),
+            ((PromptProvider::Gemini, false), "Gemini (Streaming + TTS)"),
+            ((PromptProvider::Anthropic, false), "Claude (Streaming + TTS)"),
+            ((PromptProvider::OpenAi, false), "OpenAI (Streaming + TTS)"),
+            ((PromptProvider::Local, false), "Local model (Ollama vision)"),
         ];
+        let mut selected_engine = (view.settings.assistant_provider, is_live);
+        let engine_lbl = engine_opts
+            .iter()
+            .find_map(|&(key, label)| (key == selected_engine).then_some(label))
+            .unwrap_or("Local model (Ollama vision)");
         setting_row(
             ui,
             p,
-            "Vision AI",
-            Some("Model that reads the captured screenshot and answers your question."),
+            "Assistant engine",
+            Some("Choose Gemini Live for instant spoken replies, or streaming text + TTS."),
             |ui| {
-                let mut prov = view.settings.assistant_provider;
-                let lbl = provider_opts
-                    .iter()
-                    .find_map(|&(pr, l)| (pr == prov).then_some(l))
-                    .unwrap_or(prov.label());
                 if widgets::styled_combo(
                     ui,
-                    "settings_assistant_provider",
-                    &mut prov,
-                    lbl,
-                    175.0,
-                    &provider_opts,
+                    "settings_assistant_engine",
+                    &mut selected_engine,
+                    engine_lbl,
+                    195.0,
+                    &engine_opts,
                 ) {
-                    actions.push(UiAction::SetAssistantProvider(prov));
+                    actions.push(UiAction::SetAssistantEngine {
+                        provider: selected_engine.0,
+                        live_mode: selected_engine.1,
+                    });
                 }
             },
         );
@@ -860,85 +868,143 @@ fn render_general_screen_assistant_card(
                 view.models,
                 |m| actions.push(UiAction::SetAssistantLocalModel(m)),
             );
-        } else if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
-            view.settings.assistant_provider,
-            view.settings.cloud_enabled,
-            view.api_keys_present,
-        ) {
-            ui.add_space(4.0);
-            widgets::badge(
-                ui,
-                p,
-                warn,
-                Some(if is_missing_key { p.rec } else { p.amber }),
-            );
+        } else {
+            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+                view.settings.assistant_provider,
+                view.settings.cloud_enabled,
+                view.api_keys_present,
+            ) {
+                ui.add_space(4.0);
+                widgets::badge(
+                    ui,
+                    p,
+                    warn,
+                    Some(if is_missing_key { p.rec } else { p.amber }),
+                );
+            } else if is_live {
+                ui.add_space(4.0);
+                widgets::badge(
+                    ui,
+                    p,
+                    "Native voice · 15 s warm follow-up",
+                    Some(p.green),
+                );
+            }
+
+            if is_live {
+                ui.add_space(6.0);
+                setting_row(
+                    ui,
+                    p,
+                    "Live model",
+                    Some("Leave blank for Gemini's default native-audio model."),
+                    |ui| {
+                        let live_id = egui::Id::new("settings_assistant_live_model");
+                        let focused = ui.ctx().memory(|m| m.has_focus(live_id));
+                        if !focused
+                            && state.assistant_live_model_error.is_none()
+                            && state.assistant_live_model_input
+                                != view.settings.assistant_live_model
+                        {
+                            state.assistant_live_model_input =
+                                view.settings.assistant_live_model.clone();
+                        }
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut state.assistant_live_model_input)
+                                .id(live_id)
+                                .margin(Margin::symmetric(10, 7))
+                                .hint_text(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL)
+                                .desired_width(190.0),
+                        );
+                        if resp.changed() {
+                            actions.push(UiAction::SetAssistantLiveModel(
+                                state.assistant_live_model_input.clone(),
+                            ));
+                        }
+                    },
+                );
+                if let Some(err) = state.assistant_live_model_error.as_deref() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                }
+            }
         }
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        let mut speak = view.settings.assistant_speak_reply;
-        setting_row(
-            ui,
-            p,
-            "Read answers aloud",
-            Some("Speaks the reply out loud right after answering (press Esc to stop)."),
-            |ui| {
-                if widgets::pill_toggle(ui, p, &mut speak).changed() {
-                    actions.push(UiAction::SetAssistantSpeakReply(speak));
-                }
-            },
-        );
-
-        if speak {
-            ui.add_space(8.0);
+        if is_live {
+            ui.label(
+                RichText::new(
+                    "Gemini Live replies with instant native audio and live transcript (press Esc to stop).",
+                )
+                .size(12.0)
+                .color(p.muted),
+            );
+        } else {
+            let mut speak = view.settings.assistant_speak_reply;
             setting_row(
                 ui,
                 p,
-                "Spoken voice",
-                Some("Built-in Windows voice is free and offline; ElevenLabs uses your API key."),
+                "Read answers aloud",
+                Some("Speaks the reply out loud right after answering (press Esc to stop)."),
                 |ui| {
-                    let mut use_11 = view.settings.assistant_use_elevenlabs;
-                    let opts = [
-                        (false, "Windows voice (free)"),
-                        (true, "ElevenLabs (API)"),
-                    ];
-                    let lbl = if use_11 {
-                        "ElevenLabs (API)"
-                    } else {
-                        "Windows voice (free)"
-                    };
-                    if widgets::styled_combo(
-                        ui,
-                        "settings_assistant_tts",
-                        &mut use_11,
-                        lbl,
-                        175.0,
-                        &opts,
-                    ) {
-                        actions.push(UiAction::SetAssistantUseElevenLabs(use_11));
+                    if widgets::pill_toggle(ui, p, &mut speak).changed() {
+                        actions.push(UiAction::SetAssistantSpeakReply(speak));
                     }
                 },
             );
-            if view.settings.assistant_use_elevenlabs {
-                ui.add_space(4.0);
-                if !view.settings.cloud_enabled {
-                    widgets::badge(
-                        ui,
-                        p,
-                        "Paid cloud AI is off (falls back to Windows voice)",
-                        Some(p.amber),
-                    );
-                } else if !view.elevenlabs_key_present {
-                    widgets::badge(
-                        ui,
-                        p,
-                        "Set ELEVENLABS_API_KEY (falls back to Windows voice)",
-                        Some(p.amber),
-                    );
-                } else {
-                    widgets::badge(ui, p, "ELEVENLABS_API_KEY ready", Some(p.green));
+
+            if speak {
+                ui.add_space(8.0);
+                setting_row(
+                    ui,
+                    p,
+                    "Spoken voice",
+                    Some("Built-in Windows voice is free and offline; ElevenLabs uses your API key."),
+                    |ui| {
+                        let mut use_11 = view.settings.assistant_use_elevenlabs;
+                        let opts = [
+                            (false, "Windows voice (free)"),
+                            (true, "ElevenLabs (API)"),
+                        ];
+                        let lbl = if use_11 {
+                            "ElevenLabs (API)"
+                        } else {
+                            "Windows voice (free)"
+                        };
+                        if widgets::styled_combo(
+                            ui,
+                            "settings_assistant_tts",
+                            &mut use_11,
+                            lbl,
+                            175.0,
+                            &opts,
+                        ) {
+                            actions.push(UiAction::SetAssistantUseElevenLabs(use_11));
+                        }
+                    },
+                );
+                if view.settings.assistant_use_elevenlabs {
+                    ui.add_space(4.0);
+                    if !view.settings.cloud_enabled {
+                        widgets::badge(
+                            ui,
+                            p,
+                            "Paid cloud AI is off (falls back to Windows voice)",
+                            Some(p.amber),
+                        );
+                    } else if !view.elevenlabs_key_present {
+                        widgets::badge(
+                            ui,
+                            p,
+                            "Set ELEVENLABS_API_KEY (falls back to Windows voice)",
+                            Some(p.amber),
+                        );
+                    } else {
+                        widgets::badge(ui, p, "ELEVENLABS_API_KEY ready", Some(p.green));
+                    }
                 }
             }
         }
@@ -3133,7 +3199,8 @@ mod tests {
                 _ => {}
             }
         }
-        for (w, h) in [(900.0, 900.0), (450.0, 1200.0)] {
+        let mut ui_state = SettingsUiState::default();
+        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -3143,7 +3210,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            render_general(ui, &p, &view, &mut actions);
+                            render_general(ui, &p, &view, &mut ui_state, &mut actions);
                         });
                     });
                 },
@@ -3153,9 +3220,44 @@ mod tests {
                 collect(&c.shape, &mut texts);
             }
             let joined = texts.join("\n");
-            assert!(joined.contains("Screen Assistant"));
-            assert!(joined.contains("Capture scope"));
-            assert!(joined.contains("ELEVENLABS_API_KEY ready"));
+            assert!(joined.contains("Screen Assistant"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Capture scope"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Assistant engine"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("ELEVENLABS_API_KEY ready"), "w={w} h={h} got:\n{joined}");
+        }
+
+        // Also verify Gemini Live view shows Live model row and hides Spoken voice row.
+        let mut live_settings = settings.clone();
+        live_settings.assistant_provider = PromptProvider::Gemini;
+        live_settings.assistant_live_mode = true;
+        let live_view = UiView {
+            settings: &live_settings,
+            api_keys_present: (false, false, true),
+            ..view
+        };
+        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general(ui, &p, &live_view, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect(&c.shape, &mut texts);
+            }
+            let joined = texts.join("\n");
+            assert!(joined.contains("Gemini Live (Instant voice)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Live model"), "w={w} h={h} got:\n{joined}");
+            assert!(!joined.contains("Spoken voice"), "w={w} h={h} got:\n{joined}");
         }
     }
 }

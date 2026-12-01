@@ -28,11 +28,13 @@ ureq = { version = "2", features = ["json"] }
 arboard = "3"
 libloading = "0.8"
 regex = "=1.13.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
 tray-icon = "0.19"
 raw-window-handle = "0.6"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

@@ -1,23 +1,29 @@
-//! Cancelable text-to-speech playback for Screen Assistant.
+//! Cancelable streaming text-to-speech playback for Screen Assistant.
 //!
-//! Uses built-in Windows SAPI speech (`ISpVoice`) offline by default ($0), with optional
-//! ElevenLabs (`ELEVENLABS_API_KEY` env var) streaming raw 24 kHz PCM over `cpal` when explicitly
-//! enabled and `cloud_enabled == true`. Drops all audio/COM handles immediately when done or stopped.
+//! Supports:
+//! - Shared `StreamingPcmPlayer` (24 kHz mono i16 PCM -> live `cpal` output stream) used by
+//!   both Gemini Live native audio and chunked ElevenLabs streaming.
+//! - Sentence-by-sentence streaming queue (`TtsStreamHandle`) for Windows SAPI (`ISpVoice`,
+//!   free/offline default) and ElevenLabs (`ELEVENLABS_API_KEY` env var when `cloud_enabled == true`).
+//!
+//! Drops all audio/COM handles immediately when finished or stopped.
 
 use regex::Regex;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 pub const ELEVENLABS_ENV_VAR: &str = "ELEVENLABS_API_KEY";
 const ELEVENLABS_VOICE_ID: &str = "21m00Tcm4TlvDq8ikWAM"; // Rachel (pre-made voice)
 const ELEVENLABS_MODEL_ID: &str = "eleven_flash_v2_5";
-const ELEVENLABS_SAMPLE_RATE: u32 = 24_000;
+const PCM_24K_SAMPLE_RATE: u32 = 24_000;
 const ELEVENLABS_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SPEECH_CHARS: usize = 1200;
 const MAX_ELEVENLABS_PCM_BYTES: u64 = 6 * 1024 * 1024;
+const MIN_SENTENCE_SPLIT_CHARS: usize = 6;
 
 /// Return `true` if `ELEVENLABS_API_KEY` is configured as a non-empty environment variable.
 /// Never returns, formats, or logs the secret value itself.
@@ -47,8 +53,7 @@ pub fn sanitize_for_speech(text: &str) -> String {
         LazyLock::new(|| Regex::new(r"(?m)^\s*(?:[-*+•]\s+|\d+\.\s+)").unwrap());
     static FENCE_LINE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\s*```[^\n]*$").unwrap());
-    static WHITESPACE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let no_fences = FENCE_LINE.replace_all(&normalized, "");
@@ -90,6 +95,100 @@ pub fn sanitize_for_speech(text: &str) -> String {
     collapsed[..cut_byte].trim().to_owned()
 }
 
+fn is_non_sentence_dot(before_dot: &str) -> bool {
+    let token = before_dot
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(['"', '\'', '(', '[']);
+    if token.is_empty() {
+        return false;
+    }
+    if token.contains('.') {
+        return true;
+    }
+    if token.len() == 1 && token.chars().all(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "approx"
+            | "fig" | "no"
+    )
+}
+
+/// Extract complete speakable sentences from an incrementally streamed buffer `buf`, leaving any
+/// unfinished sentence inside `buf`. When `flush` is true, drains the remaining tail as well.
+pub(crate) fn extract_ready_sentences(buf: &mut String, flush: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let leading_ws = buf.len().saturating_sub(buf.trim_start().len());
+        if leading_ws > 0 {
+            buf.drain(..leading_ws);
+        }
+        if buf.is_empty() {
+            break;
+        }
+        let mut split_at: Option<usize> = None;
+        if let Some(para) = buf.find("\n\n") {
+            let clean = buf[..para].trim();
+            if !clean.is_empty() {
+                split_at = Some(para + 2);
+            }
+        }
+        let bytes = buf.as_bytes();
+        for (idx, ch) in buf.char_indices() {
+            if idx < MIN_SENTENCE_SPLIT_CHARS {
+                continue;
+            }
+            if !matches!(ch, '.' | '!' | '?') {
+                continue;
+            }
+            let after_punct = idx + ch.len_utf8();
+            let mut end = after_punct;
+            while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']') {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                continue;
+            }
+            let next_ch = buf[end..].chars().next();
+            if !next_ch.is_some_and(char::is_whitespace) {
+                continue;
+            }
+            if ch == '.' && is_non_sentence_dot(&buf[..idx]) {
+                continue;
+            }
+            split_at = Some(match split_at {
+                Some(prev) => prev.min(end),
+                None => end,
+            });
+            break;
+        }
+        let Some(pos) = split_at else {
+            break;
+        };
+        let chunk = buf[..pos].trim().to_owned();
+        buf.drain(..pos);
+        let trimmed_start = buf.trim_start().len();
+        let drop_ws = buf.len().saturating_sub(trimmed_start);
+        if drop_ws > 0 {
+            buf.drain(..drop_ws);
+        }
+        if !chunk.is_empty() {
+            out.push(chunk);
+        }
+    }
+    if flush {
+        let tail = std::mem::take(buf);
+        let clean = tail.trim();
+        if !clean.is_empty() {
+            out.push(clean.to_owned());
+        }
+    }
+    out
+}
+
 /// Decode mono little-endian 16-bit PCM (`src_rate`), linearly resample to `dst_rate`, and
 /// interleave across `dst_channels` in `[-1.0, 1.0]`.
 pub(crate) fn resample_pcm_i16_mono_to_f32(
@@ -103,7 +202,7 @@ pub(crate) fn resample_pcm_i16_mono_to_f32(
         return Vec::new();
     }
     let mut mono = Vec::with_capacity(mono_len);
-    for pair in pcm_le_bytes.chunks_exact(2) {
+    for pair in pcm_le_bytes.as_chunks::<2>().0 {
         let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
         mono.push(s.clamp(-1.0, 1.0));
     }
@@ -129,6 +228,294 @@ pub(crate) fn resample_pcm_i16_mono_to_f32(
         }
     }
     out
+}
+
+/// Live streaming 24 kHz mono `i16` PCM output player built over `cpal`.
+/// Holds no audio device open before the first chunk arrives and drops `cpal::Stream` on finish/drop.
+pub(crate) struct StreamingPcmPlayer {
+    enabled: bool,
+    stop_flag: Arc<AtomicBool>,
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    stream: Option<cpal::Stream>,
+    dst_rate: u32,
+    dst_channels: usize,
+    carry_byte: Option<u8>,
+}
+
+impl StreamingPcmPlayer {
+    pub(crate) fn new(stop_flag: Arc<AtomicBool>, enabled: bool) -> Self {
+        Self {
+            enabled,
+            stop_flag,
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            stream: None,
+            dst_rate: 48_000,
+            dst_channels: 2,
+            carry_byte: None,
+        }
+    }
+
+    fn ensure_stream(&mut self) -> Result<(), String> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "no default speaker device".to_owned())?;
+        let cfg = device.default_output_config().map_err(|e| e.to_string())?;
+        let fmt = cfg.sample_format();
+        let config: cpal::StreamConfig = cfg.into();
+        self.dst_rate = config.sample_rate.0.max(1);
+        self.dst_channels = config.channels.max(1) as usize;
+
+        let queue_cb = self.queue.clone();
+        let stop_cb = self.stop_flag.clone();
+        let stream = match fmt {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    if stop_cb.load(Ordering::Acquire) {
+                        if let Ok(mut q) = queue_cb.lock() {
+                            q.clear();
+                        }
+                        data.fill(0.0);
+                        return;
+                    }
+                    let mut filled = 0;
+                    if let Ok(mut q) = queue_cb.lock() {
+                        for dst in data.iter_mut() {
+                            if let Some(v) = q.pop_front() {
+                                *dst = v;
+                                filled += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if filled < data.len() {
+                        data[filled..].fill(0.0);
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                &config,
+                move |data: &mut [i16], _| {
+                    if stop_cb.load(Ordering::Acquire) {
+                        if let Ok(mut q) = queue_cb.lock() {
+                            q.clear();
+                        }
+                        data.fill(0);
+                        return;
+                    }
+                    let mut filled = 0;
+                    if let Ok(mut q) = queue_cb.lock() {
+                        for dst in data.iter_mut() {
+                            if let Some(v) = q.pop_front() {
+                                *dst = (v * 32767.0) as i16;
+                                filled += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if filled < data.len() {
+                        data[filled..].fill(0);
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::I32 => device.build_output_stream(
+                &config,
+                move |data: &mut [i32], _| {
+                    if stop_cb.load(Ordering::Acquire) {
+                        if let Ok(mut q) = queue_cb.lock() {
+                            q.clear();
+                        }
+                        data.fill(0);
+                        return;
+                    }
+                    let mut filled = 0;
+                    if let Ok(mut q) = queue_cb.lock() {
+                        for dst in data.iter_mut() {
+                            if let Some(v) = q.pop_front() {
+                                *dst = (v * i32::MAX as f32) as i32;
+                                filled += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if filled < data.len() {
+                        data[filled..].fill(0);
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_output_stream(
+                &config,
+                move |data: &mut [u16], _| {
+                    if stop_cb.load(Ordering::Acquire) {
+                        if let Ok(mut q) = queue_cb.lock() {
+                            q.clear();
+                        }
+                        data.fill(u16::MAX / 2);
+                        return;
+                    }
+                    let mut filled = 0;
+                    if let Ok(mut q) = queue_cb.lock() {
+                        for dst in data.iter_mut() {
+                            if let Some(v) = q.pop_front() {
+                                *dst = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * u16::MAX as f32) as u16;
+                                filled += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if filled < data.len() {
+                        data[filled..].fill(u16::MAX / 2);
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            _ => return Err("unsupported speaker format".into()),
+        }
+        .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    pub(crate) fn push_pcm_24k(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if !self.enabled || self.stop_flag.load(Ordering::Acquire) || bytes.is_empty() {
+            return Ok(());
+        }
+        let aligned = align_pcm_bytes(bytes, &mut self.carry_byte);
+        if aligned.is_empty() {
+            return Ok(());
+        }
+        self.ensure_stream()?;
+        let floats = resample_pcm_i16_mono_to_f32(
+            &aligned,
+            PCM_24K_SAMPLE_RATE,
+            self.dst_rate,
+            self.dst_channels,
+        );
+        if !floats.is_empty() {
+            if let Ok(mut q) = self.queue.lock() {
+                q.extend(floats);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_until_drained(mut self) {
+        if !self.enabled || self.stream.is_none() {
+            return;
+        }
+        let max_wait = Duration::from_secs(90);
+        let started = std::time::Instant::now();
+        while !self.stop_flag.load(Ordering::Acquire) && started.elapsed() < max_wait {
+            let empty = self.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
+            if empty {
+                let tail_start = std::time::Instant::now();
+                while !self.stop_flag.load(Ordering::Acquire)
+                    && tail_start.elapsed() < Duration::from_millis(220)
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+        self.stream.take();
+    }
+}
+
+pub(crate) fn align_pcm_bytes(bytes: &[u8], carry: &mut Option<u8>) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(bytes.len() + usize::from(carry.is_some()));
+    if let Some(prev) = carry.take() {
+        combined.push(prev);
+    }
+    combined.extend_from_slice(bytes);
+    if combined.len() % 2 == 1 {
+        *carry = combined.pop();
+    }
+    combined
+}
+
+/// Handle for pushing text deltas or finished sentences into an active TTS worker.
+pub struct TtsStreamHandle {
+    tx: Option<mpsc::Sender<String>>,
+    buf: String,
+    remaining_chars: usize,
+    enabled: bool,
+}
+
+impl TtsStreamHandle {
+    /// Push a partial AI text chunk; complete sentences are queued for speech immediately.
+    pub fn push_delta(&mut self, delta: &str) {
+        if !self.enabled || delta.is_empty() || self.remaining_chars == 0 {
+            return;
+        }
+        let max_raw = MAX_SPEECH_CHARS.saturating_mul(4);
+        let avail_raw = max_raw.saturating_sub(self.buf.len());
+        if avail_raw > 0 {
+            for ch in delta.chars() {
+                if self.buf.len() + ch.len_utf8() > max_raw {
+                    break;
+                }
+                self.buf.push(ch);
+            }
+        }
+        for sentence in extract_ready_sentences(&mut self.buf, false) {
+            self.send_sentence(sentence);
+        }
+    }
+
+    fn send_sentence(&mut self, raw: String) {
+        if self.remaining_chars == 0 {
+            return;
+        }
+        let clean = sanitize_for_speech(&raw);
+        if clean.is_empty() {
+            return;
+        }
+        let clipped: String = clean.chars().take(self.remaining_chars).collect();
+        self.remaining_chars = self.remaining_chars.saturating_sub(clipped.chars().count());
+        if !clipped.is_empty() {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(clipped);
+            }
+        }
+    }
+
+    /// Flush any remaining text and close the queue cleanly so the TTS worker exits after draining.
+    pub fn finish(mut self) {
+        if self.enabled {
+            for sentence in extract_ready_sentences(&mut self.buf, true) {
+                self.send_sentence(sentence);
+            }
+        }
+        self.tx.take();
+    }
+}
+
+impl Drop for TtsStreamHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+    }
 }
 
 #[derive(Default)]
@@ -188,20 +575,21 @@ impl TtsSpeaker {
         self.speaking.store(false, Ordering::Release);
     }
 
-    /// Speak `text` asynchronously on a short-lived worker thread. Stops any earlier utterance first.
-    pub fn speak(
+    /// Open a streaming sentence-by-sentence TTS queue. Cancels any prior playback first.
+    pub fn begin_stream(
         &self,
-        text: &str,
         use_elevenlabs: bool,
         cloud_enabled: bool,
         on_done: impl Fn() + Send + Sync + 'static,
-    ) {
-        let clean = sanitize_for_speech(text);
-        if !self.enabled || clean.is_empty() {
-            return;
+    ) -> TtsStreamHandle {
+        if !self.enabled {
+            return TtsStreamHandle {
+                tx: None,
+                buf: String::new(),
+                remaining_chars: 0,
+                enabled: false,
+            };
         }
-        let on_done: Arc<dyn Fn() + Send + Sync> = Arc::new(on_done);
-        let on_done_worker = on_done.clone();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let my_gen = {
@@ -223,60 +611,23 @@ impl TtsSpeaker {
         }
         self.speaking.store(true, Ordering::Release);
 
+        let (tx, rx) = mpsc::channel::<String>();
         let active_gen = self.active_gen.clone();
         let speaking = self.speaking.clone();
         let last_note = self.last_note.clone();
+        let on_done: Arc<dyn Fn() + Send + Sync> = Arc::new(on_done);
+        let on_done_worker = on_done.clone();
 
         if std::thread::Builder::new()
-            .name("tts-speak".into())
+            .name("tts-stream".into())
             .spawn(move || {
-                let set_note = |msg: String| {
-                    if let Ok(mut slot) = last_note.lock() {
-                        *slot = Some(msg);
-                    }
-                };
-
-                let mut spoke_elevenlabs = false;
-                if use_elevenlabs {
-                    if !cloud_enabled {
-                        set_note("Paid cloud AI is off — spoke with Windows voice.".into());
-                    } else if let Some(key) = elevenlabs_key() {
-                        match fetch_elevenlabs_pcm(&key, &clean, &stop_flag) {
-                            Ok(pcm) => {
-                                if !stop_flag.load(Ordering::Acquire) {
-                                    match play_pcm_24k_cancellable(&pcm, &stop_flag) {
-                                        Ok(()) => spoke_elevenlabs = true,
-                                        Err(e) => {
-                                            set_note(format!(
-                                                "Audio output unavailable ({e}) — tried Windows voice."
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    spoke_elevenlabs = true;
-                                }
-                            }
-                            Err(err) => {
-                                if !stop_flag.load(Ordering::Acquire) {
-                                    set_note(format!(
-                                        "{err} — spoke with Windows voice."
-                                    ));
-                                }
-                            }
-                        }
-                    } else {
-                        set_note(format!(
-                            "Set {ELEVENLABS_ENV_VAR} to use ElevenLabs — spoke with Windows voice."
-                        ));
-                    }
-                }
-
-                if !spoke_elevenlabs && !stop_flag.load(Ordering::Acquire) {
-                    if let Err(err) = speak_windows_sapi(&clean, &stop_flag) {
-                        set_note(format!("Spoken playback unavailable ({err})."));
-                    }
-                }
-
+                run_tts_stream_worker(
+                    rx,
+                    use_elevenlabs,
+                    cloud_enabled,
+                    &stop_flag,
+                    &last_note,
+                );
                 if active_gen.load(Ordering::Acquire) == my_gen {
                     speaking.store(false, Ordering::Release);
                 }
@@ -288,7 +639,37 @@ impl TtsSpeaker {
                 self.speaking.store(false, Ordering::Release);
             }
             on_done();
+            return TtsStreamHandle {
+                tx: None,
+                buf: String::new(),
+                remaining_chars: 0,
+                enabled: false,
+            };
         }
+
+        TtsStreamHandle {
+            tx: Some(tx),
+            buf: String::new(),
+            remaining_chars: MAX_SPEECH_CHARS,
+            enabled: true,
+        }
+    }
+
+    /// Speak a complete text block asynchronously on a short-lived worker thread.
+    pub fn speak(
+        &self,
+        text: &str,
+        use_elevenlabs: bool,
+        cloud_enabled: bool,
+        on_done: impl Fn() + Send + Sync + 'static,
+    ) {
+        let clean = sanitize_for_speech(text);
+        if !self.enabled || clean.is_empty() {
+            return;
+        }
+        let mut handle = self.begin_stream(use_elevenlabs, cloud_enabled, on_done);
+        handle.send_sentence(clean);
+        handle.finish();
     }
 }
 
@@ -298,13 +679,97 @@ impl Drop for TtsSpeaker {
     }
 }
 
-fn fetch_elevenlabs_pcm(
+fn run_tts_stream_worker(
+    rx: mpsc::Receiver<String>,
+    mut try_elevenlabs: bool,
+    cloud_enabled: bool,
+    stop_flag: &Arc<AtomicBool>,
+    last_note: &Arc<Mutex<Option<String>>>,
+) {
+    let set_note = |msg: String| {
+        if let Ok(mut slot) = last_note.lock() {
+            if slot.is_none() {
+                *slot = Some(msg);
+            }
+        }
+    };
+
+    let mut eleven_key: Option<String> = None;
+    if try_elevenlabs {
+        if !cloud_enabled {
+            set_note("Paid cloud AI is off — spoke with Windows voice.".into());
+            try_elevenlabs = false;
+        } else if let Some(key) = elevenlabs_key() {
+            eleven_key = Some(key);
+        } else {
+            set_note(format!(
+                "Set {ELEVENLABS_ENV_VAR} to use ElevenLabs — spoke with Windows voice."
+            ));
+            try_elevenlabs = false;
+        }
+    }
+
+    let mut player = if try_elevenlabs {
+        Some(StreamingPcmPlayer::new(stop_flag.clone(), true))
+    } else {
+        None
+    };
+
+    while !stop_flag.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(sentence) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut spoke = false;
+                if try_elevenlabs {
+                    if let (Some(key), Some(pl)) = (eleven_key.as_deref(), player.as_mut()) {
+                        match stream_elevenlabs_into_player(key, &sentence, pl, stop_flag) {
+                            Ok(()) => spoke = true,
+                            Err((err, audio_sent)) => {
+                                try_elevenlabs = false;
+                                if let Some(old_pl) = player.take() {
+                                    old_pl.wait_until_drained();
+                                }
+                                if audio_sent {
+                                    // Partial ElevenLabs audio already played; don't repeat this sentence.
+                                    spoke = true;
+                                    if !stop_flag.load(Ordering::Acquire) {
+                                        set_note(format!(
+                                            "{err} — switched remaining sentences to Windows voice."
+                                        ));
+                                    }
+                                } else if !stop_flag.load(Ordering::Acquire) {
+                                    set_note(format!("{err} — spoke with Windows voice."));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !spoke && !stop_flag.load(Ordering::Acquire) {
+                    if let Err(err) = speak_windows_sapi(&sentence, stop_flag) {
+                        set_note(format!("Spoken playback unavailable ({err})."));
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if let Some(pl) = player.take() {
+        pl.wait_until_drained();
+    }
+}
+
+fn stream_elevenlabs_into_player(
     key: &str,
     text: &str,
+    player: &mut StreamingPcmPlayer,
     stop_flag: &Arc<AtomicBool>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(), (String, bool)> {
     if stop_flag.load(Ordering::Acquire) {
-        return Err("Spoken reply canceled".into());
+        return Err(("Spoken reply canceled".into(), false));
     }
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
@@ -324,175 +789,53 @@ fn fetch_elevenlabs_pcm(
         .set("xi-api-key", key)
         .set("Accept", "application/octet-stream")
         .send_json(body)
-        .map_err(|e| match e {
-            ureq::Error::Status(401 | 403, _) => {
-                "ElevenLabs rejected ELEVENLABS_API_KEY".to_owned()
-            }
-            ureq::Error::Status(429, _) => "ElevenLabs rate or quota limit reached".to_owned(),
-            ureq::Error::Status(code, _) => format!("ElevenLabs returned HTTP {code}"),
-            ureq::Error::Transport(_) => "ElevenLabs could not be reached".to_owned(),
+        .map_err(|e| {
+            let msg = match e {
+                ureq::Error::Status(401 | 403, _) => {
+                    "ElevenLabs rejected ELEVENLABS_API_KEY".to_owned()
+                }
+                ureq::Error::Status(429, _) => "ElevenLabs rate or quota limit reached".to_owned(),
+                ureq::Error::Status(code, _) => format!("ElevenLabs returned HTTP {code}"),
+                ureq::Error::Transport(_) => "ElevenLabs could not be reached".to_owned(),
+            };
+            (msg, false)
         })?;
 
-    let mut pcm = Vec::new();
-    let read = resp
-        .into_reader()
-        .take(MAX_ELEVENLABS_PCM_BYTES + 1)
-        .read_to_end(&mut pcm)
-        .map_err(|_| "Failed while reading ElevenLabs audio stream".to_owned())?;
-    if read as u64 > MAX_ELEVENLABS_PCM_BYTES {
-        return Err("ElevenLabs audio exceeded the 6 MB safety limit".into());
-    }
-    if pcm.len() < 2 {
-        return Err("ElevenLabs returned empty audio".into());
-    }
-    Ok(pcm)
-}
-
-fn play_pcm_24k_cancellable(pcm_le_bytes: &[u8], stop_flag: &Arc<AtomicBool>) -> Result<(), String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default speaker device".to_owned())?;
-    let cfg = device.default_output_config().map_err(|e| e.to_string())?;
-    let fmt = cfg.sample_format();
-    let config: cpal::StreamConfig = cfg.into();
-    let dst_rate = config.sample_rate.0.max(1);
-    let dst_channels = config.channels.max(1) as usize;
-
-    let samples = Arc::new(resample_pcm_i16_mono_to_f32(
-        pcm_le_bytes,
-        ELEVENLABS_SAMPLE_RATE,
-        dst_rate,
-        dst_channels,
-    ));
-    if samples.is_empty() {
-        return Ok(());
-    }
-    let total_samples = samples.len();
-    let cursor = Arc::new(AtomicUsize::new(0));
-    let done_flag = Arc::new(AtomicBool::new(false));
-
-    let s_ref = samples.clone();
-    let c_ref = cursor.clone();
-    let d_ref = done_flag.clone();
-    let sf_ref = stop_flag.clone();
-
-    let next_slice = move |len: usize| -> (usize, usize) {
-        if sf_ref.load(Ordering::Acquire) {
-            d_ref.store(true, Ordering::Release);
-            return (0, 0);
+    let mut reader = resp.into_reader().take(MAX_ELEVENLABS_PCM_BYTES + 1);
+    let mut chunk = [0u8; 4096];
+    let mut total_bytes: u64 = 0;
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return Ok(());
         }
-        let start = c_ref.load(Ordering::Relaxed);
-        if start >= s_ref.len() {
-            d_ref.store(true, Ordering::Release);
-            return (start, start);
-        }
-        let end = (start + len).min(s_ref.len());
-        c_ref.store(end, Ordering::Relaxed);
-        if end >= s_ref.len() {
-            d_ref.store(true, Ordering::Release);
-        }
-        (start, end)
-    };
-
-    let s_cb = samples.clone();
-    let stream = match fmt {
-        cpal::SampleFormat::F32 => {
-            let next = next_slice;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    let (start, end) = next(data.len());
-                    let count = end.saturating_sub(start);
-                    if count > 0 {
-                        data[..count].copy_from_slice(&s_cb[start..end]);
-                    }
-                    if count < data.len() {
-                        data[count..].fill(0.0);
-                    }
-                },
-                |_| {},
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let next = next_slice;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    let (start, end) = next(data.len());
-                    let count = end.saturating_sub(start);
-                    for (dst, &src) in data[..count].iter_mut().zip(&s_cb[start..end]) {
-                        *dst = (src * 32767.0) as i16;
-                    }
-                    if count < data.len() {
-                        data[count..].fill(0);
-                    }
-                },
-                |_| {},
-                None,
-            )
-        }
-        cpal::SampleFormat::I32 => {
-            let next = next_slice;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [i32], _| {
-                    let (start, end) = next(data.len());
-                    let count = end.saturating_sub(start);
-                    for (dst, &src) in data[..count].iter_mut().zip(&s_cb[start..end]) {
-                        *dst = (src * i32::MAX as f32) as i32;
-                    }
-                    if count < data.len() {
-                        data[count..].fill(0);
-                    }
-                },
-                |_| {},
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let next = next_slice;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [u16], _| {
-                    let (start, end) = next(data.len());
-                    let count = end.saturating_sub(start);
-                    for (dst, &src) in data[..count].iter_mut().zip(&s_cb[start..end]) {
-                        *dst = ((src * 0.5 + 0.5).clamp(0.0, 1.0) * u16::MAX as f32) as u16;
-                    }
-                    if count < data.len() {
-                        data[count..].fill(u16::MAX / 2);
-                    }
-                },
-                |_| {},
-                None,
-            )
-        }
-        _ => return Err("unsupported speaker format".into()),
-    }
-    .map_err(|e| e.to_string())?;
-
-    stream.play().map_err(|e| e.to_string())?;
-    let max_wait = Duration::from_secs_f64(
-        (total_samples as f64 / (dst_rate as f64 * dst_channels as f64)) + 2.0,
-    );
-    let started = std::time::Instant::now();
-    while !stop_flag.load(Ordering::Acquire) && started.elapsed() < max_wait {
-        if done_flag.load(Ordering::Acquire) {
-            let drain_start = std::time::Instant::now();
-            while !stop_flag.load(Ordering::Acquire)
-                && drain_start.elapsed() < Duration::from_millis(220)
-            {
-                std::thread::sleep(Duration::from_millis(25));
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_ELEVENLABS_PCM_BYTES {
+                    return Err((
+                        "ElevenLabs audio exceeded the 6 MB safety limit".into(),
+                        total_bytes > n as u64,
+                    ));
+                }
+                if let Err(err) = player.push_pcm_24k(&chunk[..n]) {
+                    return Err((err, total_bytes > n as u64));
+                }
             }
-            break;
+            Err(_) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                return Err((
+                    "Failed while streaming ElevenLabs audio".into(),
+                    total_bytes > 0,
+                ));
+            }
         }
-        std::thread::sleep(Duration::from_millis(25));
     }
-    drop(stream);
+    if total_bytes < 2 && !stop_flag.load(Ordering::Acquire) {
+        return Err(("ElevenLabs returned empty audio".into(), false));
+    }
     Ok(())
 }
 
@@ -598,8 +941,41 @@ mod tests {
     }
 
     #[test]
+    fn extract_ready_sentences_respects_decimals_abbreviations_and_flush() {
+        let mut buf = String::from("Version v1.3.0 is faster, e.g. with Dr. Smith! Check src/app.rs now. Next thought");
+        let ready = extract_ready_sentences(&mut buf, false);
+        assert_eq!(
+            ready,
+            vec![
+                "Version v1.3.0 is faster, e.g. with Dr. Smith!",
+                "Check src/app.rs now.",
+            ]
+        );
+        assert_eq!(buf, "Next thought");
+        assert_eq!(extract_ready_sentences(&mut buf, true), vec!["Next thought"]);
+        assert!(buf.is_empty());
+
+        let mut leading = String::from("\n\nFirst paragraph.\n\nSecond sentence still typing");
+        assert_eq!(
+            extract_ready_sentences(&mut leading, false),
+            vec!["First paragraph."]
+        );
+        assert_eq!(leading, "Second sentence still typing");
+    }
+
+    #[test]
+    fn align_pcm_bytes_handles_odd_chunk_boundaries() {
+        let mut carry = None;
+        let a = align_pcm_bytes(&[1, 2, 3], &mut carry);
+        assert_eq!(a, vec![1, 2]);
+        assert_eq!(carry, Some(3));
+        let b = align_pcm_bytes(&[4, 5, 6], &mut carry);
+        assert_eq!(b, vec![3, 4, 5, 6]);
+        assert_eq!(carry, None);
+    }
+
+    #[test]
     fn resample_pcm_i16_mono_to_f32_scales_and_interleaves() {
-        // 4 mono samples at 24 kHz -> 8 stereo frames at 48 kHz = 16 floats
         let mut bytes = Vec::new();
         for s in [0i16, 16384, -16384, 32767] {
             bytes.extend_from_slice(&s.to_le_bytes());
@@ -612,10 +988,13 @@ mod tests {
     }
 
     #[test]
-    fn disabled_tts_speaker_is_safe_and_silent() {
+    fn disabled_tts_speaker_and_stream_are_safe_and_silent() {
         let tts = TtsSpeaker::disabled();
         assert!(!tts.is_speaking());
         tts.speak("Hello world", true, true, || {});
+        let mut stream = tts.begin_stream(true, true, || {});
+        stream.push_delta("First sentence. Second part");
+        stream.finish();
         assert!(!tts.is_speaking());
         assert!(tts.take_note().is_none());
         tts.stop();

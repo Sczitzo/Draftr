@@ -13,6 +13,7 @@ mod diagnostics;
 mod engine;
 mod file_import;
 mod formatting;
+mod gemini_live;
 #[cfg(windows)]
 mod history_icon;
 mod lantern;

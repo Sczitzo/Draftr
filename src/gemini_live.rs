@@ -1,0 +1,1191 @@
+//! Pure-Rust on-demand Gemini Live API WebSocket client (`BidiGenerateContent`).
+//!
+//! Connects strictly on Screen Assistant hotkey press, streams captured JPEG + live 16 kHz PCM
+//! microphone audio while held, plays Gemini's native 24 kHz voice immediately upon release, stays
+//! warm for 15 s for instant follow-up turns on the same socket, and closes cleanly ($0 idle cost).
+
+use crate::audio::LiveTap;
+use crate::screen_capture::CapturedScreen;
+use crate::tts::StreamingPcmPlayer;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::io::ErrorKind;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{ClientRequestBuilder, Message, WebSocket};
+
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-2.5-flash-native-audio-preview-12-2025";
+const GEMINI_LIVE_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const WARM_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+const TURN_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+const MIN_STREAM_SAMPLES: usize = 320; // 20 ms at 16 kHz
+
+static RUSTLS_INIT: Once = Once::new();
+
+fn ensure_rustls_provider() {
+    RUSTLS_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Validate a custom Gemini Live model ID (empty string means use `DEFAULT_GEMINI_LIVE_MODEL`).
+pub fn validate_live_model(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Gemini Live model name contains invalid characters.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn effective_live_model(configured: &str) -> &str {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        DEFAULT_GEMINI_LIVE_MODEL
+    } else {
+        trimmed
+    }
+}
+
+/// Encode mono `f32` audio samples in `[-1.0, 1.0]` as signed 16-bit little-endian PCM bytes.
+pub(crate) fn f32_to_pcm16_le(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        let scaled = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&scaled.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn build_setup_message(model: &str, system_instruction: &str) -> Value {
+    let full_model = if model.starts_with("models/") {
+        model.to_owned()
+    } else {
+        format!("models/{model}")
+    };
+    json!({
+        "setup": {
+            "model": full_model,
+            "generationConfig": {
+                "responseModalities": ["AUDIO"]
+            },
+            "systemInstruction": {
+                "parts": [{"text": system_instruction}]
+            },
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "disabled": true
+                }
+            },
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {}
+        }
+    })
+}
+
+pub(crate) fn build_video_message(mime_type: &str, image_b64: &str) -> Value {
+    json!({
+        "realtimeInput": {
+            "video": {
+                "mimeType": mime_type,
+                "data": image_b64
+            }
+        }
+    })
+}
+
+pub(crate) fn build_activity_start_message() -> Value {
+    json!({
+        "realtimeInput": {
+            "activityStart": {}
+        }
+    })
+}
+
+pub(crate) fn build_audio_message(pcm16_b64: &str) -> Value {
+    json!({
+        "realtimeInput": {
+            "audio": {
+                "mimeType": "audio/pcm;rate=16000",
+                "data": pcm16_b64
+            }
+        }
+    })
+}
+
+pub(crate) fn build_activity_end_message() -> Value {
+    json!({
+        "realtimeInput": {
+            "activityEnd": {}
+        }
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LiveServerEvent {
+    SetupComplete,
+    InputTranscript(String),
+    OutputTranscript(String),
+    AudioPcm24k(Vec<u8>),
+    TurnComplete,
+    GoAway,
+    Error(String),
+}
+
+fn get_obj<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
+    let c = &v[camel];
+    if !c.is_null() { c } else { &v[snake] }
+}
+
+pub(crate) fn parse_server_message(text: &str) -> Vec<LiveServerEvent> {
+    let mut events = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return events;
+    };
+    if let Some(err_obj) = v.get("error").filter(|e| !e.is_null()) {
+        let raw_msg = err_obj["message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Gemini Live returned an error.");
+        let clean = crate::cleanup::sanitize_provider_detail(raw_msg);
+        events.push(LiveServerEvent::Error(if clean.is_empty() {
+            "Gemini Live returned an error.".into()
+        } else {
+            clean
+        }));
+    }
+    if !get_obj(&v, "setupComplete", "setup_complete").is_null() {
+        events.push(LiveServerEvent::SetupComplete);
+    }
+    if !get_obj(&v, "goAway", "go_away").is_null() {
+        events.push(LiveServerEvent::GoAway);
+    }
+    let sc = get_obj(&v, "serverContent", "server_content");
+    if sc.is_object() {
+        let in_tx = get_obj(sc, "inputTranscription", "input_transcription");
+        if let Some(t) = in_tx["text"].as_str().filter(|s| !s.is_empty()) {
+            events.push(LiveServerEvent::InputTranscript(t.to_owned()));
+        }
+        let mt = get_obj(sc, "modelTurn", "model_turn");
+        if let Some(parts) = mt["parts"].as_array() {
+            for part in parts {
+                let inline = get_obj(part, "inlineData", "inline_data");
+                let mime = get_obj(inline, "mimeType", "mime_type")
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if mime.starts_with("audio/pcm") {
+                    if let Some(b64) = inline["data"].as_str() {
+                        if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if !pcm.is_empty() {
+                                events.push(LiveServerEvent::AudioPcm24k(pcm));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let out_tx = get_obj(sc, "outputTranscription", "output_transcription");
+        if let Some(t) = out_tx["text"].as_str().filter(|s| !s.is_empty()) {
+            events.push(LiveServerEvent::OutputTranscript(t.to_owned()));
+        }
+        let tc = get_obj(sc, "turnComplete", "turn_complete");
+        if tc.as_bool() == Some(true) || tc.is_object() {
+            events.push(LiveServerEvent::TurnComplete);
+        }
+    }
+    events
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveTurnResult {
+    Ok {
+        question: String,
+        answer: String,
+        model_label: String,
+        tts_note: Option<String>,
+    },
+    Canceled,
+    FallbackError(String),
+}
+
+pub struct LiveTurnStart {
+    pub api_key: String,
+    pub model: String,
+    pub screenshot: CapturedScreen,
+    pub tap: LiveTap,
+    pub on_progress: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_repaint: Arc<dyn Fn() + Send + Sync>,
+}
+
+enum FinishSignal {
+    Finish(Vec<f32>),
+    Cancel,
+}
+
+struct TurnSpec {
+    api_key: String,
+    model: String,
+    screenshot: CapturedScreen,
+    tap: LiveTap,
+    on_progress: Arc<dyn Fn(String, String) + Send + Sync>,
+    on_repaint: Arc<dyn Fn() + Send + Sync>,
+    stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    finish_rx: mpsc::Receiver<FinishSignal>,
+    result_tx: mpsc::SyncSender<LiveTurnResult>,
+}
+
+enum WorkerMsg {
+    Turn(Box<TurnSpec>),
+    Shutdown,
+}
+
+#[derive(Default)]
+struct LiveInner {
+    worker_tx: Option<mpsc::Sender<WorkerMsg>>,
+    worker_gen: u64,
+    warm_model: String,
+    warm_key: String,
+    current_stop: Option<Arc<AtomicBool>>,
+    current_cancel: Option<Arc<AtomicBool>>,
+}
+
+struct ActiveTurnHandle {
+    finish_tx: mpsc::SyncSender<FinishSignal>,
+    result_rx: mpsc::Receiver<LiveTurnResult>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+pub struct LiveManager {
+    enabled: bool,
+    ws_url: String,
+    state: Arc<Mutex<LiveInner>>,
+    active_turn: Mutex<Option<ActiveTurnHandle>>,
+    speaking: Arc<AtomicBool>,
+}
+
+impl LiveManager {
+    pub fn new() -> Self {
+        Self::with_url(GEMINI_LIVE_WS_URL, true)
+    }
+
+    pub fn disabled() -> Self {
+        Self::with_url(GEMINI_LIVE_WS_URL, false)
+    }
+
+    pub(crate) fn with_url(ws_url: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            enabled,
+            ws_url: ws_url.into(),
+            state: Arc::new(Mutex::new(LiveInner::default())),
+            active_turn: Mutex::new(None),
+            speaking: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.enabled && self.speaking.load(Ordering::Acquire)
+    }
+
+    pub fn stop_playback(&self) {
+        if let Ok(st) = self.state.lock() {
+            if let Some(flag) = &st.current_stop {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.speaking.store(false, Ordering::Release);
+    }
+
+    pub fn cancel_turn(&self) {
+        if let Ok(mut active) = self.active_turn.lock() {
+            if let Some(handle) = active.take() {
+                handle.cancel_flag.store(true, Ordering::Release);
+                let _ = handle.finish_tx.try_send(FinishSignal::Cancel);
+            }
+        }
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(flag) = &st.current_stop {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(cancel) = &st.current_cancel {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(tx) = st.worker_tx.take() {
+                let _ = tx.send(WorkerMsg::Shutdown);
+            }
+            st.warm_key.clear();
+            st.warm_model.clear();
+        }
+        self.speaking.store(false, Ordering::Release);
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel_turn();
+    }
+
+    pub fn start_turn(&self, req: LiveTurnStart) -> Result<(), String> {
+        if !self.enabled {
+            return Err("Live voice mode is disabled in preview mode.".into());
+        }
+        if let Ok(mut active) = self.active_turn.lock() {
+            if let Some(handle) = active.take() {
+                handle.cancel_flag.store(true, Ordering::Release);
+                let _ = handle.finish_tx.try_send(FinishSignal::Cancel);
+            }
+        }
+        if let Ok(st) = self.state.lock() {
+            if let Some(flag) = &st.current_stop {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.speaking.store(false, Ordering::Release);
+
+        let (finish_tx, finish_rx) = mpsc::sync_channel::<FinishSignal>(1);
+        let (result_tx, result_rx) = mpsc::sync_channel::<LiveTurnResult>(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        let model = effective_live_model(&req.model).to_owned();
+        let spec = Box::new(TurnSpec {
+            api_key: req.api_key.clone(),
+            model: model.clone(),
+            screenshot: req.screenshot,
+            tap: req.tap,
+            on_progress: req.on_progress,
+            on_repaint: req.on_repaint,
+            stop_flag: stop_flag.clone(),
+            cancel_flag: cancel_flag.clone(),
+            finish_rx,
+            result_tx,
+        });
+
+        let mut st = self.state.lock().unwrap();
+        st.current_stop = Some(stop_flag);
+        st.current_cancel = Some(cancel_flag.clone());
+
+        let mut pending = Some(spec);
+        if st.warm_model == model && st.warm_key == req.api_key {
+            if let Some(tx) = st.worker_tx.as_ref() {
+                match tx.send(WorkerMsg::Turn(pending.take().unwrap())) {
+                    Ok(()) => {}
+                    Err(mpsc::SendError(WorkerMsg::Turn(returned))) => {
+                        pending = Some(returned);
+                        st.worker_tx = None;
+                    }
+                    Err(mpsc::SendError(WorkerMsg::Shutdown)) => unreachable!(),
+                }
+            }
+        } else if let Some(old_tx) = st.worker_tx.take() {
+            let _ = old_tx.send(WorkerMsg::Shutdown);
+        }
+
+        if let Some(first_turn) = pending {
+            st.worker_gen = st.worker_gen.wrapping_add(1).max(1);
+            let my_gen = st.worker_gen;
+            let (tx, rx) = mpsc::channel::<WorkerMsg>();
+            st.worker_tx = Some(tx.clone());
+            st.warm_model = model.clone();
+            st.warm_key = req.api_key;
+            let _ = tx.send(WorkerMsg::Turn(first_turn));
+
+            let ws_url = self.ws_url.clone();
+            let state_arc = self.state.clone();
+            let speaking_arc = self.speaking.clone();
+            let player_audio_enabled = !ws_url.starts_with("ws://127.0.0.1:");
+
+            if std::thread::Builder::new()
+                .name("gemini-live".into())
+                .spawn(move || {
+                    run_live_worker(
+                        ws_url,
+                        model,
+                        Arc::clone(&state_arc),
+                        my_gen,
+                        rx,
+                        speaking_arc,
+                        player_audio_enabled,
+                    );
+                    if let Ok(mut guard) = state_arc.lock() {
+                        if guard.worker_gen == my_gen {
+                            guard.worker_tx = None;
+                            guard.warm_key.clear();
+                            guard.warm_model.clear();
+                        }
+                    }
+                })
+                .is_err()
+            {
+                st.worker_tx = None;
+                st.warm_key.clear();
+                st.warm_model.clear();
+                return Err("Could not start Gemini Live worker thread.".into());
+            }
+        }
+
+        *self.active_turn.lock().unwrap() = Some(ActiveTurnHandle {
+            finish_tx,
+            result_rx,
+            cancel_flag,
+        });
+        Ok(())
+    }
+
+    /// Signal end of spoken input (carrying final 16 kHz mic samples) and await the streaming reply.
+    pub fn finish_turn(&self, final_samples_16k: &[f32], is_silent: bool) -> LiveTurnResult {
+        let handle = self.active_turn.lock().unwrap().take();
+        let Some(handle) = handle else {
+            return LiveTurnResult::FallbackError("Live voice turn was not started.".into());
+        };
+        if is_silent {
+            handle.cancel_flag.store(true, Ordering::Release);
+            let _ = handle.finish_tx.try_send(FinishSignal::Cancel);
+            return LiveTurnResult::Canceled;
+        }
+        let _ = handle
+            .finish_tx
+            .try_send(FinishSignal::Finish(final_samples_16k.to_vec()));
+        match handle
+            .result_rx
+            .recv_timeout(TURN_REPLY_TIMEOUT + SETUP_TIMEOUT)
+        {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                LiveTurnResult::FallbackError("Gemini Live session ended unexpectedly.".into())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                handle.cancel_flag.store(true, Ordering::Release);
+                LiveTurnResult::FallbackError("Gemini Live timed out waiting for a reply.".into())
+            }
+        }
+    }
+}
+
+impl Drop for LiveManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn set_ws_read_timeout(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, dur: Option<Duration>) {
+    let tcp = match ws.get_mut() {
+        MaybeTlsStream::Plain(s) => s,
+        MaybeTlsStream::Rustls(s) => s.get_mut(),
+        _ => return,
+    };
+    let _ = tcp.set_read_timeout(dur);
+}
+
+fn ws_send_json(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    value: &Value,
+) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    ws.send(Message::Text(text.into()))
+        .map_err(|_| "Gemini Live socket send failed".to_owned())
+}
+
+fn ws_read_events(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+) -> Result<Option<(bool, Vec<LiveServerEvent>)>, String> {
+    match ws.read() {
+        Ok(Message::Text(t)) => Ok(Some((false, parse_server_message(&t)))),
+        Ok(Message::Binary(b)) => {
+            if let Ok(t) = std::str::from_utf8(&b) {
+                Ok(Some((false, parse_server_message(t))))
+            } else {
+                Ok(Some((false, Vec::new())))
+            }
+        }
+        Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => Ok(Some((false, Vec::new()))),
+        Ok(Message::Close(_)) => Ok(Some((true, Vec::new()))),
+        Err(tungstenite::Error::Io(e))
+            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+        {
+            Ok(None)
+        }
+        Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+            Ok(Some((true, Vec::new())))
+        }
+        Err(_) => Err("Gemini Live connection interrupted".into()),
+    }
+}
+
+fn connect_and_setup(
+    ws_url: &str,
+    api_key: &str,
+    model: &str,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    ensure_rustls_provider();
+    let uri: tungstenite::http::Uri = ws_url
+        .parse()
+        .map_err(|_| "Invalid Gemini Live endpoint URL.".to_owned())?;
+    let is_wss = uri.scheme_str().unwrap_or("wss") == "wss";
+    let host = uri
+        .host()
+        .ok_or_else(|| "Invalid Gemini Live host.".to_owned())?;
+    let port = uri.port_u16().unwrap_or(if is_wss { 443 } else { 80 });
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "Could not resolve Gemini Live host.".to_owned())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("Could not resolve Gemini Live host.".to_owned());
+    }
+
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut connected_tcp = None;
+    for addr in addrs {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err("Canceled during setup.".into());
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, rem.min(Duration::from_secs(2))) {
+            connected_tcp = Some(stream);
+            break;
+        }
+    }
+    let tcp = connected_tcp.ok_or_else(|| "Could not connect to Gemini Live.".to_owned())?;
+    let _ = tcp.set_read_timeout(Some(SETUP_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(SETUP_TIMEOUT));
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Canceled during setup.".into());
+    }
+
+    let req = ClientRequestBuilder::new(uri).with_header("x-goog-api-key", api_key);
+    let handshake = if is_wss {
+        tungstenite::client_tls_with_config(req, tcp, None, None)
+    } else {
+        tungstenite::client(req, MaybeTlsStream::Plain(tcp))
+    };
+    let (mut ws, _) = handshake.map_err(|_| "Could not connect to Gemini Live.".to_owned())?;
+    set_ws_read_timeout(&mut ws, Some(Duration::from_millis(50)));
+
+    let system = format!(
+        "{} Keep your answer to 1-3 crisp spoken sentences unless asked for detail.",
+        crate::cleanup::screen_assistant_system_prompt()
+    );
+    ws_send_json(&mut ws, &build_setup_message(model, &system))?;
+
+    while Instant::now() < deadline {
+        if cancel_flag.load(Ordering::Acquire) {
+            let _ = ws.close(None);
+            return Err("Canceled during setup.".into());
+        }
+        match ws_read_events(&mut ws)? {
+            Some((true, _)) => return Err("Gemini Live closed the setup handshake.".into()),
+            Some((false, evs)) => {
+                for ev in evs {
+                    match ev {
+                        LiveServerEvent::SetupComplete => return Ok(ws),
+                        LiveServerEvent::GoAway => {
+                            let _ = ws.close(None);
+                            return Err("Gemini Live asked to reconnect.".into());
+                        }
+                        LiveServerEvent::Error(msg) => {
+                            let _ = ws.close(None);
+                            return Err(msg);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => continue,
+        }
+    }
+    let _ = ws.close(None);
+    Err("Gemini Live timed out waiting for session setup.".into())
+}
+
+fn send_tap_chunk(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    tap: &LiveTap,
+    cursor: &mut usize,
+    end: usize,
+) -> Result<(), String> {
+    if end <= *cursor {
+        return Ok(());
+    }
+    let samples = tap.range_16k(*cursor, end);
+    if samples.is_empty() {
+        return Ok(());
+    }
+    *cursor += samples.len();
+    let pcm = f32_to_pcm16_le(&samples);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(pcm);
+    ws_send_json(ws, &build_audio_message(&b64))
+}
+
+fn send_final_tail(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    final_samples: &[f32],
+    cursor: &mut usize,
+) -> Result<(), String> {
+    const CHUNK_SAMPLES: usize = 3200; // 200 ms at 16 kHz
+    while *cursor < final_samples.len() {
+        let next_end = (*cursor + CHUNK_SAMPLES).min(final_samples.len());
+        let pcm = f32_to_pcm16_le(&final_samples[*cursor..next_end]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pcm);
+        ws_send_json(ws, &build_audio_message(&b64))?;
+        *cursor = next_end;
+    }
+    Ok(())
+}
+
+fn run_single_turn(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    spec: Box<TurnSpec>,
+    speaking: &Arc<AtomicBool>,
+    audio_enabled: bool,
+) -> (bool, LiveTurnResult) {
+    let TurnSpec {
+        api_key: _,
+        model,
+        screenshot,
+        tap,
+        on_progress,
+        on_repaint,
+        stop_flag,
+        cancel_flag,
+        finish_rx,
+        result_tx,
+    } = *spec;
+
+    let finish_and_send = |res: LiveTurnResult, keep_socket: bool| -> (bool, LiveTurnResult) {
+        let _ = result_tx.send(res.clone());
+        (keep_socket, res)
+    };
+
+    let img_b64 = base64::engine::general_purpose::STANDARD.encode(&screenshot.image_bytes);
+    if let Err(e) = ws_send_json(ws, &build_video_message(screenshot.mime_type, &img_b64)) {
+        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    }
+    if let Err(e) = ws_send_json(ws, &build_activity_start_message()) {
+        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    }
+
+    let mut cursor = 0usize;
+    let final_samples: Vec<f32> = loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return finish_and_send(LiveTurnResult::Canceled, false);
+        }
+        match finish_rx.try_recv() {
+            Ok(FinishSignal::Finish(samples)) => break samples,
+            Ok(FinishSignal::Cancel) => {
+                return finish_and_send(LiveTurnResult::Canceled, false);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return finish_and_send(LiveTurnResult::Canceled, false);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        let avail = tap.len_16k();
+        if avail.saturating_sub(cursor) >= MIN_STREAM_SAMPLES {
+            if let Err(e) = send_tap_chunk(ws, &tap, &mut cursor, avail) {
+                return finish_and_send(LiveTurnResult::FallbackError(e), false);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    };
+
+    if let Err(e) = send_final_tail(ws, &final_samples, &mut cursor) {
+        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    }
+    if let Err(e) = ws_send_json(ws, &build_activity_end_message()) {
+        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    }
+
+    let mut question = String::new();
+    let mut answer = String::new();
+    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), audio_enabled);
+    let mut audio_started = false;
+    let mut playback_note: Option<String> = None;
+    let reply_deadline = Instant::now() + TURN_REPLY_TIMEOUT;
+
+    while Instant::now() < reply_deadline {
+        if cancel_flag.load(Ordering::Acquire) {
+            let _ = result_tx.send(LiveTurnResult::Canceled);
+            player.wait_until_drained();
+            speaking.store(false, Ordering::Release);
+            (on_repaint)();
+            return (false, LiveTurnResult::Canceled);
+        }
+        if stop_flag.load(Ordering::Acquire) {
+            let res = if audio_started || !answer.trim().is_empty() {
+                LiveTurnResult::Ok {
+                    question: question.trim().to_owned(),
+                    answer: answer.trim().to_owned(),
+                    model_label: format!("Gemini Live ({model})"),
+                    tts_note: playback_note.take(),
+                }
+            } else {
+                LiveTurnResult::Canceled
+            };
+            let _ = result_tx.send(res.clone());
+            player.wait_until_drained();
+            speaking.store(false, Ordering::Release);
+            (on_repaint)();
+            return (false, res);
+        }
+        let read_res = ws_read_events(ws);
+        match read_res {
+            Ok(Some((closed, evs))) => {
+                for ev in evs {
+                    match ev {
+                        LiveServerEvent::InputTranscript(delta) => {
+                            question.push_str(&delta);
+                            on_progress(question.trim().to_owned(), answer.trim().to_owned());
+                        }
+                        LiveServerEvent::OutputTranscript(delta) => {
+                            answer.push_str(&delta);
+                            on_progress(question.trim().to_owned(), answer.trim().to_owned());
+                        }
+                        LiveServerEvent::AudioPcm24k(pcm) => {
+                            if !stop_flag.load(Ordering::Acquire) {
+                                if let Err(err) = player.push_pcm_24k(&pcm) {
+                                    if playback_note.is_none() {
+                                        playback_note =
+                                            Some(format!("Audio playback unavailable ({err})."));
+                                    }
+                                } else if !audio_started {
+                                    audio_started = true;
+                                    speaking.store(true, Ordering::Release);
+                                    (on_repaint)();
+                                }
+                            }
+                        }
+                        LiveServerEvent::TurnComplete => {
+                            let clean_q = question.trim().to_owned();
+                            let clean_a = answer.trim().to_owned();
+                            if !audio_started && clean_a.is_empty() && playback_note.is_none() {
+                                let res = LiveTurnResult::FallbackError(
+                                    "Gemini Live returned an empty reply.".into(),
+                                );
+                                let _ = result_tx.send(res.clone());
+                                player.wait_until_drained();
+                                speaking.store(false, Ordering::Release);
+                                (on_repaint)();
+                                return (false, res);
+                            }
+                            let res = LiveTurnResult::Ok {
+                                question: clean_q,
+                                answer: clean_a,
+                                model_label: format!("Gemini Live ({model})"),
+                                tts_note: playback_note.take(),
+                            };
+                            let _ = result_tx.send(res.clone());
+                            player.wait_until_drained();
+                            speaking.store(false, Ordering::Release);
+                            (on_repaint)();
+                            return (!closed, res);
+                        }
+                        LiveServerEvent::Error(err) => {
+                            let res = if audio_started || !answer.trim().is_empty() {
+                                LiveTurnResult::Ok {
+                                    question: question.trim().to_owned(),
+                                    answer: answer.trim().to_owned(),
+                                    model_label: format!("Gemini Live ({model})"),
+                                    tts_note: playback_note.take().or(Some(err)),
+                                }
+                            } else {
+                                LiveTurnResult::FallbackError(err)
+                            };
+                            let _ = result_tx.send(res.clone());
+                            player.wait_until_drained();
+                            speaking.store(false, Ordering::Release);
+                            (on_repaint)();
+                            return (false, res);
+                        }
+                        LiveServerEvent::GoAway => {
+                            let res = if audio_started || !answer.trim().is_empty() {
+                                LiveTurnResult::Ok {
+                                    question: question.trim().to_owned(),
+                                    answer: answer.trim().to_owned(),
+                                    model_label: format!("Gemini Live ({model})"),
+                                    tts_note: playback_note
+                                        .take()
+                                        .or_else(|| Some("Live reply ended early.".into())),
+                                }
+                            } else {
+                                LiveTurnResult::FallbackError(
+                                    "Gemini Live requested reconnect.".into(),
+                                )
+                            };
+                            let _ = result_tx.send(res.clone());
+                            player.wait_until_drained();
+                            speaking.store(false, Ordering::Release);
+                            (on_repaint)();
+                            return (false, res);
+                        }
+                        LiveServerEvent::SetupComplete => {}
+                    }
+                }
+                if closed {
+                    let res = if audio_started || !answer.trim().is_empty() {
+                        LiveTurnResult::Ok {
+                            question: question.trim().to_owned(),
+                            answer: answer.trim().to_owned(),
+                            model_label: format!("Gemini Live ({model})"),
+                            tts_note: playback_note
+                                .take()
+                                .or_else(|| Some("Live reply ended early.".into())),
+                        }
+                    } else {
+                        LiveTurnResult::FallbackError("Gemini Live closed unexpectedly.".into())
+                    };
+                    let _ = result_tx.send(res.clone());
+                    player.wait_until_drained();
+                    speaking.store(false, Ordering::Release);
+                    (on_repaint)();
+                    return (false, res);
+                }
+            }
+            Ok(None) => continue,
+            Err(err) => {
+                let res = if audio_started || !answer.trim().is_empty() {
+                    LiveTurnResult::Ok {
+                        question: question.trim().to_owned(),
+                        answer: answer.trim().to_owned(),
+                        model_label: format!("Gemini Live ({model})"),
+                        tts_note: playback_note
+                            .take()
+                            .or_else(|| Some("Live reply ended early.".into())),
+                    }
+                } else {
+                    LiveTurnResult::FallbackError(err)
+                };
+                let _ = result_tx.send(res.clone());
+                player.wait_until_drained();
+                speaking.store(false, Ordering::Release);
+                (on_repaint)();
+                return (false, res);
+            }
+        }
+    }
+
+    let res = if audio_started || !answer.trim().is_empty() {
+        LiveTurnResult::Ok {
+            question: question.trim().to_owned(),
+            answer: answer.trim().to_owned(),
+            model_label: format!("Gemini Live ({model})"),
+            tts_note: playback_note
+                .take()
+                .or_else(|| Some("Live reply timed out before finishing.".into())),
+        }
+    } else {
+        LiveTurnResult::FallbackError("Gemini Live timed out waiting for a reply.".into())
+    };
+    let _ = result_tx.send(res.clone());
+    player.wait_until_drained();
+    speaking.store(false, Ordering::Release);
+    (on_repaint)();
+    (false, res)
+}
+
+fn run_live_worker(
+    ws_url: String,
+    model: String,
+    state: Arc<Mutex<LiveInner>>,
+    my_gen: u64,
+    rx: mpsc::Receiver<WorkerMsg>,
+    speaking: Arc<AtomicBool>,
+    audio_enabled: bool,
+) {
+    let first_spec = match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(WorkerMsg::Turn(spec)) => spec,
+        _ => {
+            if let Ok(mut guard) = state.lock() {
+                if guard.worker_gen == my_gen {
+                    guard.worker_tx = None;
+                    guard.warm_key.clear();
+                    guard.warm_model.clear();
+                }
+            }
+            return;
+        }
+    };
+
+    let mut ws = match connect_and_setup(&ws_url, &first_spec.api_key, &model, &first_spec.cancel_flag)
+    {
+        Ok(ws) => ws,
+        Err(err) => {
+            if !first_spec.cancel_flag.load(Ordering::Acquire) {
+                let _ = first_spec.result_tx.send(LiveTurnResult::FallbackError(err));
+            } else {
+                let _ = first_spec.result_tx.send(LiveTurnResult::Canceled);
+            }
+            if let Ok(mut guard) = state.lock() {
+                if guard.worker_gen == my_gen {
+                    guard.worker_tx = None;
+                    guard.warm_key.clear();
+                    guard.warm_model.clear();
+                }
+            }
+            return;
+        }
+    };
+
+    let mut next_spec = Some(first_spec);
+    while let Some(spec) = next_spec.take() {
+        let (keep_socket, _) = run_single_turn(&mut ws, spec, &speaking, audio_enabled);
+        let mut socket_alive = keep_socket;
+        if socket_alive {
+            // Stay warm on the same WebSocket for 15 s for quick follow-up turns, then exit ($0 idle).
+            let warm_until = Instant::now() + WARM_IDLE_TIMEOUT;
+            while Instant::now() < warm_until {
+                match rx.try_recv() {
+                    Ok(WorkerMsg::Turn(next)) => {
+                        next_spec = Some(next);
+                        break;
+                    }
+                    Ok(WorkerMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                        socket_alive = false;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                match ws_read_events(&mut ws) {
+                    Ok(Some((true, _))) | Err(_) => {
+                        socket_alive = false;
+                        break;
+                    }
+                    Ok(Some((false, evs))) => {
+                        if evs
+                            .iter()
+                            .any(|e| matches!(e, LiveServerEvent::GoAway | LiveServerEvent::Error(_)))
+                        {
+                            socket_alive = false;
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                }
+            }
+        }
+        if next_spec.is_some() {
+            continue;
+        }
+
+        // Synchronize shutdown under `state` so `start_turn` never queues a turn onto an exiting worker.
+        if let Ok(mut guard) = state.lock() {
+            if socket_alive && guard.worker_gen == my_gen {
+                if let Ok(WorkerMsg::Turn(next)) = rx.try_recv() {
+                    next_spec = Some(next);
+                    continue;
+                }
+            }
+            if guard.worker_gen == my_gen {
+                guard.worker_tx = None;
+                guard.warm_key.clear();
+                guard.warm_model.clear();
+            }
+        }
+        if next_spec.is_none() {
+            break;
+        }
+    }
+    let _ = ws.close(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn validate_live_model_guards_against_invalid_paths() {
+        assert_eq!(validate_live_model("   ").unwrap(), "");
+        assert_eq!(
+            validate_live_model(" gemini-2.5-flash-native-audio-preview-12-2025 ").unwrap(),
+            "gemini-2.5-flash-native-audio-preview-12-2025"
+        );
+        for bad in [".", "..", ".hidden", "models/bad", "bad?key=1", "bad model"] {
+            assert!(validate_live_model(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn pcm_encoding_and_protocol_json_messages_match_live_schema() {
+        let pcm = f32_to_pcm16_le(&[0.0, 1.0, -1.0, f32::NAN]);
+        assert_eq!(pcm.len(), 8);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 0);
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), 32767);
+        assert_eq!(i16::from_le_bytes([pcm[4], pcm[5]]), -32767);
+        assert_eq!(i16::from_le_bytes([pcm[6], pcm[7]]), 0);
+
+        let setup = build_setup_message(DEFAULT_GEMINI_LIVE_MODEL, "Stay brief.");
+        assert_eq!(
+            setup["setup"]["model"],
+            "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        );
+        assert_eq!(
+            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
+            true
+        );
+        assert!(setup["setup"]["outputAudioTranscription"].is_object());
+
+        let pcm_b64 = base64::engine::general_purpose::STANDARD.encode([10u8, 0, 20, 0]);
+        let msg = json!({
+            "serverContent": {
+                "inputTranscription": {"text": "What button"},
+                "outputTranscription": {"text": "Click Save."},
+                "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm_b64}}]},
+                "turnComplete": true
+            }
+        });
+        let events = parse_server_message(&msg.to_string());
+        assert_eq!(
+            events,
+            vec![
+                LiveServerEvent::InputTranscript("What button".into()),
+                LiveServerEvent::AudioPcm24k(vec![10, 0, 20, 0]),
+                LiveServerEvent::OutputTranscript("Click Save.".into()),
+                LiveServerEvent::TurnComplete,
+            ]
+        );
+
+        let err_msg = json!({
+            "error": {"code": 400, "message": "Invalid model for x-goog-api-key AIzaFakeSecretValue999"}
+        });
+        let err_evs = parse_server_message(&err_msg.to_string());
+        assert_eq!(err_evs.len(), 1);
+        match &err_evs[0] {
+            LiveServerEvent::Error(m) => {
+                assert!(!m.contains("AIzaFakeSecretValue999"));
+                assert!(m.contains("[redacted]"));
+            }
+            other => panic!("expected Error event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_manager_runs_two_warm_turns_over_single_websocket_and_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let conn_srv = Arc::clone(&connections);
+
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                conn_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut ws = tungstenite::accept(stream).expect("accept ws");
+                // Expect setup
+                let setup_msg = ws.read().unwrap().into_text().unwrap();
+                let setup_json: Value = serde_json::from_str(&setup_msg).unwrap();
+                assert!(setup_json["setup"]["model"].as_str().unwrap().contains("gemini"));
+                ws.send(Message::Text(r#"{"setupComplete":{}}"#.into())).unwrap();
+
+                // Serve 2 consecutive turns on the exact same TCP connection.
+                for turn_idx in 1..=2 {
+                    let mut saw_video = false;
+                    let mut saw_start = false;
+                    let mut saw_audio = false;
+                    loop {
+                        let msg = ws.read().unwrap();
+                        if msg.is_close() {
+                            return;
+                        }
+                        let text = msg.into_text().unwrap();
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        if v["realtimeInput"]["video"]["mimeType"] == "image/jpeg" {
+                            saw_video = true;
+                        }
+                        if v["realtimeInput"]["activityStart"].is_object() {
+                            saw_start = true;
+                        }
+                        if v["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000" {
+                            saw_audio = true;
+                        }
+                        if v["realtimeInput"]["activityEnd"].is_object() {
+                            break;
+                        }
+                    }
+                    assert!(saw_video && saw_start && saw_audio);
+                    let reply_txt = format!("Answer turn {turn_idx}.");
+                    let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 64]);
+                    let reply = json!({
+                        "serverContent": {
+                            "inputTranscription": {"text": format!("Question {turn_idx}?")},
+                            "outputTranscription": {"text": reply_txt},
+                            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm_b64}}]},
+                            "turnComplete": true
+                        }
+                    });
+                    ws.send(Message::Text(reply.to_string().into())).unwrap();
+                }
+                let _ = ws.close(None);
+            }
+        });
+
+        let mgr = LiveManager::with_url(format!("ws://{addr}"), true);
+        let screen = CapturedScreen {
+            image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+            mime_type: "image/jpeg",
+            width: 640,
+            height: 360,
+            scope_label: "Active window".into(),
+        };
+        let tail_samples = vec![0.25_f32; 400];
+
+        for turn_idx in 1..=2 {
+            let progress_count = Arc::new(AtomicUsize::new(0));
+            let p_cb = Arc::clone(&progress_count);
+            mgr.start_turn(LiveTurnStart {
+                api_key: "test-key".into(),
+                model: String::new(),
+                screenshot: screen.clone(),
+                tap: LiveTap::default(),
+                on_progress: Arc::new(move |_q, _a| {
+                    p_cb.fetch_add(1, Ordering::Relaxed);
+                }),
+                on_repaint: Arc::new(|| {}),
+            })
+            .expect("start_turn");
+            // Even with an empty LiveTap (simulating recorder.stop()), final tail samples must stream.
+            let res = mgr.finish_turn(&tail_samples, false);
+            assert_eq!(
+                res,
+                LiveTurnResult::Ok {
+                    question: format!("Question {turn_idx}?"),
+                    answer: format!("Answer turn {turn_idx}."),
+                    model_label: format!("Gemini Live ({DEFAULT_GEMINI_LIVE_MODEL})"),
+                    tts_note: None,
+                }
+            );
+            assert!(progress_count.load(Ordering::Relaxed) >= 1);
+        }
+
+        mgr.shutdown();
+        let _ = server.join();
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "two rapid turns must reuse the single warm WebSocket"
+        );
+    }
+}

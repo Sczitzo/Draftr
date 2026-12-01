@@ -1,18 +1,20 @@
 //! On-demand, zero-disk, pure-Rust Win32 screen capture for Screen Assistant.
 //!
 //! Captures the active window (or full monitor) strictly when triggered, converts to downscaled
-//! RGB PNG bytes in RAM, and releases all GDI handles deterministically via RAII guards.
+//! RGB JPEG bytes in RAM for fast vision uploads, and releases all GDI handles deterministically via RAII guards.
 
-use image::codecs::png::PngEncoder;
+use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
-pub(crate) const MAX_CAPTURE_EDGE: u32 = 1280;
-pub(crate) const FALLBACK_CAPTURE_EDGE: u32 = 960;
-pub(crate) const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE_EDGE: u32 = 1024;
+pub(crate) const FALLBACK_CAPTURE_EDGE: u32 = 768;
+pub(crate) const MAX_IMAGE_BYTES: usize = 512 * 1024;
+const JPEG_QUALITY: u8 = 82;
 
 #[derive(Clone, Debug)]
 pub struct CapturedScreen {
-    pub png_bytes: Vec<u8>,
+    pub image_bytes: Vec<u8>,
+    pub mime_type: &'static str,
     #[allow(dead_code)]
     pub width: u32,
     #[allow(dead_code)]
@@ -40,7 +42,7 @@ pub(crate) fn compute_scaled_size(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
 pub(crate) fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
     let pixel_count = bgra.len() / 4;
     let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgb.push(px[2]);
         rgb.push(px[1]);
         rgb.push(px[0]);
@@ -66,11 +68,11 @@ pub(crate) fn is_mostly_black_rgb(rgb: &[u8]) -> bool {
     true
 }
 
-fn encode_rgb_png(img: &image::RgbImage) -> Result<Vec<u8>, String> {
+fn encode_rgb_jpeg(img: &image::RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    PngEncoder::new(&mut buf)
+    JpegEncoder::new_with_quality(&mut buf, quality)
         .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgb8)
-        .map_err(|e| format!("Failed to encode screenshot PNG: {e}"))?;
+        .map_err(|e| format!("Failed to encode screenshot JPEG: {e}"))?;
     Ok(buf)
 }
 
@@ -111,9 +113,9 @@ pub(crate) fn crop_rgb_subrect(
     Some(out)
 }
 
-/// Resize raw RGB pixels if above `MAX_CAPTURE_EDGE`, encode as PNG, and fall back to
-/// `FALLBACK_CAPTURE_EDGE` once if the encoded PNG exceeds `MAX_PNG_BYTES`.
-pub(crate) fn encode_rgb_to_png_capped(
+/// Resize raw RGB pixels if above `MAX_CAPTURE_EDGE`, encode as JPEG, and fall back to
+/// `FALLBACK_CAPTURE_EDGE` once if the encoded JPEG exceeds `MAX_IMAGE_BYTES`.
+pub(crate) fn encode_rgb_to_jpeg_capped(
     rgb: Vec<u8>,
     width: u32,
     height: u32,
@@ -132,9 +134,9 @@ pub(crate) fn encode_rgb_to_png_capped(
         None
     };
     let active = resized.as_ref().unwrap_or(&img);
-    let png = encode_rgb_png(active)?;
-    if png.len() <= MAX_PNG_BYTES {
-        return Ok((png, active.width(), active.height()));
+    let jpeg = encode_rgb_jpeg(active, JPEG_QUALITY)?;
+    if jpeg.len() <= MAX_IMAGE_BYTES {
+        return Ok((jpeg, active.width(), active.height()));
     }
 
     let (fb_w, fb_h) = compute_scaled_size(active.width(), active.height(), FALLBACK_CAPTURE_EDGE);
@@ -143,23 +145,23 @@ pub(crate) fn encode_rgb_to_png_capped(
     } else {
         active.clone()
     };
-    let fb_png = encode_rgb_png(&fb_img)?;
-    if fb_png.len() > MAX_PNG_BYTES {
+    let fb_jpeg = encode_rgb_jpeg(&fb_img, 74)?;
+    if fb_jpeg.len() > MAX_IMAGE_BYTES {
         return Err(format!(
-            "Captured screenshot PNG exceeded the {} MB limit ({:.1} MB).",
-            MAX_PNG_BYTES / (1024 * 1024),
-            fb_png.len() as f64 / (1024.0 * 1024.0)
+            "Captured screenshot JPEG exceeded the {} KB limit ({} KB).",
+            MAX_IMAGE_BYTES / 1024,
+            fb_jpeg.len() / 1024
         ));
     }
-    Ok((fb_png, fb_img.width(), fb_img.height()))
+    Ok((fb_jpeg, fb_img.width(), fb_img.height()))
 }
 
 /// Capture either `target_hwnd` (when `full_monitor == false` and a valid non-minimized window
 /// handle is provided) or the monitor containing `target_hwnd` / primary monitor.
-pub fn capture_screen_png(target_hwnd: Option<isize>, full_monitor: bool) -> Result<CapturedScreen, String> {
+pub fn capture_screen(target_hwnd: Option<isize>, full_monitor: bool) -> Result<CapturedScreen, String> {
     #[cfg(windows)]
     {
-        imp::capture_screen_png(target_hwnd, full_monitor)
+        imp::capture_screen(target_hwnd, full_monitor)
     }
     #[cfg(not(windows))]
     {
@@ -170,7 +172,7 @@ pub fn capture_screen_png(target_hwnd: Option<isize>, full_monitor: bool) -> Res
 
 #[cfg(windows)]
 mod imp {
-    use super::{bgra_to_rgb, encode_rgb_to_png_capped, is_mostly_black_rgb, CapturedScreen};
+    use super::{bgra_to_rgb, encode_rgb_to_jpeg_capped, is_mostly_black_rgb, CapturedScreen};
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -371,7 +373,7 @@ mod imp {
         RECT { left: 0, top: 0, right: w, bottom: h }
     }
 
-    pub(super) fn capture_screen_png(
+    pub(super) fn capture_screen(
         target_hwnd: Option<isize>,
         full_monitor: bool,
     ) -> Result<CapturedScreen, String> {
@@ -452,9 +454,10 @@ mod imp {
             }
         };
 
-        let (png_bytes, out_w, out_h) = encode_rgb_to_png_capped(rgb, width, height)?;
+        let (image_bytes, out_w, out_h) = encode_rgb_to_jpeg_capped(rgb, width, height)?;
         Ok(CapturedScreen {
-            png_bytes,
+            image_bytes,
+            mime_type: "image/jpeg",
             width: out_w,
             height: out_h,
             scope_label,
@@ -468,11 +471,11 @@ mod tests {
 
     #[test]
     fn compute_scaled_size_preserves_aspect_ratio_and_bounds() {
-        assert_eq!(compute_scaled_size(800, 600, 1280), (800, 600));
-        assert_eq!(compute_scaled_size(1280, 720, 1280), (1280, 720));
-        assert_eq!(compute_scaled_size(2560, 1440, 1280), (1280, 720));
-        assert_eq!(compute_scaled_size(1080, 2160, 1280), (640, 1280));
-        assert_eq!(compute_scaled_size(0, 0, 1280), (1, 1));
+        assert_eq!(compute_scaled_size(800, 600, 1024), (800, 600));
+        assert_eq!(compute_scaled_size(1024, 768, 1024), (1024, 768));
+        assert_eq!(compute_scaled_size(2560, 1440, 1024), (1024, 576));
+        assert_eq!(compute_scaled_size(1080, 2160, 1024), (512, 1024));
+        assert_eq!(compute_scaled_size(0, 0, 1024), (1, 1));
     }
 
     #[test]
@@ -491,20 +494,20 @@ mod tests {
     }
 
     #[test]
-    fn encode_rgb_to_png_capped_downscales_and_outputs_valid_png() {
+    fn encode_rgb_to_jpeg_capped_downscales_and_outputs_valid_jpeg() {
         let w = 2560u32;
         let h = 1440u32;
         let mut rgb = vec![0u8; (w * h * 3) as usize];
-        for (idx, chunk) in rgb.chunks_exact_mut(3).enumerate() {
+        for (idx, chunk) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             chunk[0] = (idx % 251) as u8;
             chunk[1] = 64;
             chunk[2] = 128;
         }
-        let (png, out_w, out_h) = encode_rgb_to_png_capped(rgb, w, h).expect("png encoding");
+        let (jpeg, out_w, out_h) = encode_rgb_to_jpeg_capped(rgb, w, h).expect("jpeg encoding");
         assert!(out_w <= MAX_CAPTURE_EDGE && out_h <= MAX_CAPTURE_EDGE);
-        assert_eq!((out_w, out_h), (1280, 720));
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(png.len() <= MAX_PNG_BYTES);
+        assert_eq!((out_w, out_h), (1024, 576));
+        assert!(jpeg.starts_with(b"\xFF\xD8\xFF"));
+        assert!(jpeg.len() <= MAX_IMAGE_BYTES);
     }
 
     #[test]

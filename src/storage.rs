@@ -192,6 +192,10 @@ pub struct Settings {
     #[serde(default)]
     pub assistant_provider: PromptProvider,
     #[serde(default)]
+    pub assistant_live_mode: bool,
+    #[serde(default)]
+    pub assistant_live_model: String,
+    #[serde(default)]
     pub assistant_local_model: String,
     #[serde(default)]
     pub assistant_capture_full_screen: bool,
@@ -331,6 +335,8 @@ impl Default for Settings {
             command_hotkey: None,
             assistant_hotkey: None,
             assistant_provider: PromptProvider::Local,
+            assistant_live_mode: false,
+            assistant_live_model: String::new(),
             assistant_local_model: String::new(),
             assistant_capture_full_screen: false,
             assistant_speak_reply: true,
@@ -1237,6 +1243,8 @@ mod tests {
         assert!(!legacy.cleanup);
         assert_eq!(legacy.assistant_hotkey, None);
         assert_eq!(legacy.assistant_provider, PromptProvider::Local);
+        assert!(!legacy.assistant_live_mode);
+        assert!(legacy.assistant_live_model.is_empty());
         assert!(legacy.assistant_local_model.is_empty());
         assert!(!legacy.assistant_capture_full_screen);
         assert!(legacy.assistant_speak_reply);

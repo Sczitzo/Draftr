@@ -915,7 +915,7 @@ mod imp {
                     esc_was_down = esc_now;
 
                     let phase = core.phase();
-                    if phase == Phase::Idle && esc_edge && core.tts_speaking() {
+                    if phase != Phase::Recording && esc_edge && core.tts_speaking() {
                         core.stop_tts();
                     }
 

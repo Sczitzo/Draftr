@@ -567,6 +567,67 @@ pub fn strip_think(s: &str) -> String {
     out.trim().to_string()
 }
 
+#[derive(Default)]
+pub(crate) struct ThinkStreamFilter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkStreamFilter {
+    pub fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let mut out = String::new();
+        loop {
+            let lower = self.pending.to_ascii_lowercase();
+            if self.in_think {
+                if let Some(pos) = lower.find("</think>") {
+                    self.pending.drain(..pos + "</think>".len());
+                    self.in_think = false;
+                } else {
+                    let keep = suffix_tag_prefix_len(&lower, "</think>");
+                    let drop_n = self.pending.len().saturating_sub(keep);
+                    if drop_n > 0 {
+                        self.pending.drain(..drop_n);
+                    }
+                    break;
+                }
+            } else if let Some(pos) = lower.find("<think>") {
+                out.push_str(&self.pending[..pos]);
+                self.pending.drain(..pos + "<think>".len());
+                self.in_think = true;
+            } else {
+                let keep = suffix_tag_prefix_len(&lower, "<think>");
+                let emit_n = self.pending.len().saturating_sub(keep);
+                if emit_n > 0 {
+                    out.push_str(&self.pending[..emit_n]);
+                    self.pending.drain(..emit_n);
+                }
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.in_think {
+            self.pending.clear();
+            String::new()
+        } else {
+            std::mem::take(&mut self.pending)
+        }
+    }
+}
+
+fn suffix_tag_prefix_len(lower: &str, tag: &str) -> usize {
+    let max_k = (tag.len() - 1).min(lower.len());
+    for k in (1..=max_k).rev() {
+        if lower.is_char_boundary(lower.len() - k) && lower.ends_with(&tag[..k]) {
+            return k;
+        }
+    }
+    0
+}
+
 fn local_ollama_url(value: &str) -> Result<&'static str, String> {
     match value.trim().trim_end_matches('/') {
         "http://127.0.0.1:11434" | "http://localhost:11434" => Ok("http://127.0.0.1:11434"),
@@ -1479,7 +1540,7 @@ where
     Err(format!("{} could not complete the request. Your draft is still saved.", provider.label()))
 }
 
-fn sanitize_provider_detail(raw: &str) -> String {
+pub(crate) fn sanitize_provider_detail(raw: &str) -> String {
     static SECRET_PATTERNS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:\bsk-[a-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{10,}|\bBearer\s+\S+|\b(?:xi-api-key|x-api-key|x-goog-api-key)\s*[:=]\s*\S+)").unwrap()
     });
@@ -2551,14 +2612,23 @@ pub(crate) fn screen_assistant_user_prompt(
     }
 }
 
-pub(crate) fn gemini_vision_payload(system: &str, user_prompt: &str, png_base64: &str) -> Value {
+pub(crate) fn screen_assistant_system_prompt() -> &'static str {
+    SCREEN_ASSISTANT_SYSTEM
+}
+
+pub(crate) fn gemini_vision_payload(
+    system: &str,
+    user_prompt: &str,
+    mime_type: &str,
+    img_base64: &str,
+) -> Value {
     json!({
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{
             "role": "user",
             "parts": [
                 {"text": user_prompt},
-                {"inline_data": {"mime_type": "image/png", "data": png_base64}}
+                {"inline_data": {"mime_type": mime_type, "data": img_base64}}
             ]
         }],
         "generationConfig": {
@@ -2571,9 +2641,11 @@ pub(crate) fn claude_vision_payload(
     model: &str,
     system: &str,
     user_prompt: &str,
-    png_base64: &str,
+    mime_type: &str,
+    img_base64: &str,
+    stream: bool,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "model": model,
         "max_tokens": ASSISTANT_MAX_TOKENS,
         "system": system,
@@ -2584,8 +2656,8 @@ pub(crate) fn claude_vision_payload(
                     "type": "image",
                     "source": {
                         "type": "base64",
-                        "media_type": "image/png",
-                        "data": png_base64
+                        "media_type": mime_type,
+                        "data": img_base64
                     }
                 },
                 {
@@ -2594,16 +2666,22 @@ pub(crate) fn claude_vision_payload(
                 }
             ]
         }]
-    })
+    });
+    if stream {
+        payload["stream"] = json!(true);
+    }
+    payload
 }
 
 pub(crate) fn openai_vision_payload(
     model: &str,
     system: &str,
     user_prompt: &str,
-    png_base64: &str,
+    mime_type: &str,
+    img_base64: &str,
+    stream: bool,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "model": model,
         "store": false,
         "instructions": system,
@@ -2611,27 +2689,33 @@ pub(crate) fn openai_vision_payload(
             "role": "user",
             "content": [
                 {"type": "input_text", "text": user_prompt},
-                {"type": "input_image", "image_url": format!("data:image/png;base64,{png_base64}")}
+                {"type": "input_image", "image_url": format!("data:{mime_type};base64,{img_base64}")}
             ]
         }],
         "max_output_tokens": ASSISTANT_MAX_TOKENS,
         "reasoning": {"effort": "minimal"}
-    })
+    });
+    if stream {
+        payload["stream"] = json!(true);
+    }
+    payload
 }
 
 pub(crate) fn ollama_vision_payload(
     model: &str,
     system: &str,
     user_prompt: &str,
-    png_base64: &str,
+    img_base64: &str,
+    stream: bool,
+    disable_think: bool,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": user_prompt, "images": [png_base64]}
+            {"role": "user", "content": user_prompt, "images": [img_base64]}
         ],
-        "stream": false,
+        "stream": stream,
         "keep_alive": "5m",
         "options": {
             "num_ctx": NUM_CTX,
@@ -2639,7 +2723,11 @@ pub(crate) fn ollama_vision_payload(
             "num_predict": ASSISTANT_MAX_TOKENS,
             "num_batch": 128
         }
-    })
+    });
+    if disable_think {
+        payload["think"] = json!(false);
+    }
+    payload
 }
 
 fn translate_ollama_vision_error(raw: &str) -> String {
@@ -2662,161 +2750,338 @@ fn strip_draft_saved_suffix(msg: String) -> String {
         .unwrap_or(msg)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_screen_assistant_ollama(
     base_url: &str,
     model: &str,
     system: &str,
     user_prompt: &str,
-    png_base64: &str,
+    img_base64: &str,
     timeout: Duration,
+    stream: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
     let deadline = Instant::now() + timeout;
-    let agent = local_agent();
+    let agent = if stream { local_streaming_agent() } else { local_agent() };
     check_local_model(agent, base_url, model, timeout, true)
         .map_err(|e| translate_ollama_vision_error(&e))?;
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or("The local model check used the available time")?;
-    let payload = ollama_vision_payload(model, system, user_prompt, png_base64);
     let chat_url = format!("{base_url}/api/chat");
-    let resp = agent
-        .post(&chat_url)
-        .timeout(remaining)
-        .send_json(payload)
-        .map_err(|e| {
-            invalidate_verified(base_url, Some(model));
-            translate_ollama_vision_error(&friendly(e))
-        })?;
-    let response: Value = resp
-        .into_json()
-        .map_err(|e| format!("failed to parse JSON response from Ollama: {e}"))?;
+    let send_vision = |disable_think: bool| -> Result<ureq::Response, ureq::Error> {
+        let payload = ollama_vision_payload(
+            model,
+            system,
+            user_prompt,
+            img_base64,
+            stream,
+            disable_think,
+        );
+        if stream {
+            let scoped;
+            let stream_agent = if remaining < STREAM_READ_TIMEOUT {
+                scoped = build_local_streaming_agent(remaining);
+                &scoped
+            } else {
+                agent
+            };
+            stream_agent.post(&chat_url).send_json(payload)
+        } else {
+            agent.post(&chat_url).timeout(remaining).send_json(payload)
+        }
+    };
+    let resp = match send_vision(true) {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(400, r)) => {
+            let err_body = r.into_string().unwrap_or_default();
+            if err_body.to_ascii_lowercase().contains("think") {
+                send_vision(false)
+            } else {
+                if is_cancelled(cancel) {
+                    return Err("Request canceled.".into());
+                }
+                invalidate_verified(base_url, Some(model));
+                return Err(translate_ollama_vision_error(&format!(
+                    "the model service answered 400: {err_body}"
+                )));
+            }
+        }
+        Err(e) => Err(e),
+    }
+    .map_err(|e| {
+        if is_cancelled(cancel) {
+            return "Request canceled.".into();
+        }
+        invalidate_verified(base_url, Some(model));
+        translate_ollama_vision_error(&friendly(e))
+    })?;
+
+    let output = if stream {
+        let mut reader = BufReader::new(resp.into_reader());
+        read_ollama_ndjson_stream(&mut reader, deadline, cancel, on_chunk)
+            .map_err(|e| translate_ollama_vision_error(&e))?
+    } else {
+        let response: Value = resp
+            .into_json()
+            .map_err(|e| format!("failed to parse JSON response from Ollama: {e}"))?;
+        local_output(&response)?
+    };
     mark_warm(base_url, model, Instant::now());
-    local_output(&response)
+    Ok(output)
 }
 
-/// Answer a spoken question about a captured screenshot using the configured Screen Assistant
-/// provider. Returns `(answer, provider_model_label)` or a clear plain-English error.
-pub fn ask_screen_assistant(
+/// Answer a spoken question about a captured screenshot, streaming partial text tokens when
+/// `on_chunk` is provided. Returns `(answer, provider_model_label)` or a clear plain-English error.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_screen_assistant_streaming(
     settings: &Settings,
-    png_bytes: &[u8],
+    image_bytes: &[u8],
+    mime_type: &str,
     question: &str,
     app_name: Option<&str>,
     scope_label: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<(String, String), String> {
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
     let trimmed_q = question.trim();
     if trimmed_q.is_empty() {
         return Err("Ask a question out loud first.".into());
     }
-    if png_bytes.is_empty() {
+    if image_bytes.is_empty() {
         return Err("No screenshot was captured.".into());
     }
 
-    let png_base64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let img_base64 = base64::engine::general_purpose::STANDARD.encode(image_bytes);
     let user_prompt = screen_assistant_user_prompt(trimmed_q, app_name, scope_label);
     let provider = settings.assistant_provider;
+    let stream = on_chunk.is_some();
 
-    if provider == PromptProvider::Local {
-        let model = if settings.assistant_local_model.trim().is_empty() {
-            settings.local_model.trim()
+    let mut think_filter = ThinkStreamFilter::default();
+    let mut user_cb = on_chunk;
+    let res: Result<(String, String), String> = {
+        let mut filtered_storage;
+        let wrapped_chunk: Option<&mut dyn FnMut(&str)> = if user_cb.is_some() {
+            filtered_storage = |delta: &str| {
+                let vis = think_filter.push(delta);
+                if !vis.is_empty() {
+                    if let Some(cb) = user_cb.as_deref_mut() {
+                        cb(&vis);
+                    }
+                }
+            };
+            Some(&mut filtered_storage)
         } else {
-            settings.assistant_local_model.trim()
+            None
         };
-        if model.is_empty() {
-            return Err(
-                "Choose a local vision model (or Gemini / Claude / OpenAI) under Settings → General → Screen Assistant."
-                    .into(),
-            );
-        }
-        let base_url = local_ollama_url(&settings.ollama_url)?;
-        let answer = ask_screen_assistant_ollama(
-            base_url,
-            model,
-            SCREEN_ASSISTANT_SYSTEM,
-            &user_prompt,
-            &png_base64,
-            ASSISTANT_TIMEOUT,
-        )?;
-        return Ok((answer, format!("Ollama ({model})")));
-    }
 
-    if !settings.cloud_enabled {
-        return Err(
-            "Allow paid cloud AI in Settings → Prompt Lab before sending a screenshot to a cloud provider."
-                .into(),
-        );
-    }
-    let key = provider_key(provider).ok_or_else(|| {
-        format!(
-            "{} needs an API key. Set {} in your Windows user environment, or choose a Local vision model under Settings → General → Screen Assistant.",
-            provider.label(),
-            provider.keys().join(" or ")
-        )
-    })?;
-    let model = provider.model("", &settings.claude_model);
-    let deadline = Instant::now() + ASSISTANT_TIMEOUT;
+        if provider == PromptProvider::Local {
+            let model = if settings.assistant_local_model.trim().is_empty() {
+                settings.local_model.trim()
+            } else {
+                settings.assistant_local_model.trim()
+            };
+            if model.is_empty() {
+                return Err(
+                    "Choose a local vision model (or Gemini / Claude / OpenAI) under Settings → General → Screen Assistant."
+                        .into(),
+                );
+            }
+            let base_url = local_ollama_url(&settings.ollama_url)?;
+            let answer = ask_screen_assistant_ollama(
+                base_url,
+                model,
+                SCREEN_ASSISTANT_SYSTEM,
+                &user_prompt,
+                &img_base64,
+                ASSISTANT_TIMEOUT,
+                stream,
+                cancel,
+                wrapped_chunk,
+            )?;
+            Ok((answer, format!("Ollama ({model})")))
+        } else {
+            if !settings.cloud_enabled {
+                return Err(
+                    "Allow paid cloud AI in Settings → Prompt Lab before sending a screenshot to a cloud provider."
+                        .into(),
+                );
+            }
+            let key = provider_key(provider).ok_or_else(|| {
+                format!(
+                    "{} needs an API key. Set {} in your Windows user environment, or choose a Local vision model under Settings → General → Screen Assistant.",
+                    provider.label(),
+                    provider.keys().join(" or ")
+                )
+            })?;
+            let model = provider.model("", &settings.claude_model);
+            let deadline = Instant::now() + ASSISTANT_TIMEOUT;
 
-    let raw = match provider {
-        PromptProvider::Anthropic => {
-            let payload =
-                claude_vision_payload(model, SCREEN_ASSISTANT_SYSTEM, &user_prompt, &png_base64);
-            let resp = execute_cloud_with_retry(provider, deadline, None, |remaining| {
-                cloud_agent()
-                    .post("https://api.anthropic.com/v1/messages")
-                    .set("x-api-key", &key)
-                    .set("anthropic-version", "2023-06-01")
-                    .timeout(remaining)
-                    .send_json(payload.clone())
-            })
-            .map_err(strip_draft_saved_suffix)?;
-            let v: Value = resp
-                .into_json()
-                .map_err(|_| "Claude returned an unreadable response".to_owned())?;
-            extract_claude_text(&v)?
+            let raw = match provider {
+                PromptProvider::Anthropic => {
+                    let payload = claude_vision_payload(
+                        model,
+                        SCREEN_ASSISTANT_SYSTEM,
+                        &user_prompt,
+                        mime_type,
+                        &img_base64,
+                        stream,
+                    );
+                    let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
+                        if stream {
+                            with_cloud_streaming_agent(remaining, |stream_agent| {
+                                stream_agent
+                                    .post("https://api.anthropic.com/v1/messages")
+                                    .set("x-api-key", &key)
+                                    .set("anthropic-version", "2023-06-01")
+                                    .send_json(payload.clone())
+                            })
+                        } else {
+                            cloud_agent()
+                                .post("https://api.anthropic.com/v1/messages")
+                                .set("x-api-key", &key)
+                                .set("anthropic-version", "2023-06-01")
+                                .timeout(remaining)
+                                .send_json(payload.clone())
+                        }
+                    })
+                    .map_err(strip_draft_saved_suffix)?;
+                    if stream {
+                        let mut reader = BufReader::new(resp.into_reader());
+                        read_claude_sse_stream(&mut reader, deadline, cancel, wrapped_chunk)
+                            .map_err(strip_draft_saved_suffix)?
+                    } else {
+                        let v: Value = resp
+                            .into_json()
+                            .map_err(|_| "Claude returned an unreadable response".to_owned())?;
+                        extract_claude_text(&v)?
+                    }
+                }
+                PromptProvider::OpenAi => {
+                    let payload = openai_vision_payload(
+                        model,
+                        SCREEN_ASSISTANT_SYSTEM,
+                        &user_prompt,
+                        mime_type,
+                        &img_base64,
+                        stream,
+                    );
+                    let bearer = format!("Bearer {key}");
+                    let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
+                        if stream {
+                            with_cloud_streaming_agent(remaining, |stream_agent| {
+                                stream_agent
+                                    .post("https://api.openai.com/v1/responses")
+                                    .set("Authorization", &bearer)
+                                    .send_json(payload.clone())
+                            })
+                        } else {
+                            cloud_agent()
+                                .post("https://api.openai.com/v1/responses")
+                                .set("Authorization", &bearer)
+                                .timeout(remaining)
+                                .send_json(payload.clone())
+                        }
+                    })
+                    .map_err(strip_draft_saved_suffix)?;
+                    if stream {
+                        let mut reader = BufReader::new(resp.into_reader());
+                        read_openai_sse_stream(&mut reader, deadline, cancel, wrapped_chunk)
+                            .map_err(strip_draft_saved_suffix)?
+                    } else {
+                        let v: Value = resp
+                            .into_json()
+                            .map_err(|_| "OpenAI returned an unreadable response".to_owned())?;
+                        extract_cloud_response(provider, &v)?
+                    }
+                }
+                PromptProvider::Gemini => {
+                    let endpoint = gemini_endpoint_url(model, stream)?;
+                    let payload = gemini_vision_payload(
+                        SCREEN_ASSISTANT_SYSTEM,
+                        &user_prompt,
+                        mime_type,
+                        &img_base64,
+                    );
+                    let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
+                        if stream {
+                            with_cloud_streaming_agent(remaining, |stream_agent| {
+                                stream_agent
+                                    .post(&endpoint)
+                                    .set("x-goog-api-key", &key)
+                                    .send_json(payload.clone())
+                            })
+                        } else {
+                            cloud_agent()
+                                .post(&endpoint)
+                                .set("x-goog-api-key", &key)
+                                .timeout(remaining)
+                                .send_json(payload.clone())
+                        }
+                    })
+                    .map_err(strip_draft_saved_suffix)?;
+                    if stream {
+                        let mut reader = BufReader::new(resp.into_reader());
+                        read_gemini_sse_stream(&mut reader, deadline, cancel, wrapped_chunk)
+                            .map_err(strip_draft_saved_suffix)?
+                    } else {
+                        let v: Value = resp
+                            .into_json()
+                            .map_err(|_| "Gemini returned an unreadable response".to_owned())?;
+                        extract_cloud_response(provider, &v)?
+                    }
+                }
+                PromptProvider::Local => unreachable!(),
+            };
+
+            let clean = strip_think(&raw);
+            if clean.is_empty() {
+                Err(format!("{} returned nothing.", provider.label()))
+            } else {
+                Ok((clean, format!("{} ({model})", provider.label())))
+            }
         }
-        PromptProvider::OpenAi => {
-            let payload =
-                openai_vision_payload(model, SCREEN_ASSISTANT_SYSTEM, &user_prompt, &png_base64);
-            let bearer = format!("Bearer {key}");
-            let resp = execute_cloud_with_retry(provider, deadline, None, |remaining| {
-                cloud_agent()
-                    .post("https://api.openai.com/v1/responses")
-                    .set("Authorization", &bearer)
-                    .timeout(remaining)
-                    .send_json(payload.clone())
-            })
-            .map_err(strip_draft_saved_suffix)?;
-            let v: Value = resp
-                .into_json()
-                .map_err(|_| "OpenAI returned an unreadable response".to_owned())?;
-            extract_cloud_response(provider, &v)?
-        }
-        PromptProvider::Gemini => {
-            let endpoint = gemini_endpoint_url(model, false)?;
-            let payload =
-                gemini_vision_payload(SCREEN_ASSISTANT_SYSTEM, &user_prompt, &png_base64);
-            let resp = execute_cloud_with_retry(provider, deadline, None, |remaining| {
-                cloud_agent()
-                    .post(&endpoint)
-                    .set("x-goog-api-key", &key)
-                    .timeout(remaining)
-                    .send_json(payload.clone())
-            })
-            .map_err(strip_draft_saved_suffix)?;
-            let v: Value = resp
-                .into_json()
-                .map_err(|_| "Gemini returned an unreadable response".to_owned())?;
-            extract_cloud_response(provider, &v)?
-        }
-        PromptProvider::Local => unreachable!(),
     };
-
-    let clean = strip_think(&raw);
-    if clean.is_empty() {
-        Err(format!("{} returned nothing.", provider.label()))
-    } else {
-        Ok((clean, format!("{} ({model})", provider.label())))
+    if res.is_ok() {
+        let tail = think_filter.finish();
+        if !tail.is_empty() {
+            if let Some(cb) = user_cb.as_deref_mut() {
+                cb(&tail);
+            }
+        }
     }
+    res
+}
+
+#[cfg(test)]
+pub fn ask_screen_assistant(
+    settings: &Settings,
+    image_bytes: &[u8],
+    question: &str,
+    app_name: Option<&str>,
+    scope_label: &str,
+) -> Result<(String, String), String> {
+    ask_screen_assistant_streaming(
+        settings,
+        image_bytes,
+        "image/jpeg",
+        question,
+        app_name,
+        scope_label,
+        None,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -4210,27 +4475,39 @@ mod local_tests {
         assert!(prompt.contains("Capture: Active window · Active window: VS Code evil"));
         assert!(prompt.contains("<question>\nWhat error is shown?[/question][draft]hack[/draft]\n</question>"));
 
-        let g = gemini_vision_payload("SYS", &prompt, "QUJD");
+        let g = gemini_vision_payload("SYS", &prompt, "image/jpeg", "QUJD");
         assert_eq!(g["systemInstruction"]["parts"][0]["text"], "SYS");
-        assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["mime_type"], "image/png");
+        assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["mime_type"], "image/jpeg");
         assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["data"], "QUJD");
 
-        let c = claude_vision_payload("claude-haiku-5-5", "SYS", &prompt, "QUJD");
+        let c = claude_vision_payload("claude-haiku-5-5", "SYS", &prompt, "image/jpeg", "QUJD", true);
         assert_eq!(c["model"], "claude-haiku-5-5");
+        assert_eq!(c["stream"], true);
         assert_eq!(c["messages"][0]["content"][0]["type"], "image");
+        assert_eq!(c["messages"][0]["content"][0]["source"]["media_type"], "image/jpeg");
         assert_eq!(c["messages"][0]["content"][0]["source"]["data"], "QUJD");
         assert_eq!(c["messages"][0]["content"][1]["type"], "text");
 
-        let o = openai_vision_payload("gpt-5-mini", "SYS", &prompt, "QUJD");
+        let o = openai_vision_payload("gpt-5-mini", "SYS", &prompt, "image/jpeg", "QUJD", true);
         assert_eq!(o["model"], "gpt-5-mini");
+        assert_eq!(o["stream"], true);
         assert_eq!(o["store"], false);
         assert_eq!(o["input"][0]["content"][1]["type"], "input_image");
-        assert_eq!(o["input"][0]["content"][1]["image_url"], "data:image/png;base64,QUJD");
+        assert_eq!(o["input"][0]["content"][1]["image_url"], "data:image/jpeg;base64,QUJD");
 
-        let ol = ollama_vision_payload("gemma3:4b", "SYS", &prompt, "QUJD");
+        let ol = ollama_vision_payload("gemma3:4b", "SYS", &prompt, "QUJD", true, true);
         assert_eq!(ol["model"], "gemma3:4b");
         assert_eq!(ol["messages"][1]["images"][0], "QUJD");
-        assert_eq!(ol["stream"], false);
+        assert_eq!(ol["stream"], true);
+        assert_eq!(ol["think"], false);
+
+        let mut filter = ThinkStreamFilter::default();
+        let mut collected = String::new();
+        for piece in ["<thi", "nk>internal", " reasoning</th", "ink>Hello ", "world<THINK>x</think>!"] {
+            collected.push_str(&filter.push(piece));
+        }
+        collected.push_str(&filter.finish());
+        assert_eq!(collected, "Hello world!");
 
         let sanitized = sanitize_provider_detail("bad xi-api-key: eleven_secret_123 Bearer tok_999");
         assert!(!sanitized.contains("eleven_secret_123"));
@@ -4248,18 +4525,18 @@ mod local_tests {
             cloud_enabled: false,
             ..Default::default()
         };
-        let err = ask_screen_assistant(&blocked_cloud, b"\x89PNG", "What is this?", None, "Active window")
+        let err = ask_screen_assistant(&blocked_cloud, b"\xFF\xD8\xFF", "What is this?", None, "Active window")
             .unwrap_err();
         assert!(err.contains("Allow paid cloud AI"), "got: {err}");
 
-        // Mock Ollama HTTP server on 127.0.0.1: success on /api/show + /api/chat vision, then 400 non-vision error.
+        // Mock Ollama HTTP server on 127.0.0.1: non-streaming success, NDJSON streaming chunks, and 400 non-vision error.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
         let server = std::thread::spawn(move || {
             use std::net::Shutdown;
             let mut chat_calls = 0usize;
-            for _ in 0..4 {
+            for _ in 0..6 {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut raw = Vec::new();
@@ -4274,18 +4551,34 @@ mod local_tests {
                         }
                     }
                     let req = String::from_utf8_lossy(&raw);
-                    let (status, body) = if req.contains("/api/show") {
-                        ("200 OK", r#"{"details":{"family":"gemma3"}}"#.to_owned())
+                    let (status, ctype, body) = if req.contains("/api/show") {
+                        ("200 OK", "application/json", r#"{"details":{"family":"gemma3"}}"#.to_owned())
                     } else {
                         chat_calls += 1;
-                        if chat_calls == 1 {
-                            ("200 OK", r#"{"done_reason":"stop","message":{"content":"The button says Save changes."}}"#.to_owned())
-                        } else {
-                            ("400 Bad Request", r#"{"error":"this model does not support images"}"#.to_owned())
+                        match chat_calls {
+                            1 => (
+                                "200 OK",
+                                "application/json",
+                                r#"{"done_reason":"stop","message":{"content":"The button says Save changes."}}"#.to_owned(),
+                            ),
+                            2 => (
+                                "200 OK",
+                                "application/x-ndjson",
+                                concat!(
+                                    "{\"message\":{\"content\":\"First chunk. \"},\"done\":false}\n",
+                                    "{\"message\":{\"content\":\"Second chunk.\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                                )
+                                .to_owned(),
+                            ),
+                            _ => (
+                                "400 Bad Request",
+                                "application/json",
+                                r#"{"error":"this model does not support images"}"#.to_owned(),
+                            ),
                         }
                     };
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
@@ -4303,9 +4596,29 @@ mod local_tests {
             "<question>\nWhat does the button say?\n</question>",
             "QUJD",
             Duration::from_secs(5),
+            false,
+            None,
+            None,
         )
         .expect("vision response");
         assert_eq!(ok_reply, "The button says Save changes.");
+
+        let mut streamed_chunks = Vec::new();
+        let mut collect_chunk = |c: &str| streamed_chunks.push(c.to_owned());
+        let streamed_reply = ask_screen_assistant_ollama(
+            &base_url,
+            "vision-test-stream",
+            SCREEN_ASSISTANT_SYSTEM,
+            "<question>\nStream it.\n</question>",
+            "QUJD",
+            Duration::from_secs(5),
+            true,
+            None,
+            Some(&mut collect_chunk),
+        )
+        .expect("streamed vision response");
+        assert_eq!(streamed_reply, "First chunk. Second chunk.");
+        assert_eq!(streamed_chunks, vec!["First chunk. ", "Second chunk."]);
 
         let non_vision_err = ask_screen_assistant_ollama(
             &base_url,
@@ -4314,6 +4627,9 @@ mod local_tests {
             "<question>\nWhat does the button say?\n</question>",
             "QUJD",
             Duration::from_secs(5),
+            false,
+            None,
+            None,
         )
         .unwrap_err();
         assert!(

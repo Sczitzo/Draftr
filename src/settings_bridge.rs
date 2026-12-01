@@ -130,6 +130,8 @@ fn settings_view(settings: &Settings) -> Value {
         "command_hotkey": settings.command_hotkey.map(hotkey_id).unwrap_or(""),
         "assistant_hotkey": settings.assistant_hotkey.map(hotkey_id).unwrap_or(""),
         "assistant_provider": settings.assistant_provider.id(),
+        "assistant_live_mode": settings.assistant_live_mode,
+        "assistant_live_model": settings.assistant_live_model,
         "assistant_local_model": settings.assistant_local_model,
         "assistant_capture_full_screen": settings.assistant_capture_full_screen,
         "assistant_speak_reply": settings.assistant_speak_reply,
@@ -338,6 +340,13 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("engine_local_model", Some(model), _) => s.engine_local_model = model.into(),
             ("judge_local_model", Some(model), _) => s.judge_local_model = model.into(),
             ("assistant_local_model", Some(model), _) => s.assistant_local_model = model.into(),
+            ("assistant_live_mode", _, Some(on)) => s.assistant_live_mode = on,
+            ("assistant_live_model", Some(model), _) => {
+                let Ok(clean) = crate::gemini_live::validate_live_model(model) else {
+                    return false;
+                };
+                s.assistant_live_model = clean;
+            }
             ("assistant_capture_full_screen", _, Some(on)) => s.assistant_capture_full_screen = on,
             ("assistant_speak_reply", _, Some(on)) => s.assistant_speak_reply = on,
             ("assistant_use_elevenlabs", _, Some(on)) => s.assistant_use_elevenlabs = on,
@@ -409,6 +418,19 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
     });
     if saved && key == "speech_model" && !core.preview {
         core.send(Cmd::ReloadEngine);
+    }
+    if saved
+        && matches!(
+            key,
+            "assistant_live_mode" | "assistant_live_model" | "assistant_provider" | "cloud_enabled"
+        )
+    {
+        if key == "cloud_enabled" && core.settings.lock().unwrap().cloud_enabled {
+            // Re-enabling cloud requires no shutdown.
+        } else {
+            core.cancel_assistant_stream();
+            core.live.shutdown();
+        }
     }
     saved
 }
@@ -1362,5 +1384,14 @@ mod tests {
         assert_eq!(call(&core, "set_setting", &[json!("judge_model"), json!("gpt-5")]), Some(json!(false)));
         assert_eq!(call(&core, "set_setting", &[json!("judge_model"), json!("  claude-sonnet-4-5 ")]), Some(json!(true)));
         assert_eq!(call(&core, "get_settings", &[]).unwrap()["judge_model"], "claude-sonnet-4-5");
+        assert_eq!(call(&core, "set_setting", &[json!("assistant_live_mode"), json!(true)]), Some(json!(true)));
+        assert_eq!(call(&core, "set_setting", &[json!("assistant_live_model"), json!("bad model")]), Some(json!(false)));
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_live_model"), json!("  gemini-2.5-flash-live-test ")]),
+            Some(json!(true))
+        );
+        let view = call(&core, "get_settings", &[]).unwrap();
+        assert_eq!(view["assistant_live_mode"], true);
+        assert_eq!(view["assistant_live_model"], "gemini-2.5-flash-live-test");
     }
 }

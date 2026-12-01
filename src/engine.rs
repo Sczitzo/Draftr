@@ -45,6 +45,7 @@ pub struct AssistantReply {
     pub provider_label: String,
     pub tts_note: Option<String>,
     pub error: Option<String>,
+    pub streaming: bool,
 }
 
 pub enum Cmd {
@@ -263,6 +264,8 @@ pub struct Core {
     in_app_dictation_target: AtomicBool,
     pub media_duck: crate::media_duck::MediaDuck,
     pub tts: crate::tts::TtsSpeaker,
+    pub live: crate::gemini_live::LiveManager,
+    assistant_cancel: Mutex<Option<Arc<AtomicBool>>>,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
@@ -344,6 +347,12 @@ impl Core {
             } else {
                 crate::tts::TtsSpeaker::new()
             },
+            live: if preview {
+                crate::gemini_live::LiveManager::disabled()
+            } else {
+                crate::gemini_live::LiveManager::new()
+            },
+            assistant_cancel: Mutex::new(None),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -360,17 +369,30 @@ impl Core {
     }
 
     pub fn shutdown_media_duck(&self) {
-        self.tts.stop();
+        self.cancel_assistant_stream();
+        self.live.shutdown();
         self.media_duck.shutdown();
     }
 
     pub fn stop_tts(&self) {
         self.tts.stop();
+        self.live.stop_playback();
+        self.repaint();
+    }
+
+    pub fn cancel_assistant_stream(&self) {
+        if let Ok(mut g) = self.assistant_cancel.lock() {
+            if let Some(flag) = g.take() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.tts.stop();
+        self.live.cancel_turn();
         self.repaint();
     }
 
     pub fn tts_speaking(&self) -> bool {
-        self.tts.is_speaking()
+        self.tts.is_speaking() || self.live.is_speaking()
     }
 
     pub fn set_in_app_dictation_target(&self, active: bool) {
@@ -1527,6 +1549,7 @@ struct ActiveCommand {
 struct ActiveAssistant {
     screenshot: crate::screen_capture::CapturedScreen,
     app_name: Option<String>,
+    live_active: bool,
 }
 
 const COMMAND_OWN_WINDOW_STATUS: &str =
@@ -2835,7 +2858,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let s = core.settings();
                 let capture_hwnd = target.filter(|t| !t.is_ours()).map(Target::window);
                 let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
-                let screenshot = match crate::screen_capture::capture_screen_png(
+                let screenshot = match crate::screen_capture::capture_screen(
                     capture_hwnd,
                     s.assistant_capture_full_screen,
                 ) {
@@ -2854,7 +2877,64 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         active_command = None;
                         recording_clipboard = None;
                         let scope_note = screenshot.scope_label.clone();
-                        active_assistant = Some(ActiveAssistant { screenshot, app_name });
+                        let live_api_key = if !core.preview
+                            && s.assistant_provider == crate::storage::PromptProvider::Gemini
+                            && s.assistant_live_mode
+                            && s.cloud_enabled
+                        {
+                            cleanup::provider_key(crate::storage::PromptProvider::Gemini)
+                        } else {
+                            None
+                        };
+                        let mut live_active = false;
+                        if let Some(api_key) = live_api_key {
+                            let model = crate::gemini_live::effective_live_model(&s.assistant_live_model).to_owned();
+                            let c_prog = core.clone();
+                            let app_for_prog = app_name.clone();
+                            let scope_for_prog = scope_note.clone();
+                            let on_progress = Arc::new(move |question: String, answer: String| {
+                                if !question.trim().is_empty() {
+                                    let mut sh = c_prog.shared.lock().unwrap();
+                                    sh.live_text = question.clone();
+                                    sh.live_note = if answer.is_empty() {
+                                        "Thinking…".into()
+                                    } else {
+                                        "Speaking…".into()
+                                    };
+                                }
+                                if !question.is_empty() || !answer.is_empty() {
+                                    c_prog.emit(UiEvent::AssistantReply(AssistantReply {
+                                        question,
+                                        answer,
+                                        app_name: app_for_prog.clone(),
+                                        scope_label: scope_for_prog.clone(),
+                                        provider_label: "Gemini Live".into(),
+                                        tts_note: None,
+                                        error: None,
+                                        streaming: true,
+                                    }));
+                                }
+                                c_prog.repaint();
+                            });
+                            let c_rep = core.clone();
+                            let on_repaint = Arc::new(move || c_rep.repaint());
+                            match core.live.start_turn(crate::gemini_live::LiveTurnStart {
+                                api_key,
+                                model,
+                                screenshot: screenshot.clone(),
+                                tap: recorder.tap(),
+                                on_progress,
+                                on_repaint,
+                            }) {
+                                Ok(()) => live_active = true,
+                                Err(err) => eprintln!("gemini_live start_turn failed: {err}"),
+                            }
+                        }
+                        active_assistant = Some(ActiveAssistant {
+                            screenshot,
+                            app_name,
+                            live_active,
+                        });
                         let gen = {
                             let mut sh = core.shared.lock().unwrap();
                             sh.last_target = target;
@@ -2862,7 +2942,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
-                            sh.live_note = "Screen Assistant".into();
+                            sh.live_note = if live_active {
+                                "Screen Assistant Live".into()
+                            } else {
+                                "Screen Assistant".into()
+                            };
                             sh.outcome = None;
                             sh.rec_gen
                         };
@@ -2877,12 +2961,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             cvar.notify_all();
                         }
                         core.set_phase(Phase::Recording);
-                        core.set_status(format!("Screen Assistant ({scope_note}) — listening on {label}."));
+                        let live_suffix = if live_active { " (Live)" } else { "" };
+                        core.set_status(format!("Screen Assistant{live_suffix} ({scope_note}) — listening on {label}."));
                         core.cue(Cue::Start);
                         if s.auto_pause_media {
                             core.media_duck.pause(gen);
                         }
-                        if !core.preview {
+                        if !core.preview && !live_active {
                             let (c, tap) = (core.clone(), recorder.tap());
                             let quiet = s.quiet_mode;
                             let _ = std::thread::Builder::new()
@@ -2957,7 +3042,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 };
                 if may_cancel {
                     active_command = None;
-                    active_assistant = None;
+                    if active_assistant.take().is_some_and(|a| a.live_active) {
+                        core.live.cancel_turn();
+                    }
                     recorder.cancel();
                     let auto_resume = core.settings.lock().unwrap().auto_resume_media;
                     core.media_duck.resume(gen, auto_resume);
@@ -4076,10 +4163,16 @@ fn process_assistant(
     let gen = core.shared.lock().unwrap().rec_gen;
     abandon_live_cache(core, gen);
 
-    let ActiveAssistant { screenshot, app_name } = asst_ctx;
-    let scope_label = screenshot.scope_label.clone();
+    let ActiveAssistant {
+        screenshot,
+        app_name,
+        live_active,
+    } = asst_ctx;
 
     if samples.is_empty() && held > Duration::from_millis(500) {
+        if live_active {
+            core.live.cancel_turn();
+        }
         recording_failed(core, "No audio arrived from the microphone.".into());
         return;
     }
@@ -4087,10 +4180,92 @@ fn process_assistant(
     let silence_rms = audio::silence_rms(s.quiet_mode);
     let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
+        if live_active {
+            let _ = core.live.finish_turn(&[], true);
+        }
         core.set_status("No question heard — Screen Assistant canceled.");
         core.set_outcome("No speech heard", 2.5);
         return;
     }
+
+    if live_active {
+        core.set_status("Screen Assistant Live — streaming reply…");
+        core.shared.lock().unwrap().live_note = "Thinking…".into();
+        core.repaint();
+        let t0 = Instant::now();
+        let scope_label = screenshot.scope_label.clone();
+        match core.live.finish_turn(&samples, false) {
+            crate::gemini_live::LiveTurnResult::Ok {
+                question,
+                answer,
+                model_label,
+                tts_note,
+            } => {
+                core.emit(UiEvent::AssistantReply(AssistantReply {
+                    question,
+                    answer,
+                    app_name,
+                    scope_label,
+                    provider_label: model_label,
+                    tts_note,
+                    error: None,
+                    streaming: false,
+                }));
+                core.set_status(format!(
+                    "Screen Assistant Live answered in {:.1} s.",
+                    t0.elapsed().as_secs_f32()
+                ));
+                core.set_outcome("Screen Assistant", 12.0);
+                return;
+            }
+            crate::gemini_live::LiveTurnResult::Canceled => {
+                core.set_status("Screen Assistant canceled.");
+                core.set_outcome("Canceled", 1.5);
+                return;
+            }
+            crate::gemini_live::LiveTurnResult::FallbackError(reason) => {
+                eprintln!("gemini_live falling back to streaming vision: {reason}");
+                core.set_status("Live voice unavailable — using streaming reply…");
+                core.repaint();
+                process_assistant_streaming(
+                    core,
+                    samples,
+                    screenshot,
+                    app_name,
+                    Some(format!("Used streaming fallback ({reason})")),
+                );
+                return;
+            }
+        }
+    }
+
+    process_assistant_streaming(core, samples, screenshot, app_name, None);
+}
+
+fn process_assistant_streaming(
+    core: &Arc<Core>,
+    samples: Vec<f32>,
+    screenshot: crate::screen_capture::CapturedScreen,
+    app_name: Option<String>,
+    fallback_note: Option<String>,
+) {
+    struct AssistantCancelGuard<'a>(&'a Core);
+    impl Drop for AssistantCancelGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.0.assistant_cancel.lock() {
+                *g = None;
+            }
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut g) = core.assistant_cancel.lock() {
+        *g = Some(Arc::clone(&cancel));
+    }
+    let _cancel_guard = AssistantCancelGuard(core);
+
+    let scope_label = screenshot.scope_label.clone();
+    let s = core.settings();
 
     core.set_status("Recognising your question…");
     core.shared.lock().unwrap().live_note = "Finishing".into();
@@ -4103,6 +4278,11 @@ fn process_assistant(
             None => Err("the speech engine isn't loaded".into()),
         }
     };
+    if cancel.load(Ordering::Acquire) {
+        core.set_status("Screen Assistant canceled.");
+        core.set_outcome("Canceled", 1.5);
+        return;
+    }
     let question = match question {
         Ok(t) => t.trim().to_owned(),
         Err(e) => {
@@ -4124,24 +4304,75 @@ fn process_assistant(
     core.set_status("Screen Assistant — analyzing screen…");
     core.repaint();
 
-    let result = cleanup::ask_screen_assistant(
+    let mut tts_stream = if s.assistant_speak_reply {
+        let c = core.clone();
+        Some(core.tts.begin_stream(
+            s.assistant_use_elevenlabs,
+            s.cloud_enabled,
+            move || c.repaint(),
+        ))
+    } else {
+        None
+    };
+
+    let mut streamed = String::new();
+    let mut last_ui_emit = Instant::now();
+    let mut last_emitted_len = 0usize;
+    let provider_label_fallback = s.assistant_provider.label().to_owned();
+    let mut on_delta = |delta: &str| {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        streamed.push_str(delta);
+        if let Some(tts) = tts_stream.as_mut() {
+            tts.push_delta(delta);
+        }
+        if last_ui_emit.elapsed() >= Duration::from_millis(100)
+            || streamed.len().saturating_sub(last_emitted_len) >= 40
+        {
+            last_ui_emit = Instant::now();
+            last_emitted_len = streamed.len();
+            core.emit(UiEvent::AssistantReply(AssistantReply {
+                question: question.clone(),
+                answer: streamed.trim().to_owned(),
+                app_name: app_name.clone(),
+                scope_label: scope_label.clone(),
+                provider_label: provider_label_fallback.clone(),
+                tts_note: None,
+                error: None,
+                streaming: true,
+            }));
+        }
+    };
+
+    let result = cleanup::ask_screen_assistant_streaming(
         &s,
-        &screenshot.png_bytes,
+        &screenshot.image_bytes,
+        screenshot.mime_type,
         &question,
         app_name.as_deref(),
         &scope_label,
+        Some(&cancel),
+        Some(&mut on_delta),
     );
     drop(screenshot);
 
+    if cancel.load(Ordering::Acquire) {
+        drop(tts_stream);
+        if s.assistant_speak_reply {
+            core.tts.stop();
+        }
+        core.set_status("Screen Assistant canceled.");
+        core.set_outcome("Canceled", 1.5);
+        return;
+    }
+
     match result {
         Ok((answer, provider_label)) => {
-            if s.assistant_speak_reply {
-                let c = core.clone();
-                core.tts.speak(&answer, s.assistant_use_elevenlabs, s.cloud_enabled, move || {
-                    c.repaint();
-                });
+            if let Some(tts) = tts_stream.take() {
+                tts.finish();
             }
-            let tts_note = core.tts.take_note();
+            let tts_note = core.tts.take_note().or(fallback_note);
             core.emit(UiEvent::AssistantReply(AssistantReply {
                 question,
                 answer,
@@ -4150,6 +4381,7 @@ fn process_assistant(
                 provider_label,
                 tts_note,
                 error: None,
+                streaming: false,
             }));
             core.set_status(format!(
                 "Screen Assistant answered in {:.1} s.",
@@ -4158,14 +4390,19 @@ fn process_assistant(
             core.set_outcome("Screen Assistant", 12.0);
         }
         Err(err) => {
+            drop(tts_stream);
+            if s.assistant_speak_reply {
+                core.tts.stop();
+            }
             core.emit(UiEvent::AssistantReply(AssistantReply {
                 question,
                 answer: String::new(),
                 app_name,
                 scope_label,
-                provider_label: s.assistant_provider.label().to_owned(),
-                tts_note: None,
+                provider_label: provider_label_fallback,
+                tts_note: fallback_note,
                 error: Some(err.clone()),
+                streaming: false,
             }));
             recording_failed(core, format!("Screen Assistant failed: {err}"));
         }
@@ -6155,6 +6392,8 @@ mod tests {
             in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
+            live: crate::gemini_live::LiveManager::disabled(),
+            assistant_cancel: Mutex::new(None),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -6439,6 +6678,8 @@ mod tests {
             in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
+            live: crate::gemini_live::LiveManager::disabled(),
+            assistant_cancel: Mutex::new(None),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -6549,6 +6790,8 @@ mod tests {
             in_app_dictation_target: AtomicBool::new(false),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
+            live: crate::gemini_live::LiveManager::disabled(),
+            assistant_cancel: Mutex::new(None),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,

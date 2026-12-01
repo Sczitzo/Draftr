@@ -56,7 +56,7 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation command mode screen assistant vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck",
+            Self::General => "general hotkey dictation command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck",
             Self::VoiceAi => "voice ai speech engine parakeet whisper download model install ollama formatting style benchmark app tone casual polished technical rules",
             Self::Snippets => "snippets voice triggers expansion templates email signature",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom",
@@ -207,6 +207,8 @@ pub struct SettingsUiState {
     pub tone_error: Option<String>,
     pub claude_model_input: String,
     pub claude_model_error: Option<String>,
+    pub assistant_live_model_input: String,
+    pub assistant_live_model_error: Option<String>,
     pub confirm_clear_drafts: bool,
     pub confirm_clear_logs: bool,
     pub diagnostics_summary: String,
@@ -337,7 +339,11 @@ pub enum UiAction {
     // Settings
     SetCommandHotkey(Option<Hotkey>),
     SetAssistantHotkey(Option<Hotkey>),
-    SetAssistantProvider(PromptProvider),
+    SetAssistantEngine {
+        provider: PromptProvider,
+        live_mode: bool,
+    },
+    SetAssistantLiveModel(String),
     SetAssistantLocalModel(String),
     SetAssistantCaptureFullScreen(bool),
     SetAssistantSpeakReply(bool),

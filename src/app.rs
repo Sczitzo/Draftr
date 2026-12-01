@@ -424,6 +424,7 @@ impl ListenApp {
 
         let mut settings_ui = SettingsUiState {
             claude_model_input: settings.claude_model.clone(),
+            assistant_live_model_input: settings.assistant_live_model.clone(),
             ..Default::default()
         };
         if let Some(sec) = opts.settings_section.as_deref() {
@@ -1507,13 +1508,16 @@ impl ListenApp {
                     if let Some(ans) = self
                         .assistant_reply
                         .as_ref()
+                        .filter(|r| !r.streaming)
                         .map(|r| r.answer.clone())
                         .filter(|s| !s.trim().is_empty())
                     {
+                        let is_live = self.settings.assistant_provider == PromptProvider::Gemini
+                            && self.settings.assistant_live_mode;
                         let c = self.core.clone();
                         self.core.tts.speak(
                             &ans,
-                            self.settings.assistant_use_elevenlabs,
+                            self.settings.assistant_use_elevenlabs && !is_live,
                             self.settings.cloud_enabled,
                             move || c.repaint(),
                         );
@@ -1523,6 +1527,7 @@ impl ListenApp {
                     if let Some(ans) = self
                         .assistant_reply
                         .as_ref()
+                        .filter(|r| !r.streaming)
                         .map(|r| r.answer.clone())
                         .filter(|s| !s.trim().is_empty())
                     {
@@ -1536,7 +1541,7 @@ impl ListenApp {
                     }
                 }
                 UiAction::DismissAssistantReply => {
-                    self.core.stop_tts();
+                    self.core.cancel_assistant_stream();
                     self.assistant_reply = None;
                     if self.snap.outcome.as_deref() == Some("Screen Assistant") {
                         self.core.shared.lock().unwrap().outcome = None;
@@ -2050,9 +2055,30 @@ impl ListenApp {
                         Err(msg) => self.toast(msg),
                     }
                 }
-                UiAction::SetAssistantProvider(p) => {
-                    self.settings.assistant_provider = p;
+                UiAction::SetAssistantEngine {
+                    provider,
+                    live_mode,
+                } => {
+                    self.settings.assistant_provider = provider;
+                    self.settings.assistant_live_mode = live_mode;
+                    self.core.cancel_assistant_stream();
+                    self.core.live.shutdown();
                     self.refresh_api_keys();
+                }
+                UiAction::SetAssistantLiveModel(m) => {
+                    self.settings_ui.assistant_live_model_input = m.clone();
+                    match crate::gemini_live::validate_live_model(&m) {
+                        Ok(clean) => {
+                            self.settings_ui.assistant_live_model_error = None;
+                            if self.settings.assistant_live_model != clean {
+                                self.settings.assistant_live_model = clean;
+                                self.core.live.shutdown();
+                            }
+                        }
+                        Err(err) => {
+                            self.settings_ui.assistant_live_model_error = Some(err);
+                        }
+                    }
                 }
                 UiAction::SetAssistantLocalModel(m) => {
                     self.settings.assistant_local_model = m;
@@ -2279,7 +2305,13 @@ impl ListenApp {
                 UiAction::SetPromptJudge(p) => self.settings.prompt_judge = p,
                 UiAction::SetEngineLocalModel(m) => self.settings.engine_local_model = m,
                 UiAction::SetJudgeLocalModel(m) => self.settings.judge_local_model = m,
-                UiAction::SetCloudEnabled(v) => self.settings.cloud_enabled = v,
+                UiAction::SetCloudEnabled(v) => {
+                    self.settings.cloud_enabled = v;
+                    if !v {
+                        self.core.cancel_assistant_stream();
+                        self.core.live.shutdown();
+                    }
+                }
                 UiAction::SetClaudeModel(m) => {
                     self.settings_ui.claude_model_input = m.clone();
                     match storage::validate_claude_model(&m) {
@@ -2604,7 +2636,9 @@ impl ListenApp {
                     self.invalidate_model_cache();
                 }
                 UiEvent::AssistantReply(reply) => {
-                    self.assistant_reply = Some(reply);
+                    if !reply.streaming || self.snap.phase != Phase::Idle {
+                        self.assistant_reply = Some(reply);
+                    }
                 }
             }
         }
@@ -2668,6 +2702,7 @@ impl ListenApp {
                 || self.lab_ui.score_breakdown_pinned);
         let handles_esc = self.palette_open
             || self.snap.phase == Phase::Recording
+            || self.core.tts_speaking()
             || self.history_ui.confirm_clear
             || has_lab_overlay;
         let note_focused = ctx.memory(|m| {
@@ -2752,6 +2787,8 @@ impl ListenApp {
                 self.palette_open = false;
             } else if self.snap.phase == Phase::Recording {
                 self.core.send(Cmd::Cancel);
+            } else if self.core.tts_speaking() {
+                self.core.stop_tts();
             } else if has_lab_overlay {
                 if self.lab_ui.floating_annotation.is_some() {
                     self.lab_ui.floating_annotation = None;
@@ -4114,8 +4151,10 @@ impl ListenApp {
             self.lantern.clear();
             return;
         }
-        let caption = if snap.live_note == "Screen Assistant" {
-            "Screen Assistant"
+        let caption = if snap.live_note == "Screen Assistant"
+            || snap.live_note == "Screen Assistant Live"
+        {
+            snap.live_note.as_str()
         } else if self.settings.live_preview {
             if snap.live_note == "Preview paused" { "Preview paused" } else { "Live preview" }
         } else {
@@ -4124,6 +4163,7 @@ impl ListenApp {
         let status = match (&snap.engine, snap.phase) {
             (_, Phase::Recording) => "Listening",
             (_, Phase::Working) if snap.live_note == "Thinking…" => "Thinking…",
+            (_, Phase::Working) if snap.live_note == "Speaking…" => "Speaking…",
             (_, Phase::Working) => "Working…",
             _ => snap.outcome.as_deref().unwrap_or("Ready"),
         };
@@ -4131,10 +4171,8 @@ impl ListenApp {
             snap.live_text.as_str()
         } else if let Some((_, text)) = recovery_src.as_ref() {
             text.as_str()
-        } else if let Some(ans) = assistant_answer.as_deref() {
-            ans
         } else {
-            ""
+            assistant_answer.as_deref().unwrap_or_default()
         };
         let card = lantern::Card {
             generation: snap.generation,
@@ -6920,6 +6958,7 @@ mod close_policy_tests {
             provider_label: "Gemini (gemini-3.5-flash-lite)".into(),
             tts_note: None,
             error: None,
+            streaming: false,
         }));
         app.drain_events();
 

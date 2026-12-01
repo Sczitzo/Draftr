@@ -111,19 +111,20 @@ fn render_assistant_reply_card(
                 }
                 ui.add_space(8.0);
                 let has_answer = !reply.answer.trim().is_empty();
+                let ready = has_answer && !reply.streaming;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     if view.assistant_speaking {
                         if widgets::secondary_btn(ui, p, "Stop speaking", true).clicked() {
                             actions.push(UiAction::StopAssistantSpeech);
                         }
-                    } else if widgets::secondary_btn(ui, p, "Speak", has_answer).clicked() {
+                    } else if widgets::secondary_btn(ui, p, "Speak", ready).clicked() {
                         actions.push(UiAction::ReplayAssistantSpeech);
                     }
-                    if widgets::secondary_btn(ui, p, "Copy", has_answer).clicked() {
+                    if widgets::secondary_btn(ui, p, "Copy", ready).clicked() {
                         actions.push(UiAction::CopyText(reply.answer.clone(), "Copied answer"));
                     }
-                    if widgets::secondary_btn(ui, p, "To Prompt Lab", has_answer).clicked() {
+                    if widgets::secondary_btn(ui, p, "To Prompt Lab", ready).clicked() {
                         actions.push(UiAction::SendAssistantToLab);
                     }
                     if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
@@ -6002,6 +6003,7 @@ mod tests {
             provider_label: "Gemini (gemini-3.5-flash-lite)".into(),
             tts_note: Some("Set ELEVENLABS_API_KEY to use ElevenLabs — spoke with Windows voice.".into()),
             error: None,
+            streaming: false,
         };
         let view = UiView {
             page: Page::Dictate,
