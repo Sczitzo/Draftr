@@ -58,6 +58,9 @@ WHDR_DONE = 0x00000001
 HOTKEY_PRESETS: dict[str, dict[str, object]] = {
     "right_ctrl": {"label": "Right Ctrl", "vks": [0xA3]},
     "left_ctrl_win": {"label": "Left Ctrl + Left Win", "vks": [0xA2, 0x5B]},
+    "ctrl_space": {"label": "Left Ctrl + Space", "vks": [0xA2, 0x20]},
+    "ctrl_down": {"label": "Left Ctrl + Down", "vks": [0xA2, 0x28]},
+    "alt_space": {"label": "Left Alt + Space", "vks": [0xA4, 0x20]},
     "right_alt": {"label": "Right Alt", "vks": [0xA5]},
     "f13": {"label": "F13", "vks": [0x7C]},
 }
@@ -65,11 +68,34 @@ HOTKEY_PRESETS: dict[str, dict[str, object]] = {
 APP_DEFAULT_PRESET: dict[str, str] = {
     "draftr_raw_local": "right_ctrl",
     "wispr_flow": "left_ctrl_win",
+    "superwhisper": "ctrl_space",
+    "superwhisper_turbo_sl1": "ctrl_space",
+    "superwhisper_turbo_raw": "ctrl_down",
+    "superwhisper_sv1_raw": "ctrl_down",
+    "superwhisper_cohere_s1mini": "ctrl_space",
+    "superwhisper_cloud_pro": "ctrl_space",
+}
+
+APP_DEFAULT_HOTKEY_MODE: dict[str, str] = {
+    "draftr_raw_local": "hold",
+    "wispr_flow": "hold",
+    "superwhisper": "toggle",
+    "superwhisper_turbo_sl1": "toggle",
+    "superwhisper_turbo_raw": "toggle",
+    "superwhisper_sv1_raw": "toggle",
+    "superwhisper_cohere_s1mini": "toggle",
+    "superwhisper_cloud_pro": "toggle",
 }
 
 APP_LABELS: dict[str, str] = {
     "draftr_raw_local": "Draftr (Raw Local)",
     "wispr_flow": "Wispr Flow (Free Cloud)",
+    "superwhisper": "Superwhisper",
+    "superwhisper_turbo_sl1": "Superwhisper (Turbo + S1 Cloud)",
+    "superwhisper_turbo_raw": "Superwhisper (Turbo Raw Local)",
+    "superwhisper_sv1_raw": "Superwhisper (S1-Voice Raw Cloud)",
+    "superwhisper_cohere_s1mini": "Superwhisper (Cohere + S1-Mini)",
+    "superwhisper_cloud_pro": "Superwhisper (S1 Cloud Pro)",
 }
 
 APP_OFFLINE_COST: dict[str, dict[str, str]] = {
@@ -81,10 +107,35 @@ APP_OFFLINE_COST: dict[str, dict[str, str]] = {
         "offline": "No (cloud LLM)",
         "cost": "Free tier (2,000 words/week cap)",
     },
+    "superwhisper": {
+        "offline": "Yes (local Whisper)",
+        "cost": "Free tier (unlimited local; Pro $8.49/mo)",
+    },
+    "superwhisper_turbo_sl1": {
+        "offline": "Hybrid (local Whisper + sl-1 cloud LLM)",
+        "cost": "Pro trial / $8.49/mo",
+    },
+    "superwhisper_turbo_raw": {
+        "offline": "Yes (100% local Whisper)",
+        "cost": "Free tier ($0 / unlimited)",
+    },
+    "superwhisper_sv1_raw": {
+        "offline": "No (cloud sv-1, no LLM)",
+        "cost": "Pro tier ($8.49/mo)",
+    },
+    "superwhisper_cohere_s1mini": {
+        "offline": "Yes (100% local Cohere + s1-mini)",
+        "cost": "Pro tier ($8.49/mo)",
+    },
+    "superwhisper_cloud_pro": {
+        "offline": "No (cloud sv-1 + sl-1)",
+        "cost": "Pro tier ($8.49/mo)",
+    },
 }
 
 WISPR_PROCESS_NAMES = {"wispr flow.exe", "wisprflow.exe", "flow.exe"}
 DRAFTR_PROCESS_NAMES = {"draftr.exe"}
+SUPERWHISPER_PROCESS_NAMES = {"superwhisper.exe", "superwhisper desktop.exe"}
 
 CONTRACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bcan't\b"), "cannot"),
@@ -868,6 +919,8 @@ def find_app_pids(app_id: str) -> list[int]:
         targets = DRAFTR_PROCESS_NAMES
     elif app_id == "wispr_flow":
         targets = WISPR_PROCESS_NAMES
+    elif app_id == "superwhisper" or app_id.startswith("superwhisper_"):
+        targets = SUPERWHISPER_PROCESS_NAMES
     else:
         return []
 
@@ -1112,10 +1165,24 @@ def _safe_median(values: list[float]) -> float | None:
     return float(statistics.median(values)) if values else None
 
 
+def _safe_mean(values: list[float]) -> float | None:
+    return float(statistics.mean(values)) if values else None
+
+
 def summarize_runs(results: dict, prompts_doc: dict) -> dict[str, object]:
     """Aggregate per-app and per-prompt benchmark results cleanly."""
     metadata = prompts_doc.get("metadata", {})
     apps: list[str] = list(metadata.get("apps") or ["draftr_raw_local", "wispr_flow"])
+    for entry in results.get("trials", []):
+        if isinstance(entry, dict) and entry.get("status") != "operator_redo":
+            aid = entry.get("app_id")
+            if isinstance(aid, str) and aid and aid not in apps:
+                apps.append(aid)
+    for snap in results.get("ram_snapshots", []):
+        if isinstance(snap, dict):
+            aid = snap.get("app_id")
+            if isinstance(aid, str) and aid and aid not in apps:
+                apps.append(aid)
     catalog = _prompt_catalog(prompts_doc)
     ordered_prompt_ids: list[str] = []
     if isinstance(prompts_doc.get("warmup"), dict) and prompts_doc["warmup"].get("id"):
@@ -1245,6 +1312,7 @@ def summarize_runs(results: dict, prompts_doc: dict) -> dict[str, object]:
                 "canary_pass_rate": (canary_passed / canary_checked) if canary_checked else None,
                 "latency_ms_values": latencies,
                 "latency_median_ms": _safe_median(latencies),
+                "latency_mean_ms": _safe_mean(latencies),
                 "latency_min_ms": min(latencies) if latencies else None,
                 "latency_max_ms": max(latencies) if latencies else None,
                 "typing_span_ms_values": typing_spans,
@@ -1281,6 +1349,7 @@ def summarize_runs(results: dict, prompts_doc: dict) -> dict[str, object]:
             "wer_edits_total": wer_edits_total,
             "wer_ref_words_total": wer_ref_total,
             "latency_median_ms": _safe_median(all_latencies),
+            "latency_mean_ms": _safe_mean(all_latencies),
             "latency_min_ms": min(all_latencies) if all_latencies else None,
             "latency_max_ms": max(all_latencies) if all_latencies else None,
             "jargon_exact_hits": jargon_exact_hits,
@@ -1353,6 +1422,26 @@ def _fmt_ram(value: float | None) -> str:
     return f"{value:.1f} MB"
 
 
+def _format_caveat_comparison(apps: list[str], run_meta: dict) -> str:
+    if apps == ["draftr_raw_local", "wispr_flow"]:
+        return "Draftr Raw Local (no LLM) vs Wispr Flow Free (cloud LLM)"
+    descs: list[str] = []
+    for aid in apps:
+        if aid == "draftr_raw_local":
+            descs.append("Draftr Raw Local (no LLM)")
+        elif aid == "wispr_flow":
+            descs.append("Wispr Flow Free (cloud LLM)")
+        elif aid == "superwhisper":
+            sw_mode = run_meta.get("superwhisper_mode")
+            if sw_mode:
+                descs.append(f"Superwhisper ({sw_mode})")
+            else:
+                descs.append(APP_LABELS.get(aid, "Superwhisper"))
+        else:
+            descs.append(APP_LABELS.get(aid, aid))
+    return " vs ".join(descs)
+
+
 def render_markdown_report(results: dict, prompts_doc: dict) -> str:
     """Render concise Markdown benchmark report from results and prompts."""
     summary = summarize_runs(results, prompts_doc)
@@ -1363,6 +1452,7 @@ def render_markdown_report(results: dict, prompts_doc: dict) -> str:
     any_typing = bool(summary["any_typing_span_gt_50"])
     run_meta = results.get("run_meta") or {}
     audio_source = str(run_meta.get("audio_source") or "phone_speaker")
+    comp_desc = _format_caveat_comparison(apps, run_meta)
 
     lines: list[str] = []
     lines.append("# Dictation Benchmark Report")
@@ -1370,14 +1460,14 @@ def render_markdown_report(results: dict, prompts_doc: dict) -> str:
     if audio_source == "synthesized_tts":
         out_dev = run_meta.get("out_device") or "default output"
         lines.append(
-            f"> **Mode & Acoustic Caveat:** Draftr Raw Local (no LLM) vs Wispr Flow Free (cloud LLM); "
+            f"> **Mode & Acoustic Caveat:** {comp_desc}; "
             f"synthesized TTS audio (Windows SAPI Microsoft Zira) routed via `{out_dev}`. "
             f"Differences reflect both speech/LLM pipeline choices (raw local transcription vs cloud LLM rewrite) "
             f"and synthesized speech timing."
         )
     else:
         lines.append(
-            "> **Mode & Acoustic Caveat:** Draftr Raw Local (no LLM) vs Wispr Flow Free (cloud LLM); "
+            f"> **Mode & Acoustic Caveat:** {comp_desc}; "
             "phone speaker via SteelSeries mic. Differences reflect both speech/LLM pipeline choices "
             "(raw local transcription vs cloud LLM rewrite) and acoustic playback through a desk phone speaker."
         )
@@ -1568,18 +1658,43 @@ def render_html_report(results: dict, prompts_doc: dict) -> str:
     out_dev = str(run_meta.get("out_device") or "default output")
     esc = lambda v: html.escape(str(v), quote=True)
 
+    comp_desc = _format_caveat_comparison(apps, run_meta)
     if audio_source == "synthesized_tts":
         caveat_text = (
-            f"Draftr Raw Local (no LLM) vs Wispr Flow Free (cloud LLM); "
+            f"{comp_desc}; "
             f"synthesized TTS audio (Windows SAPI Microsoft Zira) routed via {out_dev}."
         )
     else:
         caveat_text = (
-            "Draftr Raw Local (no LLM) vs Wispr Flow Free (cloud LLM); "
+            f"{comp_desc}; "
             "phone speaker via SteelSeries mic."
         )
 
-    app_colors = {"draftr_raw_local": "#52A5FF", "wispr_flow": "#F29E4C"}
+    if apps == ["draftr_raw_local", "wispr_flow"]:
+        page_title = "Draftr vs Wispr Flow — Benchmark Dashboard"
+    else:
+        short_names = []
+        for aid in apps:
+            if aid == "draftr_raw_local":
+                short_names.append("Draftr")
+            elif aid == "wispr_flow":
+                short_names.append("Wispr Flow")
+            elif aid == "superwhisper":
+                short_names.append("Superwhisper")
+            else:
+                short_names.append(APP_LABELS.get(aid, aid))
+        page_title = " vs ".join(short_names) + " — Benchmark Dashboard"
+
+    app_colors = {
+        "draftr_raw_local": "#52A5FF",
+        "wispr_flow": "#F29E4C",
+        "superwhisper": "#4FD1C5",
+        "superwhisper_turbo_sl1": "#4FD1C5",
+        "superwhisper_turbo_raw": "#34D399",
+        "superwhisper_sv1_raw": "#38BDF8",
+        "superwhisper_cohere_s1mini": "#A78BFA",
+        "superwhisper_cloud_pro": "#F472B6",
+    }
     palette_fallback = ["#52A5FF", "#F29E4C", "#4FD1C5", "#E879F9"]
 
     kpi_cards: list[str] = []
@@ -1639,7 +1754,7 @@ def render_html_report(results: dict, prompts_doc: dict) -> str:
                 max_lat = float(val)
 
     bar_rows_svg: list[str] = []
-    row_h = 56
+    row_h = max(56, 16 + len(apps) * 20)
     svg_w = 780
     label_w = 190
     bar_area_w = 480
@@ -1756,7 +1871,7 @@ def render_html_report(results: dict, prompts_doc: dict) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Draftr vs Wispr Flow — Benchmark Dashboard</title>
+<title>{esc(page_title)}</title>
 <style>
   :root {{
     --bg: #0B1526;
@@ -1818,7 +1933,7 @@ def render_html_report(results: dict, prompts_doc: dict) -> str:
 <body>
   <main class="wrap">
     <div class="hero">
-      <h1>Draftr vs Wispr Flow — Benchmark Dashboard</h1>
+      <h1>{esc(page_title)}</h1>
       <span class="meta">Generated {esc(time.strftime("%Y-%m-%d %H:%M:%S"))}</span>
     </div>
     <div class="caveat"><strong>Mode &amp; Acoustic Caveat:</strong> {esc(caveat_text)}</div>
@@ -1886,6 +2001,7 @@ class HotkeyStateMachine:
         self.state = "IDLE"
         self.vks: list[int] = [0xA3]
         self.chord_trigger = "first_up"
+        self.hotkey_mode = "hold"
         self.t_down: float | None = None
         self.t_first_up: float | None = None
         self.t_all_up: float | None = None
@@ -1894,18 +2010,28 @@ class HotkeyStateMachine:
         self.first_up_latched = False
         self.warning_message: str | None = None
         self._wait_for_release_before_arm = False
+        self._auto_driven = False
 
-    def configure(self, vks: list[int], chord_trigger: str = "first_up") -> None:
+    def configure(self, vks: list[int], chord_trigger: str = "first_up", hotkey_mode: str = "hold") -> None:
         with self._lock:
             self.vks = list(vks)
             self.chord_trigger = chord_trigger if chord_trigger in ("first_up", "all_up") else "first_up"
+            self.hotkey_mode = hotkey_mode if hotkey_mode in ("hold", "toggle") else "hold"
 
-    def arm(self, vks: list[int] | None = None, chord_trigger: str | None = None) -> None:
+    def arm(
+        self,
+        vks: list[int] | None = None,
+        chord_trigger: str | None = None,
+        hotkey_mode: str | None = None,
+        auto_driven: bool = False,
+    ) -> None:
         with self._lock:
             if vks is not None:
                 self.vks = list(vks)
             if chord_trigger is not None:
                 self.chord_trigger = chord_trigger if chord_trigger in ("first_up", "all_up") else "first_up"
+            if hotkey_mode is not None:
+                self.hotkey_mode = hotkey_mode if hotkey_mode in ("hold", "toggle") else "hold"
             self.state = "ARMED"
             self.t_down = None
             self.t_first_up = None
@@ -1915,6 +2041,34 @@ class HotkeyStateMachine:
             self.first_up_latched = False
             self.warning_message = None
             self._wait_for_release_before_arm = False
+            self._auto_driven = bool(auto_driven)
+
+    def begin_auto_hold(self) -> None:
+        """Directly transition ARMED -> HOLDING for hands-free SendInput mode."""
+        with self._lock:
+            now = self._clock()
+            self.state = "HOLDING"
+            self.t_down = now
+            self.t_first_up = None
+            self.t_all_up = None
+            self.t0 = None
+            self.hold_duration_s = None
+            self.first_up_latched = False
+            self.warning_message = None
+
+    def finish_auto_release(self) -> None:
+        """Directly transition HOLDING -> WAITING_FOR_TEXT after hands-free stop SendInput."""
+        with self._lock:
+            if self.state not in ("ARMED", "TOGGLE_PRESS_1", "HOLDING", "TOGGLE_PRESS_2"):
+                return
+            now = self._clock()
+            if self.t_down is None:
+                self.t_down = now
+            self.t_first_up = now
+            self.t_all_up = now
+            self.hold_duration_s = max(0.0, now - self.t_down)
+            self.t0 = now
+            self.state = "WAITING_FOR_TEXT"
 
     def set_state(self, new_state: str) -> None:
         with self._lock:
@@ -1935,7 +2089,16 @@ class HotkeyStateMachine:
     def step(self) -> str:
         """Execute one poll tick and return current state."""
         with self._lock:
-            if self.state not in ("ARMED", "HOLDING", "WAITING_FOR_TEXT", "SETTLING"):
+            if self._auto_driven:
+                return self.state
+            if self.state not in (
+                "ARMED",
+                "TOGGLE_PRESS_1",
+                "HOLDING",
+                "TOGGLE_PRESS_2",
+                "WAITING_FOR_TEXT",
+                "SETTLING",
+            ):
                 return self.state
 
             vks = self.vks
@@ -1951,7 +2114,7 @@ class HotkeyStateMachine:
                         self._wait_for_release_before_arm = False
                     return self.state
                 if pressed_count == len(vks):
-                    self.state = "HOLDING"
+                    self.state = "TOGGLE_PRESS_1" if self.hotkey_mode == "toggle" else "HOLDING"
                     self.t_down = now
                     self.t_first_up = None
                     self.t_all_up = None
@@ -1961,8 +2124,35 @@ class HotkeyStateMachine:
                     self.warning_message = None
                 return self.state
 
+            if self.state == "TOGGLE_PRESS_1":
+                if pressed_count == 0:
+                    self.state = "HOLDING"
+                return self.state
+
+            if self.state == "TOGGLE_PRESS_2":
+                assert self.t_down is not None
+                if pressed_count < len(vks) and self.t_first_up is None:
+                    self.t_first_up = now
+                if pressed_count == 0:
+                    self.t_all_up = now
+                    if self.t_first_up is None:
+                        self.t_first_up = now
+                    dur = now - self.t_down
+                    self.hold_duration_s = dur
+                    if dur >= MIN_HOLD_SECONDS:
+                        self.t0 = now
+                        self.state = "WAITING_FOR_TEXT"
+                    else:
+                        self.state = "ARMED"
+                        self.warning_message = "Short tap (< 0.35s) — toggle interval too short."
+                return self.state
+
             if self.state == "HOLDING":
                 assert self.t_down is not None
+                if self.hotkey_mode == "toggle":
+                    if pressed_count == len(vks):
+                        self.state = "TOGGLE_PRESS_2"
+                    return self.state
                 if len(vks) == 1:
                     if pressed_count == 0:
                         self.t_first_up = now
@@ -2188,6 +2378,19 @@ class BenchmarkApp:
         self.chord_combo.pack(side=tk.LEFT, padx=(4, 10))
         self.chord_combo.bind("<<ComboboxSelected>>", self._on_hotkey_config_changed)
 
+        ttk.Label(top_bar, text="Mode:").pack(side=tk.LEFT)
+        self.trigger_mode_var = tk.StringVar(value="hold")
+        self.trigger_mode_combo = ttk.Combobox(
+            top_bar,
+            textvariable=self.trigger_mode_var,
+            values=["hold", "toggle"],
+            state="readonly",
+            width=8,
+            takefocus=0,
+        )
+        self.trigger_mode_combo.pack(side=tk.LEFT, padx=(4, 10))
+        self.trigger_mode_combo.bind("<<ComboboxSelected>>", self._on_hotkey_config_changed)
+
         self.prev_btn = ttk.Button(top_bar, text="< Prev", command=self._on_prev, takefocus=0)
         self.prev_btn.pack(side=tk.RIGHT, padx=(4, 0))
         self.next_btn = ttk.Button(top_bar, text="Next >", command=self._on_next_slot, takefocus=0)
@@ -2341,7 +2544,9 @@ class BenchmarkApp:
         app_label = APP_LABELS.get(app_id, app_id)
 
         default_preset = APP_DEFAULT_PRESET.get(app_id, "right_ctrl")
+        default_trigger_mode = APP_DEFAULT_HOTKEY_MODE.get(app_id, "hold")
         self.preset_var.set(default_preset)
+        self.trigger_mode_var.set(default_trigger_mode)
         self._apply_hotkey_config()
 
         self.progress_var.set(
@@ -2381,7 +2586,7 @@ class BenchmarkApp:
     def _apply_hotkey_config(self) -> None:
         preset_key = self.preset_var.get()
         vks = list(HOTKEY_PRESETS.get(preset_key, HOTKEY_PRESETS["right_ctrl"])["vks"])
-        self.machine.configure(vks, self.chord_var.get())
+        self.machine.configure(vks, self.chord_var.get(), self.trigger_mode_var.get())
 
     def _on_hotkey_config_changed(self, _event=None) -> None:
         self._apply_hotkey_config()
@@ -2392,7 +2597,11 @@ class BenchmarkApp:
             snap = self.machine.snapshot()
             state = snap["state"]
             self.machine.step()
-            time.sleep(0.001 if state in ("ARMED", "HOLDING") else 0.015)
+            time.sleep(
+                0.001
+                if state in ("ARMED", "TOGGLE_PRESS_1", "HOLDING", "TOGGLE_PRESS_2")
+                else 0.015
+            )
 
     def _ensure_capture_focus(self) -> bool:
         if self.auto_config is not None:
@@ -2438,11 +2647,23 @@ class BenchmarkApp:
             self._set_banner(f"Warning: could not set Win32 clipboard canary: {exc}", "warn")
 
         preset_key = self.preset_var.get()
+        trigger_mode = self.trigger_mode_var.get()
         vks = list(HOTKEY_PRESETS.get(preset_key, HOTKEY_PRESETS["right_ctrl"])["vks"])
-        self.machine.arm(vks=vks, chord_trigger=self.chord_var.get())
+        auto_driven = self.auto_config is not None and not bool(self.auto_config.get("manual_hotkey", False))
+        self.machine.arm(
+            vks=vks,
+            chord_trigger=self.chord_var.get(),
+            hotkey_mode=trigger_mode,
+            auto_driven=auto_driven,
+        )
         preset_label = HOTKEY_PRESETS.get(preset_key, {}).get("label", preset_key)
+        action_hint = (
+            f"Tap {preset_label} to start, wait 0.5s, play clip, tap again to stop."
+            if trigger_mode == "toggle"
+            else f"Hold {preset_label}, wait 0.5s, play clip, release after last word."
+        )
         self._set_banner(
-            f"ARMED ({slot['prompt']['id']}) — Hold {preset_label}, wait 0.5s, play clip, release after last word.",
+            f"ARMED ({slot['prompt']['id']}) — {action_hint}",
             "info",
         )
         self.metrics_var.set("Metrics: ARMED (canary planted, watching hotkey at 1 ms)")
@@ -2459,10 +2680,11 @@ class BenchmarkApp:
         if state == "ARMED" and warn and warn != self.last_short_tap_warn:
             self.last_short_tap_warn = str(warn)
             self._set_banner(str(warn), "warn")
-        elif state == "HOLDING":
+        elif state in ("TOGGLE_PRESS_1", "HOLDING", "TOGGLE_PRESS_2"):
             t_down = snap.get("t_down")
             held = (time.perf_counter() - float(t_down)) if t_down is not None else 0.0
-            self._set_banner(f"HOLDING hotkey ({held:.2f}s)...", "info")
+            verb = "RECORDING (toggle)" if self.trigger_mode_var.get() == "toggle" else "HOLDING hotkey"
+            self._set_banner(f"{verb} ({held:.2f}s)...", "info")
         elif state in ("WAITING_FOR_TEXT", "SETTLING"):
             # NEVER read the clipboard during WAITING_FOR_TEXT or SETTLING!
             now = time.perf_counter()
@@ -2564,6 +2786,7 @@ class BenchmarkApp:
             "status": status,
             "hotkey_preset": self.preset_var.get(),
             "chord_trigger": self.chord_var.get(),
+            "trigger_mode": self.trigger_mode_var.get(),
             "hold_duration_s": round(float(hold_duration_s), 4) if hold_duration_s is not None else None,
             "t_down": t_down,
             "t_first_up": t_first_up,
@@ -2729,10 +2952,15 @@ class BenchmarkApp:
         if self.auto_config is None or self._stop_event.is_set():
             return
         slot = self._current_slot()
-        preset = str(self.auto_config.get("preset") or APP_DEFAULT_PRESET.get(str(slot["app_id"]), "right_ctrl"))
+        app_id = str(slot["app_id"])
+        preset = str(self.auto_config.get("preset") or APP_DEFAULT_PRESET.get(app_id, "right_ctrl"))
         chord_trigger = str(self.auto_config.get("chord_trigger") or "first_up")
+        trigger_mode = str(self.auto_config.get("trigger_mode") or "auto")
+        if trigger_mode == "auto":
+            trigger_mode = APP_DEFAULT_HOTKEY_MODE.get(app_id, "hold")
         self.preset_var.set(preset)
         self.chord_var.set(chord_trigger)
+        self.trigger_mode_var.set(trigger_mode)
         self._apply_hotkey_config()
 
         self._on_arm()
@@ -2746,21 +2974,27 @@ class BenchmarkApp:
         manual_hotkey = bool(self.auto_config.get("manual_hotkey", False))
         if manual_hotkey:
             preset_label = HOTKEY_PRESETS.get(preset, {}).get("label", preset)
+            verb = "TAP" if trigger_mode == "toggle" else "HOLD"
             self._set_banner(
-                f"AUTO (Manual Hotkey) — HOLD {preset_label} NOW; audio plays 0.5s after hold starts.",
+                f"AUTO (Manual Hotkey) — {verb} {preset_label} NOW; audio plays 0.5s after start.",
                 "warn",
             )
         else:
-            self._set_banner(f"AUTO — Running {slot['prompt']['id']} hands-free...", "info")
+            self._set_banner(f"AUTO — Running {slot['prompt']['id']} ({trigger_mode}) hands-free...", "info")
 
         thread = threading.Thread(
             target=self._auto_drive_audio_and_keys,
-            args=(slot, preset),
+            args=(slot, preset, trigger_mode),
             daemon=True,
         )
         thread.start()
 
-    def _auto_drive_audio_and_keys(self, slot: dict[str, object], preset: str) -> None:
+    def _auto_drive_audio_and_keys(
+        self,
+        slot: dict[str, object],
+        preset: str,
+        trigger_mode: str = "hold",
+    ) -> None:
         assert self.auto_config is not None
         vks = list(HOTKEY_PRESETS.get(preset, HOTKEY_PRESETS["right_ctrl"])["vks"])
         pid = str(slot["prompt"]["id"])
@@ -2781,7 +3015,16 @@ class BenchmarkApp:
                     time.sleep(0.01)
                 if self._stop_event.is_set():
                     return
+            elif trigger_mode == "toggle":
+                self.machine.begin_auto_hold()
+                if not press_hotkey(vks):
+                    raise RuntimeError("SendInput start press_hotkey failed")
+                pressed_sent = True
+                time.sleep(0.060)
+                release_hotkey(vks)
+                pressed_sent = False
             else:
+                self.machine.begin_auto_hold()
                 if not press_hotkey(vks):
                     raise RuntimeError("SendInput press_hotkey failed")
                 pressed_sent = True
@@ -2795,13 +3038,23 @@ class BenchmarkApp:
                 return
 
             if manual_hotkey:
+                action = "TAP HOTKEY TO STOP NOW!" if trigger_mode == "toggle" else "RELEASE HOTKEY NOW!"
                 self.root.after(
                     0,
-                    lambda: self._set_banner("Audio finished — RELEASE HOTKEY NOW!", "warn"),
+                    lambda msg=f"Audio finished — {action}": self._set_banner(msg, "warn"),
                 )
+            elif trigger_mode == "toggle":
+                if not press_hotkey(vks):
+                    raise RuntimeError("SendInput stop press_hotkey failed")
+                pressed_sent = True
+                time.sleep(0.060)
+                release_hotkey(vks)
+                pressed_sent = False
+                self.machine.finish_auto_release()
             else:
                 release_hotkey(vks)
                 pressed_sent = False
+                self.machine.finish_auto_release()
         except Exception as exc:
             self._auto_driver_error = str(exc)
             if pressed_sent:
@@ -3127,6 +3380,154 @@ class BenchmarkSelfTests(unittest.TestCase):
         self.assertNotIn("<script>alert('xss')</script>", doc)
         self.assertIn("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;", doc)
 
+    def test_superwhisper_presets_and_process_tree(self) -> None:
+        self.assertEqual(HOTKEY_PRESETS["ctrl_space"]["vks"], [0xA2, 0x20])
+        self.assertEqual(HOTKEY_PRESETS["ctrl_down"]["vks"], [0xA2, 0x28])
+        self.assertIn(0x28, EXTENDED_VKS)
+        self.assertEqual(HOTKEY_PRESETS["alt_space"]["vks"], [0xA4, 0x20])
+        self.assertEqual(HOTKEY_PRESETS["right_alt"]["vks"], [0xA5])
+        self.assertIn(APP_DEFAULT_PRESET["superwhisper"], HOTKEY_PRESETS)
+
+        fake_procs = [
+            (100, 1, "explorer.exe"),
+            (200, 100, "Superwhisper.exe"),
+            (201, 200, "msedgewebview2.exe"),
+            (202, 201, "msedgewebview2.exe"),
+            (300, 100, "Draftr.exe"),
+        ]
+        orig_enum = globals()["_enumerate_processes"]
+        try:
+            globals()["_enumerate_processes"] = lambda: fake_procs
+            self.assertEqual(find_app_pids("superwhisper"), [200, 201, 202])
+            self.assertEqual(find_app_pids("draftr_raw_local"), [300])
+        finally:
+            globals()["_enumerate_processes"] = orig_enum
+
+    def test_three_app_reports_include_superwhisper(self) -> None:
+        prompts_doc = self._sample_prompts_doc()
+        results = {
+            "run_meta": {
+                "audio_source": "synthesized_tts",
+                "out_device": "SteelSeries Sonar - Microphone",
+            },
+            "draftr_settings": {"present": True, "cleanup": False, "vocab_count": 0, "snippets_count": 0},
+            "ram_snapshots": [
+                {"app_id": "draftr_raw_local", "phase": "idle", "ram_mb": 110.0},
+                {"app_id": "wispr_flow", "phase": "idle", "ram_mb": 410.0},
+                {"app_id": "superwhisper", "phase": "idle", "ram_mb": 320.0},
+                {"app_id": "superwhisper", "phase": "post_prompt_5", "ram_mb": 540.0},
+            ],
+            "trials": [
+                {
+                    "round": 1, "app_id": "draftr_raw_local", "prompt_id": "01_quick_reply",
+                    "status": "completed", "text": "I will check that and let us ship it.",
+                    "release_to_text_ms": 40.0, "typing_span_ms": 10.0,
+                    "hold_duration_s": 3.5, "clipboard_canary_ok": True,
+                },
+                {
+                    "round": 1, "app_id": "wispr_flow", "prompt_id": "01_quick_reply",
+                    "status": "completed", "text": "I will check that and let us ship it.",
+                    "release_to_text_ms": 1100.0, "typing_span_ms": 12.0,
+                    "hold_duration_s": 3.5, "clipboard_canary_ok": True,
+                },
+                {
+                    "round": 1, "app_id": "superwhisper", "prompt_id": "01_quick_reply",
+                    "status": "completed", "text": "I will check that and let us ship it.",
+                    "release_to_text_ms": 620.0, "typing_span_ms": 15.0,
+                    "hold_duration_s": 3.5, "clipboard_canary_ok": True,
+                },
+            ],
+        }
+        summary = summarize_runs(results, prompts_doc)
+        self.assertEqual(summary["apps"], ["draftr_raw_local", "wispr_flow", "superwhisper"])
+        self.assertEqual(summary["per_app"]["superwhisper"]["latency_mean_ms"], 620.0)
+        self.assertEqual(summary["per_app"]["superwhisper"]["idle_ram_mb"], 320.0)
+        self.assertEqual(summary["per_app"]["superwhisper"]["post_prompt5_ram_mb"], 540.0)
+
+        md = render_markdown_report(results, prompts_doc)
+        self.assertIn(APP_LABELS["superwhisper"], md)
+        self.assertIn("620 ms (620–620)", md)
+        self.assertIn("320.0 MB -> 540.0 MB", md)
+
+        doc = render_html_report(results, prompts_doc)
+        self.assertIn("Superwhisper", doc)
+        self.assertIn("#4FD1C5", doc)
+        self.assertIn('height="252"', doc)  # 3 prompt rows * 76 + 24 = 252 (no overlapping 3rd bar)
+
+    def test_hotkey_state_machine_toggle_mode(self) -> None:
+        now = [100.0]
+        down: set[int] = set()
+        sm = HotkeyStateMachine(key_reader=lambda vk: vk in down, clock=lambda: now[0])
+        sm.arm([0xA2, 0x20], "first_up", hotkey_mode="toggle")
+
+        # First tap: start recording
+        down.update({0xA2, 0x20})
+        self.assertEqual(sm.step(), "TOGGLE_PRESS_1")
+        now[0] = 100.06
+        down.clear()
+        self.assertEqual(sm.step(), "HOLDING")
+
+        # Second tap after 2.0s: stop recording, t0 set on release
+        now[0] = 102.00
+        down.update({0xA2, 0x20})
+        self.assertEqual(sm.step(), "TOGGLE_PRESS_2")
+        now[0] = 102.06
+        down.clear()
+        self.assertEqual(sm.step(), "WAITING_FOR_TEXT")
+        snap = sm.snapshot()
+        self.assertAlmostEqual(float(snap["t0"]), 102.06)
+        self.assertAlmostEqual(float(snap["hold_duration_s"]), 2.06)
+
+    def test_superwhisper_variant_ids_process_tree(self) -> None:
+        fake_procs = [(500, 1, "Superwhisper.exe"), (501, 500, "msedgewebview2.exe")]
+        orig_enum = globals()["_enumerate_processes"]
+        try:
+            globals()["_enumerate_processes"] = lambda: fake_procs
+            for aid, expected_preset in (
+                ("superwhisper", "ctrl_space"),
+                ("superwhisper_turbo_sl1", "ctrl_space"),
+                ("superwhisper_turbo_raw", "ctrl_down"),
+                ("superwhisper_sv1_raw", "ctrl_down"),
+                ("superwhisper_cohere_s1mini", "ctrl_space"),
+                ("superwhisper_cloud_pro", "ctrl_space"),
+            ):
+                self.assertEqual(find_app_pids(aid), [500, 501])
+                self.assertIn(aid, APP_LABELS)
+                self.assertIn(aid, APP_OFFLINE_COST)
+                self.assertEqual(APP_DEFAULT_PRESET[aid], expected_preset)
+                self.assertEqual(APP_DEFAULT_HOTKEY_MODE[aid], "toggle")
+        finally:
+            globals()["_enumerate_processes"] = orig_enum
+
+    def test_hands_free_auto_ignores_getasynckeystate(self) -> None:
+        now = [500.0]
+        # Consuming hotkey hook: GetAsyncKeyState always returns False.
+        sm = HotkeyStateMachine(key_reader=lambda _vk: False, clock=lambda: now[0])
+        sm.arm([0xA2, 0x28], "first_up", hotkey_mode="toggle", auto_driven=True)
+        self.assertEqual(sm.step(), "ARMED")
+
+        sm.begin_auto_hold()
+        self.assertEqual(sm.snapshot()["state"], "HOLDING")
+        self.assertEqual(sm.step(), "HOLDING")  # step() does not revert when auto_driven=True
+
+        now[0] = 505.85
+        sm.finish_auto_release()
+        snap = sm.snapshot()
+        self.assertEqual(snap["state"], "WAITING_FOR_TEXT")
+        self.assertAlmostEqual(float(snap["t_down"]), 500.0)
+        self.assertAlmostEqual(float(snap["t0"]), 505.85)
+        self.assertAlmostEqual(float(snap["hold_duration_s"]), 5.85)
+        self.assertEqual(sm.step(), "WAITING_FOR_TEXT")
+
+        # Next slot (e.g. Round 2) re-arms cleanly and works again
+        now[0] = 507.0
+        sm.arm([0xA2, 0x28], "first_up", hotkey_mode="toggle", auto_driven=True)
+        sm.begin_auto_hold()
+        now[0] = 513.0
+        sm.finish_auto_release()
+        self.assertEqual(sm.snapshot()["state"], "WAITING_FOR_TEXT")
+        self.assertAlmostEqual(float(sm.snapshot()["hold_duration_s"]), 6.0)
+
 
 def run_self_tests() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(BenchmarkSelfTests)
@@ -3145,6 +3546,7 @@ def run_auto_benchmark(
     rounds: int = 3,
     preset: str | None = None,
     chord_trigger: str = "first_up",
+    trigger_mode: str = "auto",
     manual_hotkey: bool = False,
     smoke_only: bool = False,
     audio_dir: Path = DEFAULT_AUDIO_DIR,
@@ -3169,6 +3571,7 @@ def run_auto_benchmark(
         "rounds": rounds,
         "preset": preset or APP_DEFAULT_PRESET.get(app_id, "right_ctrl"),
         "chord_trigger": chord_trigger,
+        "trigger_mode": trigger_mode,
         "manual_hotkey": manual_hotkey,
         "smoke_only": smoke_only,
         "audio_dir": str(audio_dir),
@@ -3255,7 +3658,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--app",
-        choices=["draftr_raw_local", "wispr_flow"],
+        choices=[
+            "draftr_raw_local",
+            "wispr_flow",
+            "superwhisper",
+            "superwhisper_turbo_sl1",
+            "superwhisper_turbo_raw",
+            "superwhisper_sv1_raw",
+            "superwhisper_cohere_s1mini",
+            "superwhisper_cloud_pro",
+        ],
         default="draftr_raw_local",
         help="Target app for --auto mode (default: draftr_raw_local)",
     )
@@ -3276,6 +3688,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=["first_up", "all_up"],
         default="first_up",
         help="Chord release trigger for --auto mode (default: first_up)",
+    )
+    parser.add_argument(
+        "--trigger-mode",
+        choices=["auto", "hold", "toggle"],
+        default="auto",
+        help="Hotkey trigger style for --auto mode: hold, toggle (tap start/stop), or auto (default: auto)",
     )
     parser.add_argument(
         "--manual-hotkey",
@@ -3344,6 +3762,7 @@ def main(argv: list[str] | None = None) -> int:
             rounds=args.rounds,
             preset=args.preset,
             chord_trigger=args.chord_trigger,
+            trigger_mode=args.trigger_mode,
             manual_hotkey=args.manual_hotkey,
             smoke_only=args.smoke_only,
             audio_dir=args.audio_dir,

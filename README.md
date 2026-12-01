@@ -2,24 +2,24 @@
 
 <img src="assets/draftr-icon.png" alt="Draftr app icon: rounded cobalt-blue blueprint tile with waveform bars and D-arc monogram" width="76" />
 
-# Draftr
+# Draftr — Free Offline Voice Dictation for Windows
 
-**The free, open-source, 100% local voice dictation, Screen Assistant, Prompt Lab, and bot-free meeting notetaker for Windows 10 & 11.**
+**Talk instead of typing anywhere on Windows — a free, private, 100% offline speech-to-text and dictation app.**
 
-*Hold one key to talk instead of typing — an offline, zero-subscription Windows alternative to Wispr Flow and Superwhisper.*  
-*(Version **v1.4.1** — November 2026)*
+*Hold one key, speak naturally, and your words appear in any app in a fraction of a second. No subscription, no account, and no cloud uploads — a free Windows alternative to Wispr Flow and Superwhisper.*  
+*(Version **v1.4.3** — December 2026)*
 
-[![Release v1.4.1](https://img.shields.io/github/v/release/Sczitzo/draftr?color=52A5FF&label=Release)](https://github.com/Sczitzo/draftr/releases/latest)
-[![Platform: Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8.svg)](#quick-start-60-seconds)
+[![Release v1.4.3](https://img.shields.io/github/v/release/Sczitzo/draftr?color=52A5FF&label=Release)](https://github.com/Sczitzo/draftr/releases/latest)
+[![Platform: Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-1D4ED8.svg)](#install-in-60-seconds)
 [![License: MIT](https://img.shields.io/badge/License-MIT-48BB78.svg)](LICENSE)
-[![Speech: 100% Offline](https://img.shields.io/badge/Speech-100%25%20Local-52A5FF.svg)](#privacy-at-a-glance)
+[![Speech: 100% Offline](https://img.shields.io/badge/Speech-100%25%20Local-52A5FF.svg)](#your-privacy-at-a-glance)
 [![Donate: Buy Me a Taco](https://img.shields.io/badge/Donate-Buy%20Me%20a%20Taco-D99B26.svg)](#support-draftr)
 
-[Quick Start](#quick-start-60-seconds) · [How It Works](#how-does-local-voice-dictation-work) · [Features](#core-capabilities) · [Comparison](#draftr-vs-wispr-flow-superwhisper--local-wrappers) · [Privacy](#privacy-at-a-glance) · [FAQ](#frequently-asked-questions) · [Support](#support-draftr) · [Build from Source](#build-from-source)
+[Install in 60s](#install-in-60-seconds) · [How It Works](#how-it-works) · [Features](#everyday-features) · [Compare Apps](#draftr-vs-wispr-flow-superwhisper--other-free-local-tools) · [Privacy](#your-privacy-at-a-glance) · [FAQ](#frequently-asked-questions) · [Support](#support-draftr) · [For Developers](#for-developers-build-from-source)
 
 <br />
 
-<img src="docs/images/hero-dictate.png" alt="Draftr v1.4.1 Dictate window in the Classic blueprint theme showing the Draftr emblem, push-to-talk puck, Ask screen button, live voice monitor, audio file drop zone, custom vocabulary, and recent dictations" width="100%" />
+<img src="docs/images/hero-dictate.png" alt="Draftr v1.4.3 Dictate window showing the push-to-talk control, Ask screen button, live voice monitor, audio file drop zone, custom vocabulary, and recent dictations" width="100%" />
 
 </div>
 
@@ -27,97 +27,97 @@
 
 ## What Is Draftr?
 
-**Draftr** is a free, open-source (MIT License) offline voice dictation, audio transcription, Screen Assistant, Prompt Lab, and meeting notetaker desktop application for 64-bit Windows 10 and Windows 11, created by [Sczitzo](https://github.com/Sczitzo/draftr). Built from scratch in pure Rust with zero external runtimes (no Electron, WebView2, Node.js, or Python), Draftr runs bundled `Parakeet 0.6B` and `Whisper` speech-to-text models directly on your PC via CPU or Vulkan GPU without accounts, telemetry, or monthly subscriptions. Hold one key to speak into any Windows app with filler cleanup and delayed-render clipboard auto-restore, drop in audio files for local transcription, record bot-free multi-speaker meetings via WASAPI loopback, engineer structured prompts in Prompt Lab, or ask questions about your active window on demand in Screen Assistant.
+**Draftr** is a free, open-source voice typing and dictation app (speech-to-text) with audio file transcription, a writing studio (Prompt Lab), Ask Screen, and bot-free meeting notes for Windows 10 and Windows 11, created by [Sczitzo](https://github.com/Sczitzo/draftr). Voice typing, audio file transcription, and bot-free meeting recording work 100% offline with nothing extra to install; optional AI features (Ask Screen, writing studio, voice editing, and smart cleanup) connect to a free local AI app ([Ollama](https://ollama.com/)) or your own paid AI account.
 
-- **One key anywhere on Windows:** Dictate directly into emails, Slack, Discord, browsers, Word, VS Code, or terminals.
-- **Zero Electron or Python bloat:** Pure-Rust native binary with **0 external runtimes** and a whisper-faint architectural blueprint interface.
-- **Complete local voice workstation:** Combines App-Aware Tone, voice snippets, filler cleanup, **Screen Assistant**, Command Mode, local audio file import, and bot-free meeting notes.
-
----
-
-## How Does Local Voice Dictation Work?
-
-1. **Press & hold `Right Ctrl`** (or tap once for hands-free mode, or bind any key / Xbox controller button).
-2. **Talk naturally** — pause, speak softly at night in Quiet mode, or fix yourself mid-sentence (*"Tuesday, actually make that Wednesday"*).
-3. **Let go** — Draftr strips `"um"`/`"uh"` fillers, formats lists, and pastes straight into your active app **without losing what was on your clipboard**.
-4. **Stay private** — microphone audio, transcripts, meeting recordings, and history stay on your hard drive in `%APPDATA%\Draftr`.
+- **Voice typing in any Windows app:** Dictate into emails, Slack, Discord, web browsers, Word, Notion, or code editors just by holding one key.
+- **Private and offline by default:** Your voice, meeting audio, transcripts, and history stay on your PC — never uploaded to the cloud.
+- **Bot-free meeting notes & file transcription:** Record Zoom, Teams, or Discord calls locally without inviting a bot, or drop in saved audio and video files to turn them into text.
+- **Built-in Ask Screen & writing tools:** Ask spoken questions about what is on your screen, edit highlighted text by voice, or turn rough spoken notes into clear, ready-to-use AI prompts.
 
 ---
 
-## Quick Start (60 Seconds)
+## How It Works
 
-1. Download **`Draftr-v1.4.1-windows-x64.zip`** from **[Releases](https://github.com/Sczitzo/draftr/releases/latest)**.
-2. Unzip it anywhere (for example `C:\Tools\Draftr`).
+1. **Hold `Right Ctrl`** (or tap once to talk hands-free, or pick any keyboard key or Xbox controller button).
+2. **Talk naturally** — pause, speak quietly at night in Quiet mode, or fix what you said mid-sentence (*"Tuesday, actually make that Wednesday"*).
+3. **Let go** — Draftr removes filler words and formats lists (when text cleanup is enabled) and pastes straight into whatever app you were using **without erasing what you already had copied**.
+
+---
+
+## Install in 60 Seconds
+
+1. Download **`Draftr-v1.4.3-windows-x64.zip`** from **[Releases](https://github.com/Sczitzo/draftr/releases/latest)**.
+2. Unzip it anywhere you like (for example `Documents\Draftr`).
 3. Double-click **`Draftr.exe`**.
-4. Hold **`Right Ctrl`** anywhere in Windows, speak, and release.
+4. Hold **`Right Ctrl`** anywhere in Windows, speak, and let go.
 
-- **Requirements:** 64-bit Windows 10 (1903+) or Windows 11. Nothing extra to install (optional local [Ollama](https://ollama.com/) keeps LLM rewrite and Command Mode 100% offline; optional environment-variable API keys power cloud **Screen Assistant** or cloud Prompt Lab providers).
-- **Signed in-place updates:** Open **Settings → System → Check for updates** for Ed25519-verified upgrades that keep all history, vocabulary, snippets, meeting notes, and Prompt Lab drafts intact.
-
----
-
-## Core Capabilities
-
-### Offline Voice Typing, Clipboard Safety & Media Comfort
-- **Safe delayed-render clipboard restore:** Snapshots your Windows clipboard before pasting once into your original focused window, waits via delayed rendering, and restores your previous item automatically; failed pastes keep your text ready for one-click recovery.
-- **Auto-pause music & videos:** Optionally pauses Spotify, YouTube, or Windows media playback via Windows SMTC while you talk and resumes cleanly when you finish.
-- **Change your mind mid-sentence:**
-  - *"Let's meet at 4, actually make that 3 PM"* → **`Let's meet at 3 PM`**
-  - *"Send it Tuesday, no wait Wednesday"* → **`Send it Wednesday`**
-- **Voice Snippets & spoken lists:** Say `"my email"` to expand saved templates, or *"Make a shopping list: apples, pears, and milk"* for clean bullets.
-- **Quiet / Whisper mode:** Boosts soft speech so you can dictate quietly late at night or in shared rooms.
-
-### Screen Assistant, Audio File Import, Meeting Archive, Command Mode & Prompt Lab
-- **Screen Assistant:** Ask questions about your active window or screen via a dedicated hotkey or **Ask screen** button — powered by pure-Rust **Gemini Live** instant native voice replies or streaming Vision + TTS (`Esc` stops playback anytime), with one-click copy or handoff to Prompt Lab.
-- **Local audio file import:** Drop in `.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, or `.aac` files to transcribe offline, copy, send to Prompt Lab, or save as a meeting note.
-- **Bot-free multi-speaker Meeting Archive:** Records **your mic + Windows loopback audio** locally (zero meeting bots) into speaker-labeled dialogues (`System`, `Speaker 1–4`), crash-safe recovery, summaries, and action items.
-- **Command Mode:** Highlight text in any window, hold your Command Mode hotkey, and say *"make this shorter"* or *"turn into bullet points"*.
-- **Prompt Lab:** Turn rough spoken ideas into structured prompts with right-drag highlight-to-annotate, side-by-side diffs, 6-criteria Engineer & Refine scoring, and instant `Ctrl+Enter` paste back into coding agents.
-- **18 WCAG AA Themes & 3 Layouts:** **6 whisper-faint architectural themes** (**Classic blueprint** default, **Blueprint paper**, **CAD slate**, **CAD paper**, **Graphite desk**, **Vellum graph**) plus **12 solid themes** across **Writer's desk**, **Sidebar**, and **Compact (`480×760`)** views.
+- **Nothing extra to install:** Voice typing, meeting recording, and audio/video file transcription work right away on 64-bit Windows 10 and Windows 11.
+- **Optional AI features:** Pair Draftr with free local [Ollama](https://ollama.com/) to keep text cleanup, voice editing, and Ask Screen offline, or connect your own paid AI account key if you prefer cloud AI.
+- **One-click updates:** Open **Settings → System → Check for updates** inside Draftr to update safely while keeping all your history, custom words, voice shortcuts, meeting notes, and drafts intact.
 
 ---
 
-## Inside Draftr
+## Everyday Features
+
+### Faster, Cleaner Voice Typing
+- **Keeps your clipboard safe:** Saves whatever you had copied before pasting your dictated text, then puts your original copy right back. If a picky app ever blocks pasting, Draftr keeps your text ready for one-click recovery.
+- **Auto-pauses music and videos:** Optionally pauses Spotify, YouTube, or other media while you talk and resumes cleanly when you finish.
+- **Optional cleanup & mid-sentence fixes:** Turn on text cleanup (using built-in local rules or your optional AI helper) to strip `"um"`/`"uh"` fillers and keep only your final phrasing — e.g., *"Send it Tuesday, no wait Wednesday"* → **`Send it Wednesday`**.
+- **Voice shortcuts & spoken lists:** Say `"my email"` to insert a saved template, or dictate shopping and to-do lists into tidy bullet points (with cleanup enabled).
+- **Quiet mode:** Boosts soft speech so you can talk quietly late at night or in a shared room.
+- **Matches the app you are in:** Adjusts writing tone automatically for casual chats, emails, or work tools — and lets you override any app's style.
+
+### More Than Voice Typing
+- **Bot-free meeting notes:** Records your microphone and computer call audio together on your PC (without adding a bot to your call) and creates speaker-labeled transcripts, summaries, and action items.
+- **Audio & video file transcription:** Drag and drop `.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, or `.aac` files onto Draftr to turn recordings into text offline for free.
+- **Ask Screen (Screen Assistant):** Press a shortcut key or click **Ask screen** to ask a spoken question about your current window and hear a spoken answer (`Esc` stops playback anytime). Nothing watches your screen in the background.
+- **Voice editing (Command Mode):** Highlight text in any app, hold your shortcut key, and say *"make this shorter"* or *"turn into bullet points"*.
+- **Writing Studio (Prompt Lab):** Turn rough spoken ideas into clear, structured prompts with side-by-side comparisons and instant `Ctrl+Enter` paste back into your previous app.
+- **18 high-contrast themes & 3 layouts:** Pick from 6 subtle blueprint and paper grid themes (including **Classic blueprint** by default) plus 12 solid themes across **Writer's desk**, **Sidebar**, and **Compact (small dock window)** views.
+
+---
+
+## See Draftr in Action
 
 <table>
   <tr>
     <td width="50%">
-      <strong>Prompt Lab</strong> — Write, right-drag highlight to annotate, and engineer prompts.<br /><br />
-      <img src="docs/images/tour-lab.png" alt="Draftr Prompt Lab dual-deck studio in Classic blueprint theme" width="100%" />
+      <strong>Writing Studio (Prompt Lab)</strong> — Turn rough voice notes into clear, ready-to-use prompts.<br /><br />
+      <img src="docs/images/tour-lab.png" alt="Draftr Prompt Lab screen in Classic blueprint theme showing rough draft and polished output side by side" width="100%" />
     </td>
     <td width="50%">
-      <strong>Meeting Archive</strong> — Bot-free mic + system audio transcripts &amp; action items.<br /><br />
-      <img src="docs/images/tour-meetings.png" alt="Draftr Meeting archive showing local mic and system audio capture with summaries and action items" width="100%" />
+      <strong>Meeting Notes</strong> — Record calls locally without a bot, with summaries &amp; action items.<br /><br />
+      <img src="docs/images/tour-meetings.png" alt="Draftr Meeting notes screen showing local call transcript, speaker labels, summary, and action items" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>History &amp; Stats</strong> — Searchable log, per-app tone override, and KPI trend charts.<br /><br />
-      <img src="docs/images/tour-history.png" alt="Draftr History dashboard showing centered metrics, mini trend charts, and searchable dictations" width="100%" />
+      <strong>History &amp; Stats</strong> — Search past dictations, set per-app tone, and view usage charts.<br /><br />
+      <img src="docs/images/tour-history.png" alt="Draftr History screen showing word counts, usage trend charts, and searchable dictations" width="100%" />
     </td>
     <td width="50%">
-      <strong>Appearance &amp; Workbench</strong> — Instant search, 18 WCAG AA themes, and 3 layouts.<br /><br />
-      <img src="docs/images/tour-settings.png" alt="Draftr Settings workbench showing 18 WCAG AA color themes including 6 architectural grids and layout switcher" width="100%" />
+      <strong>Themes &amp; Settings</strong> — Search any setting, switch between 18 high-contrast themes, and pick a layout.<br /><br />
+      <img src="docs/images/tour-settings.png" alt="Draftr Settings screen showing 18 high-contrast themes and layout options" width="100%" />
     </td>
   </tr>
 </table>
 
 <details>
-<summary><strong>See Blueprint paper, Vellum graph &amp; Compact (<code>480×760</code>) dock mode</strong></summary>
+<summary><strong>See light paper themes &amp; Compact small-window view</strong></summary>
 <br />
 <table>
   <tr>
     <td width="36%">
       <strong>Blueprint paper</strong><br /><br />
-      <img src="docs/images/tour-blueprint-paper.png" alt="Draftr Dictate screen in the Blueprint paper light theme" width="100%" />
+      <img src="docs/images/tour-blueprint-paper.png" alt="Draftr Dictate screen in the light Blueprint paper theme" width="100%" />
     </td>
     <td width="36%">
       <strong>Vellum graph</strong><br /><br />
-      <img src="docs/images/tour-vellum.png" alt="Draftr Dictate screen in the Vellum graph warm drafting-paper theme" width="100%" />
+      <img src="docs/images/tour-vellum.png" alt="Draftr Dictate screen in the warm Vellum graph paper theme" width="100%" />
     </td>
     <td width="28%">
-      <strong>Compact Mode (<code>480×760</code>)</strong><br /><br />
-      <img src="docs/images/tour-compact.png" alt="Draftr Compact 480x760 window with pinned bottom navigation dock" width="100%" />
+      <strong>Compact small dock window</strong><br /><br />
+      <img src="docs/images/tour-compact.png" alt="Draftr Compact small window layout with bottom navigation bar" width="100%" />
     </td>
   </tr>
 </table>
@@ -125,36 +125,107 @@
 
 ---
 
-## Draftr vs. Wispr Flow, Superwhisper & Local Wrappers
+## Draftr vs. Wispr Flow, Superwhisper & Other Free Local Tools
 
-*As of November 2026 — verified from public product info; commercial tiers may change.*
+<p align="center">
+  <img src="docs/images/benchmark-hero.png" alt="Draftr v1.4.3 vs. Superwhisper Free Local vs. Wispr Flow Free Cloud headline summary: 75 ms average paste, 19x faster than Wispr Flow and 5.7x faster than Superwhisper" width="100%" />
+</p>
 
-| Feature | Draftr (`v1.4.1`) | Wispr Flow | Superwhisper | Electron / Python Wrappers |
+*As of December 1, 2026 — verified from our side-by-side Windows 11 test across Draftr v1.4.3, Superwhisper 1.7.7 (Free Local &amp; Pro Cloud), and Wispr Flow (Free Cloud), plus official product websites.*
+
+### Paste Speed: 75 ms Average
+
+<p align="center">
+  <img src="docs/images/benchmark-speed.png" alt="Average paste speed chart across 5 spoken clips on Windows 11 comparing Draftr (75 ms average), Superwhisper Free Local (422 ms), and Wispr Flow Free Cloud (1,408 ms)" width="100%" />
+</p>
+
+Across 15 timed runs on Windows 11, **Draftr pasted in `75 ms` on average** (`0.075` seconds) — **`19×` faster** than Wispr Flow Free Cloud (`1,408 ms` average) and **`5.7×` faster** than Superwhisper Free Local (`422 ms` average). Even compared against Superwhisper's paid Pro Cloud `S1-Voice` mode (`172 ms` average), Draftr was still **`2.3×` faster** while staying completely offline.
+
+### Accuracy, Clipboard Safety & System Footprint
+
+<p align="center">
+  <img src="docs/images/benchmark-footprint.png" alt="Accuracy rings (96.2% Draftr, 96.4% Superwhisper, 94.1% Wispr Flow), clipboard protection (15/15 vs 0/15), and vertical column comparisons for Memory (498 MB vs 921 MB vs 2,911 MB) and Install Size (766 MB vs 1,016 MB vs 1,711 MB)" width="100%" />
+</p>
+
+- **Lightest memory & disk footprint:** Draftr used **`498 MB` RAM** (**83% less** than Superwhisper Free Local's `2,911 MB`, **60% less** than Superwhisper Pro Cloud's `1,233 MB`, and **46% less** than Wispr Flow's `921 MB`) and **`766 MB`** total folder size (`15 MB` app, **55% smaller** than Superwhisper Local's `1,711 MB` and **25% smaller** than Wispr Flow's `1,016 MB`).
+- **Clipboard safety:** Draftr and Wispr Flow both restored whatever you already had copied in **`15/15` test runs (`100%`)**, whereas Superwhisper overwrote the clipboard with dictated text in **`15/15` runs (`0/15` restored)** under its default Windows setting.
+- **Where Superwhisper & Wispr Flow led:** **Superwhisper** delivered the highest raw word accuracy (**`98.7%`** on paid Pro Cloud `S1-Voice` and **`96.4%`** on Free Local Whisper, compared with Draftr's **`96.2%`** and Wispr Flow's **`94.1%`**) and stronger exact technical jargon (`9/18` exact vs. `0/18` on Draftr with AI off). **Wispr Flow** led on messy-speech rewriting (`0` fillers left and `3/3` mid-sentence self-corrections resolved automatically).
+
+### Feature-by-Feature Comparison
+
+<p align="center">
+  <img src="docs/images/benchmark-features.png" alt="4-app standout and core feature comparison matrix across Draftr v1.4.3, Wispr Flow, Superwhisper, and Other Local Tools" width="100%" />
+</p>
+
+#### Full Comparison Table (With Clickable Sources)
+
+| Feature or Metric | Draftr (`v1.4.3`) | Wispr Flow | Superwhisper (`v1.7.7`) | Other Free Local Tools |
 |---|---|---|---|---|
-| **Price & account** | **$0 · MIT open source (no account)** | Freemium / paid subscription + account | Freemium / paid Pro (macOS & iOS focus) | Free, heavier runtime setup |
-| **Offline speech-to-text** | **100% local (`Parakeet 0.6B` / `Whisper`)** | Cloud upload required | Local & cloud modes | Local (often requires Python/Node) |
-| **Runtime overhead** | **0 external runtimes** *(pure-Rust native binary)* | Electron / cloud client | Native macOS / iOS app | Python + packages / WebView2 |
-| **Windows 10 & 11 support** | **Native Windows x64** | Supported | Primarily macOS & iOS | Varies by project |
-| **Screen Assistant** | **On-demand Gemini Live voice + streaming TTS** | Context awareness | Context modes | Usually separate tool |
-| **Clipboard safety** | **Delayed-render auto-restore + recovery** | Varies by app | Varies by app | Often overwrites clipboard |
-| **Audio file import** | **Built-in (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, `.aac`)** | Not core focus | Built-in | Separate CLI tool |
-| **Bot-free meeting notes** | **Local mic + system audio + multi-speaker** | Not included | Not core focus | Usually separate app |
-| **Automated verification** | **295 Rust tests (`293` app + `2` signer) + mechanics parity** | Closed source | Closed source | Varies |
+| **Speed after you stop talking** *(Win 11 test)* | **`75 ms` average** *(0.075 sec; offline speech only, AI cleanup off)* [⁵](tools/benchmark/README.md) | `1,408 ms` average *(1.4 sec; cloud AI; **`19×` slower**)* [⁵](tools/benchmark/README.md) | `422 ms` average Free Local *(**`5.7×` slower**)* · `172 ms` Pro Cloud (`S1-Voice`, **`2.3×` slower**) [⁵](tools/benchmark/README.md) | *Not tested here* *(varies by computer)* |
+| **Word accuracy** *(Win 11 test, `717` words)* | **`96.2%` accurate** *(offline speech only, AI cleanup off; messy clip excluded)* [⁵](tools/benchmark/README.md) | `94.1%` accurate *(cloud AI; messy clip excluded)* [⁵](tools/benchmark/README.md) | **`96.4%` accurate** Free Local · **`98.7%` accurate** Pro Cloud (`S1-Voice`, AI off) [⁵](tools/benchmark/README.md) | *Not tested here* *(varies by speech model)* |
+| **Memory & disk size** *(Win 11 test)* | **`498 MB` memory · `15 MB` app** *(`766 MB` full offline folder)* [⁵](tools/benchmark/README.md) | `921 MB` memory · `1,016 MB` install *(cloud voice)* [⁵](tools/benchmark/README.md) | `2,911 MB` memory · `1,711 MB` local install *(`162 MB` app + `1,549 MB` Whisper; `1,233 MB` RAM on Pro cloud)* [⁵](tools/benchmark/README.md) | *Not tested here* *(often needs extra setup)* |
+| **Keeps your clipboard safe** *(Win 11 test)* | **Saves & restores your clipboard + recovery** *(`15/15` verified)* [⁵](tools/benchmark/README.md) | Restored clipboard in `15/15` test runs [⁵](tools/benchmark/README.md) | **Overwrites clipboard by default** *(`0/15` restored in local &amp; cloud tests)* [⁵](tools/benchmark/README.md) | Often overwrites clipboard |
+| **Cleans up "um", "uh" & mid-sentence fixes** | **Built-in cleanup + optional free Ollama / AI account** *(turned off during speed test)* | **Cloud AI cleanup, fillers & mid-sentence fixes** *(`3/3` fixed in test)* [¹](https://wisprflow.ai) [⁵](tools/benchmark/README.md) | AI modes & custom prompts *(paid Pro; off in our Free Local &amp; `S1-Voice` tests)* [⁴](https://superwhisper.com/docs/billing/plans) [⁵](tools/benchmark/README.md) | Usually raw text unless you set up an AI model yourself |
+| **Matches tone per app** | **Built-in App-Aware Tone + per-app rules** | **Auto Styles per app** *(Formal / Casual / Chat)* [¹](https://wisprflow.ai) | App-activated Modes *(paid Pro)* [⁴](https://superwhisper.com/docs/billing/plans) | Rarely built in |
+| **Custom words & voice shortcuts** | **Unlimited local Custom Words & Voice Snippets** | **Auto-learning Dictionary & Snippets** *(team sync on paid plans)* [¹](https://wisprflow.ai) | Custom Vocabulary & Text Replacements *(Free & Pro)* [⁴](https://superwhisper.com/docs/billing/plans) | Varies / manual setup |
+| **Quiet / soft-voice talking** | **Built-in Quiet mode** | **Quiet voice & noisy-room speech model** [¹](https://wisprflow.ai) | Standard microphone input *(no dedicated quiet boost listed)* [⁴](https://superwhisper.com/docs/get-started/windows) | Rarely built in |
+| **Voice editing & Ask Screen** | **Command Mode + Prompt Lab + Ask Screen voice answers** | Command Mode & active-app context *(cloud)* [²](https://wisprflow.ai/privacy) | No command/voice-chat; screen context on Pro *(developer tools Mac-only)* [⁴](https://superwhisper.com/docs/get-started/windows) | Usually separate apps |
+| **Languages supported** | **English built in (`75 ms` avg speed) · `99+` languages with optional Whisper download** | **`100+` languages** *(auto-detected in cloud)* [¹](https://wisprflow.ai) | **`100+` languages** *(Whisper/Cloud)* · `24` Parakeet · `14` Cohere [⁴](https://superwhisper.com/docs/models/voice) | `99+` via Whisper downloads |
+| **Price & limits** | **`$0` · Free & open source (no account, unlimited)** | Free weekly cap (`~2,000` words/week) + account; Pro `$15/mo` (`$12/mo` yearly) [¹](https://wisprflow.ai/pricing) | Free local dictation; Pro `$8.49/mo`, `$84.99/yr`, or `$249.99` lifetime [⁴](https://superwhisper.com/docs/billing/plans) | Free, heavier setup |
+| **Works offline & audio privacy** | **Yes — 100% offline on your PC** | Cloud upload required *(includes opt-out toggle for AI training)* [²](https://wisprflow.ai/privacy) | Local & cloud options *(Free local stays offline)* [⁴](https://superwhisper.com/docs/billing/plans) | Offline *(often needs Python or Node.js)* |
+| **Meeting notes without bots** | **100% local mic + call audio + unlimited history** | Records on device, transcribes in cloud *(30-day free history)* [¹](https://wisprflow.ai/pricing) [³](https://wisprflow.ai/notetaker) | Full Meetings view Mac-only; Windows uses Meeting mode *(Pro)* [⁴](https://superwhisper.com/docs/get-started/windows) | Usually a separate app |
+| **Transcribe saved audio/video files** | **Built-in, free & offline** (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, `.aac`) | Live mic & meetings only *(no saved audio file import)* [³](https://wisprflow.ai/notetaker) | Built-in audio & video file transcription *(Pro)* [⁴](https://superwhisper.com/docs/billing/plans) | Separate tool |
+| **Supported devices & setup** | **Windows 10 & 11 (`64-bit`) · nothing extra to install** | Windows, Mac, iPhone & Android [¹](https://wisprflow.ai/pricing) | Mac, Windows, iPhone & Android *(Windows GPU speed needs compatible graphics drivers)* [⁴](https://superwhisper.com/docs/get-started/windows) | Varies by project |
+| **Open source & tested** | **Open source · automated test suite** | Closed source | Closed source | Varies |
 
-**Honest trade-offs:** Draftr is built exclusively for **64-bit Windows 10 & 11** (there is no macOS, iOS, or Android client), keeps all dictation history and snippets local in `%APPDATA%\Draftr` with no cross-device cloud sync by design, and requires local [Ollama](https://ollama.com/) vision or your own environment-variable API key to run **Screen Assistant** or LLM rewrites.
+**Honest trade-offs:** Draftr is built only for **64-bit Windows 10 and Windows 11** (there is no Mac, iPhone, or Android app). Your history and shortcuts stay on your own PC instead of syncing across devices. Optional AI features (**Ask Screen**, writing studio rewrites, and AI text polishing) require either free local [Ollama](https://ollama.com/) on your PC or your own paid AI account key, and the optional `99+`-language Whisper download runs slower than the built-in English engine (`75 ms` average applies to built-in English).
+
+### How We Measured & Sources
+
+- **What we tested on Windows 11:** We played `5` identical synthesized speech clips (built-in Windows speech) `3` times each (`15` counted clips per setup + `1` warm-up; `717` total test words) into **Draftr `v1.4.3` (Free Local, AI cleanup off)**, **Superwhisper `1.7.7` Free Local (`Whisper Large v3 Turbo` on GPU, AI off)**, **Superwhisper `1.7.7` Pro Cloud (`S1-Voice`, AI off)**, and **Wispr Flow Free (cloud speech + cloud AI cleanup)**.
+- **Fairness note:** Both Draftr and Superwhisper ran pure speech-to-text with AI cleanup turned off (`6` fillers left and `0/3` self-corrections fixed on both local setups; Superwhisper `S1-Voice` dropped fillers to `0` but left `0/3` self-corrections), while Wispr Flow used cloud AI rewriting (`0` fillers left, `3/3` mid-sentence fixes resolved, `12/18` normalized tech terms, and slight rephrasing on the 140-word prompt — `3.7%` difference vs. `0.0%` verbatim on Draftr and both Superwhisper setups). Superwhisper was tested under its default Windows setting (`"clipboardBehaviour": "default"`), which overwrote the clipboard on every paste.
+- **Note on `Other Free Local Tools` & vendor benchmarks:** Other free/DIY local tools were not run in our Windows 11 harness; link `[⁶]` points to Superwhisper's own published multi-dataset benchmarks on separate hardware for additional context.
+
+<details>
+<summary><strong>Exact speed-test numbers &amp; technical details (all 4 verified runs)</strong></summary>
+
+- **Paste Latency (`15` counted clips per setup, cold-start warmup excluded):**
+  - **Draftr `v1.4.3` (Free Local, AI off):** avg `75 ms` (`74.48 ms`), median `36 ms` (`35.73 ms`), range `16–412 ms` — per-clip avg: Messy `25 ms`, Quick Reply `35 ms`, Tech Jargon `39 ms`, Everyday `39 ms`, Long Brain Dump `235 ms`.
+  - **Superwhisper `1.7.7` Free Local (`Whisper Large v3 Turbo`, Vulkan GPU, AI off):** avg `422 ms` (`422.15 ms`), median `318 ms` (`318.45 ms`), range `233–905 ms` (**`5.7×` slower** avg vs. Draftr; cold warmup load `8,968 ms` excluded) — per-clip avg: Messy `270 ms`, Quick Reply `237 ms`, Tech Jargon `317 ms`, Everyday `391 ms`, Long Brain Dump `895 ms`.
+  - **Superwhisper `1.7.7` Pro Cloud (`S1-Voice`, AI off):** avg `172 ms` (`172.10 ms`), median `120 ms` (`120.07 ms`), range `45–418 ms` (**`2.3×` slower** avg vs. Draftr) — per-clip avg: Messy `86 ms`, Quick Reply `56 ms`, Tech Jargon `125 ms`, Everyday `187 ms`, Long Brain Dump `406 ms`.
+  - **Wispr Flow (Free Cloud AI):** avg `1,408 ms` (`1,408.27 ms`), median `1,398 ms` (`1,398.06 ms`), range `936–2,438 ms` (**`19×` slower** avg vs. Draftr) — per-clip avg: Messy `1,510 ms`, Quick Reply `961 ms`, Tech Jargon `1,446 ms`, Everyday `1,324 ms`, Long Brain Dump `1,800 ms`.
+- **Word Error Rate (`include_in_wer`, `717` words) &amp; Jargon (`18` terms):**
+  - **Superwhisper Pro Cloud (`S1-Voice`):** `1.3%` WER (**`98.7%` accurate**, `9/717` edits); jargon `9/18` exact / `12/18` normalized; `02_everyday_paragraph` `0.0%` WER; `05_long_brain_dump` `0.0%` WER; `03_messy_speech` (excluded from WER): `0` fillers, `0/3` self-corrections.
+  - **Superwhisper Free Local (`Whisper Large v3 Turbo`):** `3.6%` WER (**`96.4%` accurate**, `26/717` edits); jargon `9/18` exact / `9/18` normalized; `02_everyday_paragraph` `5.8%` WER; `05_long_brain_dump` `0.0%` WER; `03_messy_speech`: `6` fillers, `0/3` self-corrections.
+  - **Draftr Raw Local:** `3.8%` WER (**`96.2%` accurate**, `27/717` edits); jargon `0/18` exact / `6/18` normalized; `02_everyday_paragraph` `3.8%` WER; `05_long_brain_dump` `0.0%` WER; `03_messy_speech`: `6` fillers, `0/3` self-corrections.
+  - **Wispr Flow Free Cloud:** `5.9%` WER (**`94.1%` accurate**, `42/717` edits); jargon `7/18` exact / `12/18` normalized; `02_everyday_paragraph` `4.5%` WER; `05_long_brain_dump` `3.7%` WER; `03_messy_speech`: `0` fillers, `3/3` self-corrections resolved.
+- **Clipboard Canary (`15` counted runs per setup, `1.2 s` post-paste check):** Draftr `15/15 (100%)`, Wispr Flow `15/15 (100%)`, Superwhisper Free Local `0/15 (0%)`, Superwhisper Pro Cloud `0/15 (0%)` (default `"clipboardBehaviour": "default"` left dictated text on the clipboard).
+- **Memory &amp; Disk Size (Windows binary `1 MiB = 1,024 KB`):**
+  - Active post-Prompt-5 median Private Commit RAM: Draftr `497.7 MiB` (`498 MB`), Wispr Flow `921.2 MiB` (`921 MB`), Superwhisper Pro Cloud `1,232.7 MiB` (`1,233 MB`), Superwhisper Free Local `2,911.4 MiB` (`2,911 MB`).
+  - On-disk footprint: Draftr `14.94 MiB` (`15 MB`) standalone `Draftr.exe`, `766.1 MiB` (`766 MB`) full offline `dist\Draftr\` folder; Wispr Flow `1,015.8 MiB` (`1,016 MB`) `%LOCALAPPDATA%\WisprFlow`; Superwhisper `161.7 MiB` (`162 MB`) app-only (`%LOCALAPPDATA%\superwhisper`) + `1,549.3 MiB` (`1,549 MB`) `ggml-large-v3-turbo.bin` = `1,711.0 MiB` (`1,711 MB`) local install (`1,912.5 MiB` / `1,912 MB` including `supervocab`).
+
+</details>
+
+**Cited Sources (verified December 1, 2026):**
+1. Wispr Flow Features & Pricing — <https://wisprflow.ai> and <https://wisprflow.ai/pricing>
+2. Wispr Flow Privacy & Data Controls — <https://wisprflow.ai/privacy> and <https://docs.wisprflow.ai>
+3. Wispr Flow Notetaker — <https://wisprflow.ai/notetaker>
+4. Superwhisper Plans, Voice Models & Windows Docs — <https://superwhisper.com/docs/billing/plans>, <https://superwhisper.com/docs/models/voice>, and <https://superwhisper.com/docs/get-started/windows>
+5. Reproducible Local Windows 11 Benchmark Harness — [`tools/benchmark/README.md`](tools/benchmark/README.md), [`tools/benchmark/bench.py`](tools/benchmark/bench.py), and [`tools/benchmark/prompts.json`](tools/benchmark/prompts.json)
+6. Superwhisper Official Published Benchmarks *(reference context only — separate datasets/hardware)* — <https://superwhisper.com/benchmarks> and <https://superwhisper.com/docs/models/benchmarks>
 
 ---
 
-## Privacy at a Glance
+## Your Privacy at a Glance
 
-| Data | Where it runs & lives | Sent to the cloud? |
+| What you do | Where it stays | Sent online? |
 |---|---|---|
-| **Voice dictation** (`Parakeet 0.6B` / `Whisper`) | On your PC (CPU or Vulkan GPU) | **Never** |
-| **Meeting recordings & transcripts** | On your PC (`WASAPI loopback + mic`) | **Never** |
-| **Audio file transcription** | On your PC (Windows Media Foundation + local STT) | **Never** |
-| **History, snippets, drafts & vocabulary** | Local JSONL / JSON files in `%APPDATA%\Draftr` | **Never** |
-| **Screen Assistant capture** | Single frame captured in RAM only when triggered (zero background screen watching) | **Only when you trigger Screen Assistant with a cloud provider** (local Ollama vision stays offline) |
-| **AI rewrite, Prompt Lab & TTS keys** | Env vars only (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`) — never logged | **Only when you enable a cloud provider with your own API key** |
+| **Voice typing** | Runs offline on your Windows PC | **Never** |
+| **Meeting notes & recordings** | Recorded and stored on your PC | **Never** |
+| **Audio & video file transcription** | Transcribed offline on your PC | **Never** |
+| **History, shortcuts, drafts & custom words** | Saved privately in your Windows user folder | **Never** |
+| **Ask Screen capture** | Takes one snapshot of your active window only when you press Ask Screen | **Only if you choose a cloud AI provider** (free local Ollama stays offline) |
+| **AI rewrites, writing studio & voices** | Account keys stay stored privately in Windows settings and are never written to log files | **Only when you turn on a cloud AI provider with your own key** |
 
 ---
 
@@ -163,49 +234,56 @@
 <details>
 <summary><strong>Is Draftr a free offline alternative to Wispr Flow or Superwhisper on Windows?</strong></summary>
 
-Yes. Draftr gives 64-bit Windows 10 and Windows 11 users push-to-talk voice dictation, filler removal, custom vocabulary, snippets, App-Aware Tone, and Command Mode under the MIT License with zero subscription fees or accounts. Speech recognition runs locally on your CPU or Vulkan GPU via bundled `Parakeet 0.6B` or `Whisper` models.
+Yes. Draftr gives Windows 10 and Windows 11 users unlimited push-to-talk voice typing, optional filler cleanup, custom words, voice shortcuts, app-aware tone, meeting notes, and audio file transcription for free under the MIT open-source license — with no account or monthly fee.
 
 </details>
 
 <details>
 <summary><strong>Does Draftr work without an internet connection?</strong></summary>
 
-Yes. Voice dictation, audio file transcription, multi-speaker meeting recording, filler cleanup, snippets, and delayed-render clipboard auto-restore work completely offline out of the box. Pairing Draftr with local [Ollama](https://ollama.com/) also keeps AI text rewriting, Command Mode, meeting summaries, and Prompt Lab 100% offline. (Cloud providers for Screen Assistant or Prompt Lab are strictly opt-in.)
+Yes. Voice typing, audio file transcription, meeting recording, built-in text cleanup, voice shortcuts, and clipboard protection all work 100% offline right out of the box. Pairing Draftr with free local [Ollama](https://ollama.com/) also keeps AI rewriting, voice editing, meeting summaries, and the writing studio completely offline.
 
 </details>
 
 <details>
-<summary><strong>Which offline speech models and audio file formats does Draftr support?</strong></summary>
+<summary><strong>What audio and video files can Draftr transcribe?</strong></summary>
 
-Draftr bundles `transcribe.dll 0.4.2` with the `Parakeet Unified 0.6B Q8_0` model and supports `Whisper` weights for local CPU or Vulkan GPU inference. For file transcription, drag and drop `.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, or `.aac` files onto the Dictate screen to transcribe locally via pure-Rust WAV decoding and Windows Media Foundation, then copy, send to Prompt Lab, or save to Meetings.
-
-</details>
-
-<details>
-<summary><strong>How does Screen Assistant work and stay private?</strong></summary>
-
-Screen Assistant never runs a background screen watcher. Pressing your Screen Assistant hotkey or **Ask screen** captures a single downscaled frame of your active window in RAM on demand and sends it with your voice question either to **Gemini Live** (pure-Rust WebSocket streaming native audio replies, staying warm for 15 seconds for follow-ups before closing to `$0` idle), to streaming Vision + TTS (`Claude`, `OpenAI`, `Gemini`, or local `Ollama` vision), or through free built-in Windows SAPI speech / optional `ELEVENLABS_API_KEY` audio.
+Drag and drop `.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, or `.aac` files onto the Dictate screen. Draftr turns them into text offline on your PC so you can copy the transcript, polish it in the writing studio, or save it as a meeting note.
 
 </details>
 
 <details>
-<summary><strong>Can Draftr transcribe Zoom, Teams, or Discord meetings without a bot?</strong></summary>
+<summary><strong>Can Draftr take notes for Zoom, Teams, or Discord meetings without a bot?</strong></summary>
 
-Yes. Open the **Meetings** tab to record your microphone and Windows system audio (`WASAPI loopback`) together locally on your PC without inviting any bot into the call. Draftr outputs crash-safe, speaker-labeled dialogues (`System`, `Speaker 1–4`), summaries, and copyable action items.
-
-</details>
-
-<details>
-<summary><strong>How does Draftr protect my clipboard and media playback?</strong></summary>
-
-Draftr snapshots your Windows clipboard before pasting, waits for the target window to read the dictated text via delayed rendering, and restores your previous clipboard item automatically—falling back to one-click recovery if anything blocks restoration. You can also enable Windows SMTC media auto-pause/auto-resume in Settings so music or videos pause cleanly while you speak.
+Yes. Open the **Meetings** tab to record your microphone and your PC's call audio together locally — without inviting any visible bot into the call. Draftr produces speaker-labeled transcripts (`System`, `Speaker 1–4`), crash-safe backups, summaries, and action items.
 
 </details>
 
 <details>
-<summary><strong>How is Draftr built, verified, and updated?</strong></summary>
+<summary><strong>Does Draftr erase what is already on my clipboard?</strong></summary>
 
-Draftr is written in 100% pure Rust (`draftr` + `draftr-sign` crates, with zero WebView2, Node.js, or Python runtime dependencies) and verified by **295 automated Rust tests** (`293` app + `2` signer tests) plus `tools/check_mechanics.py` parity checks. In-app updates from GitHub Releases verify SHA-256 digests and Ed25519 signatures before atomically swapping the binary.
+No. Before pasting your spoken text into an app, Draftr saves your existing clipboard item and restores it right afterward. If another program blocks pasting, Draftr keeps your dictated text ready for one-click recovery.
+
+</details>
+
+<details>
+<summary><strong>How does Ask Screen work, and does it watch my screen in the background?</strong></summary>
+
+No background watching ever happens. Only when you press your **Ask screen** shortcut key or button does Draftr grab a single image of your active window in memory and answer your spoken question — either with live spoken AI replies, local Ollama vision, or built-in Windows voices (`Esc` stops playback immediately).
+
+</details>
+
+<details>
+<summary><strong>Does Draftr work on Mac, iPhone, or Android?</strong></summary>
+
+No — Draftr is built specifically for 64-bit Windows 10 and Windows 11 so it stays fast, lightweight (`15 MB` app executable), and free of heavy cross-platform frameworks.
+
+</details>
+
+<details>
+<summary><strong>Is Draftr safe to install and update?</strong></summary>
+
+Yes. All source code is open under the MIT License and checked by an automated test suite. Built-in updates are verified automatically before installing so they cannot be tampered with.
 
 </details>
 
@@ -215,21 +293,23 @@ Draftr is written in 100% pure Rust (`draftr` + `draftr-sign` crates, with zero 
 
 | Shortcut | What it does |
 |---|---|
-| `Right Ctrl` *(hold or tap)* | Start or finish voice dictation *(customizable + Xbox controller support)* |
-| `Esc` | Cancel recording, stop Screen Assistant speech, or close an open popover |
-| Custom Command Mode hotkey | Voice-edit highlighted text in any app |
-| Custom Screen Assistant hotkey | Ask about your screen via Gemini Live voice or streaming TTS |
+| `Right Ctrl` *(hold or tap)* | Start or finish voice typing *(customizable + Xbox controller support)* |
+| `Esc` | Cancel recording, stop Ask Screen speech, or close an open panel |
+| Custom Command Mode key | Edit highlighted text anywhere in Windows by voice |
+| Custom Ask Screen key | Ask a spoken question about your active window |
 | `Ctrl+1` … `Ctrl+5` | Switch tabs (*Dictate, Prompt Lab, Meetings, History, Settings*) |
-| `Ctrl+K` | Open quick Command Palette |
+| `Ctrl+K` | Open Quick Action Menu |
 | `Ctrl+F` | Search History or Meetings |
-| `Ctrl+Enter` | Paste active Prompt Lab draft into your previous app |
+| `Ctrl+Enter` | Paste active writing studio draft into your previous app |
 
 ---
 
-## Build from Source
+## For Developers (Build from Source)
 
 <details>
-<summary><strong>Developer instructions (Rust + Windows SDK)</strong></summary>
+<summary><strong>Technical details &amp; Rust build instructions (Windows SDK + Rust MSVC)</strong></summary>
+
+Draftr is a Rust desktop app and core engine (`draftr`, `draftr-cli`, `draftr-sign` crates, with zero WebView2, Electron, Node.js, or Python runtime dependencies) using an isolated native speech runtime (`transcribe.dll 0.4.2` + `parakeet-unified-en-0.6b-Q8_0.gguf`, or optional `whisper.cpp`), WASAPI loopback meeting capture, SMTC media auto-pause, delayed-render clipboard restoration, and `Ed25519` + `SHA-256` signed updates.
 
 1. Install **[Rust stable (MSVC)](https://rustup.rs/)** and the **Windows 10/11 SDK** (`rc.exe`).
 2. Clone, test, and build:
@@ -238,20 +318,20 @@ Draftr is written in 100% pure Rust (`draftr` + `draftr-sign` crates, with zero 
 git clone https://github.com/Sczitzo/draftr.git
 cd draftr
 
-# Run all 295 Rust unit tests (293 app + 2 signer tests)
+# Run the full Rust test suite
 cargo test --locked
 
 # Build optimized release binary
 cargo build --release --locked
 ```
 
-3. Optional packaging & checks:
+3. Optional packaging & verification checks:
 
 ```powershell
 # Assemble portable dist\Draftr\ bundle + signed update manifest
 .\package.bat
 
-# Verify mechanics parity and headless UI check
+# Verify mechanics parity and headless UI smoke check
 python tools/check_mechanics.py
 .\dist\Draftr\Draftr.exe --ui-check .\temp-ui-check
 ```
