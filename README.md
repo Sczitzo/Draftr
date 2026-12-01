@@ -266,7 +266,7 @@ python tools/check_mechanics.py
   <p>Building open-source tools takes time, dedication, and critically low levels of salsa.</p>
 
   <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG" target="_blank" rel="noopener noreferrer">
-    <img src="assets/donate-taco.png" alt="Donate - Buy Me a Taco" width="400" />
+    <img src="assets/donate-taco.svg" alt="Donate - Buy Me a Taco" width="244" height="62" />
   </a>
 
   <p><sub>Guaranteed 0% corporate overhead &bull; 100% cilantro &amp; lime fuel</sub></p>
