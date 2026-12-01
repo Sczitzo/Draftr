@@ -45,6 +45,9 @@ fn icon(size: u32) -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--speech-worker") {
+        std::process::exit(speech::run_worker_main());
+    }
     let mut opts = LaunchOptions::default();
     let mut after_update_pid: Option<u32> = None;
     let mut args = std::env::args().skip(1);

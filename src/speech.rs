@@ -5,6 +5,7 @@
 
 use crate::storage::{Settings, SpeechChoice};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const SAMPLE_RATE: usize = 16_000;
@@ -175,7 +176,54 @@ type FnStatus = unsafe extern "C" fn(i32) -> *const c_char;
 const DLL_MODEL_PARAMS_SIZE: u64 = 0x20;
 const DLL_SESSION_PARAMS_SIZE: u64 = 0x18;
 
+const MAX_FRAME_STR_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_SAMPLES: usize = SAMPLE_RATE * 120;
+
+/// Local `transcribe.dll` speech engine, isolated in a headless worker process on Windows
+/// so OpenGL driver hooks (`nvoglv64.dll` `mimalloc`) never attach to `ggml-cpu` threads.
 pub struct DllEngine {
+    backend: DllBackend,
+}
+
+enum DllBackend {
+    #[cfg(any(not(windows), test))]
+    InProcess(InProcessEngine),
+    #[cfg(windows)]
+    #[cfg_attr(test, allow(dead_code))]
+    Worker(WorkerEngine),
+}
+
+impl DllEngine {
+    pub fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
+        let dll = dir.join("transcribe.dll");
+        if !dll.is_file() {
+            return Err(format!("transcribe.dll wasn't found in {}", dir.display()));
+        }
+        if !model.is_file() {
+            return Err(format!("the speech model wasn't found at {}", model.display()));
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            WorkerEngine::spawn(dir, model, threads).map(|w| Self { backend: DllBackend::Worker(w) })
+        }
+        #[cfg(any(not(windows), test))]
+        {
+            InProcessEngine::load(dir, model, threads)
+                .map(|e| Self { backend: DllBackend::InProcess(e) })
+        }
+    }
+
+    fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
+        match &mut self.backend {
+            #[cfg(any(not(windows), test))]
+            DllBackend::InProcess(e) => e.run(chunk),
+            #[cfg(windows)]
+            DllBackend::Worker(w) => w.run(chunk),
+        }
+    }
+}
+
+struct InProcessEngine {
     model: *mut c_void,
     session: *mut c_void,
     run: FnRun,
@@ -187,10 +235,10 @@ pub struct DllEngine {
 }
 
 // The handles are only ever used behind a Mutex, from one thread at a time.
-unsafe impl Send for DllEngine {}
+unsafe impl Send for InProcessEngine {}
 
-impl DllEngine {
-    pub fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
+impl InProcessEngine {
+    fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
         let dll = dir.join("transcribe.dll");
         if !dll.is_file() {
             return Err(format!("transcribe.dll wasn't found in {}", dir.display()));
@@ -264,7 +312,7 @@ impl DllEngine {
                 model_free(m);
                 return Err(format!("the speech session couldn't start: {}", why(rc)));
             }
-            Ok(DllEngine { model: m, session: s, run, text, status, session_free, model_free, _lib: lib })
+            Ok(InProcessEngine { model: m, session: s, run, text, status, session_free, model_free, _lib: lib })
         }
     }
 
@@ -293,7 +341,7 @@ impl DllEngine {
     }
 }
 
-impl Drop for DllEngine {
+impl Drop for InProcessEngine {
     fn drop(&mut self) {
         unsafe {
             if !self.session.is_null() {
@@ -303,6 +351,448 @@ impl Drop for DllEngine {
                 (self.model_free)(self.model);
             }
         }
+    }
+}
+
+fn clamp_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn write_str_frame(w: &mut impl Write, s: &str) -> io::Result<()> {
+    if s.len() > MAX_FRAME_STR_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "framed string exceeds limit"));
+    }
+    w.write_all(&(s.len() as u32).to_le_bytes())?;
+    w.write_all(s.as_bytes())
+}
+
+fn read_str_frame(r: &mut impl Read) -> io::Result<String> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_STR_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "framed string exceeds limit"));
+    }
+    let mut bytes = vec![0u8; len];
+    r.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in framed string"))
+}
+
+fn write_init_req(w: &mut impl Write, dir: &Path, model: &Path, threads: i32) -> io::Result<()> {
+    let dir_s = dir.to_string_lossy();
+    let model_s = model.to_string_lossy();
+    write_str_frame(w, &dir_s)?;
+    write_str_frame(w, &model_s)?;
+    w.write_all(&threads.to_le_bytes())
+}
+
+fn read_init_req(r: &mut impl Read) -> io::Result<(PathBuf, PathBuf, i32)> {
+    let dir = PathBuf::from(read_str_frame(r)?);
+    let model = PathBuf::from(read_str_frame(r)?);
+    let mut tb = [0u8; 4];
+    r.read_exact(&mut tb)?;
+    Ok((dir, model, i32::from_le_bytes(tb)))
+}
+
+fn write_status_reply(w: &mut impl Write, res: Result<&str, &str>) -> io::Result<()> {
+    match res {
+        Ok(s) => {
+            w.write_all(&[0u8])?;
+            write_str_frame(w, clamp_utf8(s, MAX_FRAME_STR_BYTES))
+        }
+        Err(e) => {
+            w.write_all(&[1u8])?;
+            write_str_frame(w, clamp_utf8(e, MAX_FRAME_STR_BYTES))
+        }
+    }
+}
+
+fn read_status_reply(r: &mut impl Read) -> io::Result<Result<String, String>> {
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag)?;
+    match tag[0] {
+        0 => Ok(Ok(read_str_frame(r)?)),
+        1 => Ok(Err(read_str_frame(r)?)),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid speech worker status tag")),
+    }
+}
+
+fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
+    if samples.len() > MAX_CHUNK_SAMPLES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk exceeds limit"));
+    }
+    if samples.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk is empty"));
+    }
+    let mut payload = Vec::with_capacity(4 + samples.len() * 4);
+    payload.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    for &s in samples {
+        let v = if s.is_finite() { s } else { 0.0 };
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    w.write_all(&payload)
+}
+
+fn write_shutdown_req(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(&0u32.to_le_bytes())
+}
+
+fn read_run_req(r: &mut impl Read) -> io::Result<Option<Vec<f32>>> {
+    let mut hdr = [0u8; 4];
+    match r.read(&mut hdr[..1])? {
+        0 => return Ok(None),
+        1 => r.read_exact(&mut hdr[1..])?,
+        _ => unreachable!(),
+    }
+    let count = u32::from_le_bytes(hdr) as usize;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > MAX_CHUNK_SAMPLES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "speech chunk exceeds limit"));
+    }
+    let mut bytes = vec![0u8; count * 4];
+    r.read_exact(&mut bytes)?;
+    let samples = bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    Ok(Some(samples))
+}
+
+#[cfg(windows)]
+fn isolate_protocol_stdout() -> Option<(std::fs::File, Option<std::fs::File>)> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const O_WRONLY: i32 = 1;
+    extern "C" {
+        fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
+        fn _dup2(fd1: i32, fd2: i32) -> i32;
+        fn _close(fd: i32) -> i32;
+    }
+
+    unsafe {
+        let raw_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if raw_out.is_null() || raw_out == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let proc = GetCurrentProcess();
+        let mut dup: HANDLE = std::ptr::null_mut();
+        if DuplicateHandle(proc, raw_out, proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 || dup.is_null() {
+            return None;
+        }
+        let proto = std::fs::File::from_raw_handle(dup as _);
+        let nul_guard = std::fs::OpenOptions::new().write(true).open("NUL").ok()?;
+        let nul_raw = nul_guard.as_raw_handle() as HANDLE;
+        if SetStdHandle(STD_OUTPUT_HANDLE, nul_raw) == 0 {
+            return None;
+        }
+        let mut nul_crt: HANDLE = std::ptr::null_mut();
+        if DuplicateHandle(proc, nul_raw, proc, &mut nul_crt, 0, 0, DUPLICATE_SAME_ACCESS) == 0
+            || nul_crt.is_null()
+        {
+            return None;
+        }
+        let nul_fd = _open_osfhandle(nul_crt as isize, O_WRONLY);
+        if nul_fd < 0 {
+            let _ = CloseHandle(nul_crt);
+            return None;
+        }
+        if nul_fd != 1 {
+            let ok = _dup2(nul_fd, 1) == 0;
+            let _ = _close(nul_fd);
+            if !ok {
+                return None;
+            }
+        }
+        Some((proto, Some(nul_guard)))
+    }
+}
+
+/// Entry point for the headless `draftr.exe --speech-worker` child process.
+pub fn run_worker_main() -> i32 {
+    #[cfg(windows)]
+    {
+        // Suppress ggml-vulkan ICD discovery so nvoglv64.dll is never loaded into the speech worker.
+        std::env::set_var("VK_DRIVER_FILES", "nonexistent");
+        std::env::set_var("VK_ICD_FILENAMES", "nonexistent");
+
+        let Some((proto_file, _nul_guard)) = isolate_protocol_stdout() else {
+            return 1;
+        };
+        let mut out = BufWriter::new(proto_file);
+        let stdin = io::stdin();
+        let mut inp = BufReader::new(stdin.lock());
+        run_worker_loop(&mut inp, &mut out)
+    }
+    #[cfg(not(windows))]
+    {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut inp = BufReader::new(stdin.lock());
+        let mut out = BufWriter::new(stdout.lock());
+        run_worker_loop(&mut inp, &mut out)
+    }
+}
+
+fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
+    let (dir, model, threads) = match read_init_req(inp) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let _ = write_status_reply(out, Err(&format!("bad speech worker init: {e}")));
+            let _ = out.flush();
+            return 1;
+        }
+    };
+    let mut engine = match InProcessEngine::load(&dir, &model, threads) {
+        Ok(e) => {
+            if write_status_reply(out, Ok("")).is_err() || out.flush().is_err() {
+                return 1;
+            }
+            e
+        }
+        Err(msg) => {
+            let _ = write_status_reply(out, Err(&msg));
+            let _ = out.flush();
+            return 1;
+        }
+    };
+    loop {
+        match read_run_req(inp) {
+            Ok(Some(samples)) => {
+                let res = engine.run(&samples);
+                let wire = match &res {
+                    Ok(t) => write_status_reply(out, Ok(t)),
+                    Err(e) => write_status_reply(out, Err(e)),
+                };
+                if wire.is_err() || out.flush().is_err() {
+                    return 1;
+                }
+            }
+            Ok(None) => return 0,
+            Err(_) => return 1,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for JobGuard {}
+
+#[cfg(windows)]
+impl JobGuard {
+    fn create() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn assign(&self, child: &std::process::Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+struct WorkerEngine {
+    child: std::process::Child,
+    stdin: Option<BufWriter<std::process::ChildStdin>>,
+    stdout: BufReader<std::process::ChildStdout>,
+    _job: Option<JobGuard>,
+    dir: PathBuf,
+    model: PathBuf,
+    threads: i32,
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+impl WorkerEngine {
+    fn spawn(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("couldn't locate Draftr executable for speech worker: {e}"))?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--speech-worker")
+            .env("VK_DRIVER_FILES", "nonexistent")
+            .env("VK_ICD_FILENAMES", "nonexistent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("couldn't start speech worker: {e}"))?;
+
+        let job = JobGuard::create();
+        if let Some(ref j) = job {
+            let _ = j.assign(&child);
+        }
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .map(BufWriter::new)
+            .ok_or_else(|| "speech worker stdin missing".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .map(BufReader::new)
+            .ok_or_else(|| "speech worker stdout missing".to_string())?;
+
+        let init_res = (|| -> Result<(), String> {
+            write_init_req(&mut stdin, dir, model, threads)
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("couldn't send speech worker setup: {e}"))?;
+            match read_status_reply(&mut stdout) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(msg)) => Err(msg),
+                Err(e) => Err(format!("speech worker stopped during load: {e}")),
+            }
+        })();
+
+        if let Err(err) = init_res {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            _job: job,
+            dir: dir.to_path_buf(),
+            model: model.to_path_buf(),
+            threads,
+        })
+    }
+
+    fn try_exchange(&mut self, chunk: &[f32]) -> io::Result<Result<String, String>> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "speech worker stdin closed"))?;
+        write_run_req(stdin, chunk)?;
+        stdin.flush()?;
+        read_status_reply(&mut self.stdout)
+    }
+
+    fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
+        if chunk.is_empty() {
+            return Ok(String::new());
+        }
+        match self.try_exchange(chunk) {
+            Ok(res) => res,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                self.shutdown_child();
+                let mut fresh = Self::spawn(&self.dir, &self.model, self.threads)?;
+                let retry = fresh.try_exchange(chunk);
+                match retry {
+                    Ok(res) => {
+                        *self = fresh;
+                        res
+                    }
+                    Err(e) => {
+                        if e.kind() != io::ErrorKind::InvalidInput {
+                            fresh.shutdown_child();
+                        }
+                        *self = fresh;
+                        Err(format!("speech worker communication failed: {e}"))
+                    }
+                }
+            }
+            Err(err) => {
+                if err.kind() != io::ErrorKind::InvalidInput {
+                    self.shutdown_child();
+                }
+                Err(format!("speech worker communication failed: {err}"))
+            }
+        }
+    }
+
+    fn shutdown_child(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = write_shutdown_req(&mut stdin);
+            let _ = stdin.flush();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WorkerEngine {
+    fn drop(&mut self) {
+        self.shutdown_child();
     }
 }
 
@@ -371,4 +861,61 @@ fn run_cli(exe: &Path, model: &Path, threads: i32, samples: &[f32], vocab: &str)
     }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn worker_init_and_status_framing_round_trip() {
+        let mut buf = Vec::new();
+        let dir = Path::new(r"C:\Draftr\runtime");
+        let model = Path::new(r"C:\Draftr\models\parakeet.gguf");
+        write_init_req(&mut buf, dir, model, 8).unwrap();
+        let (got_dir, got_model, got_threads) = read_init_req(&mut Cursor::new(&buf)).unwrap();
+        assert_eq!(got_dir, dir);
+        assert_eq!(got_model, model);
+        assert_eq!(got_threads, 8);
+
+        let mut replies = Vec::new();
+        write_status_reply(&mut replies, Ok("")).unwrap();
+        write_status_reply(&mut replies, Ok("Hello world")).unwrap();
+        write_status_reply(&mut replies, Err("model missing")).unwrap();
+        let mut cur = Cursor::new(&replies);
+        assert_eq!(read_status_reply(&mut cur).unwrap(), Ok(String::new()));
+        assert_eq!(read_status_reply(&mut cur).unwrap(), Ok("Hello world".into()));
+        assert_eq!(read_status_reply(&mut cur).unwrap(), Err("model missing".into()));
+    }
+
+    #[test]
+    fn worker_run_framing_sanitizes_non_finite_and_handles_shutdown() {
+        let mut stream = Vec::new();
+        write_run_req(&mut stream, &[0.25, f32::NAN, f32::INFINITY, -0.5]).unwrap();
+        write_shutdown_req(&mut stream).unwrap();
+
+        let mut cur = Cursor::new(&stream);
+        let got = read_run_req(&mut cur).unwrap().expect("expected audio chunk");
+        assert_eq!(got, vec![0.25, 0.0, 0.0, -0.5]);
+        assert_eq!(read_run_req(&mut cur).unwrap(), None);
+        assert_eq!(read_run_req(&mut Cursor::new(Vec::<u8>::new())).unwrap(), None);
+    }
+
+    #[test]
+    fn worker_framing_rejects_oversized_frames() {
+        let too_long = (MAX_FRAME_STR_BYTES as u32 + 1).to_le_bytes();
+        let err = read_str_frame(&mut Cursor::new(too_long)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let too_many = (MAX_CHUNK_SAMPLES as u32 + 1).to_le_bytes();
+        let err = read_run_req(&mut Cursor::new(too_many)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_guard_creates_kill_on_close_job() {
+        assert!(JobGuard::create().is_some());
+    }
 }

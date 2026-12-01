@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "metadata": {
+    "apps": ["draftr_raw_local", "wispr_flow"],
+    "rounds": 3,
+    "warmup_prompt_id": "warmup",
+    "round_order": [
+      {"round": 1, "apps": ["draftr_raw_local", "wispr_flow"]},
+      {"round": 2, "apps": ["wispr_flow", "draftr_raw_local"]},
+      {"round": 3, "apps": ["draftr_raw_local", "wispr_flow"]}
+    ]
+  },
+  "warmup": {
+    "id": "warmup",
+    "title": "Warm-Up (Not Counted)",
+    "target_seconds": "4-6s",
+    "spoken_script": "Testing the microphone levels on my desk before starting the benchmark round.",
+    "raw_reference": "Testing the microphone levels on my desk before starting the benchmark round.",
+    "clean_reference": "Testing the microphone levels on my desk before starting the benchmark round.",
+    "include_in_wer": false,
+    "jargon_terms": [],
+    "fillers": [],
+    "self_correction": null
+  },
+  "prompts": [
+    {
+      "id": "01_quick_reply",
+      "title": "Quick Reply",
+      "target_seconds": "3-5s",
+      "spoken_script": "Sounds good, I will review that pull request right after lunch and ping you.",
+      "raw_reference": "Sounds good, I will review that pull request right after lunch and ping you.",
+      "clean_reference": "Sounds good, I will review that pull request right after lunch and ping you.",
+      "include_in_wer": true,
+      "jargon_terms": [],
+      "fillers": [],
+      "self_correction": null
+    },
+    {
+      "id": "02_everyday_paragraph",
+      "title": "Everyday Paragraph",
+      "target_seconds": "15-20s",
+      "spoken_script": "Hey team, here is a quick update on the release schedule. We finished testing the Windows installer this morning, and only two minor layout bugs remain in settings. If the final checks pass by 4 PM on October 14, we can ship version 1.4 tomorrow morning without delaying the customer demo.",
+      "raw_reference": "Hey team, here is a quick update on the release schedule. We finished testing the Windows installer this morning, and only two minor layout bugs remain in settings. If the final checks pass by 4 PM on October 14, we can ship version 1.4 tomorrow morning without delaying the customer demo.",
+      "clean_reference": "Hey team, here is a quick update on the release schedule. We finished testing the Windows installer this morning, and only two minor layout bugs remain in settings. If the final checks pass by 4 PM on October 14, we can ship version 1.4 tomorrow morning without delaying the customer demo.",
+      "include_in_wer": true,
+      "jargon_terms": [],
+      "fillers": [],
+      "self_correction": null
+    },
+    {
+      "id": "03_messy_speech",
+      "title": "Messy Speech (Fillers & Self-Correction)",
+      "target_seconds": "10-15s",
+      "spoken_script": "Um, let's schedule the architecture review meeting for Tuesday morning at ten, uh, actually make that Wednesday so everyone on the team has time to prepare.",
+      "raw_reference": "Um, let's schedule the architecture review meeting for Tuesday morning at ten, uh, actually make that Wednesday so everyone on the team has time to prepare.",
+      "clean_reference": "Let's schedule the architecture review meeting for Wednesday morning at ten so everyone on the team has time to prepare.",
+      "include_in_wer": false,
+      "jargon_terms": [],
+      "fillers": ["um", "uh"],
+      "self_correction": {
+        "old_phrase": "Tuesday",
+        "new_phrase": "Wednesday"
+      }
+    },
+    {
+      "id": "04_tech_jargon",
+      "title": "Tech Jargon",
+      "target_seconds": "10-15s",
+      "spoken_script": "After updating Cargo.toml for Draftr on my RTX 4060 laptop, I checked the SteelSeries GG mic levels, ran kubectl get pods, and tested the local server at localhost:8080.",
+      "raw_reference": "After updating Cargo.toml for Draftr on my RTX 4060 laptop, I checked the SteelSeries GG mic levels, ran kubectl get pods, and tested the local server at localhost:8080.",
+      "clean_reference": "After updating Cargo.toml for Draftr on my RTX 4060 laptop, I checked the SteelSeries GG mic levels, ran kubectl get pods, and tested the local server at localhost:8080.",
+      "include_in_wer": true,
+      "jargon_terms": ["Cargo.toml", "Draftr", "RTX 4060", "SteelSeries GG", "kubectl", "localhost:8080"],
+      "fillers": [],
+      "self_correction": null
+    },
+    {
+      "id": "05_long_brain_dump",
+      "title": "Long Brain Dump",
+      "target_seconds": "45-60s",
+      "spoken_script": "Okay, before I touch any more UI polish, I want to step back and think through why voice dictation still feels clunky in daily coding workflows. Most people assume transcription accuracy is the whole story, but in practice latency and focus handling matter just as much. If you press a hotkey while writing a commit message or answering a teammate in chat, waiting even two extra seconds breaks your train of thought. Worse, if the app steals window focus or overwrites your clipboard, you end up fixing tool behavior instead of shipping code. That is why I want to measure end-to-end delivery time from key release to pasted text, verify that the clipboard stays intact, keep an eye on idle and post-run memory usage, and compare how a local model holds up against a cloud pipeline on real developer speech.",
+      "raw_reference": "Okay, before I touch any more UI polish, I want to step back and think through why voice dictation still feels clunky in daily coding workflows. Most people assume transcription accuracy is the whole story, but in practice latency and focus handling matter just as much. If you press a hotkey while writing a commit message or answering a teammate in chat, waiting even two extra seconds breaks your train of thought. Worse, if the app steals window focus or overwrites your clipboard, you end up fixing tool behavior instead of shipping code. That is why I want to measure end-to-end delivery time from key release to pasted text, verify that the clipboard stays intact, keep an eye on idle and post-run memory usage, and compare how a local model holds up against a cloud pipeline on real developer speech.",
+      "clean_reference": "Okay, before I touch any more UI polish, I want to step back and think through why voice dictation still feels clunky in daily coding workflows. Most people assume transcription accuracy is the whole story, but in practice latency and focus handling matter just as much. If you press a hotkey while writing a commit message or answering a teammate in chat, waiting even two extra seconds breaks your train of thought. Worse, if the app steals window focus or overwrites your clipboard, you end up fixing tool behavior instead of shipping code. That is why I want to measure end-to-end delivery time from key release to pasted text, verify that the clipboard stays intact, keep an eye on idle and post-run memory usage, and compare how a local model holds up against a cloud pipeline on real developer speech.",
+      "include_in_wer": true,
+      "jargon_terms": [],
+      "fillers": [],
+      "self_correction": null
+    }
+  ]
+}

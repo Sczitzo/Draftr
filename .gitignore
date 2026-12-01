@@ -10,6 +10,7 @@
 *.zip
 
 # Local screenshots, verification profiles, and logs
+/chalk-talks/
 /shots/
 *.profile/
 *.log
@@ -25,3 +26,9 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Dictation benchmark outputs
+tools/benchmark/results.json
+tools/benchmark/REPORT.md
+tools/benchmark/audio/
+tools/benchmark/REPORT.html

@@ -2998,6 +2998,9 @@ impl DraftrApp {
         if self.core.engine_loading() {
             return Err("Wait for the speech engine to finish loading first.");
         }
+        if self.core.speech_busy() {
+            return Err("Draftr is still working. Wait for it to finish first.");
+        }
         if self.installer.is_active() || self.benchmarker.is_active() {
             return Err("Wait for the active model install or benchmark to finish first.");
         }
@@ -3046,6 +3049,8 @@ impl DraftrApp {
                 return;
             }
         };
+        self.core.shutdown_media_duck();
+        self.core.try_shutdown_speech();
         match updater::swap_and_relaunch(
             &current_exe,
             &staged_path,
@@ -3067,6 +3072,7 @@ impl DraftrApp {
             }
             Err(err) => {
                 self.core.capture_paused.store(was_paused, Ordering::Release);
+                self.core.send(Cmd::ReloadEngine);
                 self.updater.set_error(err);
             }
         }
@@ -3113,6 +3119,7 @@ impl DraftrApp {
         storage::flush_history_updates();
         winput::shutdown_clipboard();
         self.core.shutdown_media_duck();
+        self.core.try_shutdown_speech();
         ctx.send_viewport_cmd(ViewportCommand::Close);
         Ok(())
     }
@@ -4533,6 +4540,7 @@ impl eframe::App for DraftrApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         winput::shutdown_clipboard();
         self.core.shutdown_media_duck();
+        self.core.shutdown_speech();
     }
 }
 

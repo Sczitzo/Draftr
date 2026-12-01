@@ -374,6 +374,45 @@ impl Core {
         self.media_duck.shutdown();
     }
 
+    pub fn speech_busy(&self) -> bool {
+        self.engine.try_lock().is_err()
+    }
+
+    pub fn try_shutdown_speech(&self) {
+        match self.engine.try_lock() {
+            Ok(mut g) => {
+                let _ = g.take();
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let _ = p.into_inner().take();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+
+    pub fn shutdown_speech(&self) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.engine.try_lock() {
+                Ok(mut g) => {
+                    let _ = g.take();
+                    return;
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let _ = p.into_inner().take();
+                    return;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        // JobGuard terminates any still-contended worker on process exit.
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     pub fn stop_tts(&self) {
         self.tts.stop();
         self.live.stop_playback();
