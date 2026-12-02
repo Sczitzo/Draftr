@@ -996,6 +996,60 @@ fn retry_rename(from: &Path, to: &Path) -> Result<(), std::io::Error> {
     Err(last_err.unwrap())
 }
 
+fn retired_backup_path(backup: &Path, stamp: u64, attempt: u32) -> PathBuf {
+    let mut os = backup.as_os_str().to_os_string();
+    os.push(format!(".{stamp}"));
+    if attempt > 0 {
+        os.push(format!(".{attempt}"));
+    }
+    PathBuf::from(os)
+}
+
+fn clear_or_retire_backup_with(
+    backup: &Path,
+    remove_fn: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if is_symlink_or_reparse(backup)? {
+        return Err(format!("Refusing to modify symlink or reparse point {}.", backup.display()));
+    }
+    match fs::symlink_metadata(backup) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(format!("Refusing to modify non-regular file {}.", backup.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Could not inspect {}: {e}", backup.display())),
+    }
+    let remove_err = match remove_fn(backup) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    // Windows refuses to delete an image still mapped by a long-lived child/MCP process,
+    // but permits renaming it aside so the current swap can still proceed cleanly.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut last_rename_err = None;
+    for attempt in 0..8_u32 {
+        let candidate = retired_backup_path(backup, stamp, attempt);
+        if candidate.exists() || is_symlink_or_reparse(&candidate).unwrap_or(true) {
+            continue;
+        }
+        match retry_rename(backup, &candidate) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_rename_err = Some(e),
+        }
+    }
+    if let Some(e) = last_rename_err {
+        Err(format!("{remove_err} (and moving aside failed: {e})"))
+    } else {
+        Err(remove_err)
+    }
+}
+
 /// Atomically swaps `current_exe` with `staged_path` (keeping `current_exe.old` as a backup
 /// for automatic rollback on any failure) and launches the replacement process.
 pub fn swap_and_relaunch(
@@ -1009,7 +1063,7 @@ pub fn swap_and_relaunch(
     verify_staged_file(staged_path, update, current_version, public_key_b64)?;
 
     let backup = backup_exe_path(current_exe);
-    remove_file_if_regular(&backup)?;
+    clear_or_retire_backup_with(&backup, remove_file_if_regular)?;
 
     fs::rename(current_exe, &backup)
         .map_err(|e| format!("Could not move current Draftr executable aside for update: {e}"))?;
@@ -1061,12 +1115,17 @@ pub fn wait_for_previous_instance(wait_pid: Option<u32>) {
 }
 
 /// Runs AFTER `single_instance()` returns `true` (sole instance ownership guaranteed).
-/// Removes leftover `<exe>.old` and any stale `<exe>.new` files next to the executable.
+/// Removes leftover `<exe>.old` (plus unlocked retired `<exe>.old.*` files) and any stale
+/// `<exe>.new` files next to the executable.
 pub fn cleanup_update_files() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
-    let backup = backup_exe_path(&current);
+    cleanup_update_files_for(&current);
+}
+
+fn cleanup_update_files_for(current: &Path) {
+    let backup = backup_exe_path(current);
     if backup.exists() {
         for _ in 0..15 {
             if remove_file_if_regular(&backup).is_ok() {
@@ -1075,7 +1134,25 @@ pub fn cleanup_update_files() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let stale_new = staged_exe_path(&current);
+    if let (Some(parent), Some(backup_name)) = (
+        backup.parent(),
+        backup.file_name().and_then(|n| n.to_str()),
+    ) {
+        let prefix = format!("{backup_name}.").to_ascii_lowercase();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let matches_prefix = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(&prefix));
+                let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+                if matches_prefix && is_file {
+                    let _ = remove_file_if_regular(&entry.path());
+                }
+            }
+        }
+    }
+    let stale_new = staged_exe_path(current);
     if stale_new.exists() {
         let _ = remove_file_if_regular(&stale_new);
     }
@@ -1419,5 +1496,74 @@ mod tests {
         let legacy: crate::storage::Settings = serde_json::from_str("{}").unwrap();
         assert!(legacy.auto_check_updates);
         assert!(crate::ui::SettingsSection::System.keywords().contains("update"));
+    }
+
+    #[test]
+    fn locked_backup_is_retired_aside_and_cleaned_up_on_later_launch() {
+        let (pair, pub_b64) = test_keypair();
+        let dir = std::env::temp_dir().join(format!(
+            "draftr_retired_backup_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let current_exe = dir.join("Draftr.exe");
+        let cli_exe = dir.join("draftr-cli.exe");
+        let backup_exe = backup_exe_path(&current_exe);
+        let staged_exe = staged_exe_path(&current_exe);
+        let old_exe_bytes = b"MZ_current_running_binary";
+        let locked_mcp_bytes = b"MZ_locked_mcp_binary";
+        let mut new_bytes = vec![0x55_u8; 2048];
+        new_bytes[0] = b'M';
+        new_bytes[1] = b'Z';
+        let (_, update) = sign_bytes(&pair, "1.5.4", &new_bytes, "Updater fix");
+
+        fs::write(&current_exe, old_exe_bytes).unwrap();
+        fs::write(&cli_exe, b"MZ_cli").unwrap();
+        fs::write(&backup_exe, locked_mcp_bytes).unwrap();
+        fs::write(&staged_exe, &new_bytes).unwrap();
+
+        clear_or_retire_backup_with(&backup_exe, |p| {
+            Err(format!("Could not remove {}: Access is denied. (os error 5)", p.display()))
+        })
+        .unwrap();
+        assert!(!backup_exe.exists());
+
+        let retired_files: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("Draftr.exe.old."))
+            })
+            .collect();
+        assert_eq!(retired_files.len(), 1);
+        assert_eq!(fs::read(&retired_files[0]).unwrap(), locked_mcp_bytes);
+
+        let dir_backup = dir.join("not_a_file_backup");
+        fs::create_dir_all(&dir_backup).unwrap();
+        assert!(clear_or_retire_backup_with(&dir_backup, |_| Ok(())).is_err());
+        assert!(dir_backup.exists());
+
+        swap_and_relaunch(&current_exe, &staged_exe, &update, "1.5.3", &pub_b64, false).unwrap();
+        assert_eq!(fs::read(&current_exe).unwrap(), new_bytes);
+        assert_eq!(fs::read(&backup_exe).unwrap(), old_exe_bytes);
+        assert!(!staged_exe.exists());
+
+        fs::write(&staged_exe, b"stale_new").unwrap();
+        cleanup_update_files_for(&current_exe);
+        assert!(!backup_exe.exists());
+        assert!(!retired_files[0].exists());
+        assert!(!staged_exe.exists());
+        assert!(current_exe.exists());
+        assert!(cli_exe.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
