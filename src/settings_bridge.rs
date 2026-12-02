@@ -853,11 +853,12 @@ mod tests {
             },
             true,
         );
+        let expected_default = hotkey_id(Settings::default().hotkey);
         let get = || call(&core, "get_settings", &[]).unwrap();
-        assert_eq!(get()["hotkey"], "ctrl_r");
+        assert_eq!(get()["hotkey"], expected_default);
         assert!(!set_setting(&core, "hotkey", &json!("pause")));
         assert!(!set_setting(&core, "hotkey", &json!("ctrl+alt+d")));
-        assert_eq!(get()["hotkey"], "ctrl_r");
+        assert_eq!(get()["hotkey"], expected_default);
         assert_eq!(get()["microphone"], "Disconnected fixture");
         assert_eq!(
             call(&core, "get_microphones", &[]).unwrap()[WINDOWS_MIC],
@@ -1033,7 +1034,8 @@ mod tests {
         assert_eq!(get()["auto_app_tone"], false);
 
         // command_hotkey rejects primary hotkey conflict and invalid ids, accepts distinct hotkeys and "".
-        assert_eq!(call(&core, "set_setting", &[json!("command_hotkey"), json!("ctrl_r")]), Some(json!(false)));
+        let default_hk = hotkey_id(Settings::default().hotkey);
+        assert_eq!(call(&core, "set_setting", &[json!("command_hotkey"), json!(default_hk)]), Some(json!(false)));
         assert_eq!(call(&core, "set_setting", &[json!("command_hotkey"), json!("invalid")]), Some(json!(false)));
         assert_eq!(call(&core, "set_setting", &[json!("command_hotkey"), json!("shift_r")]), Some(json!(true)));
         assert_eq!(get()["command_hotkey"], "shift_r");
