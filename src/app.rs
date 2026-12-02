@@ -2051,6 +2051,9 @@ impl DraftrApp {
         self.compact_more_open = false;
         if self.page != next {
             self.settings_ui.voice_modal = 0;
+            self.settings_ui.tone_error = None;
+            self.settings_ui.tone_app_input.clear();
+            self.history_ui.confirm_clear = false;
             self.flush_all_debounced();
             if self.page == Page::Lab {
                 self.lab_ui.floating_annotation = None;
@@ -4102,6 +4105,9 @@ impl DraftrApp {
                 // Local AI, Privacy & Integrations Settings
                 UiAction::SetLocalAiBackend(b) => {
                     self.settings.local_ai_backend = b;
+                    if b == storage::LocalAiBackend::Ollama && self.local_llm_status.running {
+                        self.unload_running_local_ai();
+                    }
                     self.refresh_local_llm_installed();
                     self.cached_diagnostics_summary = None;
                     if !self.preview() && b != storage::LocalAiBackend::BuiltIn {
@@ -4109,12 +4115,23 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SetLocalAiModelId(id) => {
+                    if self.local_llm_status.running
+                        && self.local_llm_status.model_id.as_deref() != Some(id.as_str())
+                    {
+                        self.unload_running_local_ai();
+                    }
                     self.settings.local_ai_model_id = id;
                     self.refresh_local_llm_installed();
                     self.cached_diagnostics_summary = None;
                 }
                 UiAction::ActivateAiModel { backend, model_id } => {
-                    self.settings.cleanup = true;
+                    let switching_from_running_builtin = self.local_llm_status.running
+                        && (backend == storage::LocalAiBackend::Ollama
+                            || self.local_llm_status.model_id.as_deref()
+                                != Some(model_id.as_str()));
+                    if switching_from_running_builtin {
+                        self.unload_running_local_ai();
+                    }
                     self.settings.local_ai_backend = backend;
                     if backend == storage::LocalAiBackend::Ollama {
                         self.settings.local_model = model_id.clone();
@@ -4132,26 +4149,31 @@ impl DraftrApp {
                     self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
                 }
                 UiAction::InstallLocalLlm(model_id) => {
-                    let res = self.installer.start(
-                        "local_llm",
-                        &model_id,
-                        self.settings.ollama_url.clone(),
-                        self.preview(),
-                    );
-                    if !res["ok"].as_bool().unwrap_or(false) {
-                        if let Some(msg) = res["message"].as_str() {
-                            self.toast(msg);
-                        }
+                    if self.core.meeting_active()
+                        || self.core.file_import_active()
+                        || self.benchmarker.is_active()
+                    {
+                        self.toast("Stop the active meeting, audio import, or benchmark before installing a Built-in AI model.");
                     } else {
-                        self.checklist.mark_done("local_ai");
-                        self.checklist.sync_to_settings(&mut self.settings);
+                        let res = self.installer.start(
+                            "local_llm",
+                            &model_id,
+                            self.settings.ollama_url.clone(),
+                            self.preview(),
+                        );
+                        if !res["ok"].as_bool().unwrap_or(false) {
+                            if let Some(msg) = res["message"].as_str() {
+                                self.toast(msg);
+                            }
+                        } else {
+                            self.checklist.mark_done("local_ai");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                        }
+                        self.invalidate_model_cache();
                     }
-                    self.invalidate_model_cache();
                 }
                 UiAction::UnloadLocalAiNow => {
-                    self.core.unload_local_ai();
-                    local_llm::supervisor().unload_now();
-                    self.local_llm_status = local_llm::supervisor().status();
+                    self.unload_running_local_ai();
                     self.toast("Local AI unloaded (0 MB VRAM)");
                 }
                 UiAction::SetExcludeFromCapture(v) => {
@@ -4591,6 +4613,7 @@ impl DraftrApp {
         let voice_modal_open = self.page == Page::Settings
             && self.settings_ui.section == SettingsSection::VoiceAi
             && self.settings_ui.voice_modal != 0;
+        let confirm_clear_open = self.page == Page::Insights && self.history_ui.confirm_clear;
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || voice_modal_open
@@ -4599,11 +4622,13 @@ impl DraftrApp {
             || self.palette_open
             || self.snap.phase == Phase::Recording
             || self.core.tts_speaking()
-            || self.history_ui.confirm_clear
+            || confirm_clear_open
             || has_lab_overlay;
         let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
         let any_multiline_focused = Self::is_any_multiline_focused(ctx);
-        let can_find = !self.palette_open && matches!(self.page, Page::Insights | Page::Meetings);
+        let can_find = !self.palette_open
+            && !voice_modal_open
+            && matches!(self.page, Page::Insights | Page::Meetings);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let (
@@ -4625,7 +4650,7 @@ impl DraftrApp {
             l,
             esc,
         ) = ctx.input_mut(|i| {
-            let nav_ok = !any_multiline_focused && !self.palette_open;
+            let nav_ok = !any_multiline_focused && !self.palette_open && !voice_modal_open;
             (
                 nav_ok && i.consume_key(c, Key::Num1),
                 nav_ok && i.consume_key(c, Key::Num2),
@@ -4636,17 +4661,28 @@ impl DraftrApp {
                 nav_ok && i.consume_key(c, Key::Num7),
                 nav_ok && i.consume_key(c, Key::Num8),
                 nav_ok && i.consume_key(c, Key::Num9),
-                !any_multiline_focused && !self.palette_open && i.consume_key(c, Key::B),
-                !any_multiline_focused && i.consume_key(c, Key::K),
+                !any_multiline_focused
+                    && !self.palette_open
+                    && !voice_modal_open
+                    && i.consume_key(c, Key::B),
+                !any_multiline_focused && !voice_modal_open && i.consume_key(c, Key::K),
                 can_find && i.consume_key(c, Key::F),
                 !self.palette_open
+                    && !voice_modal_open
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
                 !self.palette_open
+                    && !voice_modal_open
                     && !non_draft_multiline_focused
                     && (i.consume_key(c, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)),
-                !any_multiline_focused && !self.palette_open && i.consume_key(c, Key::T),
-                !any_multiline_focused && !self.palette_open && i.consume_key(c, Key::L),
+                !any_multiline_focused
+                    && !self.palette_open
+                    && !voice_modal_open
+                    && i.consume_key(c, Key::T),
+                !any_multiline_focused
+                    && !self.palette_open
+                    && !voice_modal_open
+                    && i.consume_key(c, Key::L),
                 handles_esc && i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
@@ -4736,13 +4772,20 @@ impl DraftrApp {
                     self.lab_ui.show_models_popover = false;
                     self.lab_ui.score_breakdown_pinned = false;
                 }
-            } else if self.history_ui.confirm_clear {
+            } else if confirm_clear_open {
                 self.history_ui.confirm_clear = false;
             } else if voice_modal_open {
                 self.settings_ui.voice_modal = 0;
                 self.settings_ui.tone_error = None;
+                self.settings_ui.tone_app_input.clear();
             }
         }
+    }
+
+    fn unload_running_local_ai(&mut self) {
+        self.core.unload_local_ai();
+        local_llm::supervisor().unload_now();
+        self.local_llm_status = local_llm::supervisor().status();
     }
 
     fn paste_draft(&mut self, ctx: &egui::Context) {
@@ -11306,7 +11349,8 @@ mod close_policy_tests {
             .diagnostics_summary_cached()
             .contains("qwen3.5:4b (Ollama)"));
 
-        // ActivateAiModel + AddAppToneRule + UpdateAppToneRule
+        // ActivateAiModel preserves cleanup=false, AddAppToneRule/DeleteAppToneRule,
+        // and voice_modal_open shortcut/Esc isolation.
         app.settings.cleanup = false;
         app.handle_actions(
             &ctx,
@@ -11315,7 +11359,10 @@ mod close_policy_tests {
                 model_id: "qwen2.5-1.5b".into(),
             }],
         );
-        assert!(app.settings.cleanup);
+        assert!(
+            !app.settings.cleanup,
+            "ActivateAiModel must not force dictation cleanup back on"
+        );
         assert_eq!(app.settings.local_ai_backend, crate::storage::LocalAiBackend::BuiltIn);
         assert_eq!(app.settings.local_ai_model_id, "qwen2.5-1.5b");
 
@@ -11344,6 +11391,71 @@ mod close_policy_tests {
         assert_eq!(
             app.settings.app_tone_rules[slack_idx].tone,
             crate::app_tone::TonePreset::Polished
+        );
+
+        app.settings_ui.voice_style_tab = app.settings.app_tone_rules.len().saturating_sub(1);
+        let delete_idx = app.settings_ui.voice_style_tab;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DeleteAppToneRule(delete_idx)]);
+        assert!(
+            app.settings_ui.voice_style_tab
+                <= app.settings.app_tone_rules.len().saturating_sub(1),
+            "DeleteAppToneRule must clamp voice_style_tab"
+        );
+
+        app.switch_page(crate::app::Page::Settings);
+        app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
+        app.settings_ui.voice_modal = 3;
+        app.settings_ui.tone_app_input = "Linear".into();
+        app.history_ui.confirm_clear = true;
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                events: vec![
+                    eframe::egui::Event::Key {
+                        key: eframe::egui::Key::K,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: eframe::egui::Modifiers::COMMAND,
+                    },
+                    eframe::egui::Event::Key {
+                        key: eframe::egui::Key::Num1,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: eframe::egui::Modifiers::COMMAND,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        assert!(!app.palette_open, "Ctrl+K must not open behind open Voice modal");
+        assert_eq!(
+            app.page,
+            crate::app::Page::Settings,
+            "Ctrl+1 must not switch pages while Voice modal is open"
+        );
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        assert_eq!(app.settings_ui.voice_modal, 0, "Esc must close Voice modal");
+        assert!(
+            app.settings_ui.tone_app_input.is_empty(),
+            "Esc closing Modal 3 must clear tone_app_input"
+        );
+        assert!(
+            app.history_ui.confirm_clear,
+            "Stale Insights confirm_clear must not consume Esc inside Settings"
         );
 
         remove_test_profile(&path);
