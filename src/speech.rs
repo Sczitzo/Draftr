@@ -642,6 +642,21 @@ impl Drop for JobGuard {
 }
 
 #[cfg(windows)]
+fn format_exit_status(status: Option<std::process::ExitStatus>) -> String {
+    match status.and_then(|s| s.code()) {
+        Some(code) => {
+            let u = code as u32;
+            if u >= 0x8000_0000 {
+                format!("exit 0x{u:08X}")
+            } else {
+                format!("exit {code}")
+            }
+        }
+        None => "unknown exit".to_owned(),
+    }
+}
+
+#[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 struct WorkerEngine {
     child: std::process::Child,
@@ -703,8 +718,17 @@ impl WorkerEngine {
 
         if let Err(err) = init_res {
             drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
+            let exit_note = match child.try_wait() {
+                Ok(Some(st)) => format_exit_status(Some(st)),
+                _ => {
+                    let _ = child.kill();
+                    format_exit_status(child.wait().ok())
+                }
+            };
+            crate::diagnostics::record_event(
+                "speech-worker",
+                &format!("Startup failed ({exit_note}): {err}"),
+            );
             return Err(err);
         }
 
@@ -741,7 +765,11 @@ impl WorkerEngine {
                     io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                self.shutdown_child();
+                let exit_note = format_exit_status(self.shutdown_child());
+                crate::diagnostics::record_event(
+                    "speech-worker",
+                    &format!("Worker exited unexpectedly ({exit_note}), respawning"),
+                );
                 let mut fresh = Self::spawn(&self.dir, &self.model, self.threads)?;
                 let retry = fresh.try_exchange(chunk);
                 match retry {
@@ -751,7 +779,11 @@ impl WorkerEngine {
                     }
                     Err(e) => {
                         if e.kind() != io::ErrorKind::InvalidInput {
-                            fresh.shutdown_child();
+                            let retry_exit = format_exit_status(fresh.shutdown_child());
+                            crate::diagnostics::record_event(
+                                "speech-worker",
+                                &format!("Respawned worker failed ({retry_exit}): {e}"),
+                            );
                         }
                         *self = fresh;
                         Err(format!("speech worker communication failed: {e}"))
@@ -760,14 +792,18 @@ impl WorkerEngine {
             }
             Err(err) => {
                 if err.kind() != io::ErrorKind::InvalidInput {
-                    self.shutdown_child();
+                    let exit_note = format_exit_status(self.shutdown_child());
+                    crate::diagnostics::record_event(
+                        "speech-worker",
+                        &format!("Communication failed ({exit_note}): {err}"),
+                    );
                 }
                 Err(format!("speech worker communication failed: {err}"))
             }
         }
     }
 
-    fn shutdown_child(&mut self) {
+    fn shutdown_child(&mut self) -> Option<std::process::ExitStatus> {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = write_shutdown_req(&mut stdin);
             let _ = stdin.flush();
@@ -775,14 +811,13 @@ impl WorkerEngine {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => return Some(status),
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 _ => {
                     let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
+                    return self.child.wait().ok();
                 }
             }
         }

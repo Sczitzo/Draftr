@@ -350,6 +350,8 @@ enum PCmd {
     ToggleMeeting,
     ReloadEngine,
     CheckUpdates,
+    ReportBug,
+    ShareFeedback,
     CopyHistory(String),
     JumpMeeting(u64),
     LoadFavorite(usize),
@@ -417,7 +419,10 @@ pub struct DraftrApp {
     cached_elevenlabs_key: bool,
     assistant_reply: Option<crate::engine::AssistantReply>,
     was_window_focused: bool,
+    cached_data_dir_label: String,
     cached_diagnostics_summary: Option<String>,
+    pending_crash: Option<crate::diagnostics::PendingCrashReport>,
+    diagnostics_disk_dirty: bool,
     file_import: FileImportSnapshot,
     file_picker_rx: Option<Receiver<Option<PathBuf>>>,
     meeting_ui: MeetingUiState,
@@ -826,7 +831,18 @@ impl DraftrApp {
             cached_elevenlabs_key,
             assistant_reply: None,
             was_window_focused: true,
+            cached_data_dir_label: if preview {
+                "Preview profile".into()
+            } else {
+                redacted_data_dir_label(&storage::data_dir())
+            },
             cached_diagnostics_summary: None,
+            pending_crash: if preview {
+                None
+            } else {
+                crate::diagnostics::load_unseen_crash(&storage::data_dir())
+            },
+            diagnostics_disk_dirty: !preview,
             file_import: FileImportSnapshot::default(),
             file_picker_rx: None,
             meeting_ui,
@@ -1501,41 +1517,96 @@ impl DraftrApp {
         self.cached_model_status.as_ref().unwrap()
     }
 
-    fn diagnostics_summary_cached(&mut self) -> &str {
+    fn build_diagnostic_context(&self, include_disk_logs: bool) -> crate::diagnostics::DiagnosticContext {
         let engine_lbl = self.core.shared.lock().unwrap().engine_label();
-        let formatting_lbl = if self.settings.cleanup {
-            format!("{} (Ollama)", self.settings.local_model)
-        } else {
+        let formatting_lbl = if !self.settings.cleanup {
             "Off".into()
-        };
-        let data_lbl = if self.preview() {
-            "Preview profile".into()
+        } else if matches!(self.settings.local_ai_backend, storage::LocalAiBackend::BuiltIn)
+            || (matches!(self.settings.local_ai_backend, storage::LocalAiBackend::Auto)
+                && self
+                    .installed_local_llm_ids
+                    .contains(&self.settings.local_ai_model_id))
+        {
+            format!("{} (Built-in AI)", self.settings.local_ai_model_id)
         } else {
-            redacted_data_dir_label(&storage::data_dir())
+            format!("{} (Ollama)", self.settings.local_model)
         };
-        let lab_line = self
-            .lab_metrics
-            .back()
-            .map(|last| {
-                format!(
-                    " | Prompt Lab: {} runs (last: {} via {}/{}, {}ms, {}, {})",
-                    self.lab_metrics.len(),
-                    last.stage,
-                    last.provider,
-                    last.model,
-                    last.latency_ms,
-                    last.outcome,
-                    last.status
-                )
-            })
-            .unwrap_or_default();
-        let summary = format!(
-            "Speech: {engine_lbl} | Formatting: {formatting_lbl} | Data: {data_lbl}{lab_line}"
-        );
+        let data_lbl = self.cached_data_dir_label.clone();
+        let lab_line = self.lab_metrics.back().map(|last| {
+            format!(
+                "Prompt Lab: {} runs (last: {} via {}/{}, {}ms, {}, {})",
+                self.lab_metrics.len(),
+                last.stage,
+                last.provider,
+                last.model,
+                last.latency_ms,
+                last.outcome,
+                last.status
+            )
+        });
+        let (recent_events, latest_crash) = if include_disk_logs && !self.preview() {
+            let dir = storage::data_dir();
+            (
+                crate::diagnostics::read_recent_events(&dir),
+                crate::diagnostics::read_latest_crash(&dir),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        crate::diagnostics::DiagnosticContext {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            os_label: crate::diagnostics::windows_os_label().to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            speech_engine: engine_lbl,
+            formatting_mode: formatting_lbl,
+            theme_label: self.settings.theme.label().to_owned(),
+            layout_label: self.settings.layout.label().to_owned(),
+            data_dir_redacted: data_lbl,
+            last_lab_summary: lab_line,
+            recent_events,
+            latest_crash,
+        }
+    }
+
+    fn diagnostics_summary_cached(&mut self) -> &str {
+        let summary = crate::diagnostics::format_compact_summary(&self.build_diagnostic_context(false));
         if self.cached_diagnostics_summary.as_deref() != Some(summary.as_str()) {
             self.cached_diagnostics_summary = Some(summary);
         }
         self.cached_diagnostics_summary.as_deref().unwrap_or("")
+    }
+
+    fn refresh_diagnostics_disk_status(&mut self) {
+        if !self.diagnostics_disk_dirty {
+            return;
+        }
+        self.diagnostics_disk_dirty = false;
+        if self.preview() {
+            self.settings_ui.has_recent_crash = false;
+            self.settings_ui.recent_error_count = 0;
+            return;
+        }
+        let dir = storage::data_dir();
+        self.settings_ui.has_recent_crash = crate::diagnostics::read_latest_crash(&dir).is_some();
+        self.settings_ui.recent_error_count = crate::diagnostics::read_recent_events(&dir).len();
+    }
+
+    fn copy_diagnostics_report(&mut self, report: String) -> Result<(), &'static str> {
+        if self.preview() {
+            return Ok(());
+        }
+        if winput::clipboard_recovery_pending() {
+            return Err("Resolve clipboard recovery before copying diagnostics.");
+        }
+        if arboard::Clipboard::new()
+            .and_then(|mut c| c.set_text(report))
+            .is_ok()
+        {
+            self.core.cue(audio::Cue::Copied);
+            Ok(())
+        } else {
+            Err("Could not reach the clipboard.")
+        }
     }
 
     fn sync_meetings_ui(&mut self) {
@@ -1963,6 +2034,10 @@ impl DraftrApp {
             if next == Page::Settings {
                 self.invalidate_model_cache();
                 self.refresh_local_llm_installed();
+                self.diagnostics_disk_dirty = true;
+            }
+            if next == Page::Help {
+                self.diagnostics_disk_dirty = true;
             }
             if next == Page::Insights {
                 self.refresh_insights_cache();
@@ -2902,11 +2977,87 @@ impl DraftrApp {
                     self.toast(msg);
                 }
                 UiAction::ClearLogs => {
-                    if !self.preview() {
-                        let _ = crate::settings_bridge::clear_log_files(&storage::data_dir());
-                    }
+                    let clear_res = if self.preview() {
+                        Ok(())
+                    } else {
+                        crate::settings_bridge::clear_log_files(&storage::data_dir())
+                    };
+                    self.pending_crash = None;
+                    self.cached_diagnostics_summary = None;
+                    self.diagnostics_disk_dirty = true;
                     self.settings_ui.confirm_clear_logs = false;
-                    self.toast("App logs cleared");
+                    match clear_res {
+                        Ok(()) => self.toast("App logs cleared"),
+                        Err(err) => self.toast(err),
+                    }
+                }
+                UiAction::CopyDiagnosticsReport => {
+                    let report = crate::diagnostics::format_markdown_report(
+                        &self.build_diagnostic_context(true),
+                    );
+                    match self.copy_diagnostics_report(report) {
+                        Ok(()) => self.toast("Copied redacted diagnostics"),
+                        Err(msg) => self.toast(msg),
+                    }
+                }
+                UiAction::OpenBugReport | UiAction::OpenCrashReport => {
+                    let is_crash = matches!(action, UiAction::OpenCrashReport);
+                    if is_crash {
+                        if let Some(crash) = self.pending_crash.take() {
+                            if !self.preview() {
+                                crate::diagnostics::mark_crash_seen(
+                                    &storage::data_dir(),
+                                    &crash.stamp,
+                                );
+                                self.diagnostics_disk_dirty = true;
+                            }
+                        }
+                    }
+                    let ctx_diag = self.build_diagnostic_context(true);
+                    let kind = if is_crash {
+                        crate::diagnostics::IssueKind::Crash
+                    } else {
+                        crate::diagnostics::IssueKind::Bug
+                    };
+                    let report = crate::diagnostics::format_markdown_report(&ctx_diag);
+                    if self.preview() {
+                        self.toast("Sample mode skips opening external links.");
+                    } else {
+                        let copy_res = self.copy_diagnostics_report(report);
+                        let url = crate::diagnostics::build_github_issue_url(kind, &ctx_diag);
+                        match crate::diagnostics::open_approved_github_url(&url) {
+                            Ok(()) => match copy_res {
+                                Ok(()) => self.toast(
+                                    "Opened GitHub — redacted diagnostics copied to clipboard",
+                                ),
+                                Err(msg) => self.toast(format!("Opened GitHub ({msg})")),
+                            },
+                            Err(err) => self.toast(err),
+                        }
+                    }
+                }
+                UiAction::OpenFeatureFeedback => {
+                    if self.preview() {
+                        self.toast("Sample mode skips opening external links.");
+                    } else {
+                        let ctx_diag = self.build_diagnostic_context(false);
+                        let url = crate::diagnostics::build_github_issue_url(
+                            crate::diagnostics::IssueKind::Feature,
+                            &ctx_diag,
+                        );
+                        match crate::diagnostics::open_approved_github_url(&url) {
+                            Ok(()) => self.toast("Opened GitHub feedback form"),
+                            Err(err) => self.toast(err),
+                        }
+                    }
+                }
+                UiAction::DismissCrashBanner => {
+                    if let Some(crash) = self.pending_crash.take() {
+                        if !self.preview() {
+                            crate::diagnostics::mark_crash_seen(&storage::data_dir(), &crash.stamp);
+                            self.diagnostics_disk_dirty = true;
+                        }
+                    }
                 }
                 UiAction::CheckAppUpdates => {
                     if self.preview() {
@@ -5792,6 +5943,7 @@ impl DraftrApp {
         self.local_llm_status = local_llm::supervisor().status();
         self.vibe_stats = self.core.vibe_index_stats();
         self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
+        self.refresh_diagnostics_disk_status();
     }
 
     fn render_central(&mut self, ctx: &egui::Context, p: &Palette, max_w: f32, margin: Margin, actions: &mut Vec<UiAction>) {
@@ -5946,6 +6098,9 @@ impl DraftrApp {
                             ui.set_max_width(w);
                             if show_update_banner {
                                 render_update_banner(ui, p, &update_status, actions);
+                                if let Some(crash) = self.pending_crash.as_ref() {
+                                    render_crash_recovery_banner(ui, p, crash, actions);
+                                }
                             }
                             if !self.storage_warnings.is_empty() {
                                 render_storage_warning_banners(ui, p, &self.storage_warnings, actions);
@@ -6270,6 +6425,8 @@ impl DraftrApp {
             ("Action", "Switch dictation destination".into(), PCmd::ToggleDestination),
             ("Action", "Reload speech engine".into(), PCmd::ReloadEngine),
             ("Action", "Check for updates".into(), PCmd::CheckUpdates),
+            ("Action", "Report a bug".into(), PCmd::ReportBug),
+            ("Action", "Share feedback".into(), PCmd::ShareFeedback),
         ];
         if self.core.tts_speaking() {
             cmds.push((
@@ -6522,6 +6679,12 @@ impl DraftrApp {
                         self.settings_ui.section = SettingsSection::System;
                         self.updater.check_async(Duration::ZERO, false);
                     }
+                }
+                PCmd::ReportBug => {
+                    self.handle_actions(ctx, vec![UiAction::OpenBugReport]);
+                }
+                PCmd::ShareFeedback => {
+                    self.handle_actions(ctx, vec![UiAction::OpenFeatureFeedback]);
                 }
                 PCmd::CopyHistory(text) => {
                     self.handle_actions(ctx, vec![UiAction::CopyText(text, "Copied from History")]);
@@ -7693,6 +7856,75 @@ fn render_storage_warning_banners(
     }
 }
 
+fn render_crash_recovery_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    crash: &crate::diagnostics::PendingCrashReport,
+    actions: &mut Vec<UiAction>,
+) {
+    let narrow = ui.available_width() < 460.0;
+    let summary = if crash.source.is_empty() || crash.source == "unknown" {
+        "Draftr closed unexpectedly during your previous session.".to_owned()
+    } else {
+        format!(
+            "Draftr closed unexpectedly during your previous session ({}).",
+            crash.source
+        )
+    };
+    Frame::default()
+        .fill(blend(p.surface, p.amber, 0.10))
+        .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if narrow {
+                ui.add(egui::Label::new(RichText::new(summary).size(12.5).strong().color(p.fg)).wrap());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui::widgets::primary_btn(ui, p, "Report crash", true).clicked() {
+                        actions.push(UiAction::OpenCrashReport);
+                    }
+                    if ui::widgets::secondary_btn(ui, p, "Copy report", true).clicked() {
+                        actions.push(UiAction::CopyDiagnosticsReport);
+                    }
+                    if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        actions.push(UiAction::DismissCrashBanner);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                            actions.push(UiAction::DismissCrashBanner);
+                        }
+                        if ui::widgets::secondary_btn(ui, p, "Copy report", true).clicked() {
+                            actions.push(UiAction::CopyDiagnosticsReport);
+                        }
+                        if ui::widgets::primary_btn(ui, p, "Report crash", true).clicked() {
+                            actions.push(UiAction::OpenCrashReport);
+                        }
+                        let text_w = (ui.available_width() - 8.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(text_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary).size(12.5).strong().color(p.fg),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                    });
+                });
+            }
+        });
+    ui.add_space(10.0);
+}
+
 fn render_update_banner(
     ui: &mut Ui,
     p: &Palette,
@@ -8446,7 +8678,10 @@ mod close_policy_tests {
             cached_elevenlabs_key: false,
             assistant_reply: None,
             was_window_focused: true,
+            cached_data_dir_label: "Preview profile".into(),
             cached_diagnostics_summary: None,
+            pending_crash: None,
+            diagnostics_disk_dirty: false,
             file_import: crate::engine::FileImportSnapshot::default(),
             file_picker_rx: None,
             meeting_ui: MeetingUiState::default(),
@@ -10810,5 +11045,125 @@ mod close_policy_tests {
         );
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn crash_recovery_banner_renders_and_dismisses_cleanly_at_compact_and_desk() {
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = crate::theme::ThemeId::ClassicBlueprint.palette();
+        let crash = crate::diagnostics::PendingCrashReport {
+            stamp: "1700000001".into(),
+            role: "ui".into(),
+            source: "src\\app.rs:42:5".into(),
+        };
+
+        for (w, h) in [(440.0_f32, 400.0_f32), (820.0_f32, 400.0_f32)] {
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        super::render_crash_recovery_banner(ui, &p, &crash, &mut actions);
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            fn collect_banner_t(
+                shape: &eframe::egui::epaint::Shape,
+                out: &mut Vec<(String, eframe::egui::Rect)>,
+            ) {
+                match shape {
+                    eframe::egui::epaint::Shape::Text(t) => out.push((
+                        t.galley.text().to_owned(),
+                        eframe::egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    eframe::egui::epaint::Shape::Vec(v) => {
+                        v.iter().for_each(|s| collect_banner_t(s, out))
+                    }
+                    _ => {}
+                }
+            }
+            out.shapes
+                .iter()
+                .for_each(|c| collect_banner_t(&c.shape, &mut texts));
+            let joined: String = texts
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains("Draftr closed unexpectedly"));
+            assert!(joined.contains("Report crash"));
+            assert!(joined.contains("Copy report"));
+            assert!(joined.contains("Dismiss"));
+
+            if w == 440.0 {
+                let dismiss_pos = texts
+                    .iter()
+                    .find(|(t, _)| t == "Dismiss")
+                    .map(|(_, r)| r.center())
+                    .expect("Dismiss button should render");
+                for events in [
+                    vec![
+                        eframe::egui::Event::PointerMoved(dismiss_pos),
+                        eframe::egui::Event::PointerButton {
+                            pos: dismiss_pos,
+                            button: eframe::egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: eframe::egui::Modifiers::NONE,
+                        },
+                    ],
+                    vec![
+                        eframe::egui::Event::PointerMoved(dismiss_pos),
+                        eframe::egui::Event::PointerButton {
+                            pos: dismiss_pos,
+                            button: eframe::egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: eframe::egui::Modifiers::NONE,
+                        },
+                    ],
+                ] {
+                    actions.clear();
+                    let _ = ctx.run(
+                        eframe::egui::RawInput {
+                            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                                eframe::egui::Pos2::ZERO,
+                                eframe::egui::vec2(w, h),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                                super::render_crash_recovery_banner(ui, &p, &crash, &mut actions);
+                            });
+                        },
+                    );
+                }
+                assert!(
+                    actions
+                        .iter()
+                        .any(|a| matches!(a, crate::ui::UiAction::DismissCrashBanner)),
+                    "Clicking Dismiss must emit DismissCrashBanner, got {actions:?}"
+                );
+            }
+        }
     }
 }

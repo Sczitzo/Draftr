@@ -3688,23 +3688,25 @@ fn render_system_diagnostics_card(
     state: &SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::frame_titled(ui, p, "Diagnostics", None, false, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Runtime summary for troubleshooting.")
-                    .size(12.5)
-                    .color(p.muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let has_diag = !state.diagnostics_summary.trim().is_empty();
-                if widgets::ghost_btn(ui, p, "Copy", has_diag).clicked() {
-                    actions.push(UiAction::CopyText(
-                        state.diagnostics_summary.clone(),
-                        "Copied diagnostics",
-                    ));
-                }
-            });
-        });
+    let badge_label = if state.has_recent_crash {
+        Some("Crash report saved".to_owned())
+    } else if state.recent_error_count > 0 {
+        let noun = if state.recent_error_count == 1 {
+            "event"
+        } else {
+            "events"
+        };
+        Some(format!("{} recent {noun}", state.recent_error_count))
+    } else {
+        None
+    };
+
+    let render_body = |ui: &mut Ui| {
+        ui.label(
+            RichText::new("Runtime summary for troubleshooting.")
+                .size(12.5)
+                .color(p.muted),
+        );
         ui.add_space(6.0);
 
         let text = if state.diagnostics_summary.trim().is_empty() {
@@ -3723,7 +3725,34 @@ fn render_system_diagnostics_card(
                         .wrap(),
                 );
             });
-    });
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Includes version, Windows build, speech/AI mode, and recent redacted logs — never transcripts or API keys.",
+                )
+                .size(11.5)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if widgets::secondary_btn(ui, p, "Copy diagnostics", true).clicked() {
+                actions.push(UiAction::CopyDiagnosticsReport);
+            }
+            if widgets::secondary_btn(ui, p, "Report a bug", true).clicked() {
+                actions.push(UiAction::OpenBugReport);
+            }
+        });
+    };
+
+    if let Some(ref badge) = badge_label {
+        widgets::frame_titled_badge(ui, p, "Diagnostics", badge, Some(p.amber), false, render_body);
+    } else {
+        widgets::frame_titled(ui, p, "Diagnostics", None, false, render_body);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5039,5 +5068,71 @@ mod tests {
             "Clicking Reset must emit SetZoom(1.0), got {reset_actions:?}"
         );
         assert!(ui_state.zoom_draft.is_none());
+    }
+
+    #[test]
+    fn system_diagnostics_card_renders_actions_and_crash_badge_at_compact_and_desk() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let state = SettingsUiState {
+            section: SettingsSection::System,
+            diagnostics_summary: "Version: v1.5.2 | Speech: Parakeet | Data: %APPDATA%\\Draftr".into(),
+            has_recent_crash: true,
+            recent_error_count: 2,
+            ..Default::default()
+        };
+
+        for w in [450.0_f32, 780.0_f32] {
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_system_diagnostics_card(ui, &p, &state, &mut actions);
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            fn collect_diag_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => out.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_diag_t(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| collect_diag_t(&c.shape, &mut texts));
+            let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(joined.contains("Crash report saved"));
+            assert!(joined.contains("Copy diagnostics"));
+            assert!(joined.contains("Report a bug"));
+            for (label, rect) in &texts {
+                if label == "Copy diagnostics" || label == "Report a bug" {
+                    assert!(
+                        rect.right() <= w + 1.0,
+                        "Button '{label}' overflowed width {w}: {rect:?}"
+                    );
+                }
+            }
+        }
     }
 }

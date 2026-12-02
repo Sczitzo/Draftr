@@ -94,6 +94,7 @@ fn apply_cold_start_deeplink(uri: &str, opts: &mut LaunchOptions) {
 fn main() -> eframe::Result<()> {
     let first_arg = std::env::args().nth(1);
     if first_arg.as_deref() == Some("--speech-worker") {
+        diagnostics::install_worker_crash_report(&storage::data_dir());
         std::process::exit(speech::run_worker_main());
     }
     if first_arg.as_deref() == Some("mcp") {
@@ -255,8 +256,16 @@ fn main() -> eframe::Result<()> {
         native,
         Box::new(move |cc| Ok(Box::new(DraftrApp::new(cc, settings, opts)))),
     );
-    if result.is_err() {
-        diagnostics::error_at(&report_profile, "Draftr could not start or run the desktop window.");
+    if let Err(ref err) = result {
+        diagnostics::record_event_at(
+            &report_profile,
+            "window",
+            &format!("Desktop window error: {err}"),
+        );
+        diagnostics::error_at(
+            &report_profile,
+            &format!("Draftr could not start or run the desktop window: {err}"),
+        );
     }
     result
 }

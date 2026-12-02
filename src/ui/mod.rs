@@ -107,7 +107,7 @@ impl SettingsSection {
             Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits snippets voice triggers expansion templates",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
-            Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto",
+            Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
             Self::Integrations => "integrations mcp model context protocol claude desktop cursor antigravity vscode cli command line deep links protocol hkcu vibe coding workspace symbols call auto detect zoom teams discord slack capture exclusion screen share",
         }
     }
@@ -420,6 +420,8 @@ pub struct SettingsUiState {
     pub confirm_clear_drafts: bool,
     pub confirm_clear_logs: bool,
     pub diagnostics_summary: String,
+    pub has_recent_crash: bool,
+    pub recent_error_count: usize,
     // Wave 4 upgrades: Vibe Coding roots & Integrations MCP client config/handshake
     pub vibe_root_input: String,
     pub vibe_root_error: Option<String>,
@@ -899,6 +901,11 @@ pub enum UiAction {
     FlushClaudeModel,
     ClearDrafts,
     ClearLogs,
+    CopyDiagnosticsReport,
+    OpenBugReport,
+    OpenCrashReport,
+    OpenFeatureFeedback,
+    DismissCrashBanner,
     CheckAppUpdates,
     InstallAppUpdate,
     CancelAppUpdate,

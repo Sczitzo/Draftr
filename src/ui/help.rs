@@ -160,12 +160,16 @@ pub fn render_help(
             ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(right_w);
                 render_privacy_architecture_card(ui, p, actions);
+                ui.add_space(12.0);
+                render_feedback_card(ui, p, actions);
             });
         });
     } else {
         render_shortcuts_reference(ui, p, view, &query);
         ui.add_space(12.0);
         render_privacy_architecture_card(ui, p, actions);
+        ui.add_space(12.0);
+        render_feedback_card(ui, p, actions);
     }
 
     ui.add_space(16.0);
@@ -636,6 +640,42 @@ fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<
     );
 }
 
+fn render_feedback_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+    widgets::frame_titled_badge(
+        ui,
+        p,
+        "Feedback & Bug Reports",
+        "Zero Telemetry",
+        Some(p.accent),
+        false,
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Nothing is sent automatically. Clicking Report a bug copies a redacted system summary (no transcripts, history, or API keys) and opens GitHub so you can review every line before posting.",
+                    )
+                    .size(12.0)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::primary_btn(ui, p, "Report a bug", true).clicked() {
+                    actions.push(UiAction::OpenBugReport);
+                }
+                if widgets::secondary_btn(ui, p, "Share feedback", true).clicked() {
+                    actions.push(UiAction::OpenFeatureFeedback);
+                }
+                if widgets::ghost_btn(ui, p, "Copy diagnostics", true).clicked() {
+                    actions.push(UiAction::CopyDiagnosticsReport);
+                }
+            });
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,7 +827,8 @@ mod tests {
 
         let mut help_ui = HelpUiState::default();
         let mut first_show_me = None;
-        for (w, h) in [(480.0, 1600.0), (900.0, 1400.0)] {
+        let mut report_bug_rect = None;
+        for (w, h) in [(480.0, 3400.0), (900.0, 2200.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -812,11 +853,19 @@ mod tests {
             assert!(joined.contains("Interactive feature directory"));
             assert!(joined.contains("Keyboard & Mouse Shortcuts"));
             assert!(joined.contains("Privacy & Local Architecture"));
+            assert!(joined.contains("Feedback & Bug Reports"));
+            assert!(joined.contains("Report a bug"));
+            assert!(joined.contains("Share feedback"));
+            assert!(joined.contains("Copy diagnostics"));
             assert!(joined.contains("0 MB VRAM"));
             if w == 900.0 {
                 first_show_me = texts
                     .iter()
                     .find(|(t, _)| t == "Show me")
+                    .map(|(_, r)| *r);
+                report_bug_rect = texts
+                    .iter()
+                    .find(|(t, _)| t == "Report a bug")
                     .map(|(_, r)| *r);
             }
         }
@@ -847,7 +896,7 @@ mod tests {
             actions.clear();
             let _ = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1400.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 2200.0))),
                     events,
                     ..Default::default()
                 },
@@ -863,6 +912,49 @@ mod tests {
         assert!(
             actions.iter().any(|a| matches!(a, UiAction::TourSpotlight(id) if id == "dictate.puck")),
             "Clicking first Show me button should emit UiAction::TourSpotlight(\"dictate.puck\"), got {actions:?}"
+        );
+
+        let report_btn = report_bug_rect.expect("Report a bug button should render");
+        let report_pos = report_btn.center();
+        for events in [
+            vec![
+                Event::PointerMoved(report_pos),
+                Event::PointerButton {
+                    pos: report_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                Event::PointerMoved(report_pos),
+                Event::PointerButton {
+                    pos: report_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 2200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_help(ui, &p, &view, &mut help_ui, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::OpenBugReport)),
+            "Clicking Report a bug should emit UiAction::OpenBugReport, got {actions:?}"
         );
     }
 }

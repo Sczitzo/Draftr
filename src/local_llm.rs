@@ -610,6 +610,13 @@ impl LocalLlmSupervisor {
             Err(vulkan_err) => {
                 // Attempt 2: Automatic `--ngl 0` CPU fallback if Vulkan startup fails.
                 spawn_and_wait_ready(&exe, &gguf, entry, true).map_err(|cpu_err| {
+                    crate::diagnostics::record_event(
+                        "local-ai",
+                        &format!(
+                            "Startup failed (model={}): Vulkan={} | CPU={}",
+                            entry.id, vulkan_err, cpu_err
+                        ),
+                    );
                     format!(
                         "Built-in local AI could not start (Vulkan: {vulkan_err}; CPU fallback: {cpu_err})"
                     )

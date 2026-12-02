@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a crash, paste issue, or unexpected behavior in Draftr.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Nothing is uploaded automatically by Draftr.**
+        If you clicked **Report a bug** in the app, your redacted diagnostics summary is already on your clipboard ready to paste below.
+  - type: input
+    id: version
+    attributes:
+      label: Draftr Version
+      description: Example: v1.5.3
+      placeholder: v1.5.3
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version, speech engine, and AI/formatting mode.
+      placeholder: |
+        OS: Windows 11 (Build 26300)
+        Speech: Parakeet 0.6B
+        Formatting: Off / Built-in AI / Ollama
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: How can we trigger this? (e.g. target app name, hotkey, audio format, theme/layout)
+      placeholder: |
+        1. Open ...
+        2. Hold Right Ctrl and ...
+        3. See ...
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Draftr Diagnostics (optional)
+      description: Paste the output of Copy diagnostics (Help & Tour or Settings -> System -> Diagnostics).
+      render: markdown
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I reviewed my pasted details and confirmed they do not contain private dictations or API keys.
+          required: true

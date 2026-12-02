@@ -1,0 +1,22 @@
+name: Feature Request / Feedback
+description: Suggest an improvement or share workflow feedback for Draftr.
+title: "[Feedback]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Draftr Version
+      placeholder: v1.5.3
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like Draftr to do?
+      description: Describe the feature, shortcut, or UX improvement you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What workflow or problem does this help with?
+      description: Share which Windows apps or daily tasks this affects.

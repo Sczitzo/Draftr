@@ -546,7 +546,12 @@ fn change_word(core: &Core, word: &Value, dismiss: bool) -> bool {
 
 pub(crate) fn clear_log_files(dir: &std::path::Path) -> Result<(), String> {
     let mut first_error = None;
-    for name in ["last-error.txt", "last-crash.txt"] {
+    for name in [
+        "last-error.txt",
+        "last-crash.txt",
+        "diagnostics-log.txt",
+        "last-crash-seen.txt",
+    ] {
         if let Err(error) = std::fs::remove_file(dir.join(name)) {
             if error.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
                 first_error = Some(format!("Could not remove {name}: {error}"));
@@ -969,13 +974,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("draftr-logs-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let err_log = dir.join("last-error.txt");
+        let crash_log = dir.join("last-crash.txt");
+        let ring_log = dir.join("diagnostics-log.txt");
+        let seen_log = dir.join("last-crash-seen.txt");
         let keep = dir.join("settings.json");
         std::fs::write(&err_log, b"err").unwrap();
+        std::fs::write(&crash_log, b"crash").unwrap();
+        std::fs::write(&ring_log, b"ring").unwrap();
+        std::fs::write(&seen_log, b"123").unwrap();
         std::fs::write(&keep, b"{}").unwrap();
         assert!(clear_log_files(&dir).is_ok());
         assert!(!err_log.exists());
+        assert!(!crash_log.exists());
+        assert!(!ring_log.exists());
+        assert!(!seen_log.exists());
         assert!(keep.exists());
-        // Calling a second time when both files are missing still succeeds.
+        // Calling a second time when all log files are missing still succeeds.
         assert!(clear_log_files(&dir).is_ok());
         let _ = std::fs::remove_file(&keep);
         let _ = std::fs::remove_dir(&dir);
