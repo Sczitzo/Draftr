@@ -428,9 +428,11 @@ pub struct SettingsUiState {
     pub mcp_client_tab: String,
     pub mcp_test_status: Option<Result<String, String>>,
     pub zoom_draft: Option<f32>,
-    pub idle_unload_draft: Option<u64>,
     pub lantern_preview: crate::lantern_anim::VoiceAnimState,
     pub lantern_preview_t: f64,
+    pub voice_modal: u8,
+    pub voice_style_tab: usize,
+    pub voice_ai_tab: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -885,6 +887,7 @@ pub enum UiAction {
     CancelBenchmark,
     SetAutoAppTone(bool),
     AddAppToneRule { app: String, tone: TonePreset },
+    UpdateAppToneRule { index: usize, tone: TonePreset },
     DeleteAppToneRule(usize),
     DeleteSnippet(usize),
     SetTheme(ThemeId),
@@ -915,6 +918,10 @@ pub enum UiAction {
     // Local AI, Privacy & Integrations Settings
     SetLocalAiBackend(LocalAiBackend),
     SetLocalAiModelId(String),
+    ActivateAiModel {
+        backend: LocalAiBackend,
+        model_id: String,
+    },
     SetLocalAiIdleUnloadSecs(u64),
     InstallLocalLlm(String),
     UnloadLocalAiNow,

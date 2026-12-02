@@ -2050,6 +2050,7 @@ impl DraftrApp {
         self.desk_more_open = false;
         self.compact_more_open = false;
         if self.page != next {
+            self.settings_ui.voice_modal = 0;
             self.flush_all_debounced();
             if self.page == Page::Lab {
                 self.lab_ui.floating_annotation = None;
@@ -2915,14 +2916,37 @@ impl DraftrApp {
                         Ok(()) => {
                             self.settings_ui.tone_app_input.clear();
                             self.settings_ui.tone_error = None;
+                            if self.settings_ui.voice_modal == 3 {
+                                self.settings_ui.voice_modal = 0;
+                                let trimmed = app.trim();
+                                self.settings_ui.voice_style_tab = self
+                                    .settings
+                                    .app_tone_rules
+                                    .iter()
+                                    .position(|r| r.app.eq_ignore_ascii_case(trimmed))
+                                    .unwrap_or_else(|| {
+                                        self.settings.app_tone_rules.len().saturating_sub(1)
+                                    });
+                            }
                             self.toast("Saved app tone rule");
                         }
                         Err(e) => self.settings_ui.tone_error = Some(e),
                     }
                 }
+                UiAction::UpdateAppToneRule { index, tone } => {
+                    if let Some(rule) = self.settings.app_tone_rules.get_mut(index) {
+                        rule.tone = tone;
+                        let app_name = rule.app.clone();
+                        self.toast(format!("{app_name} -> {}", tone.label()));
+                    }
+                }
                 UiAction::DeleteAppToneRule(idx) => {
                     if idx < self.settings.app_tone_rules.len() {
                         self.settings.app_tone_rules.remove(idx);
+                        self.settings_ui.voice_style_tab = self
+                            .settings_ui
+                            .voice_style_tab
+                            .min(self.settings.app_tone_rules.len().saturating_sub(1));
                     }
                 }
                 UiAction::DeleteSnippet(idx) => {
@@ -4089,9 +4113,23 @@ impl DraftrApp {
                     self.refresh_local_llm_installed();
                     self.cached_diagnostics_summary = None;
                 }
+                UiAction::ActivateAiModel { backend, model_id } => {
+                    self.settings.cleanup = true;
+                    self.settings.local_ai_backend = backend;
+                    if backend == storage::LocalAiBackend::Ollama {
+                        self.settings.local_model = model_id.clone();
+                        if !self.preview() {
+                            self.refresh_local_models_async();
+                        }
+                    } else {
+                        self.settings.local_ai_model_id = model_id.clone();
+                    }
+                    self.refresh_local_llm_installed();
+                    self.cached_diagnostics_summary = None;
+                    self.toast(format!("Active AI model: {model_id}"));
+                }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
                     self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
-                    self.settings_ui.idle_unload_draft = None;
                 }
                 UiAction::InstallLocalLlm(model_id) => {
                     let res = self.installer.start(
@@ -4550,8 +4588,12 @@ impl DraftrApp {
                 || self.lab_ui.show_more_menu
                 || self.lab_ui.show_models_popover
                 || self.lab_ui.score_breakdown_pinned);
+        let voice_modal_open = self.page == Page::Settings
+            && self.settings_ui.section == SettingsSection::VoiceAi
+            && self.settings_ui.voice_modal != 0;
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
+            || voice_modal_open
             || self.desk_more_open
             || self.compact_more_open
             || self.palette_open
@@ -4696,6 +4738,9 @@ impl DraftrApp {
                 }
             } else if self.history_ui.confirm_clear {
                 self.history_ui.confirm_clear = false;
+            } else if voice_modal_open {
+                self.settings_ui.voice_modal = 0;
+                self.settings_ui.tone_error = None;
             }
         }
     }
@@ -11260,6 +11305,46 @@ mod close_policy_tests {
         assert!(app
             .diagnostics_summary_cached()
             .contains("qwen3.5:4b (Ollama)"));
+
+        // ActivateAiModel + AddAppToneRule + UpdateAppToneRule
+        app.settings.cleanup = false;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::ActivateAiModel {
+                backend: crate::storage::LocalAiBackend::BuiltIn,
+                model_id: "qwen2.5-1.5b".into(),
+            }],
+        );
+        assert!(app.settings.cleanup);
+        assert_eq!(app.settings.local_ai_backend, crate::storage::LocalAiBackend::BuiltIn);
+        assert_eq!(app.settings.local_ai_model_id, "qwen2.5-1.5b");
+
+        app.settings_ui.voice_modal = 3;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::AddAppToneRule {
+                app: "Slack".into(),
+                tone: crate::app_tone::TonePreset::Casual,
+            }],
+        );
+        assert_eq!(app.settings_ui.voice_modal, 0);
+        let slack_idx = app
+            .settings
+            .app_tone_rules
+            .iter()
+            .position(|r| r.app == "Slack")
+            .expect("Slack rule must be added");
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::UpdateAppToneRule {
+                index: slack_idx,
+                tone: crate::app_tone::TonePreset::Polished,
+            }],
+        );
+        assert_eq!(
+            app.settings.app_tone_rules[slack_idx].tone,
+            crate::app_tone::TonePreset::Polished
+        );
 
         remove_test_profile(&path);
     }

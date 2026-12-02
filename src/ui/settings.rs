@@ -144,6 +144,12 @@ pub fn render_settings(
     render_setup_strip(ui, p, view, state, avail_w);
 
     ui.add_space(10.0);
+
+    if state.section != SettingsSection::VoiceAi && state.voice_modal != 0 {
+        state.voice_modal = 0;
+        state.tone_error = None;
+    }
+
     render_section_content(ui, p, view, state, &query, &matching, actions);
     ui.add_space(16.0);
 }
@@ -253,14 +259,7 @@ fn render_setup_strip(
     } else {
         view.hotkey_display
     };
-    let speech_val = models::find_speech_entry(&view.model_status.active_speech_id)
-        .map_or("Parakeet 0.6B", |e| {
-            if e.id == PARAKEET_ID {
-                "Parakeet 0.6B"
-            } else {
-                e.name
-            }
-        });
+    let speech_val = active_speech_short_label(view);
     let cleanup_val = if !view.settings.cleanup {
         "Off"
     } else if let Some(entry) =
@@ -1865,8 +1864,369 @@ fn render_general_screen_assistant_card(
 }
 
 // ---------------------------------------------------------------------------
-// Section 2: Voice & AI
+// Section 2: Voice & AI (Wispr Flow-inspired grouped rows + focused modals + Style cards)
 // ---------------------------------------------------------------------------
+
+struct ActiveAiSummary {
+    selected_builtin: bool,
+    using_builtin: bool,
+    backend_tag: &'static str,
+    model_label: String,
+    status_label: String,
+    ollama_offline_warning: bool,
+}
+
+fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
+    let st = view.local_llm_status;
+    if st.running {
+        if let Some(id) = st.model_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            return id;
+        }
+    }
+    local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
+        .map_or(view.settings.local_ai_model_id.as_str(), |e| e.id)
+}
+
+fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
+    let st = view.local_llm_status;
+    let builtin_ready = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
+    let selected_builtin = match view.settings.local_ai_backend {
+        LocalAiBackend::BuiltIn => true,
+        LocalAiBackend::Auto => builtin_ready,
+        LocalAiBackend::Ollama => false,
+    };
+    if !view.settings.cleanup {
+        return ActiveAiSummary {
+            selected_builtin,
+            using_builtin: false,
+            backend_tag: "Off",
+            model_label: "Raw text + basic uh/um cleanup".to_owned(),
+            status_label: "0 MB VRAM idle".to_owned(),
+            ollama_offline_warning: false,
+        };
+    }
+    if selected_builtin {
+        let model_id = resolved_builtin_model_id(view);
+        let entry = local_llm::find_catalog_entry(model_id);
+        let model_label = if builtin_ready || st.running {
+            entry.map_or_else(|| model_id.to_owned(), |e| e.name.to_owned())
+        } else {
+            "Not installed yet".to_owned()
+        };
+        let status_label = if st.running && st.cpu_fallback {
+            "CPU mode (0 MB VRAM)".to_owned()
+        } else if st.running {
+            let mb = entry.map_or(1550, |e| e.est_vram_mb);
+            format!("loaded (~{mb} MB VRAM)")
+        } else if builtin_ready {
+            "0 MB GPU idle".to_owned()
+        } else {
+            "needs 1-click install".to_owned()
+        };
+        ActiveAiSummary {
+            selected_builtin: true,
+            using_builtin: true,
+            backend_tag: "Built-in",
+            model_label,
+            status_label,
+            ollama_offline_warning: false,
+        }
+    } else {
+        let model_label = if view.settings.local_model.trim().is_empty() {
+            view.models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "No Ollama model".to_owned())
+        } else {
+            view.settings.local_model.clone()
+        };
+        let (status_label, warn) = if view.ollama_available && !view.models.is_empty() {
+            ("ready on Ollama".to_owned(), false)
+        } else if view.ollama_available {
+            ("Ollama online, no models pulled".to_owned(), false)
+        } else {
+            ("Ollama offline".to_owned(), true)
+        };
+        ActiveAiSummary {
+            selected_builtin: false,
+            using_builtin: false,
+            backend_tag: "Ollama",
+            model_label,
+            status_label,
+            ollama_offline_warning: warn,
+        }
+    }
+}
+
+fn active_speech_short_label(view: &UiView<'_>) -> &'static str {
+    models::find_speech_entry(&view.model_status.active_speech_id).map_or("Parakeet 0.6B", |e| {
+        if e.id == PARAKEET_ID {
+            "Parakeet 0.6B"
+        } else {
+            e.name
+        }
+    })
+}
+
+fn pill_toggle_btn(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(12.0)
+            .strong()
+            .color(if selected { p.fg } else { p.muted }),
+    )
+    .fill(if selected {
+        blend(p.surface, p.accent, 0.22)
+    } else {
+        p.surface2
+    })
+    .stroke(if selected {
+        Stroke::new(1.2_f32, p.accent)
+    } else {
+        Stroke::new(1.0_f32, p.line)
+    })
+    .corner_radius(CornerRadius::same(7))
+    .min_size(vec2(0.0, 28.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_checkmark(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    widgets::draw_icon(ui.painter(), rect, widgets::Icon::Check, color);
+}
+
+fn paint_bench_bar(ui: &mut Ui, p: &Palette, ratio: f32, fill_color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(64.0, 6.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), p.surface2);
+    let fill_w = (rect.width() * ratio.clamp(0.0, 1.0)).max(2.0);
+    let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+    painter.rect_filled(fill_rect, CornerRadius::same(3), fill_color);
+}
+
+fn best_benchmarked_model(ms: &crate::ui::ModelStatusSnapshot) -> Option<&str> {
+    ms.saved_benchmarks
+        .results
+        .values()
+        .filter(|r| r.cases > 0)
+        .max_by(|a, b| {
+            let ratio_a = a.passed as f64 / a.cases as f64;
+            let ratio_b = b.passed as f64 / b.cases as f64;
+            ratio_a
+                .partial_cmp(&ratio_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.median_seconds
+                        .partial_cmp(&a.median_seconds)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+        .map(|r| r.model.as_str())
+}
+
+fn recent_apps_without_rule(view: &UiView<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in view.history.iter().rev() {
+        let app = entry.app_name.trim();
+        if app.is_empty() {
+            continue;
+        }
+        let has_rule = view
+            .settings
+            .app_tone_rules
+            .iter()
+            .any(|r| r.app.eq_ignore_ascii_case(app));
+        let already = out.iter().any(|s: &String| s.eq_ignore_ascii_case(app));
+        if !has_rule && !already {
+            out.push(app.to_owned());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn tone_example(tone: TonePreset) -> &'static str {
+    match tone {
+        TonePreset::Default => "Ready to ship as soon as the final check passes.",
+        TonePreset::Casual => "hey, let me know when you're ready to ship",
+        TonePreset::Polished => {
+            "Please let me know once you are ready to proceed with the release."
+        }
+        TonePreset::Technical => "Ready to merge once cargo test and clippy pass cleanly.",
+    }
+}
+
+fn style_card_desc(tone: TonePreset) -> &'static str {
+    match tone {
+        TonePreset::Default => "Balanced natural capitalization and punctuation",
+        TonePreset::Casual => "Relaxed phrasing and lighter punctuation for chat",
+        TonePreset::Polished => "Complete sentences and crisp formatting for email or docs",
+        TonePreset::Technical => "Preserves file paths, flags, commands, and identifiers",
+    }
+}
+
+fn grouped_sheet_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn grouped_pref_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    subtitle: &str,
+    subtitle_color: Color32,
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+        let right_reserve = 220.0_f32;
+        ui.allocate_ui_with_layout(
+            vec2((ui.available_width() - right_reserve).max(170.0), 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.label(RichText::new(title).size(13.5).strong().color(p.fg));
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).size(12.0).color(subtitle_color))
+                        .wrap(),
+                );
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+    ui.add_space(8.0);
+}
+
+fn is_ai_install_kind(kind: &str) -> bool {
+    matches!(kind, "cleanup" | "local_llm")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_progress_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    active: bool,
+    title: &str,
+    progress: f32,
+    stage: &str,
+    error: Option<&str>,
+    cancel_action: UiAction,
+    actions: &mut Vec<UiAction>,
+) {
+    if active {
+        ui.add_space(4.0);
+        Frame::default()
+            .fill(blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 }))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(12.5).strong().color(p.fg));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
+                            actions.push(cancel_action);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    ProgressBar::new(progress.clamp(0.0, 1.0))
+                        .show_percentage()
+                        .animate(true),
+                );
+                if !stage.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(stage).size(11.5).color(p.muted));
+                }
+            });
+        ui.add_space(6.0);
+    }
+    if let Some(err) = error.filter(|s| !s.is_empty()) {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+        ui.add_space(6.0);
+    }
+}
+
+fn render_install_progress_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    ms: &crate::ui::ModelStatusSnapshot,
+    actions: &mut Vec<UiAction>,
+    ai_scope: bool,
+) {
+    let in_scope = is_ai_install_kind(&ms.install_kind) == ai_scope;
+    let target_name = if ms.install_kind == "local_llm" {
+        local_llm::find_catalog_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else if ms.install_kind == "cleanup" {
+        models::find_cleanup_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else {
+        models::find_speech_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    };
+    render_progress_banner(
+        ui,
+        p,
+        ms.install_active && in_scope,
+        &format!("Installing {target_name}"),
+        ms.install_progress,
+        &ms.install_stage,
+        ms.install_error.as_deref().filter(|_| in_scope),
+        UiAction::CancelModelInstall,
+        actions,
+    );
+}
+
+fn render_ollama_offline_callout(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    Frame::default()
+        .fill(blend(p.surface, p.amber, 0.12))
+        .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let count = view.models.len();
+            let msg = if count > 0 {
+                format!(
+                    "Ollama isn't responding on 127.0.0.1:11434 ({count} models detected on disk). Start Ollama or switch to Built-in AI."
+                )
+            } else {
+                "Ollama isn't running on 127.0.0.1:11434. Start Ollama to run or download Ollama models.".to_owned()
+            };
+            ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(p.fg)).wrap());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                if widgets::secondary_btn(ui, p, "Refresh Ollama", true).clicked() {
+                    actions.push(UiAction::RefreshModels);
+                }
+                if !view.installed_local_llm_ids.is_empty()
+                    && widgets::primary_btn(ui, p, "Use Built-in AI instead", true).clicked()
+                {
+                    actions.push(UiAction::SetLocalAiBackend(LocalAiBackend::BuiltIn));
+                }
+            });
+        });
+}
 
 fn render_voice_ai(
     ui: &mut Ui,
@@ -1875,886 +2235,1177 @@ fn render_voice_ai(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    render_voice_local_ai_card(ui, p, view, state, actions);
-    ui.add_space(12.0);
-
-    let avail_w = ui.available_width();
-    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_voice_speech_card(ui, p, view, actions);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_voice_formatting_card(ui, p, view, actions);
-                ui.add_space(12.0);
-                render_voice_tone_card(ui, p, view, state, actions);
-            });
-        });
-    } else {
-        render_voice_speech_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_voice_formatting_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_voice_tone_card(ui, p, view, state, actions);
-    }
-}
-
-fn format_local_ai_status_pill(view: &UiView<'_>, p: &Palette) -> (String, Option<Color32>) {
-    let st = view.local_llm_status;
-    if !st.running {
-        return ("Unloaded · 0 MB VRAM".to_owned(), Some(p.green));
-    }
-    if st.cpu_fallback {
-        return ("CPU fallback · 0 MB VRAM".to_owned(), Some(p.amber));
-    }
-    let est_mb = st
-        .model_id
-        .as_deref()
-        .and_then(local_llm::find_catalog_entry)
-        .map(|e| e.est_vram_mb)
-        .unwrap_or(1550);
-    (format!("Active · ~{est_mb} MB VRAM"), Some(p.accent))
-}
-
-fn render_voice_local_ai_card(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut SettingsUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let (status_lbl, status_tint) = format_local_ai_status_pill(view, p);
+    let ai = resolve_active_ai_summary(view);
     let ms = view.model_status;
     let st = view.local_llm_status;
 
-    let scope = ui.scope(|ui| {
-        widgets::frame_titled_badge(
-            ui,
-            p,
-            "Zero-Setup Built-in Local AI (llama-server.exe, MIT)",
-            &status_lbl,
-            status_tint,
-            false,
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Isolated local Vulkan/CPU inference for dictation cleanup, Transforms, Prompt Lab, and Ask-a-Meeting — zero Ollama setup required. Strictly MIT runtime + Apache-2.0 GGUF weights.",
-                        )
-                        .size(12.5)
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(10.0);
+    let avail_w = ui.available_width();
+    let col_w = avail_w.min(680.0);
+    let left_pad = ((avail_w - col_w) * 0.5).max(0.0);
 
-                // Backend selector (Auto | Built-in | Ollama) + Unload GPU now button
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    ui.label(RichText::new("Backend").size(13.0).strong().color(p.fg));
-                    for (backend, short_lbl) in [
-                        (LocalAiBackend::Auto, "Auto"),
-                        (LocalAiBackend::BuiltIn, "Built-in"),
-                        (LocalAiBackend::Ollama, "Ollama"),
-                    ] {
-                        let selected = view.settings.local_ai_backend == backend;
-                        let btn = egui::Button::new(
-                            RichText::new(short_lbl)
-                                .size(12.5)
-                                .strong()
-                                .color(if selected { p.fg } else { p.muted }),
-                        )
-                        .fill(if selected {
-                            blend(p.surface, p.accent, 0.20)
-                        } else {
-                            p.surface2
-                        })
-                        .stroke(if selected {
-                            Stroke::new(1.2_f32, p.accent)
-                        } else {
-                            Stroke::new(1.0_f32, p.line)
-                        })
-                        .corner_radius(CornerRadius::same(7))
-                        .min_size(vec2(68.0, 28.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(backend.label())
-                            .clicked()
-                            && !selected
-                        {
-                            actions.push(UiAction::SetLocalAiBackend(backend));
+    ui.horizontal(|ui| {
+        if left_pad > 1.0 {
+            ui.add_space(left_pad);
+        }
+        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(col_w);
+
+            // ===============================================================
+            // Section 1: Voice & AI (Calm grouped rows + Change sheets)
+            // ===============================================================
+            ui.label(RichText::new("Voice & AI").size(16.0).strong().color(p.fg));
+            ui.add_space(8.0);
+
+            grouped_sheet_card(ui, p, |ui| {
+                // Row 1: Voice recognition
+                grouped_pref_row(
+                    ui,
+                    p,
+                    "Voice recognition",
+                    "Turns your voice into text for dictation, Command Mode, and Meetings",
+                    p.muted,
+                    |ui| {
+                        if widgets::secondary_btn(ui, p, "Change", true).clicked() {
+                            state.voice_modal = 1;
                         }
-                    }
-
-                    ui.add_space(6.0);
-                    let mut unload_btn =
-                        widgets::secondary_btn(ui, p, "Unload GPU now", st.running);
-                    if !st.running {
-                        unload_btn = unload_btn
-                            .on_hover_text("Already unloaded at 0 MB VRAM");
-                    } else {
-                        unload_btn = unload_btn
-                            .on_hover_text("Terminate llama-server.exe immediately to free 100% of VRAM");
-                    }
-                    if unload_btn.clicked() {
-                        actions.push(UiAction::UnloadLocalAiNow);
-                    }
-                });
-
-                ui.add_space(6.0);
-                let runtime_note = if st.runtime_installed {
-                    "Runtime ready: llama-server.exe (MIT) installed in %LOCALAPPDATA%\\Draftr\\runtimes."
-                } else {
-                    "Runtime auto-installs llama-server.exe (MIT, SHA-256 verified) automatically on your first model install."
-                };
-                ui.label(RichText::new(runtime_note).size(11.5).color(p.faint));
-
-                if let Some(err) = st.last_error.as_deref().filter(|s| !s.is_empty()) {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
-                }
-
-                // Active built-in local LLM install progress
-                if ms.install_active && ms.install_kind == "local_llm" {
-                    ui.add_space(8.0);
-                    Frame::default()
-                        .fill(blend(p.surface, p.accent, 0.08))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let target_name = local_llm::find_catalog_entry(&ms.install_target_id)
-                                .map_or(ms.install_target_id.as_str(), |e| e.name);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Installing {target_name}"))
-                                        .size(13.0)
-                                        .strong()
-                                        .color(p.fg),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
-                                        actions.push(UiAction::CancelModelInstall);
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.add(
-                                ProgressBar::new(ms.install_progress.clamp(0.0, 1.0))
-                                    .show_percentage()
-                                    .animate(true),
+                        if matches!(
+                            ms.active_speech_id.as_str(),
+                            PARAKEET_ID | "whisper:ggml-large-v3-turbo-q5_0.bin"
+                        ) {
+                            ui.label(
+                                RichText::new("Recommended")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.accent),
                             );
-                            if !ms.install_stage.is_empty() {
-                                ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new(&ms.install_stage).size(11.5).color(p.muted),
-                                );
-                            }
-                        });
-                }
+                        }
+                        ui.label(
+                            RichText::new(active_speech_short_label(view))
+                                .size(13.0)
+                                .strong()
+                                .color(p.fg),
+                        );
+                    },
+                );
+                render_install_progress_banner(ui, p, ms, actions, false);
 
-                if let Some(err) = ms
-                    .install_error
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && ms.install_kind == "local_llm")
-                {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(err).size(12.5).color(p.rec));
-                }
-
-                ui.add_space(10.0);
                 widgets::hline_soft(ui, p);
-                ui.add_space(8.0);
-                section_overline(ui, p, "Apache-2.0 GGUF model catalog");
-                ui.add_space(6.0);
 
-                for (idx, entry) in LOCAL_LLM_CATALOG.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(6.0);
-                        widgets::hline_soft(ui, p);
+                // Row 2: AI writing cleanup
+                grouped_pref_row(
+                    ui,
+                    p,
+                    "AI writing cleanup",
+                    "Removes filler words, fixes grammar, and powers Prompt Lab and Meetings",
+                    p.muted,
+                    |ui| {
+                        let mut cleanup = view.settings.cleanup;
+                        if widgets::pill_toggle(ui, p, &mut cleanup).changed() {
+                            actions.push(UiAction::SetCleanup(cleanup));
+                        }
+                    },
+                );
+
+                widgets::hline_soft(ui, p);
+
+                // Row 3: AI model (`settings.local_ai` tour anchor)
+                let builtin_missing = ai.selected_builtin
+                    && !(st.runtime_installed && !view.installed_local_llm_ids.is_empty());
+
+                let ai_subtitle = if !view.settings.cleanup {
+                    "Off — dictations remove basic uh/um fillers without an AI rewrite".to_owned()
+                } else if ai.ollama_offline_warning {
+                    format!(
+                        "Ollama is offline — {} models saved on disk. Start Ollama or use Built-in AI",
+                        view.models.len()
+                    )
+                } else if builtin_missing {
+                    "Built-in AI not installed — Recommended Qwen 2.5 1.5B (0 MB GPU idle)"
+                        .to_owned()
+                } else if ai.using_builtin {
+                    let rec = if resolved_builtin_model_id(view) == "qwen2.5-1.5b" {
+                        "Recommended fast default, "
+                    } else {
+                        ""
+                    };
+                    format!("{} {} — {}{}", ai.backend_tag, ai.model_label, rec, ai.status_label)
+                } else if let Some(rec) = ms.saved_benchmarks.results.get(ai.model_label.as_str()) {
+                    format!(
+                        "Ollama {} — {}/{} passed, {:.2}s median",
+                        ai.model_label, rec.passed, rec.cases, rec.median_seconds
+                    )
+                } else {
+                    format!("Ollama {} — {}", ai.model_label, ai.status_label)
+                };
+
+                let ai_row_scope = ui.scope(|ui| {
+                    grouped_pref_row(
+                        ui,
+                        p,
+                        "AI model",
+                        &ai_subtitle,
+                        if ai.ollama_offline_warning {
+                            p.amber
+                        } else {
+                            p.muted
+                        },
+                        |ui| {
+                            if widgets::secondary_btn(ui, p, "Change", true).clicked() {
+                                state.voice_modal = 2;
+                            }
+                            if ai.ollama_offline_warning && !view.installed_local_llm_ids.is_empty()
+                            {
+                                if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
+                                    actions.push(UiAction::SetLocalAiBackend(
+                                        LocalAiBackend::BuiltIn,
+                                    ));
+                                }
+                            } else if builtin_missing && !ms.install_active {
+                                if widgets::primary_btn(ui, p, "Install Built-in", true).clicked() {
+                                    actions.push(UiAction::InstallLocalLlm("qwen2.5-1.5b".into()));
+                                }
+                            }
+                        },
+                    );
+                    if let Some(err) = st.last_error.as_deref().filter(|s| !s.is_empty()) {
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap(),
+                        );
                         ui.add_space(6.0);
                     }
-                    let installed = view.installed_local_llm_ids.contains(entry.id);
-                    let selected = view.settings.local_ai_model_id == entry.id;
-                    let running_this =
-                        st.running && st.model_id.as_deref() == Some(entry.id);
-                    let installing_this = ms.install_active
-                        && ms.install_kind == "local_llm"
-                        && ms.install_target_id == entry.id;
+                    render_install_progress_banner(ui, p, ms, actions, true);
+                    render_progress_banner(
+                        ui,
+                        p,
+                        ms.benchmark_active,
+                        "Benchmarking installed Ollama models",
+                        ms.benchmark_progress,
+                        &ms.benchmark_stage,
+                        ms.benchmark_error.as_deref(),
+                        UiAction::CancelBenchmark,
+                        actions,
+                    );
+                });
+                view.tour_registry
+                    .track("settings.local_ai", &ai_row_scope.response);
 
-                    let tier_tag = match entry.id {
-                        "qwen2.5-1.5b" => "Fast",
-                        "qwen3-4b" => "Balanced",
-                        "qwen2.5-7b" => "Heavy",
-                        _ => "Local",
-                    };
-                    let disk_gb = (entry.disk_mb as f32) / 1000.0;
-                    let vram_gb = (entry.est_vram_mb as f32) / 1000.0;
-                    let spec_line = format!(
-                        "{tier_tag} · {disk_gb:.1} GB disk · ~{vram_gb:.1} GB VRAM · {}",
-                        entry.license
+                // Row 4 & 5 (revealed cleanly only while AI cleanup is enabled)
+                if view.settings.cleanup {
+                    widgets::hline_soft(ui, p);
+                    grouped_pref_row(
+                        ui,
+                        p,
+                        "Writing mode",
+                        "Tighten smooths phrasing; Keep wording preserves your exact words",
+                        p.muted,
+                        |ui| {
+                            for (s, lbl) in [
+                                (Style::Clean, "Keep wording"),
+                                (Style::Tighten, "Tighten"),
+                            ] {
+                                let active = view.settings.style == s;
+                                if pill_toggle_btn(ui, p, lbl, active).clicked() && !active {
+                                    actions.push(UiAction::SetStyle(s));
+                                }
+                            }
+                        },
                     );
 
-                    ui.horizontal(|ui| {
-                        let info_w = (ui.available_width() - 148.0).max(140.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(info_w, 0.0),
-                            Layout::top_down(Align::Min),
+                    if ai.using_builtin || st.running {
+                        widgets::hline_soft(ui, p);
+                        grouped_pref_row(
+                            ui,
+                            p,
+                            "GPU memory",
+                            "Automatically frees VRAM back to 0 MB when idle or gaming",
+                            p.muted,
                             |ui| {
-                                ui.horizontal_wrapped(|ui| {
+                                let mut idle_secs = match view.settings.local_ai_idle_unload_secs {
+                                    ..=90 => 60u64,
+                                    91..=150 => 120u64,
+                                    151..=240 => 180u64,
+                                    241..=450 => 300u64,
+                                    _ => 600u64,
+                                };
+                                let opts = [
+                                    (60u64, "Unload after 1 min"),
+                                    (120u64, "Unload after 2 min"),
+                                    (180u64, "Unload after 3 min"),
+                                    (300u64, "Unload after 5 min"),
+                                    (600u64, "Unload after 10 min"),
+                                ];
+                                let idle_lbl = opts
+                                    .iter()
+                                    .find(|(s, _)| *s == idle_secs)
+                                    .map_or("Unload after 10 min", |(_, l)| *l);
+                                if widgets::styled_combo(
+                                    ui,
+                                    "settings_local_ai_idle",
+                                    &mut idle_secs,
+                                    idle_lbl,
+                                    150.0,
+                                    &opts,
+                                ) {
+                                    actions.push(UiAction::SetLocalAiIdleUnloadSecs(idle_secs));
+                                }
+                                if st.running
+                                    && widgets::primary_btn(ui, p, "Unload now", true).clicked()
+                                {
+                                    actions.push(UiAction::UnloadLocalAiNow);
+                                }
+                            },
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(22.0);
+
+            // ===============================================================
+            // Section 2: Style (Wispr Flow App Tabs + Clickable Style Cards)
+            // ===============================================================
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Style").size(16.0).strong().color(p.fg));
+                    ui.label(
+                        RichText::new("Choose how your writing sounds in each app")
+                            .size(12.5)
+                            .color(p.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut auto_tone = view.settings.auto_app_tone;
+                    if widgets::pill_toggle(ui, p, &mut auto_tone).changed() {
+                        actions.push(UiAction::SetAutoAppTone(auto_tone));
+                    }
+                    ui.label(
+                        RichText::new("Auto-match by app")
+                            .size(12.5)
+                            .color(p.muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+
+            let rules = &view.settings.app_tone_rules;
+            let mut active_tab = state.voice_style_tab.min(rules.len().saturating_sub(1));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (idx, rule) in rules.iter().enumerate() {
+                    if pill_toggle_btn(ui, p, &rule.app, active_tab == idx).clicked() {
+                        state.voice_style_tab = idx;
+                        active_tab = idx;
+                    }
+                }
+                if widgets::secondary_btn(ui, p, "+ Add app", true).clicked() {
+                    state.tone_error = None;
+                    state.voice_modal = 3;
+                }
+                if !rules.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::ghost_btn(ui, p, "Remove app", true).clicked() {
+                            actions.push(UiAction::DeleteAppToneRule(active_tab));
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+
+            if let Some(active_rule) = rules.get(active_tab) {
+                let card_cols = if ui.available_width() >= 520.0 { 2 } else { 1 };
+                let gap = 10.0_f32;
+                let card_w = if card_cols == 2 {
+                    ((ui.available_width() - gap) * 0.5).floor().max(220.0)
+                } else {
+                    ui.available_width()
+                };
+
+                let render_style_card =
+                    |ui: &mut Ui, preset: TonePreset, actions: &mut Vec<UiAction>| {
+                        let selected = active_rule.tone == preset;
+                        let fill = if selected {
+                            blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 })
+                        } else {
+                            p.surface
+                        };
+                        let border = if selected {
+                            Stroke::new(1.5_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.line_soft())
+                        };
+                        let resp = Frame::default()
+                            .fill(fill)
+                            .stroke(border)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(entry.name)
-                                            .size(13.0)
+                                        RichText::new(preset.label())
+                                            .size(14.0)
                                             .strong()
                                             .color(p.fg),
                                     );
-                                    widgets::badge(ui, p, tier_tag, None);
-                                    widgets::badge(ui, p, entry.license, Some(p.green));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if selected {
+                                            paint_checkmark(ui, p.accent);
+                                        }
+                                    });
                                 });
-                                ui.label(RichText::new(spec_line).size(11.5).color(p.faint));
+                                ui.add_space(3.0);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(entry.note).size(12.0).color(p.muted),
+                                        RichText::new(style_card_desc(preset))
+                                            .size(12.0)
+                                            .color(p.muted),
                                     )
                                     .wrap(),
                                 );
-                            },
-                        );
+                                ui.add_space(8.0);
+                                Frame::default()
+                                    .fill(blend(p.bg, p.surface, 0.45))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(9, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(tone_example(preset))
+                                                    .size(12.0)
+                                                    .italics()
+                                                    .color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                        let click_resp = ui
+                            .interact(
+                                resp.response.rect,
+                                ui.id().with(("settings_style_card", preset.id())),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if click_resp.clicked() && !selected {
+                            actions.push(UiAction::UpdateAppToneRule {
+                                index: active_tab,
+                                tone: preset,
+                            });
+                        }
+                    };
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if installing_this {
-                                widgets::badge(ui, p, "Installing…", Some(p.amber));
-                            } else if running_this {
-                                widgets::badge(ui, p, "Loaded", Some(p.green));
-                            } else if installed && selected {
-                                widgets::badge(ui, p, "Selected", Some(p.green));
-                            } else if installed {
-                                if widgets::secondary_btn(ui, p, "Select", !ms.install_active)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::SetLocalAiModelId(entry.id.to_owned()));
-                                }
-                                widgets::badge(ui, p, "Installed", Some(p.accent));
-                            } else if widgets::primary_btn(ui, p, "Install", !ms.install_active)
-                                .clicked()
-                            {
-                                actions.push(UiAction::InstallLocalLlm(entry.id.to_owned()));
+                if card_cols == 2 {
+                    for chunk in TonePreset::ALL.chunks(2) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &preset in chunk {
+                                ui.allocate_ui_with_layout(
+                                    vec2(card_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(card_w);
+                                        render_style_card(ui, preset, actions);
+                                    },
+                                );
                             }
                         });
-                    });
+                        ui.add_space(gap);
+                    }
+                } else {
+                    for &preset in &TonePreset::ALL {
+                        render_style_card(ui, preset, actions);
+                        ui.add_space(8.0);
+                    }
                 }
+            } else {
+                grouped_sheet_card(ui, p, |ui| {
+                    grouped_pref_row(
+                        ui,
+                        p,
+                        "No custom app rules yet",
+                        "Built-in app matching applies when Auto-match is on, or add apps like Slack, VS Code, or Outlook",
+                        p.muted,
+                        |ui| {
+                            if widgets::secondary_btn(ui, p, "+ Add first app", true).clicked() {
+                                state.tone_error = None;
+                                state.voice_modal = 3;
+                            }
+                        },
+                    );
+                });
+            }
 
-                ui.add_space(10.0);
-                widgets::hline_soft(ui, p);
-                ui.add_space(8.0);
+            ui.add_space(14.0);
 
-                // Idle Auto-Unload slider (60s-600s, default 180s)
-                setting_row(
+            // ===============================================================
+            // Section 3: Dictionary & voice snippets
+            // ===============================================================
+            let word_count = view.dictionary.entries.len();
+            let snip_count = view.settings.snippets.len();
+            let word_lbl = if word_count == 1 { "word" } else { "words" };
+            let snip_lbl = if snip_count == 1 { "snippet" } else { "snippets" };
+            let dict_desc = format!(
+                "{word_count} custom {word_lbl}, {snip_count} voice {snip_lbl} for names and shortcuts"
+            );
+            grouped_sheet_card(ui, p, |ui| {
+                grouped_pref_row(
                     ui,
                     p,
-                    "Idle Auto-Unload",
-                    Some(
-                        "Automatically unloads to 0 MB VRAM after idle timeout, or immediately when a fullscreen 3D game launches.",
-                    ),
+                    "Dictionary & voice snippets",
+                    &dict_desc,
+                    p.muted,
                     |ui| {
-                        let applied_secs = view.settings.local_ai_idle_unload_secs.clamp(60, 600);
-                        let mut idle_secs = state.idle_unload_draft.unwrap_or(applied_secs).clamp(60, 600);
-                        let previewing = state.idle_unload_draft.is_some();
-                        let label = if idle_secs % 60 == 0 {
-                            format!("{idle_secs}s ({}m)", idle_secs / 60)
-                        } else {
-                            format!("{idle_secs}s")
-                        };
-                        compact_slider_scope(ui, p, |ui| {
-                            let slider = Slider::new(&mut idle_secs, 60..=600)
-                                .step_by(30.0)
-                                .show_value(false)
-                                .trailing_fill(true);
-                            let resp = ui.add(slider);
-                            compact_readout_pill(ui, p, &label, previewing);
-                            if let Some(committed) = slider_commit_on_release(
-                                ui,
-                                &resp,
-                                idle_secs,
-                                &mut state.idle_unload_draft,
-                                applied_secs,
-                                |a, b| a != b,
-                            ) {
-                                actions.push(UiAction::SetLocalAiIdleUnloadSecs(committed));
-                            }
-                        });
+                        if widgets::secondary_btn(ui, p, "Open", true).clicked() {
+                            actions.push(UiAction::GoPage(Page::Dictionary));
+                        }
                     },
                 );
-            },
-        );
+            });
+        });
     });
-    view.tour_registry.track("settings.local_ai", &scope.response);
+
+    if state.voice_modal != 0 {
+        render_voice_modals(ui.ctx(), p, view, state, actions);
+    }
 }
 
-fn render_voice_speech_card(
+fn builtin_rec_tag(id: &str) -> Option<&'static str> {
+    match id {
+        "qwen2.5-1.5b" => Some("Recommended default"),
+        "qwen3-4b" => Some("Recommended balanced"),
+        _ => None,
+    }
+}
+
+fn render_active_tag(ui: &mut Ui, p: &Palette) {
+    paint_checkmark(ui, p.green);
+    ui.label(RichText::new("Active").size(12.5).strong().color(p.fg));
+}
+
+fn modal_model_card(
     ui: &mut Ui,
     p: &Palette,
-    view: &UiView<'_>,
-    actions: &mut Vec<UiAction>,
+    active: bool,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
 ) {
-    widgets::frame_titled(ui, p, "Speech recognition", None, false, |ui| {
-        setting_row(
-            ui,
-            p,
-            "Speech engine",
-            Some("Choose how Draftr runs speech-to-text locally."),
-            |ui| {
-                let mut choice = view.settings.speech_engine;
-                let opts = [
-                    (SpeechChoice::Auto, SpeechChoice::Auto.label()),
-                    (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
-                    (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
-                ];
-                let _sel_lbl = choice.label();
-                if widgets::styled_combo(
-                    ui,
-                    "settings_speech_engine",
-                    &mut choice,
-                    _sel_lbl,
-                    175.0,
-                    &opts,
-                ) {
-                    actions.push(UiAction::SetSpeechEngine(choice));
-                }
-            },
-        );
-
-        ui.add_space(10.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(10.0);
-
-        section_overline(ui, p, "Speech models");
-        ui.add_space(6.0);
-
-        let ms = view.model_status;
-        let is_speech_install = ms.install_kind != "cleanup" && ms.install_kind != "local_llm";
-        if ms.install_active && is_speech_install {
-            Frame::default()
-                .fill(blend(p.surface, p.accent, 0.08))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let target_name = models::find_speech_entry(&ms.install_target_id)
-                        .map_or(ms.install_target_id.as_str(), |e| e.name);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Installing {target_name}"))
-                                .size(13.0)
-                                .strong()
-                                .color(p.fg),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
-                                actions.push(UiAction::CancelModelInstall);
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.add(
-                        ProgressBar::new(ms.install_progress.clamp(0.0, 1.0))
-                            .show_percentage()
-                            .animate(true),
-                    );
-                    if !ms.install_stage.is_empty() {
-                        ui.add_space(3.0);
-                        ui.label(RichText::new(&ms.install_stage).size(11.5).color(p.muted));
-                    }
+    let active_fill = blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 });
+    Frame::default()
+        .fill(if active { active_fill } else { p.bg })
+        .stroke(Stroke::new(
+            if active { 1.3_f32 } else { 1.0_f32 },
+            if active { p.accent } else { p.line_soft() },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 105.0).max(140.0));
+                    left(ui);
                 });
-            ui.add_space(8.0);
-        }
-
-        if let Some(err) = ms
-            .install_error
-            .as_deref()
-            .filter(|s| !s.is_empty() && is_speech_install)
-        {
-            ui.label(RichText::new(err).size(12.5).color(p.rec));
-            ui.add_space(6.0);
-        }
-
-        for (idx, entry) in SPEECH_CATALOG.iter().enumerate() {
-            if idx > 0 {
-                ui.add_space(6.0);
-                widgets::hline_soft(ui, p);
-                ui.add_space(6.0);
-            }
-            let installed = if entry.id == PARAKEET_ID {
-                ms.parakeet_installed
-            } else {
-                ms.installed_whisper_ids.contains(entry.id)
-            };
-            let active = ms.active_speech_id == entry.id;
-            let installing_this = ms.install_active && ms.install_target_id == entry.id;
-
-            ui.horizontal(|ui| {
-                let info_w = (ui.available_width() - 125.0).max(150.0);
-                ui.allocate_ui_with_layout(
-                    vec2(info_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(entry.name).size(13.5).strong().color(p.fg));
-                            widgets::badge(ui, p, entry.tag, None);
-                        });
-                        ui.label(
-                            RichText::new(format!("{} MB, {}", entry.size_mb, entry.ram_note))
-                                .size(11.5)
-                                .color(p.faint),
-                        );
-                        ui.label(RichText::new(entry.note).size(12.0).color(p.muted));
-                    },
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if active {
-                        widgets::badge(ui, p, "Active", Some(p.green));
-                    } else if installing_this {
-                        widgets::badge(ui, p, "Installing…", Some(p.amber));
-                    } else if installed {
-                        if widgets::secondary_btn(ui, p, "Use", !ms.install_active).clicked() {
-                            actions.push(UiAction::SelectSpeechModel(entry.id.to_owned()));
-                        }
-                        widgets::badge(ui, p, "Installed", Some(p.accent));
-                    } else if widgets::secondary_btn(ui, p, "Install", !ms.install_active).clicked()
-                    {
-                        actions.push(UiAction::InstallSpeechModel(entry.id.to_owned()));
-                    }
-                });
+                ui.with_layout(Layout::right_to_left(Align::Center), right);
             });
-        }
-    });
+        });
+    ui.add_space(7.0);
 }
 
-fn render_voice_formatting_card(
+#[allow(clippy::too_many_arguments)]
+fn render_download_model_row(
     ui: &mut Ui,
     p: &Palette,
-    view: &UiView<'_>,
-    actions: &mut Vec<UiAction>,
+    badge_text: &str,
+    badge_color: Color32,
+    name: &str,
+    rec_tag: Option<&str>,
+    meta: &str,
+    right: impl FnOnce(&mut Ui),
 ) {
-    let (ollama_lbl, ollama_tint) = if view.ollama_available {
-        ("Ollama ready", Some(p.green))
-    } else {
-        ("Ollama offline", Some(p.amber))
-    };
-    widgets::frame_titled_badge(ui, p, "AI formatting", ollama_lbl, ollama_tint, false, |ui| {
-        let mut cleanup = view.settings.cleanup;
-        if setting_toggle_row(
-            ui,
-            p,
-            "AI formatting",
-            Some("Clean up punctuation, fillers, and phrasing locally with Ollama."),
-            &mut cleanup,
-        ) {
-            actions.push(UiAction::SetCleanup(cleanup));
+    ui.horizontal_wrapped(|ui| {
+        widgets::badge(ui, p, badge_text, Some(badge_color));
+        ui.label(RichText::new(name).size(13.0).strong().color(p.fg));
+        if let Some(r) = rec_tag {
+            ui.label(RichText::new(r).size(11.5).strong().color(p.fg));
         }
-
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        setting_row(
-            ui,
-            p,
-            "Formatting style",
-            Some("How much Draftr tightens phrasing when cleaning up speech."),
-            |ui| {
-                let mut style = view.settings.style;
-                let opts = [
-                    (Style::Tighten, Style::Tighten.label()),
-                    (Style::Clean, Style::Clean.label()),
-                ];
-                let _sel_lbl = style.label();
-                if widgets::styled_combo(
-                    ui,
-                    "settings_formatting_style",
-                    &mut style,
-                    _sel_lbl,
-                    165.0,
-                    &opts,
-                ) {
-                    actions.push(UiAction::SetStyle(style));
-                }
-            },
-        );
-
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        setting_row(
-            ui,
-            p,
-            "Local Ollama model",
-            Some("Model used for dictation cleanup and command mode."),
-            |ui| {
-                if widgets::secondary_btn(ui, p, "Refresh", true).clicked() {
-                    actions.push(UiAction::RefreshModels);
-                }
-                let mut model = view.settings.local_model.clone();
-                let selected_label = if model.is_empty() {
-                    "Select model…".to_owned()
-                } else {
-                    model.clone()
-                };
-                let mut changed = false;
-                ComboBox::from_id_salt("settings_local_model")
-                    .width(155.0)
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        if view.models.is_empty() {
-                            ui.label(
-                                RichText::new("No local Ollama models detected")
-                                    .size(12.0)
-                                    .color(p.muted),
-                            );
-                        } else {
-                            for m in view.models {
-                                if ui.selectable_value(&mut model, m.clone(), m).changed() {
-                                    changed = true;
-                                }
-                            }
-                        }
-                    });
-                if changed {
-                    actions.push(UiAction::SetLocalModel(model));
-                }
-            },
-        );
-
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        let ms = view.model_status;
-        section_overline(ui, p, "Recommended Ollama models");
-        ui.add_space(6.0);
-        if ms.install_active && ms.install_kind == "cleanup" {
-            Frame::default()
-                .fill(blend(p.surface, p.accent, 0.08))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let target_name = models::find_cleanup_entry(&ms.install_target_id)
-                        .map_or(ms.install_target_id.as_str(), |e| e.name);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Downloading {target_name}"))
-                                .size(13.0)
-                                .strong()
-                                .color(p.fg),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
-                                actions.push(UiAction::CancelModelInstall);
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.add(
-                        ProgressBar::new(ms.install_progress.clamp(0.0, 1.0))
-                            .show_percentage()
-                            .animate(true),
-                    );
-                    if !ms.install_stage.is_empty() {
-                        ui.add_space(3.0);
-                        ui.label(RichText::new(&ms.install_stage).size(11.5).color(p.muted));
-                    }
-                });
-            ui.add_space(8.0);
-        }
-        if let Some(err) = ms
-            .install_error
-            .as_deref()
-            .filter(|s| !s.is_empty() && ms.install_kind == "cleanup")
-        {
-            ui.label(RichText::new(err).size(12.5).color(p.rec));
-            ui.add_space(6.0);
-        }
-        for (idx, entry) in CLEANUP_CATALOG.iter().enumerate() {
-            if idx > 0 {
-                ui.add_space(6.0);
-                widgets::hline_soft(ui, p);
-                ui.add_space(6.0);
-            }
-            let installed_name = find_installed_ollama_model(view.models, entry.id);
-            let active = installed_name.is_some()
-                && find_installed_ollama_model(
-                    std::slice::from_ref(&view.settings.local_model),
-                    entry.id,
-                )
-                .is_some();
-            let downloading_this =
-                ms.install_active && ms.install_kind == "cleanup" && ms.install_target_id == entry.id;
-
-            ui.horizontal(|ui| {
-                let info_w = (ui.available_width() - 145.0).max(140.0);
-                ui.allocate_ui_with_layout(
-                    vec2(info_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(entry.name).size(13.0).strong().color(p.fg));
-                            widgets::badge(ui, p, entry.tier, None);
-                        });
-                        ui.label(
-                            RichText::new(format!("{} · {}", entry.size_gb, entry.note))
-                                .size(11.5)
-                                .color(p.muted),
-                        );
-                    },
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if downloading_this {
-                        widgets::badge(ui, p, "Downloading…", Some(p.amber));
-                    } else if active {
-                        widgets::badge(ui, p, "Active", Some(p.green));
-                    } else if let Some(exact_name) = installed_name {
-                        if widgets::secondary_btn(ui, p, "Use", !ms.install_active).clicked() {
-                            actions.push(UiAction::SetLocalModel(exact_name.to_owned()));
-                        }
-                        widgets::badge(ui, p, "Installed", Some(p.accent));
-                    } else {
-                        let can_download = view.ollama_available && !ms.install_active;
-                        let mut btn = widgets::secondary_btn(ui, p, "Download", can_download);
-                        if !view.ollama_available {
-                            btn = btn.on_hover_text("Start Ollama to download models");
-                        }
-                        if btn.clicked() {
-                            actions.push(UiAction::InstallCleanupModel(entry.id.to_owned()));
-                        }
-                    }
-                });
-            });
-        }
-
-        ui.add_space(10.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        setting_row(
-            ui,
-            p,
-            "Model benchmarker",
-            Some("Measure cleanup accuracy and latency across installed Ollama models."),
-            |ui| {
-                if ms.benchmark_active {
-                    if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
-                        actions.push(UiAction::CancelBenchmark);
-                    }
-                } else {
-                    let can_run = view.ollama_available && !view.models.is_empty();
-                    if widgets::secondary_btn(ui, p, "Run benchmark", can_run).clicked() {
-                        actions.push(UiAction::StartBenchmark);
-                    }
-                }
-            },
-        );
-
-        if ms.benchmark_active {
-            ui.add_space(6.0);
-            ui.add(
-                ProgressBar::new(ms.benchmark_progress.clamp(0.0, 1.0))
-                    .show_percentage()
-                    .animate(true),
-            );
-            if !ms.benchmark_stage.is_empty() {
-                ui.add_space(3.0);
-                ui.label(RichText::new(&ms.benchmark_stage).size(11.5).color(p.muted));
-            }
-        }
-
-        if let Some(err) = ms.benchmark_error.as_deref().filter(|s| !s.is_empty()) {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.5).color(p.rec));
-        }
-
-        if !ms.saved_benchmarks.results.is_empty() {
-            ui.add_space(8.0);
-            Frame::default()
-                .fill(p.bg)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::Grid::new("settings_benchmark_table")
-                        .num_columns(3)
-                        .spacing(vec2(16.0, 6.0))
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Model").size(12.0).strong().color(p.muted));
-                            ui.label(
-                                RichText::new("Pass score").size(12.0).strong().color(p.muted),
-                            );
-                            ui.label(
-                                RichText::new("Median latency")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(p.muted),
-                            );
-                            ui.end_row();
-
-                            for rec in ms.saved_benchmarks.results.values() {
-                                ui.label(RichText::new(&rec.model).size(12.5).color(p.fg));
-                                let ratio = if rec.cases > 0 {
-                                    rec.passed as f32 / rec.cases as f32
-                                } else {
-                                    0.0
-                                };
-                                let score_col = if ratio >= 0.85 {
-                                    p.green
-                                } else if ratio >= 0.6 {
-                                    p.amber
-                                } else {
-                                    p.rec
-                                };
-                                ui.label(
-                                    RichText::new(format!("{}/{}", rec.passed, rec.cases))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(score_col),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{:.2}s", rec.median_seconds))
-                                        .size(12.5)
-                                        .color(p.muted),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                });
-        }
+        ui.label(RichText::new(meta).size(12.0).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
+    ui.add_space(6.0);
+    widgets::hline_soft(ui, p);
+    ui.add_space(6.0);
 }
 
-fn render_voice_tone_card(
-    ui: &mut Ui,
+fn render_voice_modals(
+    ctx: &egui::Context,
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::frame_titled(ui, p, "App-Aware Tone & Style", None, false, |ui| {
-        let mut auto_tone = view.settings.auto_app_tone;
-        if setting_toggle_row(
-            ui,
-            p,
-            "Auto-detect tone by app",
-            Some("Casual for chat, polished for email or docs, technical for code"),
-            &mut auto_tone,
-        ) {
-            actions.push(UiAction::SetAutoAppTone(auto_tone));
-        }
-
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        section_overline(ui, p, "Custom app rules");
-        ui.add_space(6.0);
-
-        let mut submit_rule = false;
-        ui.horizontal_wrapped(|ui| {
-            let input_w = (ui.available_width() - 210.0).clamp(120.0, 220.0);
-            let resp = ui.add(
-                TextEdit::singleline(&mut state.tone_app_input)
-                    .hint_text("App name (e.g. Slack, VS Code)")
-                    .desired_width(input_w),
-            );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                submit_rule = true;
-            }
-
-            let tone_opts: Vec<(TonePreset, &str)> =
-                TonePreset::ALL.iter().map(|&t| (t, t.label())).collect();
-            let _sel_lbl = state.tone_preset_input.label();
-            widgets::styled_combo(
-                ui,
-                "settings_tone_preset_add",
-                &mut state.tone_preset_input,
-                _sel_lbl,
-                110.0,
-                &tone_opts,
-            );
-
-            if widgets::primary_btn(ui, p, "Add rule", true).clicked() {
-                submit_rule = true;
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("voice_modal_scrim"))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
+            if resp.clicked() {
+                state.voice_modal = 0;
+                state.tone_error = None;
             }
         });
 
-        if submit_rule {
-            actions.push(UiAction::AddAppToneRule {
-                app: state.tone_app_input.clone(),
-                tone: state.tone_preset_input,
+    let modal_kind = state.voice_modal;
+    let max_w = match modal_kind {
+        1 => 520.0_f32,
+        2 => 620.0_f32,
+        _ => 420.0_f32,
+    };
+    let modal_w = (screen.width() - 72.0).clamp(260.0, max_w);
+    let modal_scroll_h = (screen.height() - 140.0).clamp(180.0, 560.0);
+    let title = match modal_kind {
+        1 => "Voice recognition model",
+        2 => "AI writing model & benchmarks",
+        _ => "Add an app style rule",
+    };
+    let ms = view.model_status;
+    let ai = resolve_active_ai_summary(view);
+
+    egui::Window::new(title)
+        .id(Id::new("voice_picker_modal"))
+        .order(Order::Foreground)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .frame(
+            Frame::default()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(18, 16)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(16.0).strong().color(p.fg));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::secondary_btn(ui, p, "Done", true).clicked() {
+                        state.voice_modal = 0;
+                        state.tone_error = None;
+                    }
+                });
             });
-        }
+            ui.add_space(6.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(10.0);
 
-        if let Some(err) = state.tone_error.as_deref().filter(|s| !s.is_empty()) {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.5).color(p.rec));
-        }
+            match modal_kind {
+                // Modal 1: Speech Recognition Model Picker
+                1 => {
+                    egui::ScrollArea::vertical()
+                        .max_height(modal_scroll_h)
+                        .show(ui, |ui| {
+                            render_install_progress_banner(ui, p, ms, actions, false);
+                            for entry in SPEECH_CATALOG {
+                                let installed = if entry.id == PARAKEET_ID {
+                                    ms.parakeet_installed
+                                } else {
+                                    ms.installed_whisper_ids.contains(entry.id)
+                                };
+                                let active = ms.active_speech_id == entry.id;
+                                let installing_this = ms.install_active
+                                    && !is_ai_install_kind(&ms.install_kind)
+                                    && ms.install_target_id == entry.id;
+                                let rec = if entry.id == PARAKEET_ID {
+                                    Some("Recommended for English")
+                                } else if entry.id == "whisper:ggml-large-v3-turbo-q5_0.bin" {
+                                    Some("Recommended for other languages")
+                                } else {
+                                    None
+                                };
+                                modal_model_card(
+                                    ui,
+                                    p,
+                                    active,
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                                            ui.label(
+                                                RichText::new(entry.name)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(p.fg),
+                                            );
+                                            if let Some(r) = rec {
+                                                ui.label(
+                                                    RichText::new(r)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(p.fg),
+                                                );
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} ({} MB, {})",
+                                                    entry.note, entry.size_mb, entry.ram_note
+                                                ))
+                                                .size(12.0)
+                                                .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                    |ui| {
+                                        if installing_this {
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                "Installing...",
+                                                Some(p.amber),
+                                            );
+                                        } else if active {
+                                            render_active_tag(ui, p);
+                                        } else if installed {
+                                            if widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Use",
+                                                !ms.install_active,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::SelectSpeechModel(
+                                                    entry.id.to_owned(),
+                                                ));
+                                            }
+                                        } else if widgets::secondary_btn(
+                                            ui,
+                                            p,
+                                            "Install",
+                                            !ms.install_active,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(UiAction::InstallSpeechModel(
+                                                entry.id.to_owned(),
+                                            ));
+                                        }
+                                    },
+                                );
+                            }
 
-        ui.add_space(8.0);
-        if view.settings.app_tone_rules.is_empty() {
-            ui.label(
-                RichText::new("No custom rules yet. Built-in app matching applies when enabled.")
-                    .size(12.5)
-                    .color(p.muted),
-            );
-        } else {
-            for (idx, rule) in view.settings.app_tone_rules.iter().enumerate() {
-                if idx > 0 {
-                    widgets::hline_soft(ui, p);
+                            ui.add_space(4.0);
+                            setting_row(
+                                ui,
+                                p,
+                                "Speech runtime",
+                                Some("Advanced backend selection override"),
+                                |ui| {
+                                    let mut choice = view.settings.speech_engine;
+                                    let choice_label = choice.label();
+                                    let opts = [
+                                        (SpeechChoice::Auto, SpeechChoice::Auto.label()),
+                                        (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
+                                        (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
+                                    ];
+                                    if widgets::styled_combo(
+                                        ui,
+                                        "settings_speech_engine",
+                                        &mut choice,
+                                        choice_label,
+                                        160.0,
+                                        &opts,
+                                    ) {
+                                        actions.push(UiAction::SetSpeechEngine(choice));
+                                    }
+                                },
+                            );
+                        });
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&rule.app).size(13.5).strong().color(p.fg));
-                    widgets::badge(ui, p, rule.tone.label(), Some(p.accent));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::ghost_btn(ui, p, "Remove", true).clicked() {
-                            actions.push(UiAction::DeleteAppToneRule(idx));
+
+                // Modal 2: AI Models, Recommended Cues, Live Benchmark Bars & Downloads
+                2 => {
+                    egui::ScrollArea::vertical()
+                        .max_height(modal_scroll_h)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
+                                    if pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx)
+                                        .clicked()
+                                    {
+                                        state.voice_ai_tab = tab_idx;
+                                    }
+                                }
+                                ui.separator();
+                                for (backend, lbl) in [
+                                    (LocalAiBackend::Auto, "Automatic"),
+                                    (LocalAiBackend::BuiltIn, "Built-in"),
+                                    (LocalAiBackend::Ollama, "Ollama"),
+                                ] {
+                                    let sel = view.settings.local_ai_backend == backend;
+                                    if pill_toggle_btn(ui, p, lbl, sel).clicked() && !sel {
+                                        actions.push(UiAction::SetLocalAiBackend(backend));
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::ghost_btn(ui, p, "Refresh", true).clicked() {
+                                        actions.push(UiAction::RefreshModels);
+                                    }
+                                    if ms.benchmark_active {
+                                        if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
+                                            actions.push(UiAction::CancelBenchmark);
+                                        }
+                                    } else {
+                                        let can_bench =
+                                            view.ollama_available && !view.models.is_empty();
+                                        if widgets::secondary_btn(
+                                            ui,
+                                            p,
+                                            "Run benchmark",
+                                            can_bench,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(UiAction::StartBenchmark);
+                                        }
+                                    }
+                                });
+                            });
+
+                            if !view.ollama_available && !ai.selected_builtin {
+                                ui.add_space(8.0);
+                                render_ollama_offline_callout(ui, p, view, actions);
+                            }
+                            render_install_progress_banner(ui, p, ms, actions, true);
+                            render_progress_banner(
+                                ui,
+                                p,
+                                ms.benchmark_active,
+                                "Benchmarking installed Ollama models",
+                                ms.benchmark_progress,
+                                &ms.benchmark_stage,
+                                ms.benchmark_error.as_deref(),
+                                UiAction::CancelBenchmark,
+                                actions,
+                            );
+                            ui.add_space(8.0);
+
+                            if state.voice_ai_tab == 0 {
+                                let top_bench = best_benchmarked_model(ms);
+                                let resolved_builtin = resolved_builtin_model_id(view);
+                                let mut any_installed = false;
+
+                                for entry in LOCAL_LLM_CATALOG {
+                                    if !view.installed_local_llm_ids.contains(entry.id) {
+                                        continue;
+                                    }
+                                    any_installed = true;
+                                    let active = ai.using_builtin
+                                        && view.settings.cleanup
+                                        && resolved_builtin == entry.id;
+                                    modal_model_card(
+                                        ui,
+                                        p,
+                                        active,
+                                        |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(entry.name)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(p.fg),
+                                                );
+                                                widgets::badge(ui, p, "Built-in", Some(p.green));
+                                                if let Some(r) = builtin_rec_tag(entry.id) {
+                                                    ui.label(
+                                                        RichText::new(r)
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(p.fg),
+                                                    );
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} (~{} MB GPU active, 0 MB idle, {})",
+                                                    entry.note, entry.est_vram_mb, entry.license
+                                                ))
+                                                .size(12.0)
+                                                .color(p.muted),
+                                            );
+                                        },
+                                        |ui| {
+                                            if active {
+                                                render_active_tag(ui, p);
+                                            } else if widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Use",
+                                                !ms.install_active,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::ActivateAiModel {
+                                                    backend: LocalAiBackend::BuiltIn,
+                                                    model_id: entry.id.to_owned(),
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
+
+                                for m in view.models {
+                                    any_installed = true;
+                                    let active = !ai.using_builtin
+                                        && view.settings.cleanup
+                                        && (view.settings.local_model == *m
+                                            || find_installed_ollama_model(
+                                                std::slice::from_ref(m),
+                                                &view.settings.local_model,
+                                            )
+                                            .is_some());
+                                    let is_top = top_bench == Some(m.as_str());
+                                    let is_rec =
+                                        m == "qwen3.5:4b" || m.starts_with("qwen3.5:4b:");
+                                    modal_model_card(
+                                        ui,
+                                        p,
+                                        active,
+                                        |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(m)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(p.fg),
+                                                );
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    if view.ollama_available {
+                                                        "Ollama"
+                                                    } else {
+                                                        "Ollama (offline)"
+                                                    },
+                                                    if view.ollama_available {
+                                                        Some(p.accent)
+                                                    } else {
+                                                        Some(p.amber)
+                                                    },
+                                                );
+                                                if is_top {
+                                                    ui.label(
+                                                        RichText::new("Top benchmarked")
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(p.fg),
+                                                    );
+                                                } else if is_rec {
+                                                    ui.label(
+                                                        RichText::new("Recommended for 8 GB GPU")
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(p.fg),
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(3.0);
+                                            if let Some(rec) =
+                                                ms.saved_benchmarks.results.get(m.as_str())
+                                            {
+                                                let ratio = if rec.cases > 0 {
+                                                    rec.passed as f32 / rec.cases as f32
+                                                } else {
+                                                    0.0
+                                                };
+                                                let bar_col = if ratio >= 0.85 {
+                                                    p.green
+                                                } else if ratio >= 0.6 {
+                                                    p.amber
+                                                } else {
+                                                    p.rec
+                                                };
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                                                    paint_bench_bar(ui, p, ratio, bar_col);
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}/{} passed  {:.2}s median",
+                                                            rec.passed,
+                                                            rec.cases,
+                                                            rec.median_seconds
+                                                        ))
+                                                        .font(FontId::monospace(11.5))
+                                                        .color(p.fg),
+                                                    );
+                                                });
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Not benchmarked yet — click Run benchmark above",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                        },
+                                        |ui| {
+                                            if active {
+                                                render_active_tag(ui, p);
+                                            } else if widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Use",
+                                                !ms.install_active,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::ActivateAiModel {
+                                                    backend: LocalAiBackend::Ollama,
+                                                    model_id: m.clone(),
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
+
+                                if !any_installed {
+                                    Frame::default()
+                                        .fill(p.bg)
+                                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new("No local AI models installed yet")
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(p.fg),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Install the recommended Built-in model (0 MB VRAM idle) or switch to Download more.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(8.0);
+                                            if widgets::primary_btn(
+                                                ui,
+                                                p,
+                                                "Install Qwen 2.5 1.5B (Recommended)",
+                                                !ms.install_active,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::InstallLocalLlm(
+                                                    "qwen2.5-1.5b".into(),
+                                                ));
+                                            }
+                                        });
+                                }
+                            } else {
+                                let mut any_downloadable = false;
+                                for entry in LOCAL_LLM_CATALOG {
+                                    if view.installed_local_llm_ids.contains(entry.id) {
+                                        continue;
+                                    }
+                                    any_downloadable = true;
+                                    let installing_this = ms.install_active
+                                        && ms.install_kind == "local_llm"
+                                        && ms.install_target_id == entry.id;
+                                    let meta = format!(
+                                        "{} MB disk, ~{} MB GPU, {}",
+                                        entry.disk_mb, entry.est_vram_mb, entry.license
+                                    );
+                                    render_download_model_row(
+                                        ui,
+                                        p,
+                                        "Built-in",
+                                        p.green,
+                                        entry.name,
+                                        builtin_rec_tag(entry.id),
+                                        &meta,
+                                        |ui| {
+                                            if installing_this {
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "Installing...",
+                                                    Some(p.amber),
+                                                );
+                                            } else if widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Install",
+                                                !ms.install_active,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::InstallLocalLlm(
+                                                    entry.id.to_owned(),
+                                                ));
+                                            }
+                                        },
+                                    );
+                                }
+                                for entry in CLEANUP_CATALOG {
+                                    if find_installed_ollama_model(view.models, entry.id).is_some()
+                                    {
+                                        continue;
+                                    }
+                                    any_downloadable = true;
+                                    let downloading_this = ms.install_active
+                                        && ms.install_kind == "cleanup"
+                                        && ms.install_target_id == entry.id;
+                                    let rec = (entry.id == "qwen3.5:4b")
+                                        .then_some("Recommended for 8 GB GPU");
+                                    let meta = format!("{}, {}", entry.size_gb, entry.vram_note);
+                                    render_download_model_row(
+                                        ui,
+                                        p,
+                                        "Ollama",
+                                        p.accent,
+                                        entry.name,
+                                        rec,
+                                        &meta,
+                                        |ui| {
+                                            if downloading_this {
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "Downloading...",
+                                                    Some(p.amber),
+                                                );
+                                            } else {
+                                                let can_dl =
+                                                    view.ollama_available && !ms.install_active;
+                                                let mut btn = widgets::secondary_btn(
+                                                    ui,
+                                                    p,
+                                                    "Download",
+                                                    can_dl,
+                                                );
+                                                if !view.ollama_available {
+                                                    btn = btn.on_hover_text(
+                                                        "Start Ollama to download models",
+                                                    );
+                                                }
+                                                if btn.clicked() {
+                                                    actions.push(UiAction::InstallCleanupModel(
+                                                        entry.id.to_owned(),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                if !any_downloadable {
+                                    ui.label(
+                                        RichText::new(
+                                            "All catalog Built-in and Ollama models are already installed.",
+                                        )
+                                        .size(12.5)
+                                        .color(p.muted),
+                                    );
+                                }
+                            }
+                        });
+                }
+
+                // Modal 3: Add App Style Rule
+                _ => {
+                    let recent = recent_apps_without_rule(view);
+                    if !recent.is_empty() {
+                        ui.label(RichText::new("Recent apps").size(12.0).color(p.muted));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for app_name in &recent {
+                                if pill_toggle_btn(
+                                    ui,
+                                    p,
+                                    app_name,
+                                    state.tone_app_input.eq_ignore_ascii_case(app_name),
+                                )
+                                .clicked()
+                                {
+                                    state.tone_app_input = app_name.clone();
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
+
+                    ui.label(RichText::new("App name").size(12.5).strong().color(p.fg));
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut state.tone_app_input)
+                            .hint_text("Discord, Slack, Outlook, Chrome...")
+                            .desired_width(ui.available_width()),
+                    );
+                    let enter_submit = resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                        && !state.tone_app_input.trim().is_empty();
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Starting style").size(12.5).strong().color(p.fg));
+                    ui.add_space(4.0);
+                    let tone_opts = TonePreset::ALL.map(|t| (t, t.label()));
+                    let sel_lbl = state.tone_preset_input.label();
+                    widgets::styled_combo(
+                        ui,
+                        "settings_tone_preset_add",
+                        &mut state.tone_preset_input,
+                        sel_lbl,
+                        180.0,
+                        &tone_opts,
+                    );
+                    if let Some(err) = state.tone_error.as_deref().filter(|s| !s.is_empty()) {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    }
+                    ui.add_space(12.0);
+                    let mut submit = enter_submit;
+                    ui.horizontal(|ui| {
+                        if widgets::primary_btn(
+                            ui,
+                            p,
+                            "Add app",
+                            !state.tone_app_input.trim().is_empty(),
+                        )
+                        .clicked()
+                        {
+                            submit = true;
+                        }
+                        if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            state.voice_modal = 0;
+                            state.tone_error = None;
                         }
                     });
-                });
-                ui.add_space(4.0);
+                    if submit {
+                        actions.push(UiAction::AddAppToneRule {
+                            app: state.tone_app_input.clone(),
+                            tone: state.tone_preset_input,
+                        });
+                    }
+                }
             }
-        }
-    });
-
-    ui.add_space(12.0);
-    widgets::frame_titled(ui, p, "Dictionary & voice snippets", None, false, |ui| {
-        let word_count = view.dictionary.entries.len();
-        let snip_count = view.settings.snippets.len();
-        let word_lbl = if word_count == 1 { "word" } else { "words" };
-        let snip_lbl = if snip_count == 1 { "snippet" } else { "snippets" };
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "{word_count} custom {word_lbl} · {snip_count} voice {snip_lbl} managed in Dictionary & snippets."
-                ))
-                .size(widgets::type_scale::BODY)
-                .color(p.muted),
-            )
-            .wrap(),
-        );
-        ui.add_space(6.0);
-        if widgets::secondary_btn(ui, p, "Open Dictionary & snippets", true).clicked() {
-            actions.push(UiAction::GoPage(Page::Dictionary));
-        }
-    });
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -4279,20 +4930,30 @@ mod tests {
             deeplink_os_registered: false,
         };
 
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 2,
+            voice_ai_tab: 1,
+            ..Default::default()
+        };
         let mut actions = Vec::new();
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        render_voice_formatting_card(ui, &p, &view, &mut actions);
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
                     });
-                });
-            },
-        );
+                },
+            );
+        }
         fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match shape {
                 egui::epaint::Shape::Text(t) => {
@@ -4310,8 +4971,8 @@ mod tests {
         for c in &out.shapes {
             collect_texts(&c.shape, &mut texts);
         }
-        assert!(texts.iter().any(|(t, _)| t == "Recommended Ollama models"));
-        assert!(texts.iter().any(|(t, _)| t == "Qwen 3.5 2B"));
+        assert!(texts.iter().any(|(t, _)| t == "AI writing model & benchmarks"));
+        assert!(texts.iter().any(|(t, _)| t == "Qwen 3.5 4B"));
         assert!(
             !texts.iter().any(|(t, _)| t == "Active"),
             "Saved-but-uninstalled local_model must show Download rather than a false Active badge"
@@ -4353,7 +5014,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            render_voice_formatting_card(ui, &p, &view, &mut actions);
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
                         });
                     });
                 },
@@ -4658,12 +5319,13 @@ mod tests {
             }
         }
 
-        // 1. Voice & AI registers `settings.local_ai` and renders Apache-2.0 catalog
+        // 1. Voice & AI registers `settings.local_ai` and renders grouped rows + Download more modal
         let mut ui_state = SettingsUiState {
             section: SettingsSection::VoiceAi,
             ..Default::default()
         };
         for (w, h) in [(900.0, 1400.0), (480.0, 1800.0)] {
+            ui_state.voice_modal = 0;
             tour_registry.begin_frame();
             let mut actions = Vec::new();
             let out = ctx.run(
@@ -4686,13 +5348,45 @@ mod tests {
             let mut texts = Vec::new();
             out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
             let joined = texts.join("\n");
-            assert!(joined.contains("Zero-Setup Built-in Local AI"));
-            assert!(joined.contains("Unloaded · 0 MB VRAM"));
-            assert!(joined.contains("Qwen 2.5 1.5B Instruct (Q4_K_M)"));
-            assert!(joined.contains("Qwen 3 4B (Q4_K_M)"));
-            assert!(joined.contains("Qwen 2.5 7B Instruct (Q4_K_M)"));
-            assert!(joined.contains("Idle Auto-Unload"));
+            assert!(joined.contains("Voice recognition"));
+            assert!(joined.contains("AI writing cleanup"));
+            assert!(joined.contains("AI model"));
+            assert!(joined.contains("Writing mode"));
+            assert!(joined.contains("Style"));
+
+            ui_state.voice_modal = 2;
+            ui_state.voice_ai_tab = 1;
+            let mut modal_actions = Vec::new();
+            let mut modal_out = egui::FullOutput::default();
+            for _ in 0..2 {
+                modal_actions.clear();
+                modal_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                render_settings(ui, &p, &view, &mut ui_state, &mut modal_actions);
+                            });
+                        });
+                    },
+                );
+            }
+            let mut modal_texts = Vec::new();
+            modal_out
+                .shapes
+                .iter()
+                .for_each(|c| collect(&c.shape, &mut modal_texts));
+            let modal_joined = modal_texts.join("\n");
+            assert!(modal_joined.contains("Qwen 2.5 1.5B Instruct (Q4_K_M)"));
+            assert!(modal_joined.contains("Qwen 3 4B (Q4_K_M)"));
+            if w >= 600.0 {
+                assert!(modal_joined.contains("Qwen 2.5 7B Instruct (Q4_K_M)"));
+            }
         }
+        ui_state.voice_modal = 0;
 
         // 2. Integrations registers `settings.integrations` and renders all 5 workbench cards
         ui_state.section = SettingsSection::Integrations;
@@ -5134,5 +5828,333 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wispr_style_cards_and_modals_emit_tone_update_and_render_progress() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::CadSlate.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::BuiltIn,
+            auto_app_tone: true,
+            app_tone_rules: vec![crate::app_tone::AppToneRule {
+                app: "Slack".into(),
+                tone: TonePreset::Default,
+            }],
+            ..Settings::default()
+        };
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen2.5-1.5b".into(),
+            install_stage: "Downloading weights...".into(),
+            install_progress: 0.45,
+            benchmark_active: true,
+            benchmark_stage: "Testing qwen3.5:4b...".into(),
+            benchmark_progress: 0.5,
+            ..Default::default()
+        };
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let stores = crate::ui::test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let view = UiView {
+            page: crate::app::Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 960.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_t(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
+        assert!(texts.iter().any(|(t, _)| t == "GPU memory"));
+        assert!(texts.iter().any(|(t, _)| t.contains("Installing Qwen 2.5 1.5B")));
+        assert!(texts.iter().any(|(t, _)| t.contains("Benchmarking installed Ollama models")));
+
+        let casual_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Casual")
+            .map(|(_, r)| r.center())
+            .expect("Casual style card must render");
+        for events in [
+            vec![
+                Event::PointerMoved(casual_pos),
+                Event::PointerButton {
+                    pos: casual_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                Event::PointerMoved(casual_pos),
+                Event::PointerButton {
+                    pos: casual_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 960.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::UpdateAppToneRule {
+                    index: 0,
+                    tone: TonePreset::Casual
+                }
+            )),
+            "Clicking Casual style card must emit UpdateAppToneRule, got {actions:?}"
+        );
+
+        // Verify all 3 modals fit inside 480x760 Compact as well as wide viewports.
+        for modal in [1u8, 2, 3] {
+            ui_state.voice_modal = modal;
+            for (w, h) in [(900.0_f32, 1200.0_f32), (480.0_f32, 760.0_f32)] {
+                let mut modal_out = egui::FullOutput::default();
+                for _ in 0..2 {
+                    actions.clear();
+                    modal_out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                            });
+                        },
+                    );
+                }
+                let mut m_texts = Vec::new();
+                modal_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut m_texts));
+                assert!(
+                    m_texts.iter().any(|(t, _)| t == "Done"),
+                    "Modal {modal} must render visible Done button at {w}x{h}"
+                );
+                for (lbl, rect) in &m_texts {
+                    if lbl == "Done" || lbl == "Voice recognition model" || lbl == "AI writing model & benchmarks" || lbl == "Add an app style rule" {
+                        assert!(
+                            rect.left() >= -1.0
+                                && rect.top() >= -1.0
+                                && rect.right() <= w + 1.0
+                                && rect.bottom() <= h + 1.0,
+                            "Modal {modal} text '{lbl}' overflowed {w}x{h}: {rect:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify cleanup=false with BuiltIn does not show false "Ollama isn't responding",
+        // fallback built-in model marks "Active" consistently, and section switch resets modal.
+        let fallback_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let mut fallback_ids = std::collections::HashSet::new();
+        fallback_ids.insert("qwen3-4b".to_owned());
+        let off_builtin_settings = Settings {
+            cleanup: false,
+            local_ai_backend: LocalAiBackend::BuiltIn,
+            local_ai_model_id: "qwen2.5-1.5b".into(),
+            ..Settings::default()
+        };
+        let view_off = UiView {
+            settings: &off_builtin_settings,
+            ollama_available: false,
+            local_llm_status: &fallback_status,
+            installed_local_llm_ids: &fallback_ids,
+            ..view
+        };
+        ui_state.voice_modal = 2;
+        ui_state.voice_ai_tab = 0;
+        let mut off_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            off_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view_off, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut off_texts = Vec::new();
+        off_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut off_texts));
+        let off_joined: String = off_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            !off_joined.contains("Ollama isn't responding"),
+            "cleanup=false with BuiltIn must not show Ollama offline callout"
+        );
+
+        let auto_fallback_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Auto,
+            local_ai_model_id: "qwen2.5-1.5b".into(),
+            ..Settings::default()
+        };
+        let view_fb = UiView {
+            settings: &auto_fallback_settings,
+            ..view_off
+        };
+        let mut fb_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            fb_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view_fb, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut fb_texts = Vec::new();
+        fb_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut fb_texts));
+        let fb_joined: String = fb_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(fb_joined.contains("Qwen 3 4B (Q4_K_M)"));
+        assert!(fb_joined.contains("Active"), "Fallback installed qwen3-4b must display Active");
+
+        // Switching section clears orphaned voice_modal.
+        ui_state.section = SettingsSection::General;
+        ui_state.voice_modal = 2;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view_fb, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        assert_eq!(ui_state.voice_modal, 0, "Leaving VoiceAi section must reset voice_modal");
     }
 }
