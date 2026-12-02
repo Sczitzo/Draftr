@@ -972,6 +972,8 @@ pub enum UiAction {
     CancelAppUpdate,
     DismissAppUpdate(String),
     SetAutoCheckUpdates(bool),
+    OpenWhatsNew,
+    OpenReleaseNotesUrl(String),
 
     // Local AI, Privacy & Integrations Settings
     SetLocalAiBackend(LocalAiBackend),

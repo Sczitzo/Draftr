@@ -1,0 +1,176 @@
+//! Bundled offline-first release highlights and signed manifest summaries.
+//!
+//! Shared by both the desktop app (`What's New` modal & upgrade detection) and `draftr-sign`
+//! (default `--notes` summary for `update-manifest.json`), keeping user-facing release notes
+//! strictly single-source-of-truth across builds.
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseHighlight {
+    pub title: &'static str,
+    pub detail: &'static str,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseEntry {
+    pub version: &'static str,
+    pub date: &'static str,
+    pub summary: &'static str,
+    pub highlights: &'static [ReleaseHighlight],
+}
+
+#[allow(dead_code)]
+pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.6.1",
+        date: "December 2026",
+        summary: "In-app What's New highlights modal and signed pre-update release summaries",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Post-update What's New highlights",
+                detail: "Automatically shows a clean offline summary of what changed after updating, with one-click access to the full GitHub release notes.",
+            },
+            ReleaseHighlight {
+                title: "Re-open anytime from Settings or Ctrl+K",
+                detail: "Click What's new in Settings → System → App updates or search What's new in the Command Palette whenever you want a refresher.",
+            },
+            ReleaseHighlight {
+                title: "Signed pre-update release summaries",
+                detail: "Update banners now include a verified one-line summary of what's in the next release before you click Update & restart.",
+            },
+        ],
+    },
+    ReleaseEntry {
+        version: "1.6.0",
+        date: "December 2026",
+        summary: "Dictation Only mode, live voice previews, Wispr keycaps, and (?) hover help",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Dictation Only mode & quiet launch",
+                detail: "Switch anytime between focused dictation and Full Workspace without losing data, or start minimized in the system tray.",
+            },
+            ReleaseHighlight {
+                title: "Voice picker & live voice previews",
+                detail: "Compare Windows SAPI, ElevenLabs, and Gemini Live voices right inside the dropdown with instant Play/Stop previews.",
+            },
+            ReleaseHighlight {
+                title: "Wispr-style keycaps & (?) hover help",
+                detail: "Every shortcut renders individual rounded keycaps with vector arrows and Win icons, plus uncluttered single-line labels with hoverable (?) tips.",
+            },
+        ],
+    },
+    ReleaseEntry {
+        version: "1.5.7",
+        date: "December 2026",
+        summary: "Warm persistent Whisper server, Voice & AI benchmarks, and leaner history",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Fast persistent local Whisper server",
+                detail: "Keeps a dedicated local whisper-server warm on 127.0.0.1 with fixed context and automatic cleanup so Whisper dictations return in seconds.",
+            },
+            ReleaseHighlight {
+                title: "Voice & AI benchmarks",
+                detail: "Compare speech and local cleanup models side by side directly inside Voice & AI settings.",
+            },
+            ReleaseHighlight {
+                title: "Leaner history icon storage",
+                detail: "Deduplicates captured app icons into app-icons.json instead of repeating image bytes on every history row.",
+            },
+        ],
+    },
+    ReleaseEntry {
+        version: "1.5.6",
+        date: "December 2026",
+        summary: "Tighten punctuation accuracy and stale clipboard recovery fixes",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Tighten comma-break accuracy",
+                detail: "Preserves natural clauses and avoids unwanted comma splits during AI cleanup.",
+            },
+            ReleaseHighlight {
+                title: "Stale clipboard recovery fixes",
+                detail: "Reconciles untouched pending recovery entries automatically so one missed paste never blocks future dictations.",
+            },
+        ],
+    },
+];
+
+#[allow(dead_code)]
+pub fn for_version(version: &str) -> Option<&'static ReleaseEntry> {
+    let clean = version.trim().trim_start_matches('v');
+    RELEASES.iter().find(|r| r.version == clean)
+}
+
+#[allow(dead_code)]
+pub fn current() -> &'static ReleaseEntry {
+    for_version(env!("CARGO_PKG_VERSION")).unwrap_or(&RELEASES[0])
+}
+
+#[allow(dead_code)]
+pub fn release_url(version: &str) -> String {
+    let clean = version.trim().trim_start_matches('v');
+    format!("https://github.com/Sczitzo/draftr/releases/tag/v{clean}")
+}
+
+#[allow(dead_code)]
+pub fn should_show_whats_new(
+    is_fresh_install: bool,
+    after_update: bool,
+    last_seen_version: &str,
+    current_version: &str,
+) -> bool {
+    if after_update {
+        return true;
+    }
+    if is_fresh_install {
+        return false;
+    }
+    last_seen_version.trim() != current_version.trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_version_has_valid_release_notes_and_bounded_summary() {
+        let cur = for_version(env!("CARGO_PKG_VERSION"))
+            .expect("RELEASES must include the current package version");
+        assert_eq!(cur.version, current().version);
+
+        for entry in RELEASES {
+            assert!(!entry.highlights.is_empty(), "empty highlights for {}", entry.version);
+            assert!(!entry.summary.trim().is_empty(), "empty summary for {}", entry.version);
+            assert!(
+                entry.summary.chars().count() <= 160,
+                "summary for {} exceeds 160 chars",
+                entry.version
+            );
+            assert!(
+                !entry.summary.chars().any(|c| c.is_control()),
+                "summary for {} contains control chars",
+                entry.version
+            );
+            let url = release_url(entry.version);
+            assert!(
+                url.starts_with("https://github.com/Sczitzo/draftr/releases/tag/v"),
+                "unexpected release URL: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn whats_new_trigger_handles_fresh_upgrade_and_after_update() {
+        // Fresh installs skip What's New even when last_seen_version is empty.
+        assert!(!should_show_whats_new(true, false, "", "1.6.0"));
+        // Existing users who already dismissed this version stay quiet.
+        assert!(!should_show_whats_new(false, false, "1.6.0", "1.6.0"));
+        // Existing users upgrading from an older version (or pre-v1.6.0 with "") see it.
+        assert!(should_show_whats_new(false, false, "1.5.7", "1.6.0"));
+        assert!(should_show_whats_new(false, false, "", "1.6.0"));
+        // Explicit --after-update relaunch always shows What's New.
+        assert!(should_show_whats_new(false, true, "1.6.0", "1.6.0"));
+        assert!(should_show_whats_new(true, true, "", "1.6.0"));
+    }
+}

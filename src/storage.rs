@@ -528,6 +528,8 @@ pub struct Settings {
     pub mode_chosen: bool,
     #[serde(default)]
     pub start_minimized_to_tray: bool,
+    #[serde(default)]
+    pub last_seen_version: String,
 }
 
 impl Settings {
@@ -733,6 +735,7 @@ impl Default for Settings {
             dictation_only: false,
             mode_chosen: false,
             start_minimized_to_tray: false,
+            last_seen_version: String::new(),
         }
     }
 }
