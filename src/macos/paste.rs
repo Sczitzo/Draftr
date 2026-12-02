@@ -729,14 +729,12 @@ pub(crate) fn copy_selection_with_cmd_c_checked(
         }
     }
     if modifiers_down() {
-        return Err(CopySelectionError::Other(
-            "A modifier key is still held. Release it and try Command Mode again.".into(),
-        ));
+        return Err(CopySelectionError::ModifiersHeld);
     }
     if let Some(exp) = expected_window {
         let cur = capture_target().map(|t| t.window());
         if cur != Some(exp) {
-            return Err(CopySelectionError::FocusLost);
+            return Err(CopySelectionError::ForegroundChanged);
         }
     }
     let seq_before = clipboard_sequence();

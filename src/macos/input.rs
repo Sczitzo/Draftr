@@ -727,7 +727,7 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                         "Secure Input is active in another app (like a password field or Terminal). macOS pauses global hotkeys until you leave it.",
                     );
                 } else if !secure && TAP_ACTIVE.load(Ordering::Relaxed) {
-                    let cur_err = core.shortcut_error.lock().unwrap().clone();
+                    let cur_err = core.shared.lock().unwrap().shortcut_error.clone();
                     if cur_err.starts_with("Secure Input is active") {
                         core.set_shortcut_error("");
                     }
