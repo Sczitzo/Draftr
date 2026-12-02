@@ -1605,6 +1605,73 @@ pub fn ollama_models(url: &str) -> Result<Vec<String>, String> {
         .unwrap_or_default())
 }
 
+/// Scans Ollama's local manifest directory (`%USERPROFILE%\.ollama\models` or `$OLLAMA_MODELS`)
+/// so previously pulled models remain visible even when Ollama's background service is stopped.
+pub fn installed_ollama_models_on_disk() -> Vec<String> {
+    let root = std::env::var_os("OLLAMA_MODELS")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".ollama").join("models"))
+        });
+    match root {
+        Some(dir) => installed_ollama_models_on_disk_at(&dir),
+        None => Vec::new(),
+    }
+}
+
+pub(crate) fn installed_ollama_models_on_disk_at(models_root: &std::path::Path) -> Vec<String> {
+    let registry_dir = models_root.join("manifests").join("registry.ollama.ai");
+    let Ok(namespaces) = std::fs::read_dir(registry_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ns_entry in namespaces.flatten() {
+        let ns_path = ns_entry.path();
+        if !ns_path.is_dir() {
+            continue;
+        }
+        let ns_name = ns_entry.file_name().to_string_lossy().into_owned();
+        let Ok(models) = std::fs::read_dir(&ns_path) else {
+            continue;
+        };
+        for model_entry in models.flatten() {
+            let model_path = model_entry.path();
+            if !model_path.is_dir() {
+                continue;
+            }
+            let model_name = model_entry.file_name().to_string_lossy().into_owned();
+            let Ok(tags) = std::fs::read_dir(&model_path) else {
+                continue;
+            };
+            for tag_entry in tags.flatten() {
+                if !tag_entry.path().is_file() {
+                    continue;
+                }
+                let tag_name = tag_entry.file_name().to_string_lossy().into_owned();
+                if tag_name.is_empty()
+                    || tag_name.eq_ignore_ascii_case("cloud")
+                    || tag_name.to_ascii_lowercase().ends_with("-cloud")
+                    || model_name.to_ascii_lowercase().ends_with("-cloud")
+                {
+                    continue;
+                }
+                if ns_name == "library" {
+                    out.push(format!("{model_name}:{tag_name}"));
+                } else {
+                    out.push(format!("{ns_name}/{model_name}:{tag_name}"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn provider_key(provider: PromptProvider) -> Option<String> {
     provider_key_from(provider, |key| std::env::var(key).ok(), windows_user_env)
 }
@@ -5424,5 +5491,34 @@ mod local_tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn installed_ollama_models_on_disk_parses_library_and_namespaced_manifests() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-ollama-manifests-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reg = dir.join("manifests").join("registry.ollama.ai");
+        for (rel, body) in [
+            ("library/qwen3.5/4b", "{}"),
+            ("library/llama3.2/latest", "{}"),
+            ("custom/my-model/v1", "{}"),
+        ] {
+            let p = reg.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        assert_eq!(
+            installed_ollama_models_on_disk_at(&dir),
+            vec![
+                "custom/my-model:v1".to_owned(),
+                "llama3.2:latest".to_owned(),
+                "qwen3.5:4b".to_owned(),
+            ]
+        );
+        assert!(installed_ollama_models_on_disk_at(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

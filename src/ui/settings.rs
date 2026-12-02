@@ -263,12 +263,12 @@ fn render_setup_strip(
         });
     let cleanup_val = if !view.settings.cleanup {
         "Off"
-    } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn)
-        || (matches!(view.settings.local_ai_backend, LocalAiBackend::Auto)
-            && view.installed_local_llm_ids.contains(&view.settings.local_ai_model_id))
+    } else if let Some(entry) =
+        local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
     {
-        local_llm::find_catalog_entry(&view.settings.local_ai_model_id)
-            .map_or("Built-in AI", |e| e.name)
+        entry.name
+    } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
+        "Built-in AI (not installed)"
     } else if view.settings.local_model.trim().is_empty() {
         "Ollama default"
     } else {

@@ -1030,6 +1030,80 @@ where
     true
 }
 
+fn reconcile_pending_for_new_paste(
+    pending: &mut Option<PendingRecovery>,
+    owner: HWND,
+    current_owner: HWND,
+    current_seq: u32,
+) -> Option<Snapshot> {
+    let item = pending.take()?;
+    let still_untouched =
+        current_seq == item.delivery_seq && (!item.require_owner || current_owner == owner);
+    if still_untouched {
+        Some(item.saved)
+    } else {
+        None
+    }
+}
+
+fn is_pending_still_live(
+    item: &PendingRecovery,
+    owner: Option<HWND>,
+    current_owner: HWND,
+    current_seq: u32,
+    active_seq: u32,
+) -> bool {
+    let seq_matches =
+        current_seq == item.delivery_seq || (active_seq != 0 && current_seq == active_seq);
+    let owner_matches = !item.require_owner || owner.is_some_and(|o| current_owner == o);
+    seq_matches && owner_matches
+}
+
+fn clear_stale_pending_locked(
+    pending: &mut Option<PendingRecovery>,
+    owner: Option<HWND>,
+    current_owner: HWND,
+    current_seq: u32,
+    active_seq: u32,
+) -> bool {
+    let Some(item) = pending.as_ref() else {
+        return false;
+    };
+    if is_pending_still_live(item, owner, current_owner, current_seq, active_seq) {
+        true
+    } else {
+        *pending = None;
+        false
+    }
+}
+
+fn check_and_clear_stale_pending_locked() -> bool {
+    let mut pending_guard = PENDING.lock().unwrap();
+    if pending_guard.is_none() {
+        return false;
+    }
+    let owner = OWNER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.hwnd as HWND)
+        .filter(|h| !h.is_null());
+    let current_owner = unsafe { GetClipboardOwner() };
+    let current_seq = unsafe { GetClipboardSequenceNumber() };
+    let active_seq = active_sequence();
+    let live = clear_stale_pending_locked(
+        &mut pending_guard,
+        owner,
+        current_owner,
+        current_seq,
+        active_seq,
+    );
+    if !live {
+        *ACTIVE.lock().unwrap() = None;
+    }
+    live
+}
+
 /// Stage `text` on the clipboard for manual `Ctrl+V` pasting while preserving the user's
 /// pre-existing clipboard in memory so it can be restored automatically after the user pastes.
 /// Returns `false` (leaving the clipboard untouched) when `restore_clipboard` is `false`,
@@ -1040,6 +1114,7 @@ pub(super) fn stage_manual_paste(
     start_seq: Option<u32>,
     restore_clipboard: bool,
 ) -> bool {
+    let _ = has_pending();
     let Some(owner) = ensure_owner() else {
         return false;
     };
@@ -1096,11 +1171,6 @@ fn deliver_with_html(
 ) -> Result<Delivery, DeliveryError> {
     let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
     *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
-    if PENDING.lock().unwrap().is_some() {
-        return Err(DeliveryError::NotSentKeepClipboard(
-            "Previous clipboard recovery is pending. Resolve it in Draftr before pasting again.".into(),
-        ));
-    }
     let owner = ensure_owner().ok_or_else(|| {
         DeliveryError::NotSent("Windows clipboard helper is unavailable. Your text is saved in Draftr.".into())
     })?;
@@ -1113,35 +1183,63 @@ fn deliver_with_html(
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
-        let Some(_clip) = OpenClip::acquire(owner) else {
+        let Some(clip) = OpenClip::acquire(owner) else {
             return Err(DeliveryError::NotSentKeepClipboard(
                 "Clipboard is busy right now. Your text is saved in Draftr.".into(),
             ));
         };
         let carried = take_manual_restore_open(owner);
-        let had_carried = carried.is_some();
-        let saved = match carried {
-            Some(prev) => Some(prev),
-            None => match snapshot_open_clipboard() {
-                Ok(snap) => Some(snap),
-                Err(_) if !restore_clipboard => None,
-                Err(_) => {
-                    // Keep the user's exotic/large clipboard untouched; do not let copy_fallback overwrite it.
-                    return Err(DeliveryError::NotSentKeepClipboard(
-                        "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
-                    ));
+        let recovered_pending = {
+            let mut pending_guard = PENDING.lock().unwrap();
+            if carried.is_some() {
+                *pending_guard = None;
+                None
+            } else {
+                let current_owner = unsafe { GetClipboardOwner() };
+                let current_seq = unsafe { GetClipboardSequenceNumber() };
+                let active_seq = active_sequence();
+                if let Some(item) = pending_guard.as_mut() {
+                    if active_seq != 0 && current_seq == active_seq && current_owner == owner {
+                        item.delivery_seq = active_seq;
+                    }
                 }
-            },
+                reconcile_pending_for_new_paste(
+                    &mut pending_guard,
+                    owner,
+                    current_owner,
+                    current_seq,
+                )
+            }
+        };
+        let carried_snapshot = carried.or(recovered_pending);
+        let had_carried = carried_snapshot.is_some();
+        let saved = match carried_snapshot {
+            Some(prev) => Some(prev),
+            None => {
+                *ACTIVE.lock().unwrap() = None;
+                match snapshot_open_clipboard() {
+                    Ok(snap) => Some(snap),
+                    Err(_) if !restore_clipboard => None,
+                    Err(_) => {
+                        // Keep the user's exotic/large clipboard untouched; do not let copy_fallback overwrite it.
+                        return Err(DeliveryError::NotSentKeepClipboard(
+                            "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
+                        ));
+                    }
+                }
+            }
         };
         let res = if ready().is_err() {
             if had_carried {
                 if let Some(ref prev) = saved {
                     if write_snapshot_open_clipboard(prev).is_err() {
+                        drop(clip);
                         record_pending(saved, unsafe { GetClipboardSequenceNumber() });
                         return Err(DeliveryError::NotSentKeepClipboard(
                             "The original destination lost focus. Resolve clipboard recovery in Draftr.".into(),
                         ));
                     }
+                    *ACTIVE.lock().unwrap() = None;
                 }
             }
             Err(DeliveryError::NotSent(
@@ -1186,6 +1284,7 @@ fn deliver_with_html(
 
     if sent_count == 0 {
         let mut restored_clean = false;
+        let mut foreign_replaced = false;
         // Nothing was injected. Restore the user's clipboard immediately if we still own it.
         {
             if let Some(_clip) = OpenClip::acquire(owner) {
@@ -1207,9 +1306,9 @@ fn deliver_with_html(
                         restored_clean = true;
                     }
                 } else {
-                    // Another app already replaced the clipboard.
+                    // Another app already replaced the clipboard; never record its sequence as ours.
                     *ACTIVE.lock().unwrap() = None;
-                    restored_clean = true;
+                    foreign_replaced = true;
                 }
             } else {
                 // Clipboard busy: keep ACTIVE alive so WM_RENDERFORMAT never serves NULL, and hold saved in PENDING.
@@ -1220,6 +1319,9 @@ fn deliver_with_html(
         if restored_clean {
             *LAST_SELF_RESTORE_SEQ.lock().unwrap() = Some(unsafe { GetClipboardSequenceNumber() });
             return Err(DeliveryError::NotSent(reason));
+        }
+        if foreign_replaced {
+            return Err(DeliveryError::NotSentKeepClipboard(reason));
         }
         return Err(DeliveryError::NotSentKeepClipboard(reason));
     }
@@ -1338,8 +1440,7 @@ fn deliver_with_html(
 }
 
 pub(crate) fn pending_status() -> serde_json::Value {
-    let pending = PENDING.lock().unwrap();
-    if pending.is_some() {
+    if has_pending() {
         serde_json::json!({
             "pending": true,
             "message": "Your previous clipboard item is held safely in memory until you restore or discard it."
@@ -1350,7 +1451,10 @@ pub(crate) fn pending_status() -> serde_json::Value {
 }
 
 pub(crate) fn has_pending() -> bool {
-    PENDING.lock().unwrap().is_some()
+    let Ok(_tx_guard) = TRANSACTION_LOCK.try_lock() else {
+        return PENDING.lock().unwrap().is_some();
+    };
+    check_and_clear_stale_pending_locked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1413,7 +1517,7 @@ pub(crate) fn snapshot_for_command(
 ) -> Result<Option<CommandClipboardSnapshot>, String> {
     let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
     *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
-    if PENDING.lock().unwrap().is_some() {
+    if check_and_clear_stale_pending_locked() {
         return Err(
             "Previous clipboard recovery is pending. Resolve it in Draftr before using Command Mode."
                 .into(),
@@ -2682,5 +2786,108 @@ mod tests {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reconcile_pending_for_new_paste_carries_untouched_and_clears_stale() {
+        let owner = 0x1234usize as HWND;
+        let foreign_owner = 0x5678usize as HWND;
+        let original_snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])];
+
+        // 1. None stays None.
+        let mut none_pending: Option<PendingRecovery> = None;
+        assert_eq!(reconcile_pending_for_new_paste(&mut none_pending, owner, owner, 100), None);
+        assert!(none_pending.is_none());
+
+        // 2. Stale sequence clears PENDING and returns None so new paste snapshots current clipboard.
+        let mut stale_seq = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 100,
+            require_owner: true,
+        });
+        assert_eq!(reconcile_pending_for_new_paste(&mut stale_seq, owner, owner, 101), None);
+        assert!(stale_seq.is_none());
+
+        // 3. Foreign owner with require_owner == true clears PENDING and returns None.
+        let mut foreign = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 100,
+            require_owner: true,
+        });
+        assert_eq!(reconcile_pending_for_new_paste(&mut foreign, owner, foreign_owner, 100), None);
+        assert!(foreign.is_none());
+
+        // 4. Unconfirmed still-owned dictation carries original snapshot forward and clears PENDING.
+        let mut still_ours = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 100,
+            require_owner: true,
+        });
+        assert_eq!(
+            reconcile_pending_for_new_paste(&mut still_ours, owner, owner, 100),
+            Some(original_snap.clone())
+        );
+        assert!(still_ours.is_none());
+
+        // 5. Command-mode recovery (require_owner == false) carries forward when seq matches, even with foreign owner.
+        let mut cmd_live = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 200,
+            require_owner: false,
+        });
+        assert_eq!(
+            reconcile_pending_for_new_paste(&mut cmd_live, owner, foreign_owner, 200),
+            Some(original_snap)
+        );
+        assert!(cmd_live.is_none());
+    }
+
+    #[test]
+    fn clear_stale_pending_locked_unblocks_stale_state_and_keeps_live_recovery() {
+        let owner = 0x1234usize as HWND;
+        let foreign_owner = 0x5678usize as HWND;
+        let snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'A', 0, 0, 0])];
+
+        // 1. Live pending (matching delivery_seq and owner) is kept.
+        let mut live = Some(PendingRecovery {
+            saved: snap.clone(),
+            delivery_seq: 50,
+            require_owner: true,
+        });
+        assert!(clear_stale_pending_locked(&mut live, Some(owner), owner, 50, 0));
+        assert!(live.is_some());
+
+        // 2. Live pending where WM_RENDERFORMAT updated active_seq is kept.
+        assert!(clear_stale_pending_locked(&mut live, Some(owner), owner, 51, 51));
+        assert!(live.is_some());
+
+        // 3. Stale pending (sequence changed beyond delivery_seq & active_seq) is cleared automatically.
+        assert!(!clear_stale_pending_locked(&mut live, Some(owner), owner, 52, 51));
+        assert!(live.is_none());
+
+        // 4. Stale pending (foreign owner took clipboard) is cleared automatically.
+        let mut foreign = Some(PendingRecovery {
+            saved: snap,
+            delivery_seq: 60,
+            require_owner: true,
+        });
+        assert!(!clear_stale_pending_locked(&mut foreign, Some(owner), foreign_owner, 60, 60));
+        assert!(foreign.is_none());
+
+        // 5. Foreign clipboard sequence must never poison LAST_SELF_RESTORE_SEQ and get clobbered by stage_manual_paste_with.
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
+        let staged = stage_manual_paste_with(
+            "dictated text",
+            Some(10),
+            true,
+            || Some(()),
+            || {},
+            |_| false,
+            || panic!("must not snapshot when foreign app changed clipboard sequence"),
+            || 77, // Foreign app already bumped sequence from 10 -> 77
+            |_, _| panic!("must not overwrite foreign clipboard when LAST_SELF_RESTORE_SEQ is None"),
+        );
+        assert!(!staged);
     }
 }

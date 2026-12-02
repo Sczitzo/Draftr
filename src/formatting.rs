@@ -1565,6 +1565,499 @@ fn is_tighten_content_word(w: &str) -> bool {
     !is_tighten_filler(w) && !is_non_content_word(w)
 }
 
+fn is_negation_scaffold_word(w: &str) -> bool {
+    matches!(
+        w,
+        "i" | "me"
+            | "my"
+            | "mine"
+            | "myself"
+            | "you"
+            | "your"
+            | "yours"
+            | "yourself"
+            | "he"
+            | "him"
+            | "his"
+            | "himself"
+            | "she"
+            | "her"
+            | "hers"
+            | "herself"
+            | "it"
+            | "its"
+            | "itself"
+            | "we"
+            | "us"
+            | "our"
+            | "ours"
+            | "ourselves"
+            | "they"
+            | "them"
+            | "their"
+            | "theirs"
+            | "themselves"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "the"
+            | "a"
+            | "an"
+            | "who"
+            | "whom"
+            | "whose"
+            | "what"
+            | "which"
+            | "where"
+            | "when"
+            | "why"
+            | "how"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "then"
+            | "than"
+            | "as"
+            | "while"
+            | "although"
+            | "though"
+            | "because"
+            | "since"
+            | "until"
+            | "unless"
+            | "whether"
+            | "for"
+            | "of"
+            | "to"
+            | "even"
+            | "still"
+            | "also"
+            | "too"
+            | "please"
+            | "ever"
+            | "ve"
+            | "re"
+            | "ll"
+            | "d"
+            | "m"
+            | "s"
+            | "do"
+            | "does"
+            | "did"
+            | "am"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "can"
+            | "could"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "need"
+    )
+}
+
+fn align_subsequence_with_positions(
+    needle: &[String],
+    haystack: &[String],
+    reverse: bool,
+) -> Option<(Vec<bool>, Vec<Option<usize>>)> {
+    let mut survived = vec![false; haystack.len()];
+    let mut mapped = vec![None; haystack.len()];
+    if !reverse {
+        let (mut ai, mut bi) = (0usize, 0usize);
+        while ai < needle.len() && bi < haystack.len() {
+            if needle[ai] == haystack[bi] {
+                survived[bi] = true;
+                mapped[bi] = Some(ai);
+                ai += 1;
+                bi += 1;
+            } else if bi + 1 < haystack.len()
+                && matches_compound_pair(&needle[ai], &haystack[bi], &haystack[bi + 1])
+            {
+                survived[bi] = true;
+                survived[bi + 1] = true;
+                mapped[bi] = Some(ai);
+                mapped[bi + 1] = Some(ai);
+                ai += 1;
+                bi += 2;
+            } else if ai + 1 < needle.len()
+                && matches_compound_pair(&haystack[bi], &needle[ai], &needle[ai + 1])
+            {
+                survived[bi] = true;
+                mapped[bi] = Some(ai);
+                ai += 2;
+                bi += 1;
+            } else {
+                bi += 1;
+            }
+        }
+        return (ai == needle.len()).then_some((survived, mapped));
+    }
+
+    let (mut ai, mut bi) = (needle.len(), haystack.len());
+    while ai > 0 && bi > 0 {
+        if needle[ai - 1] == haystack[bi - 1] {
+            survived[bi - 1] = true;
+            mapped[bi - 1] = Some(ai - 1);
+            ai -= 1;
+            bi -= 1;
+        } else if bi >= 2
+            && matches_compound_pair(&needle[ai - 1], &haystack[bi - 2], &haystack[bi - 1])
+        {
+            survived[bi - 2] = true;
+            survived[bi - 1] = true;
+            mapped[bi - 2] = Some(ai - 1);
+            mapped[bi - 1] = Some(ai - 1);
+            ai -= 1;
+            bi -= 2;
+        } else if ai >= 2
+            && matches_compound_pair(&haystack[bi - 1], &needle[ai - 2], &needle[ai - 1])
+        {
+            survived[bi - 1] = true;
+            mapped[bi - 1] = Some(ai - 2);
+            ai -= 2;
+            bi -= 1;
+        } else {
+            bi -= 1;
+        }
+    }
+    (ai == 0).then_some((survived, mapped))
+}
+
+fn is_adjacent_negative_stutter(before_exp: &[String], survived: &[bool], neg_idx: usize) -> bool {
+    let n = before_exp.len();
+    for unit_len in 1..=3usize {
+        let min_s = neg_idx.saturating_sub(unit_len - 1);
+        let max_s = neg_idx.min(n.saturating_sub(unit_len));
+        for s in min_s..=max_s {
+            let e = s + unit_len;
+            if (s..e).any(|i| survived[i]) {
+                continue;
+            }
+            let unit = &before_exp[s..e];
+            if !unit
+                .iter()
+                .all(|w| is_negative_word(w) || is_negation_scaffold_word(w))
+            {
+                continue;
+            }
+
+            let mut pos = s;
+            while pos > 0 {
+                while pos > 0 && !survived[pos - 1] && is_vocal_filler_word(&before_exp[pos - 1]) {
+                    pos -= 1;
+                }
+                if pos < unit_len || &before_exp[pos - unit_len..pos] != unit {
+                    break;
+                }
+                if (pos - unit_len..pos).all(|i| survived[i]) {
+                    return true;
+                }
+                if (pos - unit_len..pos).any(|i| survived[i]) {
+                    break;
+                }
+                pos -= unit_len;
+            }
+
+            let mut pos = e;
+            while pos < n {
+                while pos < n && !survived[pos] && is_vocal_filler_word(&before_exp[pos]) {
+                    pos += 1;
+                }
+                if pos + unit_len > n || &before_exp[pos..pos + unit_len] != unit {
+                    break;
+                }
+                if (pos..pos + unit_len).all(|i| survived[i]) {
+                    return true;
+                }
+                if (pos..pos + unit_len).any(|i| survived[i]) {
+                    break;
+                }
+                pos += unit_len;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WordBoundaryBreak {
+    sentence: bool,
+    comma: bool,
+}
+
+fn tighten_word_breaks(src: &str, expected_len: usize) -> Vec<WordBoundaryBreak> {
+    let normalized;
+    let text = if !src.contains('\'') && !src.contains('’') {
+        src
+    } else {
+        normalized = LEADING_CAUSE.replace_all(src, "${1}because${2}");
+        normalized.as_ref()
+    };
+    let mut out = Vec::with_capacity(expected_len);
+    let mut prev_end = 0usize;
+    for m in WORD.find_iter(text) {
+        let token = m.as_str().to_lowercase().replace('’', "'");
+        let between = &text[prev_end..m.start()];
+        prev_end = m.end();
+        let brk = WordBoundaryBreak {
+            sentence: between.contains(['.', '!', '?', ';', ':', '\n']),
+            comma: between.contains(','),
+        };
+        let single = [token];
+        let expanded = expand_contractions(&single);
+        for idx in 0..expanded.len() {
+            out.push(if idx == 0 { brk } else { WordBoundaryBreak::default() });
+        }
+    }
+    if out.len() != expected_len {
+        return vec![WordBoundaryBreak::default(); expected_len];
+    }
+    out
+}
+
+fn ends_with_complement_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "say"
+            | "said"
+            | "think"
+            | "thought"
+            | "believe"
+            | "believed"
+            | "hit"
+            | "tell"
+            | "told"
+            | "ask"
+            | "asked"
+            | "mean"
+            | "meant"
+            | "feel"
+            | "felt"
+            | "want"
+            | "wanted"
+            | "need"
+            | "needed"
+    )
+}
+
+fn is_in_repeated_negative_phrase(
+    before_exp: &[String],
+    before_breaks: &[WordBoundaryBreak],
+    after_non_vocal: &[&str],
+    after_nv_map: &[Option<usize>],
+    survived: &[bool],
+    mapped: &[Option<usize>],
+    neg_idx: usize,
+) -> bool {
+    let mut gap_start = neg_idx;
+    while gap_start > 0 && !survived[gap_start - 1] {
+        gap_start -= 1;
+    }
+    let mut gap_end = neg_idx + 1;
+    while gap_end < before_exp.len() && !survived[gap_end] {
+        gap_end += 1;
+    }
+
+    // Trim only leading/trailing fillers (never skip interior non-filler words like "if").
+    let mut s = gap_start;
+    while s < neg_idx && is_tighten_filler(&before_exp[s]) {
+        s += 1;
+    }
+    let mut e = gap_end;
+    while e > neg_idx + 1 && is_tighten_filler(&before_exp[e - 1]) {
+        e -= 1;
+    }
+
+    let mut phrase = Vec::with_capacity(e - s);
+    let mut neg_pos = 0usize;
+    for (idx, w) in before_exp[s..e].iter().enumerate() {
+        if s + idx == neg_idx {
+            neg_pos = phrase.len();
+            phrase.push(w.as_str());
+        } else if !is_vocal_filler_word(w) {
+            phrase.push(w.as_str());
+        }
+    }
+    if phrase.len() < 2 {
+        return false;
+    }
+    if gap_end < before_exp.len()
+        && phrase
+            .last()
+            .is_some_and(|w| matches!(*w, "to" | "a" | "an" | "the" | "of"))
+    {
+        return false;
+    }
+
+    let has_predicate_after_neg = phrase[neg_pos + 1..]
+        .iter()
+        .enumerate()
+        .any(|(offset, &w)| {
+            if !is_negative_word(w) && !is_tighten_filler(w) && !is_negation_scaffold_word(w) {
+                return true;
+            }
+            let j = neg_pos + 1 + offset;
+            matches!(w, "do" | "does" | "did" | "have" | "has" | "had")
+                && j + 1 < phrase.len()
+                && !matches!(phrase[j + 1], "to" | "a" | "an" | "the" | "not")
+        });
+    if !has_predicate_after_neg {
+        return false;
+    }
+
+    if !after_non_vocal.windows(phrase.len()).any(|w| w == phrase.as_slice()) {
+        return false;
+    }
+
+    if gap_end == before_exp.len() {
+        return true;
+    }
+
+    // When surviving words follow the dropped gap, require either an adjacent copy of the exact
+    // phrase immediately before `gap_end` in `after_non_vocal` (e.g. "I don't think, I don't think
+    // we should"), OR an explicit clause/sentence punctuation boundary so a negated prefix cannot
+    // be stripped off a surviving complement ("I didn't say he stole it." -> "He stole it.").
+    let has_adjacent_copy = mapped[gap_end]
+        .and_then(|ai| after_nv_map.get(ai).copied().flatten())
+        .is_some_and(|nv_idx| {
+            nv_idx >= phrase.len()
+                && &after_non_vocal[nv_idx - phrase.len()..nv_idx] == phrase.as_slice()
+        });
+    if has_adjacent_copy {
+        return true;
+    }
+
+    let sent_break = (e..=gap_end).any(|idx| before_breaks[idx].sentence);
+    if sent_break {
+        return true;
+    }
+    let comma_break = (e..=gap_end).any(|idx| before_breaks[idx].comma);
+    comma_break && !phrase.last().is_some_and(|w| ends_with_complement_verb(w))
+}
+
+fn all_dropped_negs_safe(
+    before_exp: &[String],
+    before_breaks: &[WordBoundaryBreak],
+    after_non_vocal: &[&str],
+    after_nv_map: &[Option<usize>],
+    survived: &[bool],
+    mapped: &[Option<usize>],
+) -> bool {
+    (0..before_exp.len())
+        .filter(|&i| !survived[i] && is_negative_word(&before_exp[i]))
+        .all(|neg_idx| {
+            is_adjacent_negative_stutter(before_exp, survived, neg_idx)
+                || is_in_repeated_negative_phrase(
+                    before_exp,
+                    before_breaks,
+                    after_non_vocal,
+                    after_nv_map,
+                    survived,
+                    mapped,
+                    neg_idx,
+                )
+        })
+}
+
+/// Returns true when Tighten keeps all negations intact or only drops duplicate
+/// negative stutters / whole repeated negative phrases while preserving polarity.
+fn tighten_preserves_negations(
+    before_exp: &[String],
+    after_exp: &[String],
+    before_breaks: &[WordBoundaryBreak],
+) -> bool {
+    if before_exp
+        .iter()
+        .map(String::as_str)
+        .filter(|w| is_negative_word(w))
+        .eq(after_exp
+            .iter()
+            .map(String::as_str)
+            .filter(|w| is_negative_word(w)))
+    {
+        return true;
+    }
+
+    let before_negs: Vec<&str> = before_exp
+        .iter()
+        .map(String::as_str)
+        .filter(|w| is_negative_word(w))
+        .collect();
+    let after_negs: Vec<&str> = after_exp
+        .iter()
+        .map(String::as_str)
+        .filter(|w| is_negative_word(w))
+        .collect();
+    if after_negs.is_empty() || after_negs.len() > before_negs.len() {
+        return false;
+    }
+    let mut ai = 0usize;
+    for &b in &before_negs {
+        if ai < after_negs.len() && after_negs[ai] == b {
+            ai += 1;
+        }
+    }
+    if ai != after_negs.len() {
+        return false;
+    }
+
+    let mut after_non_vocal: Vec<&str> = Vec::with_capacity(after_exp.len());
+    let mut after_nv_map: Vec<Option<usize>> = Vec::with_capacity(after_exp.len());
+    for w in after_exp {
+        if is_vocal_filler_word(w) {
+            after_nv_map.push(None);
+        } else {
+            after_nv_map.push(Some(after_non_vocal.len()));
+            after_non_vocal.push(w.as_str());
+        }
+    }
+
+    if let Some((survived_ltr, mapped_ltr)) =
+        align_subsequence_with_positions(after_exp, before_exp, false)
+    {
+        if all_dropped_negs_safe(
+            before_exp,
+            before_breaks,
+            &after_non_vocal,
+            &after_nv_map,
+            &survived_ltr,
+            &mapped_ltr,
+        ) {
+            return true;
+        }
+    }
+    if let Some((survived_rtl, mapped_rtl)) =
+        align_subsequence_with_positions(after_exp, before_exp, true)
+    {
+        if all_dropped_negs_safe(
+            before_exp,
+            before_breaks,
+            &after_non_vocal,
+            &after_nv_map,
+            &survived_rtl,
+            &mapped_rtl,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_safe_tighten(
     raw: &str,
     formatted: &str,
@@ -1661,16 +2154,9 @@ fn is_safe_tighten(
 
     let before_exp = expand_contractions(&before);
     let after_exp = expand_contractions(&after);
+    let before_breaks = tighten_word_breaks(src, before_exp.len());
 
-    if !before_exp
-        .iter()
-        .map(String::as_str)
-        .filter(|w| is_negative_word(w))
-        .eq(after_exp
-            .iter()
-            .map(String::as_str)
-            .filter(|w| is_negative_word(w)))
-    {
+    if !tighten_preserves_negations(&before_exp, &after_exp, &before_breaks) {
         return false;
     }
 
@@ -5369,5 +5855,124 @@ mod tests {
         );
         assert!(prep.locally_edited);
         assert!(prep.fixes.corrections >= 1);
+    }
+
+    #[test]
+    fn tighten_allows_duplicate_negation_drops_but_rejects_polarity_flips() {
+        // 1. Repeated clause dropped: accepted.
+        assert!(is_safe_for_style(
+            "I don't know what's going on. Troubleshoot maybe my system was overloaded. I don't know.",
+            "I don't know what's going on. Troubleshoot, maybe my system was overloaded.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        assert!(is_safe_for_style(
+            "I don't know what's going on Troubleshoot maybe my system was overloaded. I don't know.",
+            "I don't know what's going on. Troubleshoot, maybe my system was overloaded.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // 2. Repeated negative stutter dropped: accepted.
+        assert!(is_safe_for_style(
+            "No, no, don't do that.",
+            "No, don't do that.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // 3. Partial drop leaving negated verb behind: strictly rejected.
+        assert!(!is_safe_for_style(
+            "I don't know, don't worry.",
+            "I don't know, worry.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // 4. Single negation drop: strictly rejected.
+        assert!(!is_safe_for_style(
+            "I don't want that.",
+            "I want that.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // Edge cases: contraction stutters, case-insensitivity, curly apostrophes,
+        // filler-wrapped repeated phrases, and RTL alignment.
+        for (raw, ok) in [
+            ("Don't, don't do that.", "Don't do that."),
+            ("I can't, cannot do this.", "I can't do this."),
+            (
+                "I DON'T KNOW what happened. I don’t know.",
+                "I don't know what happened.",
+            ),
+            (
+                "I don't know, I know I don't know what happened.",
+                "I know I don't know what happened.",
+            ),
+            (
+                "I wouldn't've done that. Honestly, I wouldn't've done that.",
+                "I wouldn't've done that.",
+            ),
+            (
+                "I didn't do it. My system crashed. I didn't do it.",
+                "I didn't do it. My system crashed.",
+            ),
+        ] {
+            assert!(
+                is_safe_for_style(raw, ok, "", Style::Tighten, &[]),
+                "expected Tighten to accept safe duplicate negation drop: {raw} -> {ok}"
+            );
+        }
+
+        // Unsafe polarity flips with repeated negations/contractions stay rejected.
+        for (raw, bad) in [
+            ("I don't know, I don't worry.", "I don't know, worry."),
+            (
+                "I don't really know, don't really care.",
+                "I don't really know, care.",
+            ),
+            (
+                "I want no trouble, I want no problem.",
+                "I want no trouble, problem.",
+            ),
+            (
+                "I wouldn't've done that, I wouldn't've stayed.",
+                "I wouldn't've done that, stayed.",
+            ),
+            (
+                "I don't want to go, I don't want to stay.",
+                "I don't want to go, stay.",
+            ),
+            ("I don't know, I don't worry.", "I don't know, I worry."),
+            ("I don't, I don't worry.", "I don't, I worry."),
+            (
+                "I didn't say that. I didn't say he stole it.",
+                "I didn't say that. He stole it.",
+            ),
+            (
+                "I don't think it's broken. I don't think we should ship.",
+                "I don't think it's broken. We should ship.",
+            ),
+            (
+                "I didn't hit Bob. I didn't hit Alice.",
+                "I didn't hit Bob. Alice.",
+            ),
+            (
+                "I don't know what happened. I don't know if I passed or failed.",
+                "I don't know what happened. I passed or failed.",
+            ),
+            ("I didn't say, he stole it. I didn't say that.", "He stole it. I didn't say that."),
+        ] {
+            assert!(
+                !is_safe_for_style(raw, bad, "", Style::Tighten, &[]),
+                "expected Tighten to reject polarity flip: {raw} -> {bad}"
+            );
+        }
     }
 }

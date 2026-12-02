@@ -160,6 +160,8 @@ struct LiveCache {
     style: crate::storage::Style,
     tone: crate::app_tone::TonePreset,
     quiet_mode: bool,
+    local_ai_backend: crate::storage::LocalAiBackend,
+    local_ai_model_id: String,
     local_model: String,
     ollama_url: String,
     committed_upto: usize,
@@ -181,6 +183,8 @@ impl Default for LiveCache {
             style: crate::storage::Style::Tighten,
             tone: crate::app_tone::TonePreset::Default,
             quiet_mode: false,
+            local_ai_backend: crate::storage::LocalAiBackend::Auto,
+            local_ai_model_id: String::new(),
             local_model: String::new(),
             ollama_url: String::new(),
             committed_upto: 0,
@@ -1484,6 +1488,24 @@ fn abandon_live_cache(core: &Core, gen: u64) {
     }
 }
 
+fn uses_builtin_local_ai(settings: &Settings) -> bool {
+    uses_builtin_local_ai_with(settings, || {
+        crate::local_llm::is_installed(&settings.local_ai_model_id)
+            || crate::local_llm::any_installed_model_id().is_some()
+    })
+}
+
+fn uses_builtin_local_ai_with(
+    settings: &Settings,
+    builtin_installed: impl FnOnce() -> bool,
+) -> bool {
+    match settings.local_ai_backend {
+        LocalAiBackend::BuiltIn => true,
+        LocalAiBackend::Ollama => false,
+        LocalAiBackend::Auto => builtin_installed(),
+    }
+}
+
 fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::app_tone::TonePreset) {
     struct PrecleanGuard {
         core: Arc<Core>,
@@ -1502,17 +1524,22 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
     }
     let _guard = PrecleanGuard { core: core.clone(), gen };
 
-    // Verify the local model and warm Ollama while the user speaks so Finish pays 0 ms cold load
-    // and 0 ms `/api/show` overhead (skip Ollama warming when Built-in local AI is active).
-    let use_builtin = match settings.local_ai_backend {
-        LocalAiBackend::BuiltIn => true,
-        LocalAiBackend::Ollama => false,
-        LocalAiBackend::Auto => {
-            crate::local_llm::is_installed(&settings.local_ai_model_id)
-                || crate::local_llm::any_installed_model_id().is_some()
+    // Verify the local model and pre-warm the active local AI backend while the user speaks so
+    // Finish pays 0 ms cold load (and never warms Ollama when Built-in AI is active).
+    if uses_builtin_local_ai(&settings) {
+        let target_id = if crate::local_llm::is_installed(&settings.local_ai_model_id) {
+            Some(settings.local_ai_model_id.as_str())
+        } else {
+            crate::local_llm::any_installed_model_id()
+        };
+        if let Some(target_id) = target_id {
+            if let Ok(ep) = crate::local_llm::supervisor()
+                .ensure_ready(target_id, settings.local_ai_idle_unload_secs)
+            {
+                drop(ep);
+            }
         }
-    };
-    if !use_builtin {
+    } else {
         cleanup::prepare_local_model(&settings.ollama_url, &settings.local_model);
     }
     if !settings.live_preview {
@@ -2111,6 +2138,14 @@ fn finalize_command_replacement(
 }
 
 fn record_ollama_models_probe(core: &Core, result: Result<Vec<String>, String>) -> bool {
+    record_ollama_models_probe_with_fallback(core, result, Vec::new())
+}
+
+fn record_ollama_models_probe_with_fallback(
+    core: &Core,
+    result: Result<Vec<String>, String>,
+    disk_fallback: Vec<String>,
+) -> bool {
     match result {
         Ok(models) => {
             let has_models = !models.is_empty();
@@ -2122,7 +2157,7 @@ fn record_ollama_models_probe(core: &Core, result: Result<Vec<String>, String>) 
         }
         Err(_) => {
             core.emit(UiEvent::Models {
-                models: Vec::new(),
+                models: disk_fallback,
                 available: false,
             });
             false
@@ -2868,11 +2903,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     if !core.preview {
         crate::winput::prewarm_clipboard();
         let s = core.settings();
+        let s_warm = s.clone();
         let c = core.clone();
         std::thread::spawn(move || {
-            let has_models = record_ollama_models_probe(&c, cleanup::ollama_models(&s.ollama_url));
-            if s.cleanup && has_models && s.local_ai_backend != LocalAiBackend::BuiltIn {
-                cleanup::ollama_warm(&s.ollama_url, &s.local_model);
+            let has_models = record_ollama_models_probe_with_fallback(
+                &c,
+                cleanup::ollama_models(&s_warm.ollama_url),
+                cleanup::installed_ollama_models_on_disk(),
+            );
+            if s_warm.cleanup && has_models && !uses_builtin_local_ai(&s_warm) {
+                cleanup::ollama_warm(&s_warm.ollama_url, &s_warm.local_model);
             }
         });
         if s.vibe_coding_enabled && !s.vibe_coding_roots.is_empty() {
@@ -2954,6 +2994,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 style: s.style,
                                 tone,
                                 quiet_mode: s.quiet_mode,
+                                local_ai_backend: s.local_ai_backend,
+                                local_ai_model_id: s.local_ai_model_id.clone(),
                                 local_model: s.local_model.clone(),
                                 ollama_url: s.ollama_url.clone(),
                                 preclean_active: !core.preview && s.cleanup && s.live_preview,
@@ -3090,10 +3132,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let _ = std::thread::Builder::new()
                                 .name("live-preview".into())
                                 .spawn(move || live_preview(c, tap, gen, quiet));
-                            let (url, model) = (s.ollama_url.clone(), s.local_model.clone());
-                            let _ = std::thread::Builder::new()
-                                .name("command-warm".into())
-                                .spawn(move || cleanup::prepare_local_model(&url, &model));
+                            if !uses_builtin_local_ai(&s) {
+                                let (url, model) = (s.ollama_url.clone(), s.local_model.clone());
+                                let _ = std::thread::Builder::new()
+                                    .name("command-warm".into())
+                                    .spawn(move || cleanup::prepare_local_model(&url, &model));
+                            }
                         }
                     }
                     Err(e) => {
@@ -4178,15 +4222,117 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
     }
 }
 
+fn vocab_norm_compact(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '-' | '_' | '\'' | '’'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = best;
+        }
+    }
+    d[n][m]
+}
+
+fn vocab_could_match_raw(vocab: &str, raw: &str) -> bool {
+    let entries = crate::storage::vocab_words(vocab);
+    if entries.is_empty() {
+        return false;
+    }
+    let raw_lower = raw.to_lowercase();
+    let raw_norm = vocab_norm_compact(raw);
+    let tokens: Vec<String> = raw
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '—' | '–' | '/' | ',' | ';' | ':' | '(' | ')' | '[' | ']')
+        })
+        .map(|t| {
+            t.trim_matches(|c: char| {
+                !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '-' | '.' | '_' | '+')
+            })
+        })
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let token_norms: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            let base = t.strip_suffix("'s").or_else(|| t.strip_suffix("’s")).unwrap_or(t);
+            vocab_norm_compact(base)
+        })
+        .collect();
+
+    for entry in entries {
+        let v_lower = entry.to_lowercase();
+        let v_norm = vocab_norm_compact(&entry);
+        let v_chars: Vec<char> = v_norm.chars().collect();
+        if v_chars.len() >= 4 {
+            if raw_lower.contains(&v_lower) || raw_norm.contains(&v_norm) {
+                return true;
+            }
+            for start in 0..token_norms.len() {
+                let mut joined = String::new();
+                for span in 0..3 {
+                    if start + span >= token_norms.len() {
+                        break;
+                    }
+                    joined.push_str(&token_norms[start + span]);
+                    let j_chars: Vec<char> = joined.chars().collect();
+                    if j_chars.len().abs_diff(v_chars.len()) <= 2
+                        && damerau_levenshtein(&j_chars, &v_chars) <= 2
+                    {
+                        return true;
+                    }
+                }
+            }
+        } else if tokens.iter().any(|t| {
+            let base = t.strip_suffix("'s").or_else(|| t.strip_suffix("’s")).unwrap_or(t);
+            t == &v_lower || base == v_lower
+        }) || (!v_norm.is_empty() && token_norms.iter().any(|t| t == &v_norm))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Conservative fast-skip for already-clean short dictations under `Style::Clean`.
 /// Never skips when any spoken command, list/structure trigger, filler word, repeated word,
-/// capitalization/punctuation issue, or custom vocabulary setting is present.
+/// capitalization/punctuation issue, or plausibly matching custom vocabulary term is present.
 fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
-    if settings.style != crate::storage::Style::Clean || !settings.vocab.trim().is_empty() {
+    if settings.style != crate::storage::Style::Clean {
         return false;
     }
     let text = raw.trim();
     if text.is_empty() || text.len() > 160 || text.contains(['\r', '\n']) {
+        return false;
+    }
+    if vocab_could_match_raw(&settings.vocab, text) {
         return false;
     }
     let Some(first) = text.chars().next() else {
@@ -4309,9 +4455,7 @@ fn resolve_local_endpoint_for_settings(s: &Settings) -> cleanup::ResolvedLocalEn
             s.local_ai_idle_unload_secs,
         ),
         LocalAiBackend::Auto => {
-            if crate::local_llm::is_installed(&s.local_ai_model_id)
-                || crate::local_llm::any_installed_model_id().is_some()
-            {
+            if uses_builtin_local_ai(s) {
                 let built = cleanup::resolve_local_endpoint(
                     true,
                     "",
@@ -4446,6 +4590,26 @@ fn merge_effective_vocab(base_vocab: &str, dict_entries: &[crate::dictionary::Di
     terms.join(", ")
 }
 
+fn resolve_style_prompt_block(
+    cleanup_enabled: bool,
+    style_store: Option<&crate::style_profile::StyleProfileStore>,
+    style_category: Option<crate::style_profile::StyleCategory>,
+) -> Option<String> {
+    if !cleanup_enabled {
+        return None;
+    }
+    style_store.zip(style_category).and_then(|(store, cat)| {
+        let has_samples = !store.samples_for(cat).is_empty();
+        let cfg = store.config_for(cat);
+        let default_cat = crate::style_profile::CategoryStyleConfig::default_for(cat);
+        let llm_style_customized = cfg.level != default_cat.level
+            || cfg.lowercase_start != default_cat.lowercase_start
+            || cfg.drop_trailing_period != default_cat.drop_trailing_period
+            || cfg.keep_contractions != default_cat.keep_contractions;
+        (has_samples || llm_style_customized).then(|| store.build_style_prompt_block(cat))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_dictation_pipeline(
     settings: &Settings,
@@ -4522,17 +4686,8 @@ fn run_dictation_pipeline(
             .filter(|a| !a.trim().is_empty())
             .map(|a| crate::style_profile::StyleCategory::from_app(a, browser_title));
 
-        let style_prompt_block = if settings.cleanup {
-            style_store.zip(style_category).and_then(|(store, cat)| {
-                let has_samples = !store.samples_for(cat).is_empty();
-                let cfg = store.config_for(cat);
-                let non_default_other =
-                    cfg != crate::style_profile::CategoryStyleConfig::default_for(crate::style_profile::StyleCategory::Other);
-                (has_samples || non_default_other).then(|| store.build_style_prompt_block(cat))
-            })
-        } else {
-            None
-        };
+        let style_prompt_block =
+            resolve_style_prompt_block(settings.cleanup, style_store, style_category);
 
         let mut used_llm = false;
         if let Some((pc_cleaned, pc_note)) =
@@ -5645,6 +5800,8 @@ fn process_dictation_into_delivery(
                 style: cache.style,
                 tone: cache.tone,
                 quiet_mode: cache.quiet_mode,
+                local_ai_backend: cache.local_ai_backend,
+                local_ai_model_id: cache.local_ai_model_id.clone(),
                 local_model: cache.local_model.clone(),
                 ollama_url: cache.ollama_url.clone(),
                 committed_upto: cache.committed_upto,
@@ -5749,6 +5906,8 @@ fn process_dictation_into_delivery(
                 && cache.style == s.style
                 && cache.tone == tone
                 && cache.quiet_mode == s.quiet_mode
+                && cache.local_ai_backend == s.local_ai_backend
+                && cache.local_ai_model_id == s.local_ai_model_id
                 && cache.local_model == s.local_model
                 && cache.ollama_url == s.ollama_url
                 && cache.vocab == s.vocab;
@@ -6599,11 +6758,35 @@ mod offline_flow {
             assert!(!is_already_clean_short(&clean_settings, must_clean), "must NOT fast-skip: {must_clean}");
         }
 
-        // Tighten style and custom vocabulary never fast-skip.
+        // Tighten style never fast-skips; configured vocabulary only blocks fast-skip when a term
+        // plausibly matches or is near a word in the transcript.
         let tighten = Settings { style: crate::storage::Style::Tighten, ..clean_settings.clone() };
         assert!(!is_already_clean_short(&tighten, "Run the unit tests now."));
-        let with_vocab = Settings { vocab: "Parakeet".into(), ..clean_settings };
-        assert!(!is_already_clean_short(&with_vocab, "Run the unit tests now."));
+
+        let with_vocab = Settings {
+            vocab: "Parakeet, AI, GitHub Actions".into(),
+            ..clean_settings
+        };
+        assert!(
+            is_already_clean_short(&with_vocab, "Run the unit tests now."),
+            "unrelated clean sentence should still fast-skip when vocab is configured"
+        );
+        assert!(
+            is_already_clean_short(&with_vocab, "Wait a moment please."),
+            "short vocab acronym 'AI' must not false-match inside 'Wait'"
+        );
+        for vocab_hit in [
+            "Run Parakeet now.",
+            "Run parakit now.",
+            "Run para keet now.",
+            "Use AI here.",
+            "Check git hub actions now.",
+        ] {
+            assert!(
+                !is_already_clean_short(&with_vocab, vocab_hit),
+                "vocab match/near-match must NOT fast-skip: {vocab_hit}"
+            );
+        }
     }
 
     #[test]
@@ -8738,6 +8921,108 @@ mod tests {
                     "expected deterministic fallback for {backend:?}, got {resolved:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn uses_builtin_local_ai_respects_backend_and_auto_installation() {
+        let mut s = Settings::default();
+
+        s.local_ai_backend = LocalAiBackend::BuiltIn;
+        assert!(uses_builtin_local_ai(&s));
+        assert!(uses_builtin_local_ai_with(&s, || false));
+
+        s.local_ai_backend = LocalAiBackend::Ollama;
+        assert!(!uses_builtin_local_ai(&s));
+        assert!(!uses_builtin_local_ai_with(&s, || true));
+
+        s.local_ai_backend = LocalAiBackend::Auto;
+        assert!(
+            uses_builtin_local_ai_with(&s, || true),
+            "Auto with built-in AI installed must use built-in AI (never warm Ollama)"
+        );
+        assert!(
+            !uses_builtin_local_ai_with(&s, || false),
+            "Auto without built-in AI installed may use Ollama"
+        );
+        let expected_host_auto = crate::local_llm::is_installed(&s.local_ai_model_id)
+            || crate::local_llm::any_installed_model_id().is_some();
+        assert_eq!(uses_builtin_local_ai(&s), expected_host_auto);
+    }
+
+    #[test]
+    fn default_style_categories_with_zero_samples_reuse_precleaned_and_fast_skip() {
+        use crate::style_profile::{AutoCleanupLevel, StyleCategory, StyleLevel, StyleProfileStore};
+
+        let mut store = StyleProfileStore::default();
+        for cat in StyleCategory::ALL {
+            assert!(
+                resolve_style_prompt_block(true, Some(&store), Some(cat)).is_none(),
+                "default {cat:?} with 0 samples must not emit a style_prompt_block"
+            );
+        }
+
+        // Changing Tier-0-only `auto_cleanup` must NOT force an LLM style prompt block.
+        store.config_for_mut(StyleCategory::CodeAndTechnical).auto_cleanup = AutoCleanupLevel::Medium;
+        assert!(
+            resolve_style_prompt_block(true, Some(&store), Some(StyleCategory::CodeAndTechnical))
+                .is_none()
+        );
+
+        // Changing any LLM-relevant field DOES emit a style prompt block.
+        store.config_for_mut(StyleCategory::CodeAndTechnical).level = StyleLevel::Formal;
+        assert!(
+            resolve_style_prompt_block(true, Some(&store), Some(StyleCategory::CodeAndTechnical))
+                .is_some()
+        );
+
+        // Reset to defaults and verify end-to-end `run_dictation_pipeline` reuses `precleaned` and
+        // preserves `is_already_clean_short` for every category's representative app.
+        let default_store = StyleProfileStore::default();
+        let settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Clean,
+            ..Settings::default()
+        };
+        for app in ["Code.exe", "Slack.exe", "Discord.exe", "Outlook.exe", "Notepad.exe"] {
+            let outcome = run_dictation_pipeline(
+                &settings,
+                "Run the unit tests now.",
+                crate::app_tone::TonePreset::Default,
+                Some(app),
+                None,
+                false,
+                &[],
+                Some(&default_store),
+                None,
+                None,
+                None,
+                Some(("Precleaned text.".into(), String::new())),
+                |_, _, _| panic!("precleaned chunk should have been reused for {app}"),
+                |_, _, _| panic!("no transforms"),
+            );
+            match outcome {
+                PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, "Precleaned text."),
+                PipelineOutcome::Discarded => panic!("unexpected discard"),
+            }
+
+            let fast_outcome = run_dictation_pipeline(
+                &settings,
+                "Run the unit tests now.",
+                crate::app_tone::TonePreset::Default,
+                Some(app),
+                None,
+                false,
+                &[],
+                Some(&default_store),
+                None,
+                None,
+                None,
+                None,
+                |_, _, _| panic!("is_already_clean_short must not be suppressed for {app}"),
+                |_, _, _| panic!("no transforms"),
+            );
+            assert!(matches!(fast_outcome, PipelineOutcome::Deliver { .. }));
         }
     }
 }

@@ -575,11 +575,18 @@ pub(crate) fn local_models_response(preview: bool, url: &str, selected: String) 
             let value = json!({"models":models,"selected":selected,"available":true,"error":error});
             (value, Some(models), true)
         }
-        Err(error) => (
-            json!({"models":[],"selected":selected,"available":false,"error":error}),
-            Some(Vec::new()),
-            false,
-        ),
+        Err(error) => {
+            let disk_models = if preview {
+                Vec::new()
+            } else {
+                cleanup::installed_ollama_models_on_disk()
+            };
+            (
+                json!({"models": &disk_models, "selected": selected, "available": false, "error": error}),
+                Some(disk_models),
+                false,
+            )
+        }
     }
 }
 

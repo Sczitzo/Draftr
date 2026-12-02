@@ -118,6 +118,13 @@ pub(crate) enum LocalAiStripState {
         label: String,
         model_name: Option<String>,
     },
+    OllamaReady {
+        label: String,
+        model_name: Option<String>,
+    },
+    OllamaOfflineInstalled {
+        label: String,
+    },
     NotInstalled {
         label: String,
     },
@@ -125,6 +132,7 @@ pub(crate) enum LocalAiStripState {
 
 pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
     let st = view.local_llm_status;
+    let backend = view.settings.local_ai_backend;
     if st.running {
         let model_id = st
             .model_id
@@ -151,12 +159,54 @@ pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
                 idle_unload_secs: st.idle_unload_secs,
             }
         }
-    } else if st.runtime_installed && !view.installed_local_llm_ids.is_empty() {
-        let model_name = crate::local_llm::find_catalog_entry(&view.settings.local_ai_model_id)
-            .map(|e| e.name.to_owned());
+    } else if backend != crate::storage::LocalAiBackend::Ollama
+        && st.runtime_installed
+        && !view.installed_local_llm_ids.is_empty()
+    {
+        let model_name = if view
+            .installed_local_llm_ids
+            .contains(&view.settings.local_ai_model_id)
+        {
+            crate::local_llm::find_catalog_entry(&view.settings.local_ai_model_id)
+                .map(|e| e.name.to_owned())
+        } else {
+            crate::local_llm::LOCAL_LLM_CATALOG
+                .iter()
+                .find(|e| view.installed_local_llm_ids.contains(e.id))
+                .map(|e| e.name.to_owned())
+        };
         LocalAiStripState::ReadyIdle {
             label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
             model_name,
+        }
+    } else if backend != crate::storage::LocalAiBackend::BuiltIn
+        && view.ollama_available
+        && !view.models.is_empty()
+    {
+        let active_model = view
+            .models
+            .iter()
+            .find(|m| m.as_str() == view.settings.local_model.trim())
+            .or_else(|| view.models.first())
+            .cloned();
+        LocalAiStripState::OllamaReady {
+            label: "Ollama: Ready".to_owned(),
+            model_name: active_model,
+        }
+    } else if backend != crate::storage::LocalAiBackend::BuiltIn
+        && !view.ollama_available
+        && !view.models.is_empty()
+    {
+        LocalAiStripState::OllamaOfflineInstalled {
+            label: format!("Ollama offline · {} installed", view.models.len()),
+        }
+    } else if backend == crate::storage::LocalAiBackend::Ollama {
+        LocalAiStripState::OllamaOfflineInstalled {
+            label: if view.ollama_available {
+                "Ollama: no models installed".to_owned()
+            } else {
+                "Ollama offline · no local models".to_owned()
+            },
         }
     } else {
         LocalAiStripState::NotInstalled {
@@ -565,8 +615,12 @@ fn render_local_ai_status_strip(
 ) {
     let strip_state = local_ai_strip_state(view);
     let dot_color = match &strip_state {
-        LocalAiStripState::LoadedGpu { .. } => p.amber,
-        LocalAiStripState::LoadedCpu { .. } | LocalAiStripState::ReadyIdle { .. } => p.green,
+        LocalAiStripState::LoadedGpu { .. } | LocalAiStripState::OllamaOfflineInstalled { .. } => {
+            p.amber
+        }
+        LocalAiStripState::LoadedCpu { .. }
+        | LocalAiStripState::ReadyIdle { .. }
+        | LocalAiStripState::OllamaReady { .. } => p.green,
         LocalAiStripState::NotInstalled { .. } => p.muted,
     };
 
@@ -611,10 +665,20 @@ fn render_local_ai_status_strip(
                             actions.push(UiAction::UnloadLocalAiNow);
                         }
                     }
-                    LocalAiStripState::ReadyIdle { label, model_name } => {
+                    LocalAiStripState::ReadyIdle { label, model_name }
+                    | LocalAiStripState::OllamaReady { label, model_name } => {
                         ui.label(RichText::new(label).size(12.5).strong().color(p.fg));
                         if let Some(name) = model_name {
                             widgets::badge(ui, p, name, Some(p.green));
+                        }
+                    }
+                    LocalAiStripState::OllamaOfflineInstalled { label } => {
+                        ui.label(RichText::new(label).size(12.5).color(p.fg));
+                        if widgets::secondary_btn(ui, p, "Voice & AI", true)
+                            .on_hover_text("Open Settings -> Voice & AI to switch backend or start Ollama")
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
                         }
                     }
                     LocalAiStripState::NotInstalled { label } => {
@@ -7816,6 +7880,53 @@ mod tests {
         assert!(joined.contains("Local AI: Loaded (~1550 MB VRAM)"));
         assert!(joined.contains("Unload GPU"));
         assert_no_tofu_glyphs(&joined, "Active call + Local AI strip");
+
+        // 4. Ollama ready & offline-installed states respect LocalAiBackend preference
+        let ollama_models = Box::leak(Box::new(vec![
+            "qwen3.5:4b".to_owned(),
+            "llama3.2:latest".to_owned(),
+        ]));
+        let settings_ollama = Box::leak(Box::new(crate::storage::Settings {
+            local_model: "qwen3.5:4b".into(),
+            local_ai_backend: crate::storage::LocalAiBackend::Ollama,
+            ..crate::storage::Settings::default()
+        }));
+        let mut v4 = make_view(ready_status, installed_ref, None);
+        v4.settings = settings_ollama;
+        v4.models = ollama_models;
+        v4.ollama_available = true;
+        assert_eq!(
+            local_ai_strip_state(&v4),
+            LocalAiStripState::OllamaReady {
+                label: "Ollama: Ready".into(),
+                model_name: Some("qwen3.5:4b".into()),
+            }
+        );
+
+        v4.ollama_available = false;
+        assert_eq!(
+            local_ai_strip_state(&v4),
+            LocalAiStripState::OllamaOfflineInstalled {
+                label: "Ollama offline · 2 installed".into(),
+            }
+        );
+
+        let empty_models: Vec<String> = Vec::new();
+        let empty_ref: &'static [String] = Box::leak(Box::new(empty_models));
+        v4.models = empty_ref;
+        assert_eq!(
+            local_ai_strip_state(&v4),
+            LocalAiStripState::OllamaOfflineInstalled {
+                label: "Ollama offline · no local models".into(),
+            }
+        );
+        v4.ollama_available = true;
+        assert_eq!(
+            local_ai_strip_state(&v4),
+            LocalAiStripState::OllamaOfflineInstalled {
+                label: "Ollama: no models installed".into(),
+            }
+        );
     }
 
     #[test]
