@@ -780,6 +780,7 @@ impl DraftrApp {
         }
 
         let mut lantern_state = lantern::State::default();
+        lantern_state.set_style(settings.lantern_style);
         lantern_state.set_demo_mode(preview);
         lantern_state.set_exclude_from_capture(settings.exclude_from_capture);
 
@@ -2838,6 +2839,10 @@ impl DraftrApp {
                     let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
                     self.settings.zoom = snapped;
                     self.settings_ui.zoom_draft = None;
+                }
+                UiAction::SetLanternStyle(style) => {
+                    self.settings.lantern_style = style;
+                    self.lantern.set_style(style);
                 }
                 UiAction::SetPromptTarget(t) => self.settings.prompt_target = t,
                 UiAction::SetPromptEngine(p) => self.settings.prompt_engine = p,
@@ -6740,6 +6745,7 @@ impl DraftrApp {
             status,
         };
         let t = ctx.input(|i| i.time);
+        self.lantern.set_style(self.settings.lantern_style);
         self.lantern.update(&card, t, self.core.level(), self.lantern_animation);
         let size = self.lantern.size(ctx, lantern::work_area_size(ctx, snap.anchor), &card);
         let title = self.lantern.window_title();
@@ -7001,6 +7007,7 @@ impl eframe::App for DraftrApp {
                 status: "",
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
+            self.lantern.set_style(self.settings.lantern_style);
             self.lantern.update(&card, t, 0.092, true);
             self.lantern.draw(ctx, &card, t, true);
             self.screenshot_step(ctx);

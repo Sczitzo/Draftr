@@ -22,6 +22,7 @@ mod gemini_live;
 mod history_icon;
 mod insights;
 mod lantern;
+mod lantern_anim;
 mod local_llm;
 mod mark;
 mod mcp;

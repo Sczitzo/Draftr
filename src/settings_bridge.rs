@@ -1,4 +1,5 @@
 use crate::engine::{Cmd, Core, Phase};
+use crate::lantern_anim::LanternStyle;
 use crate::storage::{
     self, Destination, Hotkey, PromptProvider, PromptTarget, Settings, SpeechChoice, Style,
 };
@@ -141,6 +142,7 @@ fn settings_view(settings: &Settings) -> Value {
         "destination": destination_id(settings.destination),
         "live_preview": settings.live_preview,
         "floating_card": settings.floating_card,
+        "lantern_style": settings.lantern_style.id(),
         "sounds": settings.sounds,
         "restore_clipboard": settings.restore_clipboard,
         "quiet_mode": settings.quiet_mode,
@@ -363,6 +365,10 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             }
             ("live_preview", _, Some(on)) => s.live_preview = on,
             ("floating_card", _, Some(on)) => s.floating_card = on,
+            ("lantern_style", Some(id), _) => {
+                let Some(style) = LanternStyle::from_id(id) else { return false };
+                s.lantern_style = style;
+            }
             ("sounds", _, Some(on)) => s.sounds = on,
             ("restore_clipboard", _, Some(on)) => s.restore_clipboard = on,
             ("quiet_mode", _, Some(on)) => s.quiet_mode = on,
@@ -910,7 +916,18 @@ mod tests {
         assert_eq!(get()["destination"], "last_app");
         assert_eq!(get()["sounds"], true);
         assert_eq!(get()["floating_card"], true);
+        assert_eq!(get()["lantern_style"], "word_plotter");
         assert_eq!(get()["restore_clipboard"], true);
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("lantern_style"), json!("lorenz")]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("lantern_style"), json!("not_a_style")]),
+            Some(json!(false))
+        );
+        assert_eq!(get()["lantern_style"], "lorenz");
 
         assert_eq!(
             call(&core, "set_setting", &[json!("destination"), json!("workspace")]),

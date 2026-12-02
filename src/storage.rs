@@ -345,6 +345,8 @@ pub struct Settings {
     pub creator_mode: bool,
     #[serde(default = "default_sound_pack")]
     pub sound_pack: String,
+    #[serde(default)]
+    pub lantern_style: crate::lantern_anim::LanternStyle,
 }
 
 pub const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
@@ -494,6 +496,7 @@ impl Default for Settings {
             stacked_messages: false,
             creator_mode: false,
             sound_pack: default_sound_pack(),
+            lantern_style: crate::lantern_anim::LanternStyle::default(),
         }
     }
 }
@@ -1547,6 +1550,10 @@ mod tests {
         assert!(!legacy_settings.stacked_messages);
         assert!(!legacy_settings.creator_mode);
         assert_eq!(legacy_settings.sound_pack, "default");
+        assert_eq!(
+            legacy_settings.lantern_style,
+            crate::lantern_anim::LanternStyle::WordPlotter
+        );
 
         // Explicit overrides for true-default fields must take effect.
         let overrides: Settings = serde_json::from_str(
@@ -1568,7 +1575,8 @@ mod tests {
                 "checklist_dismissed": true,
                 "stacked_messages": true,
                 "creator_mode": true,
-                "sound_pack": "studio"
+                "sound_pack": "studio",
+                "lantern_style": "lorenz"
             }"#,
         )
         .unwrap();
@@ -1590,5 +1598,9 @@ mod tests {
         assert!(overrides.stacked_messages);
         assert!(overrides.creator_mode);
         assert_eq!(overrides.sound_pack, "studio");
+        assert_eq!(
+            overrides.lantern_style,
+            crate::lantern_anim::LanternStyle::Lorenz
+        );
     }
 }

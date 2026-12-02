@@ -105,7 +105,7 @@ impl SettingsSection {
         match self {
             Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages",
             Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits snippets voice triggers expansion templates",
-            Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode",
+            Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto",
             Self::Integrations => "integrations mcp model context protocol claude desktop cursor antigravity vscode cli command line deep links protocol hkcu vibe coding workspace symbols call auto detect zoom teams discord slack capture exclusion screen share",
@@ -427,6 +427,8 @@ pub struct SettingsUiState {
     pub mcp_test_status: Option<Result<String, String>>,
     pub zoom_draft: Option<f32>,
     pub idle_unload_draft: Option<u64>,
+    pub lantern_preview: crate::lantern_anim::VoiceAnimState,
+    pub lantern_preview_t: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -886,6 +888,7 @@ pub enum UiAction {
     SetTheme(ThemeId),
     SetLayout(LayoutId),
     SetZoom(f32),
+    SetLanternStyle(crate::lantern_anim::LanternStyle),
     SetPromptTarget(PromptTarget),
     SetPromptEngine(PromptProvider),
     SetPromptJudge(PromptProvider),

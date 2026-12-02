@@ -4,6 +4,7 @@
 use crate::app::Page;
 use crate::app_tone::TonePreset;
 use crate::automation;
+use crate::lantern_anim::{LanternStyle, VoicePalette};
 use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
 use crate::storage::{
@@ -2967,6 +2968,127 @@ fn render_appearance(
             actions.push(UiAction::ToggleSidebarCollapsed);
         }
     });
+
+    ui.add_space(12.0);
+
+    // Lantern voice animation picker with live preview
+    let cur_style = view.settings.lantern_style;
+    widgets::frame_titled(
+        ui,
+        p,
+        "Lantern voice animation",
+        Some(cur_style.label()),
+        false,
+        |ui| {
+            let animated = crate::lantern::animations_enabled();
+            let now_t = ui.input(|i| i.time);
+            let dt = if state.lantern_preview_t > 0.0 {
+                (now_t - state.lantern_preview_t).clamp(0.0, 0.05) as f32
+            } else {
+                0.016
+            };
+            state.lantern_preview_t = now_t;
+
+            // Synthetic speaking cadence + rotating sample keywords so the live preview
+            // demonstrates fast draw, ~2.0s viewing hold, and slow fade-out right in Settings.
+            let cycle = now_t % 3.4;
+            let energy = if cycle < 2.1 {
+                let syl = 0.5 + 0.5 * ((now_t * 13.5).sin() as f32);
+                (0.28 + 0.62 * syl).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let sample_words = ["rocket", "coffee", "house", "star"];
+            let kw_idx = ((now_t / 3.4).floor() as usize) % sample_words.len();
+            state
+                .lantern_preview
+                .step(cur_style, sample_words[kw_idx], energy, dt, animated);
+            if animated {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            }
+
+            let mut selected = cur_style;
+            let mut style_changed = false;
+            let opts: Vec<(LanternStyle, &str)> = LanternStyle::ALL
+                .into_iter()
+                .map(|st| (st, st.label()))
+                .collect();
+            let pal = VoicePalette::from_theme(p);
+            let avail = ui.available_width();
+
+            let mut draw_controls = |ui: &mut Ui, selected: &mut LanternStyle, width: f32| {
+                ui.label(
+                    RichText::new("Voice indicator style")
+                        .size(13.0)
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.add_space(4.0);
+                if widgets::styled_combo(
+                    ui,
+                    "settings_lantern_style",
+                    selected,
+                    selected.label(),
+                    width.min(280.0).max(170.0),
+                    &opts,
+                ) {
+                    style_changed = true;
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(selected.description())
+                            .size(12.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            };
+
+            if avail >= 400.0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    let (preview_rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), egui::Sense::hover());
+                    state.lantern_preview.draw(
+                        ui.painter(),
+                        preview_rect.center(),
+                        84.0,
+                        selected,
+                        energy,
+                        now_t as f32,
+                        animated,
+                        &pal,
+                    );
+                    let rest_w = (ui.available_width()).max(170.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(rest_w);
+                        draw_controls(ui, &mut selected, rest_w);
+                    });
+                });
+            } else {
+                ui.vertical(|ui| {
+                    let (preview_rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), egui::Sense::hover());
+                    state.lantern_preview.draw(
+                        ui.painter(),
+                        preview_rect.center(),
+                        84.0,
+                        selected,
+                        energy,
+                        now_t as f32,
+                        animated,
+                        &pal,
+                    );
+                    ui.add_space(8.0);
+                    draw_controls(ui, &mut selected, avail);
+                });
+            }
+
+            if style_changed {
+                state.lantern_preview.reset();
+                actions.push(UiAction::SetLanternStyle(selected));
+            }
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------

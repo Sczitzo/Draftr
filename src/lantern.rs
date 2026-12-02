@@ -1,5 +1,6 @@
 //! Compact recording card shared by the floating window and its sample capture.
 
+use crate::lantern_anim::{LanternStyle, VoiceAnimState, VoicePalette};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
@@ -122,6 +123,9 @@ pub struct State {
     last_frame: Option<f64>,
     height: f32,
     avoid: Avoidance,
+    style: LanternStyle,
+    anim: VoiceAnimState,
+    animated: bool,
     exclude_from_capture: bool,
     demo_mode: bool,
     #[cfg(windows)]
@@ -133,6 +137,14 @@ pub struct State {
 }
 
 impl State {
+    /// Selects the active Lantern voice-indicator animation style.
+    pub fn set_style(&mut self, style: LanternStyle) {
+        if self.style != style {
+            self.style = style;
+            self.anim.reset();
+        }
+    }
+
     /// Toggles `WDA_EXCLUDEFROMCAPTURE` on the Lantern window (bypassed automatically in demo/screenshot mode).
     #[allow(dead_code)]
     pub fn set_exclude_from_capture(&mut self, exclude: bool) {
@@ -161,10 +173,8 @@ impl State {
     }
 
     pub fn repaint_delay(&self, recording: bool) -> Duration {
-        if self.avoid.needs_fast_frame() {
+        if recording || self.avoid.needs_fast_frame() {
             Duration::from_millis(16)
-        } else if recording {
-            Duration::from_millis(40)
         } else {
             Duration::from_millis(50)
         }
@@ -176,10 +186,12 @@ impl State {
         } else {
             self.window_seq
         };
+        let style = self.style;
         let exclude_from_capture = self.exclude_from_capture;
         let demo_mode = self.demo_mode;
         *self = Self {
             window_seq,
+            style,
             exclude_from_capture,
             demo_mode,
             ..Self::default()
@@ -188,6 +200,7 @@ impl State {
 
     pub fn update(&mut self, card: &Card<'_>, t: f64, level: f32, animated: bool) {
         if self.generation != Some(card.generation) {
+            let style = self.style;
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
             #[cfg(windows)]
@@ -195,6 +208,7 @@ impl State {
             *self = Self {
                 generation: Some(card.generation),
                 window_seq: self.window_seq,
+                style,
                 exclude_from_capture,
                 demo_mode,
                 #[cfg(windows)]
@@ -202,10 +216,18 @@ impl State {
                 ..Self::default()
             };
         }
-        if !card.recording || !animated {
+        self.animated = animated;
+        if !card.recording {
             self.energy = 0.0;
             self.levels = [0.0; 5];
             self.last_frame = None;
+            return;
+        }
+        if !animated {
+            self.energy = 0.0;
+            self.levels = [0.0; 5];
+            self.last_frame = None;
+            self.anim.step(self.style, card.text, 0.0, 0.0, false);
             return;
         }
         self.levels.rotate_left(1);
@@ -217,8 +239,9 @@ impl State {
         let elapsed = self
             .last_frame
             .replace(t)
-            .map_or(0.04, |last| (t - last).clamp(0.0, 0.1)) as f32;
+            .map_or(0.016, |last| (t - last).clamp(0.0, 0.05)) as f32;
         self.energy = smooth_voice(self.energy, &self.levels, elapsed);
+        self.anim.step(self.style, card.text, self.energy, elapsed, animated);
     }
 
     pub fn size(&mut self, ctx: &egui::Context, work: egui::Vec2, card: &Card<'_>) -> egui::Vec2 {
@@ -258,7 +281,17 @@ impl State {
             let footer_top = rect.bottom() - FOOTER;
             if card.recording {
                 let center = rect.left_top() + vec2(14.0 + 42.0, 6.0 + 42.0);
-                draw_voice(&painter, center, self.energy, t as f32);
+                let pal = VoicePalette::for_lantern();
+                self.anim.draw(
+                    &painter,
+                    center,
+                    84.0,
+                    self.style,
+                    self.energy,
+                    t as f32,
+                    self.animated,
+                    &pal,
+                );
                 let x = center.x + 54.0;
                 painter.text(pos2(x, center.y - 6.0), Align2::LEFT_BOTTOM, "Listening", FontId::new(16.0, FontFamily::Name("humanist".into())), TEXT);
                 painter.text(pos2(x, center.y - 2.0), Align2::LEFT_TOP, card.caption, FontId::proportional(13.0), MUTED);
@@ -1392,29 +1425,6 @@ fn smooth_voice(energy: f32, recent: &[f32], elapsed: f32) -> f32 {
         0.0
     } else {
         next
-    }
-}
-
-fn draw_voice(painter: &egui::Painter, center: egui::Pos2, energy: f32, t: f32) {
-    let points = (0..=48)
-        .map(|step| {
-            let angle = step as f32 / 48.0 * std::f32::consts::TAU;
-            let wobble = energy
-                * 0.75
-                * (2.3 * (3.0 * angle + t * 4.4).sin() + 1.1 * (5.0 * angle - t * 3.2).sin());
-            let radius = 31.0 + energy * 1.3 + wobble;
-            center + vec2(angle.cos(), angle.sin()) * radius
-        })
-        .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(1.8_f32, ACCENT)));
-    for (i, size) in [6.0, 11.0, 15.0, 11.0, 6.0].into_iter().enumerate() {
-        let x = center.x - 14.0 + i as f32 * 7.0;
-        let half = 2.0 + energy * size * (0.85 + 0.15 * (t * 12.0 - i as f32 * 0.8).sin());
-        painter.rect_filled(
-            Rect::from_center_size(pos2(x, center.y), vec2(4.0, 2.0 * half + 4.0)),
-            2.0,
-            ACCENT,
-        );
     }
 }
 
