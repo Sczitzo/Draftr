@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Standard average typing baseline used to estimate time saved by voice dictation.
 pub const TYPING_BASELINE_WPM: f64 = 40.0;
-/// Number of days in the 16-week activity heatmap (`16 * 7`).
-pub const HEATMAP_DAYS_16W: usize = 112;
+/// Number of calendar weeks in the Insights activity heatmap (`Sun..Sat` aligned).
+pub const HEATMAP_WEEKS: usize = 16;
+/// Maximum number of days displayed in the 16-week activity heatmap (`16 * 7`).
+pub const HEATMAP_DAYS_16W: usize = HEATMAP_WEEKS * 7;
 
 /// High-level application usage bucket for Insights breakdowns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -835,8 +837,10 @@ fn compute_streaks(daily_counts: &BTreeMap<i64, (u64, u32)>, today_days: i64) ->
 }
 
 fn build_heatmap_16w(daily_counts: &BTreeMap<i64, (u64, u32)>, today_days: i64) -> Vec<HeatmapCell> {
-    let start_day = today_days - (HEATMAP_DAYS_16W as i64 - 1);
-    let mut active_words: Vec<u64> = (0..HEATMAP_DAYS_16W)
+    let today_wd = i64::from(weekday_from_days(today_days));
+    let start_day = today_days - today_wd - ((HEATMAP_WEEKS as i64 - 1) * 7);
+    let num_days = (today_days - start_day + 1) as usize;
+    let mut active_words: Vec<u64> = (0..num_days)
         .filter_map(|i| {
             let day = start_day + i as i64;
             let (words, dicts) = daily_counts.get(&day).copied().unwrap_or((0, 0));
@@ -862,8 +866,8 @@ fn build_heatmap_16w(daily_counts: &BTreeMap<i64, (u64, u32)>, today_days: i64) 
     let q2 = quantile(2, 4);
     let q3 = quantile(3, 4);
 
-    let mut cells = Vec::with_capacity(HEATMAP_DAYS_16W);
-    for i in 0..HEATMAP_DAYS_16W {
+    let mut cells = Vec::with_capacity(num_days);
+    for i in 0..num_days {
         let day = start_day + i as i64;
         let (words, dictations) = daily_counts.get(&day).copied().unwrap_or((0, 0));
         let score = if words > 0 { words } else if dictations > 0 { 1 } else { 0 };
@@ -1008,13 +1012,33 @@ pub fn render_insights_card_png(
         Rgba([68, 145, 232, 255]),
         Rgba([102, 184, 255, 255]),
     ];
-    for (idx, cell) in snapshot.heatmap_16w.iter().take(HEATMAP_DAYS_16W).enumerate() {
+    let future_outline = Rgba([28, 56, 94, 255]);
+    let drawn_days = snapshot.heatmap_16w.len().min(HEATMAP_DAYS_16W);
+    for (idx, cell) in snapshot.heatmap_16w.iter().take(drawn_days).enumerate() {
         let col = (idx / 7) as u32;
         let row = (idx % 7) as u32;
         let px = grid_x + col * (cell_size + cell_gap);
         let py = grid_y + row * (cell_size - 2);
+        let cell_h = cell_size - 6;
+        let is_today = idx + 1 == drawn_days;
         let color = level_colors[usize::from(cell.level.min(4))];
-        fill_rect(&mut img, px, py, cell_size, cell_size - 6, color);
+        if is_today {
+            if cell.level >= 2 {
+                fill_rect(&mut img, px + 2, py + 2, cell_size - 4, cell_h - 4, color);
+            } else {
+                fill_rect(&mut img, px, py, cell_size, cell_h, color);
+            }
+            draw_rect_outline(&mut img, px, py, cell_size, cell_h, fg);
+        } else {
+            fill_rect(&mut img, px, py, cell_size, cell_h, color);
+        }
+    }
+    for idx in drawn_days..HEATMAP_DAYS_16W {
+        let col = (idx / 7) as u32;
+        let row = (idx % 7) as u32;
+        let px = grid_x + col * (cell_size + cell_gap);
+        let py = grid_y + row * (cell_size - 2);
+        draw_rect_outline(&mut img, px, py, cell_size, cell_size - 6, future_outline);
     }
 
     // 7. Right panel: Top Categories & Rhythm
@@ -1373,7 +1397,8 @@ mod tests {
         assert_eq!(snap.longest_streak_days, 2); // Nov 27-28 and Nov 30-Dec 1
         assert_eq!(snap.active_days_last_30, 4);
         assert_eq!(snap.total_apps_used, 4);
-        assert_eq!(snap.heatmap_16w.len(), HEATMAP_DAYS_16W);
+        // "2026-12-01" is Tuesday (weekday 2) -> 15 full weeks + 3 days = 108 cells, starting on Sunday.
+        assert_eq!(snap.heatmap_16w.len(), (HEATMAP_WEEKS - 1) * 7 + 3);
         assert_eq!(snap.heatmap_16w.last().unwrap().date, "2026-12-01");
         assert!(snap.heatmap_16w.last().unwrap().level >= 1);
         assert_eq!(snap.meeting_count, 1);
@@ -1405,7 +1430,7 @@ mod tests {
         let empty = compute_insights(&[], MeetingStats::default(), None, "2026-12-01 12:00", 0);
         assert_eq!(empty.total_words, 0);
         assert_eq!(empty.current_streak_days, 0);
-        assert_eq!(empty.heatmap_16w.len(), HEATMAP_DAYS_16W);
+        assert_eq!(empty.heatmap_16w.len(), (HEATMAP_WEEKS - 1) * 7 + 3);
         assert_eq!(empty.personal_wpm_percentile, None);
         assert!(render_insights_card_png(&empty, &compute_voice_profile(&[], &[])).is_ok());
 
@@ -1457,5 +1482,28 @@ mod tests {
         // Entry 1: legacy fallback estimates >= 2 ("uh", "um")
         assert_eq!(snap.dictionary_fixes, 2);
         assert!(snap.words_corrected >= 7, "words_corrected={}", snap.words_corrected);
+    }
+
+    #[test]
+    fn heatmap_16w_is_sunday_aligned_across_all_weekdays() {
+        for (wd, date) in [
+            (0usize, "2026-11-29"), // Sunday
+            (1, "2026-11-30"),      // Monday
+            (2, "2026-12-01"),      // Tuesday
+            (3, "2026-12-02"),      // Wednesday
+            (4, "2026-12-03"),      // Thursday
+            (5, "2026-12-04"),      // Friday
+            (6, "2026-12-05"),      // Saturday
+        ] {
+            let now_when = format!("{date} 12:00");
+            let snap = compute_insights(&[], MeetingStats::default(), None, &now_when, 0);
+            let expected_len = (HEATMAP_WEEKS - 1) * 7 + (wd + 1);
+            assert_eq!(snap.heatmap_16w.len(), expected_len, "date={date}");
+            assert_eq!(snap.heatmap_16w.last().unwrap().date, date);
+            let first = &snap.heatmap_16w[0].date;
+            let parts: Vec<i32> = first.split('-').map(|s| s.parse().unwrap()).collect();
+            let first_wd = weekday_from_days(days_from_civil(parts[0], parts[1] as u32, parts[2] as u32));
+            assert_eq!(first_wd, 0, "heatmap first day {first} must be Sunday for today={date}");
+        }
     }
 }

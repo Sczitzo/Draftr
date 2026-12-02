@@ -750,23 +750,85 @@ fn render_streak_heatmap_card(
             let cid = ui.make_persistent_id(("heatmap_cell", i));
             let resp = ui.interact(cell_rect, cid, Sense::click());
             let is_selected = insights_ui.selected_day.as_deref() == Some(cell.date.as_str());
+            let is_today = i + 1 == cells.len();
             let fill = p.heatmap_color(cell.level);
-            ui.painter()
-                .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
-            if is_selected || resp.hovered() {
+            if is_today {
+                if cell.level > 0 && layout.cell_size >= 10.0 {
+                    let inner_r = cell_radius.saturating_sub(1).max(1);
+                    ui.painter().rect_filled(
+                        cell_rect.shrink(2.5),
+                        CornerRadius::same(inner_r),
+                        fill,
+                    );
+                } else {
+                    ui.painter()
+                        .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
+                }
                 ui.painter().rect_stroke(
                     cell_rect,
                     CornerRadius::same(cell_radius),
-                    Stroke::new(1.5_f32, if is_selected { p.fg } else { p.accent }),
-                    StrokeKind::Outside,
+                    Stroke::new(1.5_f32, p.heatmap_today_ring()),
+                    StrokeKind::Inside,
                 );
+                if is_selected || resp.hovered() {
+                    ui.painter().rect_stroke(
+                        cell_rect.expand(0.5),
+                        CornerRadius::same(cell_radius),
+                        Stroke::new(1.25_f32, p.accent),
+                        StrokeKind::Outside,
+                    );
+                }
+            } else {
+                ui.painter()
+                    .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
+                if is_selected || resp.hovered() {
+                    ui.painter().rect_stroke(
+                        cell_rect,
+                        CornerRadius::same(cell_radius),
+                        Stroke::new(1.5_f32, if is_selected { p.fg } else { p.accent }),
+                        StrokeKind::Outside,
+                    );
+                }
             }
-            let tip = format_heatmap_tooltip(cell);
+            let tip = format_heatmap_tooltip(cell, is_today);
             let resp = resp
                 .on_hover_text(tip)
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 clicked_date = Some(cell.date.clone());
+            }
+        }
+
+        // Subtle hollow placeholders for remaining upcoming days of the current week
+        // so all 7 rows stay aligned across both left and right edges.
+        if !cells.is_empty() {
+            if let Some((y, m, d)) = cells.last().and_then(|c| parse_ymd(&c.date)) {
+                let today_days = crate::insights::days_from_civil(y, m, d);
+                let total_grid_slots = layout.cols * layout.rows;
+                let end_slot = first_weekday + cells.len();
+                for (offset, slot) in (end_slot..total_grid_slots).enumerate() {
+                    let col = slot / 7;
+                    let row = slot % 7;
+                    let x = grid_rect.left()
+                        + layout.label_w
+                        + col as f32 * (layout.cell_size + layout.gap);
+                    let y_pos = grid_rect.top()
+                        + layout.top_header_h
+                        + row as f32 * (layout.cell_size + layout.gap);
+                    let cell_rect =
+                        Rect::from_min_size(pos2(x, y_pos), vec2(layout.cell_size, layout.cell_size));
+                    ui.painter().rect_stroke(
+                        cell_rect,
+                        CornerRadius::same(cell_radius),
+                        Stroke::new(1.0_f32, p.heatmap_future_stroke()),
+                        StrokeKind::Inside,
+                    );
+                    let future_date =
+                        crate::insights::format_civil_date(today_days + offset as i64 + 1);
+                    let fid = ui.make_persistent_id(("heatmap_future_cell", slot));
+                    ui.interact(cell_rect, fid, Sense::hover())
+                        .on_hover_text(format!("{future_date} - Upcoming"));
+                }
             }
         }
 
@@ -800,8 +862,9 @@ fn render_streak_heatmap_card(
         ui.horizontal_wrapped(|ui| {
             if let Some(sel) = insights_ui.selected_day.as_deref() {
                 if let Some(cell) = cells.iter().find(|c| c.date == sel) {
+                    let is_today = cells.last().map(|c| c.date.as_str()) == Some(sel);
                     ui.label(
-                        RichText::new(format_heatmap_tooltip(cell))
+                        RichText::new(format_heatmap_tooltip(cell, is_today))
                             .size(11.5)
                             .color(p.fg),
                     );
@@ -1608,14 +1671,15 @@ fn register_tour_anchor_rect(ui: &mut Ui, view: &UiView<'_>, anchor_id: &'static
     }
 }
 
-fn format_heatmap_tooltip(cell: &HeatmapCell) -> String {
+fn format_heatmap_tooltip(cell: &HeatmapCell, is_today: bool) -> String {
     let w = format_u64_commas(cell.words);
     let d_lbl = if cell.dictations == 1 {
         "1 dictation".to_owned()
     } else {
         format!("{} dictations", cell.dictations)
     };
-    format!("{} - {w} words ({d_lbl})", cell.date)
+    let today_tag = if is_today { " (Today)" } else { "" };
+    format!("{}{} - {w} words ({d_lbl})", cell.date, today_tag)
 }
 
 fn format_u64_commas(n: u64) -> String {
@@ -1676,6 +1740,18 @@ mod tests {
     use crate::storage::HistoryEntry;
     use crate::theme::ThemeId;
     use crate::voice_profile::compute_voice_profile;
+
+    fn collect_texts(shape: &Shape, out: &mut Vec<String>) {
+        match shape {
+            Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
 
     #[test]
     fn wpm_arc_fraction_clamps_bounds_and_non_finite_values() {
@@ -1838,18 +1914,6 @@ mod tests {
         let mut history_ui = HistoryUiState::default();
         let mut actions = Vec::new();
 
-        fn collect_texts(shape: &Shape, out: &mut Vec<String>) {
-            match shape {
-                Shape::Text(t) => out.push(t.galley.text().to_owned()),
-                Shape::Vec(v) => {
-                    for s in v {
-                        collect_texts(s, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-
         for (tab, size, check_bottom) in [
             (InsightsTab::Overview, vec2(900.0, 1200.0), true),
             (InsightsTab::Overview, vec2(480.0, 760.0), false),
@@ -1906,6 +1970,85 @@ mod tests {
                         assert!(texts.iter().any(|t| t.contains("Ship faster today")));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn heatmap_tooltip_marks_today_and_past_days() {
+        let cell = crate::insights::HeatmapCell {
+            date: "2026-12-01".into(),
+            words: 1_250,
+            dictations: 3,
+            level: 4,
+        };
+        let past = format_heatmap_tooltip(&cell, false);
+        assert_eq!(past, "2026-12-01 - 1,250 words (3 dictations)");
+        let today = format_heatmap_tooltip(&cell, true);
+        assert_eq!(today, "2026-12-01 (Today) - 1,250 words (3 dictations)");
+    }
+
+    #[test]
+    fn streak_heatmap_card_aligns_columns_and_renders_today_ring() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        for theme in [ThemeId::CadPaper, ThemeId::ClassicBlueprint] {
+            let p = theme.palette();
+            crate::theme::apply(&ctx, &p, 1.0);
+            for (entries, width) in [
+                (Vec::new(), 360.0_f32), // today level == 0 at compact width
+                (
+                    vec![HistoryEntry {
+                        when: "2026-12-01 10:00".into(),
+                        unix: 1_796_148_000,
+                        raw: "test alignment and today ring".into(),
+                        cleaned: "Test alignment and today ring.".into(),
+                        seconds: 4.0,
+                        app_name: "Code.exe".into(),
+                        ..Default::default()
+                    }],
+                    820.0_f32, // today level == 4 at wide width
+                ),
+            ] {
+                let snap = compute_insights(&entries, MeetingStats::default(), None, "2026-12-01 12:00", 0);
+                // Sunday-aligned start means 2026-12-01 (Tue) starts 15 weeks prior on Sunday -> 108 cells.
+                assert_eq!(snap.heatmap_16w.len(), 108);
+                let mut ui_state = InsightsUiState {
+                    selected_day: Some("2026-12-01".into()),
+                    ..Default::default()
+                };
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_streak_heatmap_card(ui, &p, &snap, &mut ui_state);
+                        });
+                    },
+                );
+                let mut texts = Vec::new();
+                for clipped in &out.shapes {
+                    collect_texts(&clipped.shape, &mut texts);
+                }
+                assert!(
+                    texts.iter().any(|t| t.contains("2026-12-01 (Today)")),
+                    "expected Today label for width={width} theme={:?}",
+                    theme
+                );
             }
         }
     }

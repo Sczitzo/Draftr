@@ -579,6 +579,18 @@ impl Palette {
         blend(self.surface2, self.accent, t)
     }
 
+    /// High-contrast ring color marking today's cell on the Insights activity heatmap.
+    #[allow(dead_code)]
+    pub fn heatmap_today_ring(&self) -> Color32 {
+        self.fg
+    }
+
+    /// Subtle stroke for upcoming days in the final Sunday–Saturday week of the heatmap.
+    #[allow(dead_code)]
+    pub fn heatmap_future_stroke(&self) -> Color32 {
+        blend(self.card_composite_bg(), self.line, 0.35)
+    }
+
     /// WCAG-AA UI-contrast (`>= 3.0:1`) folder badge dot color for slots `0..=4`.
     #[allow(dead_code)]
     pub fn folder_dot(&self, slot: u8) -> Color32 {
@@ -940,7 +952,8 @@ mod tests {
             assert!(sb_bar_nav_cr >= 3.0, "{name}: sidebar accent bar vs nav = {sb_bar_nav_cr:.2} (< 3.0)");
             assert!(sb_bar_act_cr >= 3.0, "{name}: sidebar accent bar vs active fill = {sb_bar_act_cr:.2} (< 3.0)");
 
-            // Heatmap legend: level 0 == surface2, level 4 == accent, peak cell >= 3.0:1 vs card & empty cell.
+            // Heatmap legend: level 0 == surface2, level 4 == accent, peak cell >= 3.0:1 vs card & empty cell;
+            // today's outline ring >= 4.5:1 against both card background and level-0 cell fill.
             let hm0 = p.heatmap_color(0);
             let hm4 = p.heatmap_color(4);
             assert_eq!(hm0, p.surface2, "{name}: heatmap level 0 must equal surface2");
@@ -950,6 +963,11 @@ mod tests {
             let hm_vs_empty = contrast_ratio(hm4, hm0);
             assert!(hm_vs_card >= 3.0, "{name}: heatmap level 4 vs card = {hm_vs_card:.2} (< 3.0)");
             assert!(hm_vs_empty >= 3.0, "{name}: heatmap level 4 vs level 0 = {hm_vs_empty:.2} (< 3.0)");
+            let today_ring = p.heatmap_today_ring();
+            let ring_vs_card = contrast_ratio(today_ring, p.card_composite_bg());
+            let ring_vs_empty = contrast_ratio(today_ring, hm0);
+            assert!(ring_vs_card >= 4.5, "{name}: heatmap today ring vs card = {ring_vs_card:.2} (< 4.5)");
+            assert!(ring_vs_empty >= 4.5, "{name}: heatmap today ring vs level 0 = {ring_vs_empty:.2} (< 4.5)");
 
             // Folder dots (slots 0..=4): >= 3.0:1 UI contrast on cards and sidebar nav.
             for slot in 0u8..=4 {
