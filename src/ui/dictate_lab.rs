@@ -4,7 +4,10 @@
 use crate::app::Page;
 use crate::call_detect::DetectedCall;
 use crate::engine::{EngineState, Phase};
-use crate::storage::{PromptProvider, PromptTarget};
+use crate::storage::{
+    PromptProvider, PromptTarget, Settings, CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS,
+    OPENAI_MODEL_PRESETS,
+};
 use crate::theme::{blend, Palette};
 use crate::tour::{MicQuizState, MicQuizStep, TourRegistry, NOISE_FLOOR_DURATION_SECS};
 use crate::ui::{
@@ -12,9 +15,9 @@ use crate::ui::{
     UiAction, UiView,
 };
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame,
-    Key, Layout, Margin, Modifiers, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Key,
+    Layout, Margin, Modifiers, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke,
+    StrokeKind, TextEdit, Ui, Vec2,
 };
 use std::collections::VecDeque;
 
@@ -823,22 +826,20 @@ fn render_mic_quiz_device_picker(
         } else {
             quiz.selected_mic.as_str()
         };
-        ComboBox::from_id_salt(id_salt)
-            .selected_text(current)
-            .width((ui.available_width() - 96.0).clamp(140.0, 260.0))
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(quiz.selected_mic.is_empty(), "System default")
-                    .clicked()
-                {
-                    actions.push(UiAction::MicQuizSelectMic(String::new()));
+        let combo_w = (ui.max_rect().width() - 96.0).clamp(140.0, 260.0);
+        widgets::bounded_combo(ui, id_salt, current, Some(current), combo_w, |ui| {
+            if ui
+                .selectable_label(quiz.selected_mic.is_empty(), "System default")
+                .clicked()
+            {
+                actions.push(UiAction::MicQuizSelectMic(String::new()));
+            }
+            for m in mics {
+                if ui.selectable_label(quiz.selected_mic == *m, m).clicked() {
+                    actions.push(UiAction::MicQuizSelectMic(m.clone()));
                 }
-                for m in mics {
-                    if ui.selectable_label(quiz.selected_mic == *m, m).clicked() {
-                        actions.push(UiAction::MicQuizSelectMic(m.clone()));
-                    }
-                }
-            });
+            }
+        });
     });
 }
 
@@ -2265,7 +2266,8 @@ fn render_recent_card(
             widgets::hline(ui, p);
             ui.add_space(6.0);
 
-        let icon_map = widgets::build_app_icon_map(view.history);
+        let stored_icons = crate::storage::cached_app_icons();
+        let icon_map = widgets::build_app_icon_map(view.history, &stored_icons);
         let wide_rows = ui.available_width() >= 540.0;
         for (idx, entry) in view.history.iter().rev().take(6).enumerate() {
             if idx > 0 {
@@ -2276,10 +2278,11 @@ fn render_recent_card(
             let text = entry.text();
             let clipped = clip_text(text, 180);
             let time = short_time(&entry.when);
-            let app_icon = entry.app_icon.as_deref().or_else(|| {
-                let key = entry.app_name.trim().to_ascii_lowercase();
-                icon_map.get(&key).copied()
-            });
+            let key = entry.app_name.trim().to_ascii_lowercase();
+            let app_icon = icon_map
+                .get(&key)
+                .copied()
+                .or_else(|| entry.app_icon.as_deref().filter(|s| !s.is_empty()));
 
             if wide_rows {
                 ui.horizontal(|ui| {
@@ -2739,11 +2742,7 @@ fn render_lab_header(
     } else {
         view.settings.engine_local_model.as_str()
     };
-    let writing = provider_model_summary(
-        view.settings.prompt_engine,
-        engine_local,
-        &view.settings.claude_model,
-    );
+    let writing = provider_model_summary(view.settings.prompt_engine, engine_local, view.settings);
     let runtime_tag = if view.settings.prompt_engine == PromptProvider::Local {
         "On-device"
     } else {
@@ -2856,16 +2855,8 @@ fn render_models_popover(
     } else {
         view.settings.judge_local_model.as_str()
     };
-    let writing = provider_model_summary(
-        view.settings.prompt_engine,
-        engine_local,
-        &view.settings.claude_model,
-    );
-    let checking = provider_model_summary(
-        view.settings.prompt_judge,
-        judge_local,
-        &view.settings.claude_model,
-    );
+    let writing = provider_model_summary(view.settings.prompt_engine, engine_local, view.settings);
+    let checking = provider_model_summary(view.settings.prompt_judge, judge_local, view.settings);
     widgets::frame_titled(ui, p, "Active models", None, false, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -2944,10 +2935,14 @@ fn render_models_popover(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 ui.label(RichText::new("Writing:").size(12.0).color(p.muted));
-                ComboBox::from_id_salt("lab_pop_writing_provider")
-                    .width(120.0)
-                    .selected_text(view.settings.prompt_engine.label())
-                    .show_ui(ui, |ui| {
+                let w_prov_lbl = view.settings.prompt_engine.label();
+                widgets::bounded_combo(
+                    ui,
+                    "lab_pop_writing_provider",
+                    w_prov_lbl,
+                    Some(w_prov_lbl),
+                    120.0,
+                    |ui| {
                         for prov in PromptProvider::ALL {
                             if ui
                                 .selectable_label(view.settings.prompt_engine == prov, prov.label())
@@ -2957,26 +2952,43 @@ fn render_models_popover(
                                 actions.push(UiAction::SetPromptEngine(prov));
                             }
                         }
-                    });
+                    },
+                );
                 if view.settings.prompt_engine == PromptProvider::Local && !view.models.is_empty() {
-                    ComboBox::from_id_salt("lab_pop_writing_model")
-                        .width(145.0)
-                        .selected_text(engine_local)
-                        .show_ui(ui, |ui| {
+                    widgets::bounded_combo(
+                        ui,
+                        "lab_pop_writing_model",
+                        engine_local,
+                        Some(engine_local),
+                        145.0,
+                        |ui| {
                             for m in view.models {
                                 if ui.selectable_label(engine_local == m, m).clicked() && engine_local != m {
                                     actions.push(UiAction::SetEngineLocalModel(m.clone()));
                                 }
                             }
-                        });
+                        },
+                    );
+                } else if view.settings.prompt_engine != PromptProvider::Local {
+                    render_lab_cloud_model_combo(
+                        ui,
+                        "lab_pop_writing_cloud_model",
+                        view.settings.prompt_engine,
+                        view.settings,
+                        actions,
+                    );
                 }
 
                 ui.add_space(6.0);
                 ui.label(RichText::new("Checking:").size(12.0).color(p.muted));
-                ComboBox::from_id_salt("lab_pop_checking_provider")
-                    .width(120.0)
-                    .selected_text(view.settings.prompt_judge.label())
-                    .show_ui(ui, |ui| {
+                let c_prov_lbl = view.settings.prompt_judge.label();
+                widgets::bounded_combo(
+                    ui,
+                    "lab_pop_checking_provider",
+                    c_prov_lbl,
+                    Some(c_prov_lbl),
+                    120.0,
+                    |ui| {
                         for prov in PromptProvider::ALL {
                             if ui
                                 .selectable_label(view.settings.prompt_judge == prov, prov.label())
@@ -2986,18 +2998,31 @@ fn render_models_popover(
                                 actions.push(UiAction::SetPromptJudge(prov));
                             }
                         }
-                    });
+                    },
+                );
                 if view.settings.prompt_judge == PromptProvider::Local && !view.models.is_empty() {
-                    ComboBox::from_id_salt("lab_pop_checking_model")
-                        .width(145.0)
-                        .selected_text(judge_local)
-                        .show_ui(ui, |ui| {
+                    widgets::bounded_combo(
+                        ui,
+                        "lab_pop_checking_model",
+                        judge_local,
+                        Some(judge_local),
+                        145.0,
+                        |ui| {
                             for m in view.models {
                                 if ui.selectable_label(judge_local == m, m).clicked() && judge_local != m {
                                     actions.push(UiAction::SetJudgeLocalModel(m.clone()));
                                 }
                             }
-                        });
+                        },
+                    );
+                } else if view.settings.prompt_judge != PromptProvider::Local {
+                    render_lab_cloud_model_combo(
+                        ui,
+                        "lab_pop_checking_cloud_model",
+                        view.settings.prompt_judge,
+                        view.settings,
+                        actions,
+                    );
                 }
             });
         });
@@ -3360,18 +3385,22 @@ fn render_draft_deck_body(
                 .unwrap_or("Current draft");
 
             ui.add_enabled_ui(!busy, |ui| {
-                let combo_w = if narrow_header { 150.0 } else { 160.0 };
-                ComboBox::from_id_salt("lab_revisions_combo")
-                    .width(combo_w)
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
+                let combo_w = if narrow_header { 150.0_f32 } else { 160.0_f32 };
+                widgets::bounded_combo(
+                    ui,
+                    "lab_revisions_combo",
+                    selected_label,
+                    Some(selected_label),
+                    combo_w,
+                    |ui| {
                         for (rev_idx, rev_label) in &state.revisions {
                             let is_cur = state.current_rev == *rev_idx;
                             if ui.selectable_label(is_cur, rev_label).clicked() && !is_cur {
                                 actions.push(UiAction::LabSelectRevision(*rev_idx));
                             }
                         }
-                    });
+                    },
+                );
             });
         } else if !state.version_label.trim().is_empty() {
             ui.label(
@@ -4901,16 +4930,19 @@ fn render_archived_panel(
             .unwrap_or("");
 
         ui.horizontal_wrapped(|ui| {
-            let combo_w = if ui.available_width() < 460.0 {
-                ui.available_width().clamp(150.0, 420.0)
+            let row_w = ui.max_rect().width();
+            let combo_w = if row_w < 460.0 {
+                row_w.clamp(150.0, 420.0)
             } else {
-                (ui.available_width() - 265.0).clamp(150.0, 340.0)
+                (row_w - 265.0).clamp(150.0, 340.0)
             };
-            ComboBox::from_id_salt("lab_archived_drafts")
-                .width(combo_w)
-                .truncate()
-                .selected_text(selected_label)
-                .show_ui(ui, |ui| {
+            widgets::bounded_combo(
+                ui,
+                "lab_archived_drafts",
+                selected_label,
+                Some(selected_label),
+                combo_w,
+                |ui| {
                     for item in &state.archived {
                         ui.selectable_value(
                             &mut state.selected_archived,
@@ -4918,7 +4950,8 @@ fn render_archived_panel(
                             &item.label,
                         );
                     }
-                });
+                },
+            );
 
             let has_sel = !state.selected_archived.is_empty();
             if widgets::ghost_btn(ui, p, "Copy", has_sel && !selected_text.is_empty()).clicked() {
@@ -5828,12 +5861,46 @@ fn draw_status_dot(ui: &mut Ui, color: Color32, pulse: bool, time_secs: f64) {
         .circle_filled(rect.center(), 4.0, color.gamma_multiply(alpha));
 }
 
+fn render_lab_cloud_model_combo(
+    ui: &mut Ui,
+    id: &str,
+    provider: PromptProvider,
+    settings: &Settings,
+    actions: &mut Vec<UiAction>,
+) {
+    let (current, presets): (&str, &[(&str, &str)]) = match provider {
+        PromptProvider::Local => return,
+        PromptProvider::Anthropic => (settings.claude_model.as_str(), CLAUDE_MODEL_PRESETS),
+        PromptProvider::OpenAi => (settings.openai_model.as_str(), OPENAI_MODEL_PRESETS),
+        PromptProvider::Gemini => (settings.gemini_model.as_str(), GEMINI_MODEL_PRESETS),
+    };
+    widgets::bounded_combo(ui, id, current, Some(current), 160.0, |ui| {
+        for &(model_id, label) in presets {
+            if ui.selectable_label(current == model_id, label).clicked() && current != model_id {
+                match provider {
+                    PromptProvider::Anthropic => {
+                        actions.push(UiAction::SetClaudeModel(model_id.to_owned()));
+                        actions.push(UiAction::FlushClaudeModel);
+                    }
+                    PromptProvider::OpenAi => {
+                        actions.push(UiAction::SetOpenAiModel(model_id.to_owned()));
+                    }
+                    PromptProvider::Gemini => {
+                        actions.push(UiAction::SetGeminiModel(model_id.to_owned()));
+                    }
+                    PromptProvider::Local => {}
+                }
+            }
+        }
+    });
+}
+
 fn provider_model_summary(
     provider: PromptProvider,
     local_model: &str,
-    claude_model: &str,
+    settings: &Settings,
 ) -> String {
-    let model = provider.model(local_model, claude_model).trim();
+    let model = provider.model_for_settings(local_model, settings).trim();
     match provider {
         PromptProvider::Local => {
             if model.is_empty() {

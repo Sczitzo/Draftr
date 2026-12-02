@@ -292,10 +292,14 @@ pub fn render_meetings(
                     .find(|t| t.id == state.selected_template_id)
                     .map(|t| t.name.as_str())
                     .unwrap_or("General Sync");
-                ComboBox::from_id_salt("meeting_capture_template")
-                    .width(168.0)
-                    .selected_text(format!("Template: {current_tmpl_name}"))
-                    .show_ui(ui, |ui| {
+                let tmpl_text = format!("Template: {current_tmpl_name}");
+                widgets::bounded_combo(
+                    ui,
+                    "meeting_capture_template",
+                    &tmpl_text,
+                    Some(&tmpl_text),
+                    168.0,
+                    |ui| {
                         for tmpl in view.meeting_templates {
                             let selected = state.selected_template_id == tmpl.id;
                             let resp = ui
@@ -1085,10 +1089,13 @@ fn render_meeting_note_card(
             .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
             .map(|f| f.name.as_str())
             .unwrap_or("No folder");
-        ComboBox::from_id_salt(("meeting_folder", note_id))
-            .width(108.0)
-            .selected_text(cur_folder_name)
-            .show_ui(ui, |ui| {
+        widgets::bounded_combo(
+            ui,
+            ("meeting_folder", note_id),
+            cur_folder_name,
+            Some(cur_folder_name),
+            108.0,
+            |ui| {
                 if ui
                     .selectable_label(current_folder_id.is_none(), "No folder")
                     .clicked()
@@ -1114,7 +1121,8 @@ fn render_meeting_note_card(
                         }
                     });
                 }
-            });
+            },
+        );
 
         // Per-meeting Template dropdown
         let cur_tmpl_name = view
@@ -1123,10 +1131,13 @@ fn render_meeting_note_card(
             .find(|t| t.id == current_template_id)
             .map(|t| t.name.as_str())
             .unwrap_or("General Sync");
-        ComboBox::from_id_salt(("meeting_tmpl", note_id))
-            .width(124.0)
-            .selected_text(cur_tmpl_name)
-            .show_ui(ui, |ui| {
+        widgets::bounded_combo(
+            ui,
+            ("meeting_tmpl", note_id),
+            cur_tmpl_name,
+            Some(cur_tmpl_name),
+            124.0,
+            |ui| {
                 for tmpl in view.meeting_templates {
                     let is_cur = current_template_id == tmpl.id;
                     if ui.selectable_label(is_cur, &tmpl.name).clicked() {
@@ -1137,7 +1148,8 @@ fn render_meeting_note_card(
                         });
                     }
                 }
-            });
+            },
+        );
     });
 
     ui.add_space(8.0);
@@ -1923,7 +1935,8 @@ pub fn render_history(
         });
     } else {
         // Group ALL matched entries first so the Jump-to timeline covers every single day/app
-        let icon_map = widgets::build_app_icon_map(view.history);
+        let stored_icons = crate::storage::cached_app_icons();
+        let icon_map = widgets::build_app_icon_map(view.history, &stored_icons);
         let groups = group_entries(&matched, state.grouping);
         let mut group_starts: Vec<usize> = Vec::with_capacity(groups.len());
         let mut running = 0usize;
@@ -2161,10 +2174,14 @@ fn render_compact_jump_bar(
                 HistoryGrouping::App => k.to_owned(),
             })
             .unwrap_or_else(|| "Select…".into());
-        ComboBox::from_id_salt("history_compact_jump")
-            .width((ui.available_width() - 70.0).clamp(150.0, 280.0))
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
+        let jump_combo_w = (ui.available_width() - 70.0).clamp(150.0, 280.0);
+        widgets::bounded_combo(
+            ui,
+            "history_compact_jump",
+            &selected_text,
+            Some(&selected_text),
+            jump_combo_w,
+            |ui| {
                 for (idx, (key, entries)) in groups.iter().enumerate() {
                     let lbl = match state.grouping {
                         HistoryGrouping::Day => format!("{} ({})", format_day_heading(key), entries.len()),
@@ -2183,7 +2200,8 @@ fn render_compact_jump_bar(
                         ui.ctx().request_repaint();
                     }
                 }
-            });
+            },
+        );
     });
 }
 
@@ -2581,10 +2599,11 @@ fn render_history_entry_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             if show_app && !app.is_empty() {
-                let app_icon = entry.app_icon.as_deref().or_else(|| {
-                    let k = app.to_ascii_lowercase();
-                    icon_map.get(&k).copied()
-                });
+                let k = app.to_ascii_lowercase();
+                let app_icon = icon_map
+                    .get(&k)
+                    .copied()
+                    .or_else(|| entry.app_icon.as_deref().filter(|s| !s.is_empty()));
                 widgets::app_icon(ui, p, app, app_icon, 20.0);
                 ui.label(RichText::new(app).size(13.5).strong().color(p.fg));
             } else {
@@ -2706,7 +2725,8 @@ fn render_history_entry_card(
                             ui.spacing_mut().icon_width = 10.0;
                             ui.spacing_mut().icon_spacing = 3.0;
                             ComboBox::from_id_salt(("hist_tone", entry.unix, id_key))
-                                .width(72.0)
+                                .width(72.0_f32.min(ui.available_width().max(64.0)))
+                                .truncate()
                                 .selected_text(
                                     RichText::new(current_label).size(10.5).color(p.muted),
                                 )

@@ -285,6 +285,25 @@ fn decode_wav_stream(
     Ok(total_samples_16k / SAMPLE_RATE as u64)
 }
 
+/// Decodes a local WAV file into 16 kHz mono `f32` samples (capped at 30 seconds).
+pub(crate) fn decode_wav_to_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
+    const MAX_SAMPLES: usize = SAMPLE_RATE * 30;
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    decode_wav_stream(path, &cancel, |chunk, _, _| {
+        let remain = MAX_SAMPLES.saturating_sub(out.len());
+        if remain > 0 {
+            let take = chunk.len().min(remain);
+            out.extend_from_slice(&chunk[..take]);
+        }
+        Ok(())
+    })
+    .map_err(|e| match e {
+        WavDecodeError::UnsupportedTag(msg) | WavDecodeError::Fatal(msg) => msg,
+    })?;
+    Ok(out)
+}
+
 fn decode_audio_stream(
     path: &Path,
     cancel: &AtomicBool,

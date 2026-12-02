@@ -2,10 +2,11 @@
 
 use crate::theme::{LayoutId, ThemeId};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
@@ -28,6 +29,72 @@ fn default_local_ai_idle_unload_secs() -> u64 {
 fn default_sound_pack() -> String {
     "default".into()
 }
+
+fn default_openai_model() -> String {
+    "gpt-5-mini".into()
+}
+
+fn default_gemini_model() -> String {
+    "gemini-3.5-flash-lite".into()
+}
+
+fn default_speech_language() -> String {
+    "en".into()
+}
+
+pub const SPEECH_LANGUAGE_OPTIONS: &[(&str, &str)] = &[
+    ("en", "English (fastest)"),
+    ("auto", "Auto-detect (slower)"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("pt", "Portuguese"),
+    ("it", "Italian"),
+    ("nl", "Dutch"),
+    ("ja", "Japanese"),
+    ("zh", "Chinese"),
+    ("ko", "Korean"),
+    ("hi", "Hindi"),
+    ("ru", "Russian"),
+    ("pl", "Polish"),
+    ("tr", "Turkish"),
+    ("ar", "Arabic"),
+];
+
+/// Parses a valid speech language (`"auto"` or 2-letter ASCII ISO-639-1 code), rejecting invalid input.
+pub fn parse_speech_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "auto" {
+        return Some(trimmed);
+    }
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Some(trimmed);
+    }
+    None
+}
+
+pub fn normalize_speech_language(raw: &str) -> String {
+    parse_speech_language(raw).unwrap_or_else(|| "en".into())
+}
+
+pub const CLAUDE_MODEL_PRESETS: &[(&str, &str)] = &[
+    ("claude-haiku-5-5", "Claude Haiku 5.5 — Fast & budget"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5 — Balanced quality"),
+    ("claude-opus-5-5", "Claude Opus 5.5 — Deepest reasoning"),
+];
+
+pub const OPENAI_MODEL_PRESETS: &[(&str, &str)] = &[
+    ("gpt-5-mini", "GPT-5 Mini — Fast & budget"),
+    ("gpt-5", "GPT-5 — Flagship quality"),
+    ("gpt-4.1-mini", "GPT-4.1 Mini — Lightweight"),
+    ("gpt-4.1", "GPT-4.1 — Standard"),
+];
+
+pub const GEMINI_MODEL_PRESETS: &[(&str, &str)] = &[
+    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite — Fastest & budget"),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash — Balanced"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash — High quality"),
+];
 
 /// Counts of deterministic and automated fixes applied to a single dictation.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -76,31 +143,60 @@ impl LocalAiBackend {
     }
 }
 
-pub fn validate_claude_model(model: &str) -> Result<String, String> {
+fn validate_cloud_model_id(
+    model: &str,
+    label: &str,
+    required_prefix: Option<&str>,
+    example: &str,
+) -> Result<String, String> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
-        return Err("Claude model cannot be empty.".into());
+        return Err(format!("{label} model cannot be empty."));
     }
     if trimmed.len() > 128 {
-        return Err("Claude model identifier is too long (maximum 128 characters).".into());
+        return Err(format!(
+            "{label} model identifier is too long (maximum 128 characters)."
+        ));
     }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(
-            "Claude model identifier may only contain ASCII letters, digits, '-', '_', and '.'."
-                .into(),
-        );
+        return Err(format!(
+            "{label} model identifier may only contain ASCII letters, digits, '-', '_', and '.'."
+        ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let Some(suffix) = lower.strip_prefix("claude-") else {
-        return Err("Claude model identifier must start with \"claude-\".".into());
-    };
-    if !suffix.bytes().any(|b| b.is_ascii_alphanumeric()) {
-        return Err("Enter a complete Claude model identifier (for example, claude-haiku-5-5).".into());
+    if let Some(prefix) = required_prefix {
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(suffix) = lower.strip_prefix(prefix) else {
+            return Err(format!(
+                "{label} model identifier must start with \"{prefix}\"."
+            ));
+        };
+        if !suffix.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "Enter a complete {label} model identifier (for example, {example})."
+            ));
+        }
     }
     Ok(trimmed.to_owned())
+}
+
+pub fn validate_claude_model(model: &str) -> Result<String, String> {
+    validate_cloud_model_id(model, "Claude", Some("claude-"), "claude-haiku-5-5")
+}
+
+pub fn validate_openai_model(model: &str) -> Result<String, String> {
+    validate_cloud_model_id(model, "OpenAI", None, "gpt-5-mini")
+}
+
+pub fn validate_gemini_model(model: &str) -> Result<String, String> {
+    validate_cloud_model_id(model, "Gemini", Some("gemini-"), "gemini-3.5-flash-lite")
 }
 
 pub fn data_dir() -> PathBuf {
@@ -203,6 +299,15 @@ impl PromptProvider {
     pub fn model<'a>(self, local: &'a str, claude: &'a str) -> &'a str {
         match self { Self::Local => local, Self::Anthropic => claude, Self::OpenAi => "gpt-5-mini", Self::Gemini => "gemini-3.5-flash-lite" }
     }
+
+    pub fn model_for_settings<'a>(self, local: &'a str, settings: &'a Settings) -> &'a str {
+        match self {
+            Self::Local => local,
+            Self::Anthropic => &settings.claude_model,
+            Self::OpenAi => &settings.openai_model,
+            Self::Gemini => &settings.gemini_model,
+        }
+    }
 }
 
 impl PromptTarget {
@@ -283,6 +388,8 @@ pub struct Settings {
     pub whisper_cli: String,
     pub whisper_model: String,
     pub speech_threads: i32,
+    #[serde(default = "default_speech_language")]
+    pub speech_language: String,
 
     pub cleanup: bool,
     pub style: Style,
@@ -297,6 +404,10 @@ pub struct Settings {
 
     pub cloud_enabled: bool,
     pub claude_model: String,
+    #[serde(default = "default_openai_model")]
+    pub openai_model: String,
+    #[serde(default = "default_gemini_model")]
+    pub gemini_model: String,
     pub prompt_engine: PromptProvider,
     pub prompt_judge: PromptProvider,
     pub engine_local_model: String,
@@ -457,6 +568,7 @@ impl Default for Settings {
             whisper_cli: String::new(),
             whisper_model: String::new(),
             speech_threads: default_speech_threads(),
+            speech_language: default_speech_language(),
             cleanup: true,
             style: Style::Tighten,
             ollama_url: "http://127.0.0.1:11434".into(),
@@ -468,6 +580,8 @@ impl Default for Settings {
             app_tone_rules: Vec::new(),
             cloud_enabled: false,
             claude_model: "claude-haiku-5-5".into(),
+            openai_model: default_openai_model(),
+            gemini_model: default_gemini_model(),
             prompt_engine: PromptProvider::Local,
             prompt_judge: PromptProvider::Local,
             engine_local_model: String::new(),
@@ -1070,6 +1184,101 @@ fn append_history_row(path: &Path, entry: &HistoryEntry) -> std::io::Result<()> 
     append_history_row_with_limits(path, entry, HISTORY_ROTATE_BYTES, HISTORY_KEEP_BYTES)
 }
 
+const APP_ICONS_FILE: &str = "app-icons.json";
+const SHARP_APP_ICON_PREFIX: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACA";
+
+pub(crate) fn is_sharp_app_icon(icon_b64: &str) -> bool {
+    icon_b64.starts_with(SHARP_APP_ICON_PREFIX)
+}
+
+fn load_app_icons_from(dir: &Path) -> HashMap<String, String> {
+    let path = dir.join(APP_ICONS_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice::<HashMap<String, String>>(&bytes)
+        .map(|raw| {
+            raw.into_iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim().to_ascii_lowercase();
+                    (!key.is_empty() && !v.is_empty()).then_some((key, v))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn record_app_icon_in(
+    dir: &Path,
+    cache: &mut HashMap<String, String>,
+    app_name: &str,
+    icon_b64: &str,
+) -> bool {
+    let key = app_name.trim().to_ascii_lowercase();
+    if key.is_empty() || icon_b64.is_empty() {
+        return false;
+    }
+    if let Some(prev) = cache.get(&key) {
+        if prev == icon_b64 || is_sharp_app_icon(prev) || !is_sharp_app_icon(icon_b64) {
+            return false;
+        }
+    }
+    let mut next = cache.clone();
+    next.insert(key, icon_b64.to_owned());
+    let Ok(bytes) = serde_json::to_vec(&next) else {
+        return false;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    if atomic_write(&dir.join(APP_ICONS_FILE), &bytes).is_ok() {
+        *cache = next;
+        true
+    } else {
+        false
+    }
+}
+
+static APP_ICONS_PREVIEW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables reading or writing `%APPDATA%\Draftr\app-icons.json` in preview/UI-check runs.
+pub fn set_app_icons_preview_mode(preview: bool) {
+    APP_ICONS_PREVIEW.store(preview, Ordering::Release);
+}
+
+fn app_icons_cell() -> &'static Mutex<Arc<HashMap<String, String>>> {
+    static CACHE: OnceLock<Mutex<Arc<HashMap<String, String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Arc::new(load_app_icons_from(&data_dir()))))
+}
+
+/// Returns the deduplicated per-app icon map stored in `%APPDATA%\Draftr\app-icons.json`.
+pub fn cached_app_icons() -> Arc<HashMap<String, String>> {
+    if cfg!(test) || APP_ICONS_PREVIEW.load(Ordering::Acquire) {
+        return Arc::new(HashMap::new());
+    }
+    Arc::clone(&app_icons_cell().lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Persists a base64 PNG icon for `app_name` into `app-icons.json` when missing or sharper.
+pub fn record_app_icon(app_name: &str, icon_b64: &str) {
+    if cfg!(test) || APP_ICONS_PREVIEW.load(Ordering::Acquire) {
+        return;
+    }
+    let key = app_name.trim().to_ascii_lowercase();
+    if key.is_empty() || icon_b64.is_empty() {
+        return;
+    }
+    let mut guard = app_icons_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.get(&key) {
+        if prev == icon_b64 || is_sharp_app_icon(prev) || !is_sharp_app_icon(icon_b64) {
+            return;
+        }
+    }
+    let mut map = (**guard).clone();
+    if record_app_icon_in(&data_dir(), &mut map, app_name, icon_b64) {
+        *guard = Arc::new(map);
+    }
+}
+
 #[cfg(test)]
 mod history_tests {
     use super::*;
@@ -1122,7 +1331,12 @@ pub fn clear_history() -> std::io::Result<()> {
     flush_history_updates();
     let dir = data_dir();
     remove_history_file(&dir.join("history.jsonl"))?;
-    remove_history_file(&dir.join("history.1.jsonl"))
+    remove_history_file(&dir.join("history.1.jsonl"))?;
+    remove_history_file(&dir.join(APP_ICONS_FILE))?;
+    if !cfg!(test) && !APP_ICONS_PREVIEW.load(Ordering::Acquire) {
+        *app_icons_cell().lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(HashMap::new());
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1601,6 +1815,84 @@ mod tests {
         assert_eq!(
             overrides.lantern_style,
             crate::lantern_anim::LanternStyle::Lorenz
+        );
+    }
+
+    #[test]
+    fn speech_language_defaults_to_en_and_normalizes() {
+        let legacy: Settings = serde_json::from_str(r#"{"schema_version":1}"#).unwrap();
+        assert_eq!(legacy.speech_language, "en");
+        assert_eq!(normalize_speech_language("  EN "), "en");
+        assert_eq!(normalize_speech_language("AUTO"), "auto");
+        assert_eq!(normalize_speech_language("es"), "es");
+        assert_eq!(normalize_speech_language("FR"), "fr");
+        assert_eq!(normalize_speech_language(""), "en");
+        assert_eq!(normalize_speech_language("english"), "en");
+        assert_eq!(normalize_speech_language("12"), "en");
+    }
+
+    #[test]
+    fn app_icon_store_deduplicates_and_prefers_sharp() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-app-icons-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let blurry = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQblurry";
+        let sharp = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACAsharp";
+        let mut cache = HashMap::new();
+
+        assert!(record_app_icon_in(&dir, &mut cache, "Code.exe", blurry));
+        assert_eq!(cache.get("code.exe").map(String::as_str), Some(blurry));
+        // Duplicate non-sharp write is a no-op.
+        assert!(!record_app_icon_in(&dir, &mut cache, "code.exe", "iVBORw0KGgoother"));
+        // Sharp icon upgrades the stored entry.
+        assert!(record_app_icon_in(&dir, &mut cache, "Code.exe", sharp));
+        assert_eq!(cache.get("code.exe").map(String::as_str), Some(sharp));
+        // Blurry icon never downgrades a sharp icon.
+        assert!(!record_app_icon_in(&dir, &mut cache, "Code.exe", blurry));
+
+        let reloaded = load_app_icons_from(&dir);
+        assert_eq!(reloaded.get("code.exe").map(String::as_str), Some(sharp));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_model_presets_defaults_and_validators() {
+        let legacy: Settings =
+            serde_json::from_str(r#"{"schema_version":1,"hotkey":"RightCtrl"}"#).unwrap();
+        assert_eq!(legacy.openai_model, "gpt-5-mini");
+        assert_eq!(legacy.gemini_model, "gemini-3.5-flash-lite");
+
+        assert_eq!(validate_openai_model("  gpt-5  ").unwrap(), "gpt-5");
+        assert!(validate_openai_model("").is_err());
+        assert!(validate_openai_model("gpt 5").is_err());
+
+        assert_eq!(
+            validate_gemini_model("  gemini-3.6-flash ").unwrap(),
+            "gemini-3.6-flash"
+        );
+        assert!(validate_gemini_model("gpt-5").is_err());
+        assert!(validate_gemini_model("gemini-").is_err());
+
+        let mut s = Settings::default();
+        s.claude_model = "claude-sonnet-5-5".into();
+        s.openai_model = "gpt-5".into();
+        s.gemini_model = "gemini-3.8-flash".into();
+        assert_eq!(
+            PromptProvider::Local.model_for_settings("qwen3.5:4b", &s),
+            "qwen3.5:4b"
+        );
+        assert_eq!(
+            PromptProvider::Anthropic.model_for_settings("", &s),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(PromptProvider::OpenAi.model_for_settings("", &s), "gpt-5");
+        assert_eq!(
+            PromptProvider::Gemini.model_for_settings("", &s),
+            "gemini-3.8-flash"
         );
     }
 }

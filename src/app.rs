@@ -368,10 +368,55 @@ struct CallDetectShared {
 
 const SIDEBAR_EXPANDED_W: f32 = 216.0;
 const SIDEBAR_COLLAPSED_W: f32 = 60.0;
-const SIDEBAR_AUTOCOLLAPSE_MIN_W: f32 = 760.0;
+const SIDEBAR_AUTOCOLLAPSE_MIN_W: f32 = 906.0;
 
 pub(crate) fn effective_sidebar_collapsed(saved_collapsed: bool, viewport_width: f32) -> bool {
     saved_collapsed || viewport_width < SIDEBAR_AUTOCOLLAPSE_MIN_W
+}
+
+pub(crate) fn effective_min_inner_size(
+    layout: LayoutId,
+    monitor_size: Option<egui::Vec2>,
+) -> egui::Vec2 {
+    let min = egui::Vec2::from(layout.min_inner_size());
+    if let Some(ms) = monitor_size {
+        if ms.x.is_finite() && ms.y.is_finite() && ms.x > 0.0 && ms.y > 0.0 {
+            let max_x = (ms.x * 0.94).max(320.0).min(ms.x);
+            let max_y = (ms.y * 0.90).max(320.0).min(ms.y);
+            return vec2(min.x.min(max_x), min.y.min(max_y));
+        }
+    }
+    min
+}
+
+pub(crate) fn layout_transition_viewport_cmds(
+    prev: LayoutId,
+    next: LayoutId,
+    current_size: egui::Vec2,
+    monitor_size: Option<egui::Vec2>,
+) -> Vec<ViewportCommand> {
+    let min_size = effective_min_inner_size(next, monitor_size);
+    // Always emit MinInnerSize BEFORE InnerSize so Windows WM_GETMINMAXINFO allows shrinking
+    // (e.g. Sidebar/Desk -> Compact) on the same frame.
+    let mut cmds = vec![ViewportCommand::MinInnerSize(min_size)];
+    if next == LayoutId::Compact {
+        cmds.push(ViewportCommand::InnerSize(egui::Vec2::from(
+            LayoutId::Compact.default_inner_size(),
+        )));
+    } else if prev == LayoutId::Compact {
+        cmds.push(ViewportCommand::InnerSize(egui::Vec2::from(
+            next.default_inner_size(),
+        )));
+    } else if current_size.x > 0.0
+        && current_size.y > 0.0
+        && (current_size.x < min_size.x || current_size.y < min_size.y)
+    {
+        cmds.push(ViewportCommand::InnerSize(vec2(
+            current_size.x.max(min_size.x),
+            current_size.y.max(min_size.y),
+        )));
+    }
+    cmds
 }
 
 pub(crate) fn effective_capture_exclusion(exclude_setting: bool, preview: bool) -> bool {
@@ -390,6 +435,7 @@ pub struct DraftrApp {
     saved: Settings,
     applied: Option<(ThemeId, u32)>,
     last_layout: LayoutId,
+    last_min_size_key: Option<(LayoutId, u32, Option<(i32, i32)>)>,
     page: Page,
 
     history: Vec<HistoryEntry>,
@@ -600,6 +646,7 @@ impl DraftrApp {
         };
 
         let history = if preview {
+            storage::set_app_icons_preview_mode(true);
             let (when, unix) = storage::now_stamp();
             vec![
                 HistoryEntry {
@@ -635,6 +682,8 @@ impl DraftrApp {
 
         let mut settings_ui = SettingsUiState {
             claude_model_input: settings.claude_model.clone(),
+            openai_model_input: settings.openai_model.clone(),
+            gemini_model_input: settings.gemini_model.clone(),
             assistant_live_model_input: settings.assistant_live_model.clone(),
             mcp_client_tab: "claude-desktop".into(),
             ..Default::default()
@@ -799,6 +848,7 @@ impl DraftrApp {
             saved: settings.clone(),
             applied: Some((settings.theme, settings.zoom.to_bits())),
             last_layout: layout,
+            last_min_size_key: None,
             settings,
             page: if preview && opts.demo_score_tooltip {
                 opts.page.unwrap_or(Page::Lab)
@@ -1508,6 +1558,9 @@ impl DraftrApp {
             c.speech_dir != speech_dir || (c.was_busy && !any_busy)
         });
         if disk_stale {
+            if self.cached_disk_models.as_ref().is_some_and(|c| c.was_busy && !any_busy) {
+                self.refresh_local_llm_installed();
+            }
             let installed_whisper_ids = if self.preview() {
                 HashSet::new()
             } else {
@@ -1700,6 +1753,8 @@ impl DraftrApp {
                 .clamp(0.0, 1.0),
             install_error: inst["error"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
             benchmark_active: self.benchmarker.is_active(),
+            benchmark_target_kind: bench["target_kind"].as_str().unwrap_or("").to_owned(),
+            benchmark_target_id: bench["target_id"].as_str().unwrap_or("").to_owned(),
             benchmark_stage: bench["status"].as_str().unwrap_or("").to_owned(),
             benchmark_progress: bench["percent"]
                 .as_f64()
@@ -1718,6 +1773,29 @@ impl DraftrApp {
         self.hotkey_modal.open = false;
         self.hotkey_modal.controller_mode = false;
         self.hotkey_modal.listening = false;
+    }
+
+    fn start_benchmark_target(&mut self, target: models::BenchmarkTarget) {
+        if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
+            self.toast("Wait for the speech model to finish loading before running a benchmark.");
+        } else if self.core.phase() != Phase::Idle
+            || self.workspace.busy()
+            || self.core.meeting_active()
+            || self.core.file_import_active()
+            || self.installer.is_active()
+        {
+            self.toast("Finish active dictation, meeting, audio import, model install, or Prompt Lab work first.");
+        } else {
+            let res = self.benchmarker.start_target(self.settings.clone(), target, self.preview());
+            self.invalidate_model_cache();
+            if res["ok"].as_bool() == Some(true) {
+                self.core
+                    .benchmark_active
+                    .store(self.benchmarker.is_active(), Ordering::Relaxed);
+            } else {
+                self.toast(res["message"].as_str().unwrap_or("Could not start benchmark"));
+            }
+        }
     }
 
     fn run_workspace_stage(
@@ -2804,6 +2882,14 @@ impl DraftrApp {
                         self.core.send(Cmd::ReloadEngine);
                     }
                 }
+                UiAction::SetSpeechLanguage(lang) => {
+                    let normalized = storage::normalize_speech_language(&lang);
+                    if self.settings.speech_language != normalized {
+                        self.settings.speech_language = normalized.clone();
+                        self.persist();
+                    }
+                    self.core.send(Cmd::SetSpeechLanguage(normalized));
+                }
                 UiAction::SetCleanup(v) => {
                     self.settings.cleanup = v;
                     self.cached_diagnostics_summary = None;
@@ -2880,26 +2966,16 @@ impl DraftrApp {
                     self.toast("Install canceled");
                 }
                 UiAction::StartBenchmark => {
-                    if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
-                        self.toast("Wait for the speech model to finish loading before running a benchmark.");
-                    } else if self.core.phase() != Phase::Idle
-                        || self.workspace.busy()
-                        || self.core.meeting_active()
-                        || self.core.file_import_active()
-                        || self.installer.is_active()
-                    {
-                        self.toast("Finish active dictation, meeting, audio import, model install, or Prompt Lab work first.");
-                    } else {
-                        let res = self.benchmarker.start(self.settings.clone(), "", self.preview());
-                        self.invalidate_model_cache();
-                        if res["ok"].as_bool() == Some(true) {
-                            self.core
-                                .benchmark_active
-                                .store(self.benchmarker.is_active(), Ordering::Relaxed);
-                        } else {
-                            self.toast(res["message"].as_str().unwrap_or("Could not start benchmark"));
-                        }
-                    }
+                    self.start_benchmark_target(models::BenchmarkTarget::AllWriting);
+                }
+                UiAction::StartSpeechBenchmark(id) => {
+                    self.start_benchmark_target(models::BenchmarkTarget::Speech(id));
+                }
+                UiAction::StartBuiltInBenchmark(id) => {
+                    self.start_benchmark_target(models::BenchmarkTarget::BuiltInWriting(id));
+                }
+                UiAction::StartOllamaBenchmark(id) => {
+                    self.start_benchmark_target(models::BenchmarkTarget::OllamaWriting(id));
                 }
                 UiAction::CancelBenchmark => {
                     self.benchmarker.cancel();
@@ -3012,6 +3088,30 @@ impl DraftrApp {
                 }
                 UiAction::FlushClaudeModel => {
                     self.flush_claude_model();
+                }
+                UiAction::SetOpenAiModel(m) => {
+                    self.settings_ui.openai_model_input = m.clone();
+                    match storage::validate_openai_model(&m) {
+                        Ok(clean) => {
+                            self.settings.openai_model = clean;
+                            self.settings_ui.openai_model_error = None;
+                        }
+                        Err(err) => {
+                            self.settings_ui.openai_model_error = Some(err);
+                        }
+                    }
+                }
+                UiAction::SetGeminiModel(m) => {
+                    self.settings_ui.gemini_model_input = m.clone();
+                    match storage::validate_gemini_model(&m) {
+                        Ok(clean) => {
+                            self.settings.gemini_model = clean;
+                            self.settings_ui.gemini_model_error = None;
+                        }
+                        Err(err) => {
+                            self.settings_ui.gemini_model_error = Some(err);
+                        }
+                    }
                 }
                 UiAction::ClearDrafts => {
                     self.cancel_active_lab_job();
@@ -4551,12 +4651,32 @@ impl DraftrApp {
             self.applied = Some(key);
         }
         let layout = self.settings.layout;
-        if layout != self.last_layout {
-            if layout == LayoutId::Compact {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(480.0, 760.0)));
-            } else if self.last_layout == LayoutId::Compact {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(920.0, 720.0)));
+        if !self.demo_lantern {
+            let target_zoom = self.settings.zoom.clamp(0.75, 1.6);
+            let zoom_settled = (ctx.zoom_factor() - target_zoom).abs() <= 1e-4;
+            let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+            let mon_key = monitor_size
+                .filter(|ms| ms.x.is_finite() && ms.y.is_finite() && ms.x > 0.0 && ms.y > 0.0)
+                .map(|ms| (ms.x.round() as i32, ms.y.round() as i32));
+            let min_key = (layout, ctx.pixels_per_point().to_bits(), mon_key);
+            if layout != self.last_layout {
+                let current_size = ctx.screen_rect().size();
+                for cmd in layout_transition_viewport_cmds(
+                    self.last_layout,
+                    layout,
+                    current_size,
+                    monitor_size,
+                ) {
+                    ctx.send_viewport_cmd(cmd);
+                }
+                self.last_layout = layout;
+                self.last_min_size_key = zoom_settled.then_some(min_key);
+            } else if zoom_settled && self.last_min_size_key != Some(min_key) {
+                let min_size = effective_min_inner_size(layout, monitor_size);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+                self.last_min_size_key = Some(min_key);
             }
+        } else if layout != self.last_layout {
             self.last_layout = layout;
         }
         self.apply_capture_exclusion();
@@ -8768,6 +8888,12 @@ mod close_policy_tests {
 
     fn make_test_app(profile: &std::path::Path) -> super::DraftrApp {
         let settings = Settings::default();
+        let settings_ui = crate::ui::SettingsUiState {
+            claude_model_input: settings.claude_model.clone(),
+            openai_model_input: settings.openai_model.clone(),
+            gemini_model_input: settings.gemini_model.clone(),
+            ..Default::default()
+        };
         let (core, rx) = Core::new(settings.clone(), true);
         let workspace = crate::workspace::Workspace::load(profile);
         let mut app = super::DraftrApp {
@@ -8780,6 +8906,7 @@ mod close_policy_tests {
             saved: settings.clone(),
             applied: None,
             last_layout: settings.layout,
+            last_min_size_key: None,
             settings,
             page: super::Page::Lab,
             history: Vec::new(),
@@ -8817,7 +8944,7 @@ mod close_policy_tests {
             meeting_ui: MeetingUiState::default(),
             last_meeting_notes_ver: None,
             history_ui: crate::ui::HistoryUiState::default(),
-            settings_ui: crate::ui::SettingsUiState::default(),
+            settings_ui,
             hotkey_modal: crate::ui::HotkeyModalState::default(),
             hotkey_lease: None,
             lease_count: 0,
@@ -10998,6 +11125,8 @@ mod close_policy_tests {
     #[test]
     fn wave3_sidebar_autocollapse_and_multiline_shortcut_guards() {
         assert!(!super::effective_sidebar_collapsed(false, 920.0));
+        assert!(!super::effective_sidebar_collapsed(false, 906.0));
+        assert!(super::effective_sidebar_collapsed(false, 905.0));
         assert!(super::effective_sidebar_collapsed(false, 759.0));
         assert!(super::effective_sidebar_collapsed(true, 920.0));
 
@@ -11457,6 +11586,171 @@ mod close_policy_tests {
             app.history_ui.confirm_clear,
             "Stale Insights confirm_clear must not consume Esc inside Settings"
         );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn layout_min_inner_size_and_transition_commands() {
+        use eframe::egui::{vec2, ViewportCommand};
+        use crate::theme::LayoutId;
+
+        assert_eq!(
+            super::effective_min_inner_size(LayoutId::Desk, None),
+            vec2(760.0, 560.0)
+        );
+        assert_eq!(
+            super::effective_min_inner_size(LayoutId::Sidebar, Some(vec2(1920.0, 1080.0))),
+            vec2(820.0, 560.0)
+        );
+        assert_eq!(
+            super::effective_min_inner_size(LayoutId::Compact, Some(vec2(1920.0, 1080.0))),
+            vec2(480.0, 560.0)
+        );
+        // Small zoomed monitor clamps min inner size safely inside monitor bounds with 10% height headroom.
+        assert_eq!(
+            super::effective_min_inner_size(LayoutId::Sidebar, Some(vec2(800.0, 450.0))),
+            vec2(752.0, 405.0)
+        );
+
+        // Switching to Compact MUST emit MinInnerSize before InnerSize so shrinking works.
+        let to_compact = super::layout_transition_viewport_cmds(
+            LayoutId::Sidebar,
+            LayoutId::Compact,
+            vec2(960.0, 720.0),
+            Some(vec2(1920.0, 1080.0)),
+        );
+        assert_eq!(
+            to_compact,
+            vec![
+                ViewportCommand::MinInnerSize(vec2(480.0, 560.0)),
+                ViewportCommand::InnerSize(vec2(480.0, 760.0)),
+            ]
+        );
+
+        // Switching out of Compact restores target layout's default size after setting min size.
+        let to_sidebar = super::layout_transition_viewport_cmds(
+            LayoutId::Compact,
+            LayoutId::Sidebar,
+            vec2(480.0, 760.0),
+            Some(vec2(1920.0, 1080.0)),
+        );
+        assert_eq!(
+            to_sidebar,
+            vec![
+                ViewportCommand::MinInnerSize(vec2(820.0, 560.0)),
+                ViewportCommand::InnerSize(vec2(960.0, 720.0)),
+            ]
+        );
+
+        // Switching Desk (760px wide) -> Sidebar (820px min) grows width up to min_size.
+        let desk_to_sidebar = super::layout_transition_viewport_cmds(
+            LayoutId::Desk,
+            LayoutId::Sidebar,
+            vec2(760.0, 700.0),
+            Some(vec2(1920.0, 1080.0)),
+        );
+        assert_eq!(
+            desk_to_sidebar,
+            vec![
+                ViewportCommand::MinInnerSize(vec2(820.0, 560.0)),
+                ViewportCommand::InnerSize(vec2(820.0, 700.0)),
+            ]
+        );
+
+        // Switching Sidebar (960x720) -> Desk (760x560 min) updates min size without resizing.
+        let sidebar_to_desk = super::layout_transition_viewport_cmds(
+            LayoutId::Sidebar,
+            LayoutId::Desk,
+            vec2(960.0, 720.0),
+            Some(vec2(1920.0, 1080.0)),
+        );
+        assert_eq!(
+            sidebar_to_desk,
+            vec![ViewportCommand::MinInnerSize(vec2(760.0, 560.0))]
+        );
+    }
+
+    #[test]
+    fn apply_settings_waits_for_zoom_to_settle_and_reclamps_on_monitor_change() {
+        use eframe::egui::{self, vec2, ViewportCommand, ViewportId};
+        use crate::theme::LayoutId;
+
+        let path = test_profile("apply-settings-zoom-min-size");
+        let mut app = make_test_app(&path);
+        app.settings.layout = LayoutId::Sidebar;
+        app.last_layout = LayoutId::Sidebar;
+        app.settings.zoom = 1.0;
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let make_input = |mon: egui::Vec2| -> egui::RawInput {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0)));
+            raw.viewports.entry(ViewportId::ROOT).or_default().monitor_size = Some(mon);
+            raw
+        };
+        let min_cmds = |out: &egui::FullOutput| -> Vec<egui::Vec2> {
+            out.viewport_output
+                .get(&ViewportId::ROOT)
+                .map(|vo| {
+                    vo.commands
+                        .iter()
+                        .filter_map(|c| match c {
+                            ViewportCommand::MinInnerSize(s) => Some(*s),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // 1. Initial frame at zoom 1.0 on 1920x1080 emits [820, 560].
+        let out = ctx.run(make_input(vec2(1920.0, 1080.0)), |ctx| app.apply_settings(ctx));
+        assert_eq!(min_cmds(&out), vec![vec2(820.0, 560.0)]);
+
+        // 2. Zoom changes 1.0 -> 1.60: frame N queues set_zoom_factor(1.60) (stale ctx.zoom_factor() == 1.0),
+        //    so MinInnerSize MUST NOT be emitted on frame N.
+        app.settings.zoom = 1.60;
+        let out = ctx.run(make_input(vec2(1920.0, 1080.0)), |ctx| app.apply_settings(ctx));
+        assert!(
+            min_cmds(&out).is_empty(),
+            "MinInnerSize must wait until ctx.zoom_factor() settles, got {:?}",
+            min_cmds(&out)
+        );
+
+        // 3. Frame N+1: ctx.zoom_factor() is now 1.60; monitor_size reflects zoomed points (800x450),
+        //    so MinInnerSize is emitted once and clamped to [752, 405].
+        let out = ctx.run(make_input(vec2(800.0, 450.0)), |ctx| app.apply_settings(ctx));
+        assert_eq!(min_cmds(&out), vec![vec2(752.0, 405.0)]);
+
+        // 4. Reset zoom 1.60 -> 1.0: frame K waits while zoom_factor is still 1.60.
+        app.settings.zoom = 1.0;
+        let out = ctx.run(make_input(vec2(800.0, 450.0)), |ctx| app.apply_settings(ctx));
+        assert!(
+            min_cmds(&out).is_empty(),
+            "Resetting zoom must not emit MinInnerSize under stale 1.6x zoom, got {:?}",
+            min_cmds(&out)
+        );
+
+        // 5. Frame K+1: ctx.zoom_factor() is 1.0 on 1920x1080 -> restores [820, 560].
+        let out = ctx.run(make_input(vec2(1920.0, 1080.0)), |ctx| app.apply_settings(ctx));
+        assert_eq!(min_cmds(&out), vec![vec2(820.0, 560.0)]);
+
+        // 6. Moving to a smaller monitor at unchanged zoom re-clamps automatically.
+        let out = ctx.run(make_input(vec2(760.0, 500.0)), |ctx| app.apply_settings(ctx));
+        assert_eq!(min_cmds(&out), vec![vec2(714.4, 450.0)]);
 
         remove_test_profile(&path);
     }

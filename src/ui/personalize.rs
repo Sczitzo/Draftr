@@ -17,8 +17,8 @@ use crate::ui::{
     DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID, TRANSFORMS_INPUT_ID,
 };
 use eframe::egui::{
-    self, vec2, Align, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label,
-    Layout, Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label, Layout,
+    Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
@@ -671,10 +671,13 @@ fn render_selected_transform_sandbox(
                     .hotkey_slot
                     .map(|s| format!("Slot #{s}"))
                     .unwrap_or_else(|| "None".to_owned());
-                ComboBox::from_id_salt(("transform_hotkey_slot", &recipe.id))
-                    .width(96.0)
-                    .selected_text(slot_label)
-                    .show_ui(ui, |ui| {
+                widgets::bounded_combo(
+                    ui,
+                    ("transform_hotkey_slot", &recipe.id),
+                    &slot_label,
+                    Some(&slot_label),
+                    96.0,
+                    |ui| {
                         if ui
                             .selectable_label(recipe.hotkey_slot.is_none(), "None")
                             .clicked()

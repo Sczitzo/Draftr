@@ -16,7 +16,7 @@ const MAX_VOCAB: usize = 16_000;
 const MAX_SNIPPETS: usize = crate::snippets::MAX_SNIPPETS;
 const MAX_APP_TONE_RULES: usize = 100;
 
-pub use crate::storage::validate_claude_model;
+pub use crate::storage::{validate_claude_model, validate_gemini_model, validate_openai_model};
 
 fn validate_optional_hotkey_against(
     candidate: Option<Hotkey>,
@@ -149,6 +149,7 @@ fn settings_view(settings: &Settings) -> Value {
         "auto_pause_media": settings.auto_pause_media,
         "auto_resume_media": settings.auto_resume_media,
         "speech_model": speech_id(settings),
+        "speech_language": settings.speech_language,
         "cleanup": settings.cleanup,
         "style": if settings.style == Style::Clean { "clean" } else { "tighten" },
         "local_model": settings.local_model,
@@ -165,6 +166,8 @@ fn settings_view(settings: &Settings) -> Value {
         "engine": settings.prompt_engine.id(), "judge": settings.prompt_judge.id(),
         "engine_local_model": settings.engine_local_model, "judge_local_model": settings.judge_local_model,
         "judge_model": settings.claude_model,
+        "openai_model": settings.openai_model,
+        "gemini_model": settings.gemini_model,
         "cloud_enabled": settings.cloud_enabled,
     })
 }
@@ -232,9 +235,13 @@ fn options_view(settings: &Settings, preview: bool) -> Value {
     let providers = PromptProvider::ALL.into_iter().filter(|provider| *provider != PromptProvider::Local)
         .map(|provider| (provider.id(), json!({
             "name": provider.label(), "key_env": provider.keys().join(" or "),
-            "model": provider.model("", &settings.claude_model),
+            "model": provider.model_for_settings("", settings),
             "configured": !preview && cleanup::provider_key(provider).is_some(),
         }))).collect::<std::collections::BTreeMap<_, _>>();
+    let claude_opts: std::collections::BTreeMap<&str, &str> =
+        storage::CLAUDE_MODEL_PRESETS.iter().map(|&(id, lbl)| (lbl, id)).collect();
+    let speech_lang_opts: std::collections::BTreeMap<&str, &str> =
+        storage::SPEECH_LANGUAGE_OPTIONS.iter().map(|&(code, lbl)| (lbl, code)).collect();
     json!({
         "hotkey": hotkeys,
         "destination": {
@@ -252,10 +259,12 @@ fn options_view(settings: &Settings, preview: bool) -> Value {
         },
         "engine": routes, "judge": routes,
         "prompt_providers": providers,
-        "judge_model": {"Haiku 5.5 · budget": "claude-haiku-5-5", "Sonnet 5.5 · deeper critique": "claude-sonnet-5-5", "Opus 5.5 · detailed review": "claude-opus-5-5"},
+        "judge_model": claude_opts,
         "microphone": { WINDOWS_MIC: Value::Null },
         "speech_model": speech_id(settings),
         "speech_models": speech_options(settings, preview),
+        "speech_language": settings.speech_language,
+        "speech_languages": speech_lang_opts,
         "speech_model_label": speech_label_for(&speech_id(settings)),
         "speech_model_note": "Shows the local speech models installed on this computer. Download more below.",
     })
@@ -338,6 +347,12 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 s.speech_engine = SpeechChoice::WhisperCli;
                 s.whisper_cli = cli.to_string_lossy().into_owned();
                 s.whisper_model = model_path.to_string_lossy().into_owned();
+            }
+            ("speech_language", Some(lang), _) => {
+                let Some(valid) = storage::parse_speech_language(lang) else {
+                    return false;
+                };
+                s.speech_language = valid;
             }
             ("local_model", Some(model), _) => s.local_model = model.into(),
             ("engine_local_model", Some(model), _) => s.engine_local_model = model.into(),
@@ -425,12 +440,24 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 Ok(clean) => s.claude_model = clean,
                 Err(_) => return false,
             },
+            ("openai_model", Some(model), _) => match validate_openai_model(model) {
+                Ok(clean) => s.openai_model = clean,
+                Err(_) => return false,
+            },
+            ("gemini_model", Some(model), _) => match validate_gemini_model(model) {
+                Ok(clean) => s.gemini_model = clean,
+                Err(_) => return false,
+            },
             _ => return false,
         }
         true
     });
     if saved && key == "speech_model" && !core.preview {
         core.send(Cmd::ReloadEngine);
+    }
+    if saved && key == "speech_language" && !core.preview {
+        let lang = core.settings.lock().unwrap().speech_language.clone();
+        core.send(Cmd::SetSpeechLanguage(lang));
     }
     if saved
         && matches!(
@@ -1452,5 +1479,10 @@ mod tests {
         assert_eq!(view["assistant_live_mode"], true);
         assert_eq!(view["assistant_live_model"], "gemini-2.5-flash-live-test");
         assert_eq!(view["assistant_live_voice"], "Aoede");
+
+        assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("ES")]), Some(json!(true)));
+        assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("english")]), Some(json!(false)));
+        assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("")]), Some(json!(false)));
+        assert_eq!(call(&core, "get_settings", &[]).unwrap()["speech_language"], "es");
     }
 }

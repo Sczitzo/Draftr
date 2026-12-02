@@ -9,18 +9,19 @@ use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
 use crate::storage::{
     Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice, Style,
+    CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
 };
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use crate::ui::widgets;
 use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
 use crate::winput;
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, Event, FontFamily, FontId,
-    Frame, Id, Key, Layout, Margin, Modifiers, Order, ProgressBar, RichText, Sense, Slider,
-    Stroke, StrokeKind, TextEdit, Ui,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Frame, Id,
+    Key, Layout, Margin, Modifiers, Order, ProgressBar, RichText, Sense, Slider, Stroke,
+    StrokeKind, TextEdit, Ui,
 };
 
-const WORKBENCH_TWO_COL_MIN_W: f32 = 680.0;
+const WORKBENCH_TWO_COL_MIN_W: f32 = 740.0;
 const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
 const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
     ("default", "Default"),
@@ -1009,9 +1010,11 @@ fn setting_row(
     subtitle: Option<&str>,
     control: impl FnOnce(&mut Ui),
 ) {
-    let narrow = ui.available_width() < 430.0;
+    let avail = ui.available_width();
+    let narrow = avail < 460.0;
     if narrow {
         ui.vertical(|ui| {
+            ui.set_max_width(avail);
             ui.label(RichText::new(title).size(14.0).strong().color(p.fg));
             if let Some(sub) = subtitle {
                 ui.label(RichText::new(sub).size(12.0).color(p.muted));
@@ -1020,19 +1023,47 @@ fn setting_row(
             control(ui);
         });
     } else {
-        ui.horizontal(|ui| {
-            let left_w = (ui.available_width() * 0.56).clamp(160.0, 420.0);
-            ui.allocate_ui_with_layout(
-                vec2(left_w, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.label(RichText::new(title).size(14.0).strong().color(p.fg));
-                    if let Some(sub) = subtitle {
+        let gap = 12.0_f32;
+        let left_w = (avail * 0.52).clamp(160.0, 420.0);
+        let right_w = (avail - left_w - gap).max(120.0);
+        let min_row_h = ui.spacing().interact_size.y.max(32.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let left_resp = if let Some(sub) = subtitle {
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.label(RichText::new(title).size(14.0).strong().color(p.fg));
                         ui.label(RichText::new(sub).size(12.0).color(p.muted));
-                    }
+                    },
+                )
+            } else {
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, min_row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).size(14.0).strong().color(p.fg),
+                            )
+                            .wrap(),
+                        );
+                    },
+                )
+            };
+            let row_h = left_resp.response.rect.height().max(min_row_h);
+            ui.allocate_ui_with_layout(
+                vec2(right_w, row_h),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_max_width(right_w);
+                    control(ui);
                 },
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), control);
         });
     }
 }
@@ -1245,26 +1276,23 @@ fn render_secondary_hotkey_combo(
 ) -> Option<Option<Hotkey>> {
     let selected_text = current.map_or("Off (not set)", Hotkey::label);
     let mut changed = false;
-    ComboBox::from_id_salt(id_salt)
-        .width(175.0)
-        .selected_text(selected_text)
-        .show_ui(ui, |ui| {
-            if ui.selectable_value(&mut current, None, "Off (not set)").changed() {
-                changed = true;
-            }
-            for hk in Hotkey::ALL {
-                let reason = conflict_reason(hk);
-                let text = match reason {
-                    Some(r) => format!("{} ({r})", hk.label()),
-                    None => hk.label().to_owned(),
-                };
-                ui.add_enabled_ui(reason.is_none(), |ui| {
-                    if ui.selectable_value(&mut current, Some(hk), text).changed() {
-                        changed = true;
-                    }
-                });
-            }
-        });
+    widgets::bounded_combo(ui, id_salt, selected_text, Some(selected_text), 175.0, |ui| {
+        if ui.selectable_value(&mut current, None, "Off (not set)").changed() {
+            changed = true;
+        }
+        for hk in Hotkey::ALL {
+            let reason = conflict_reason(hk);
+            let text = match reason {
+                Some(r) => format!("{} ({r})", hk.label()),
+                None => hk.label().to_owned(),
+            };
+            ui.add_enabled_ui(reason.is_none(), |ui| {
+                if ui.selectable_value(&mut current, Some(hk), text).changed() {
+                    changed = true;
+                }
+            });
+        }
+    });
     changed.then_some(current)
 }
 
@@ -1346,10 +1374,13 @@ fn render_general_dictation_card(
                     selected.clone()
                 };
                 let mut changed = false;
-                ComboBox::from_id_salt("settings_microphone")
-                    .width(185.0)
-                    .selected_text(current_label)
-                    .show_ui(ui, |ui| {
+                widgets::bounded_combo(
+                    ui,
+                    "settings_microphone",
+                    &current_label,
+                    Some(&current_label),
+                    185.0,
+                    |ui| {
                         if ui
                             .selectable_value(&mut selected, String::new(), DEFAULT_MIC_LABEL)
                             .changed()
@@ -1364,7 +1395,8 @@ fn render_general_dictation_card(
                                 changed = true;
                             }
                         }
-                    });
+                    },
+                );
                 if changed {
                     actions.push(UiAction::SetMicrophone(selected));
                 }
@@ -1772,12 +1804,13 @@ fn render_general_screen_assistant_card(
                             state.assistant_live_model_input =
                                 view.settings.assistant_live_model.clone();
                         }
+                        let input_w = 190.0_f32.min(ui.available_width().max(100.0));
                         let resp = ui.add(
                             TextEdit::singleline(&mut state.assistant_live_model_input)
                                 .id(live_id)
                                 .margin(Margin::symmetric(10, 7))
                                 .hint_text(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL)
-                                .desired_width(190.0),
+                                .desired_width(input_w),
                         );
                         if resp.changed() {
                             actions.push(UiAction::SetAssistantLiveModel(
@@ -2015,24 +2048,163 @@ fn paint_bench_bar(ui: &mut Ui, p: &Palette, ratio: f32, fill_color: Color32) {
     painter.rect_filled(fill_rect, CornerRadius::same(3), fill_color);
 }
 
-fn best_benchmarked_model(ms: &crate::ui::ModelStatusSnapshot) -> Option<&str> {
-    ms.saved_benchmarks
-        .results
-        .values()
-        .filter(|r| r.cases > 0)
-        .max_by(|a, b| {
-            let ratio_a = a.passed as f64 / a.cases as f64;
-            let ratio_b = b.passed as f64 / b.cases as f64;
-            ratio_a
-                .partial_cmp(&ratio_b)
-                .unwrap_or(std::cmp::Ordering::Equal)
+fn best_benchmarked_speech<'a>(view: &'a UiView<'_>) -> Option<&'a str> {
+    let ms = view.model_status;
+    SPEECH_CATALOG
+        .iter()
+        .filter(|entry| {
+            if entry.id == PARAKEET_ID {
+                ms.parakeet_installed
+            } else {
+                ms.installed_whisper_ids.contains(entry.id)
+            }
+        })
+        .filter_map(|entry| {
+            let key = models::benchmark_key_speech(entry.id);
+            ms.saved_benchmarks
+                .results
+                .get(&key)
+                .filter(|r| r.effective_task() == "speech" && r.cases > 0)
+                .map(|r| (entry.id, r))
+        })
+        .max_by(|(_, a), (_, b)| {
+            a.effective_score_pct()
+                .cmp(&b.effective_score_pct())
                 .then_with(|| {
                     b.median_seconds
                         .partial_cmp(&a.median_seconds)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         })
-        .map(|r| r.model.as_str())
+        .map(|(id, _)| id)
+}
+
+fn best_benchmarked_writing(view: &UiView<'_>) -> Option<String> {
+    let ms = view.model_status;
+    let mut candidates: Vec<(String, &models::BenchmarkRecord)> = Vec::new();
+    for entry in LOCAL_LLM_CATALOG {
+        if view.installed_local_llm_ids.contains(entry.id) {
+            let key = models::benchmark_key_builtin(entry.id);
+            if let Some(rec) = ms.saved_benchmarks.results.get(&key).filter(|r| r.cases > 0) {
+                candidates.push((key, rec));
+            }
+        }
+    }
+    for m in view.models {
+        let key = models::benchmark_key_ollama(m);
+        if let Some(rec) = ms.saved_benchmarks.results.get(&key).filter(|r| r.cases > 0) {
+            candidates.push((key, rec));
+        }
+    }
+    candidates
+        .into_iter()
+        .max_by(|(_, a), (_, b)| {
+            a.effective_score_pct()
+                .cmp(&b.effective_score_pct())
+                .then_with(|| {
+                    b.median_seconds
+                        .partial_cmp(&a.median_seconds)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+        .map(|(key, _)| key)
+}
+
+fn render_benchmark_score_strip(
+    ui: &mut Ui,
+    p: &Palette,
+    rec: Option<&models::BenchmarkRecord>,
+    empty_hint: &str,
+) {
+    let Some(rec) = rec else {
+        ui.label(RichText::new(empty_hint).size(12.0).color(p.muted));
+        return;
+    };
+    let pct = rec.effective_score_pct();
+    let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
+    if rec.effective_task() == "speech" {
+        let bar_col = if pct >= 90 {
+            p.green
+        } else if pct >= 75 {
+            p.amber
+        } else {
+            p.rec
+        };
+        let speed_txt = rec
+            .rtf
+            .filter(|&r| r > 0.0)
+            .map(|r| format!("{:.1}x realtime", (1.0 / r).min(999.9)))
+            .unwrap_or_else(|| format!("{:.2}s median", rec.median_seconds));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+            paint_bench_bar(ui, p, ratio, bar_col);
+            let lbl = ui.label(
+                RichText::new(format!(
+                    "{pct}% accuracy  {speed_txt}  {:.2}s median",
+                    rec.median_seconds
+                ))
+                .font(FontId::monospace(11.5))
+                .color(p.fg),
+            );
+            if let Some(load) = rec.load_seconds {
+                let _ = lbl.on_hover_text(format!("Load time: {load:.2}s"));
+            }
+            ui.label(
+                RichText::new(format!("{}/{} clips · {}", rec.passed, rec.cases, rec.recorded))
+                    .size(11.5)
+                    .color(p.muted),
+            );
+        });
+    } else {
+        let bar_col = if pct >= 85 {
+            p.green
+        } else if pct >= 60 {
+            p.amber
+        } else {
+            p.rec
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+            paint_bench_bar(ui, p, ratio, bar_col);
+            let lbl = ui.label(
+                RichText::new(format!(
+                    "{}/{} ({pct}%)  {:.2}s median",
+                    rec.passed, rec.cases, rec.median_seconds
+                ))
+                .font(FontId::monospace(11.5))
+                .color(p.fg),
+            );
+            if let Some(load) = rec.load_seconds {
+                let _ = lbl.on_hover_text(format!("Load/warm time: {load:.2}s"));
+            }
+            let meta = if rec.style.is_empty() {
+                rec.recorded.clone()
+            } else {
+                format!("{} · {}", rec.style, rec.recorded)
+            };
+            ui.label(RichText::new(meta).size(11.5).color(p.muted));
+        });
+    }
+    if !rec.summary_note.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&rec.summary_note).size(11.5).color(p.amber)).wrap());
+    }
+}
+
+fn benchmark_banner_title(ms: &crate::ui::ModelStatusSnapshot) -> String {
+    match ms.benchmark_target_kind.as_str() {
+        "speech" => {
+            let name = models::find_speech_entry(&ms.benchmark_target_id)
+                .map_or(ms.benchmark_target_id.as_str(), |e| e.name);
+            format!("Benchmarking {name}")
+        }
+        "builtin" => {
+            let name = local_llm::find_catalog_entry(&ms.benchmark_target_id)
+                .map_or(ms.benchmark_target_id.as_str(), |e| e.name);
+            format!("Benchmarking {name}")
+        }
+        "ollama" => format!("Benchmarking {}", ms.benchmark_target_id),
+        _ => "Benchmarking local AI writing models".to_owned(),
+    }
 }
 
 fn recent_apps_without_rule(view: &UiView<'_>) -> Vec<String> {
@@ -2120,6 +2292,7 @@ fn grouped_pref_row(
             ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
             let left_w = (ui.available_width() - 270.0).max(220.0);
             ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left_w);
                 ui.label(RichText::new(title).size(13.5).strong().color(p.fg));
                 ui.add_space(2.0);
                 ui.add(
@@ -2310,6 +2483,19 @@ fn render_voice_ai(
                     },
                 );
                 render_install_progress_banner(ui, p, ms, actions, false);
+                let speech_bench_scope = ms.benchmark_target_kind == "speech";
+                let speech_bench_title = benchmark_banner_title(ms);
+                render_progress_banner(
+                    ui,
+                    p,
+                    ms.benchmark_active && speech_bench_scope,
+                    &speech_bench_title,
+                    ms.benchmark_progress,
+                    &ms.benchmark_stage,
+                    ms.benchmark_error.as_deref().filter(|_| speech_bench_scope),
+                    UiAction::CancelBenchmark,
+                    actions,
+                );
 
                 widgets::hline_soft(ui, p);
 
@@ -2344,12 +2530,27 @@ fn render_voice_ai(
                     "Built-in AI not installed — Recommended Qwen 2.5 1.5B (0 MB GPU idle)"
                         .to_owned()
                 } else if ai.using_builtin {
-                    let rec = if resolved_builtin_model_id(view) == "qwen2.5-1.5b" {
-                        "Recommended fast default, "
+                    let bid = resolved_builtin_model_id(view);
+                    let rec_key = models::benchmark_key_builtin(bid);
+                    if let Some(rec) = ms.saved_benchmarks.results.get(&rec_key) {
+                        format!(
+                            "{} {} — {}/{} ({}%), {:.2}s median · {}",
+                            ai.backend_tag,
+                            ai.model_label,
+                            rec.passed,
+                            rec.cases,
+                            rec.effective_score_pct(),
+                            rec.median_seconds,
+                            ai.status_label
+                        )
                     } else {
-                        ""
-                    };
-                    format!("{} {} — {}{}", ai.backend_tag, ai.model_label, rec, ai.status_label)
+                        let rec = if bid == "qwen2.5-1.5b" {
+                            "Recommended fast default, "
+                        } else {
+                            ""
+                        };
+                        format!("{} {} — {}{}", ai.backend_tag, ai.model_label, rec, ai.status_label)
+                    }
                 } else if ai.status_label == "ready on Ollama" {
                     if let Some(rec) = ms.saved_benchmarks.results.get(ai.model_label.as_str()) {
                         format!(
@@ -2407,14 +2608,16 @@ fn render_voice_ai(
                         ui.add_space(6.0);
                     }
                     render_install_progress_banner(ui, p, ms, actions, true);
+                    let ai_bench_scope = ms.benchmark_target_kind != "speech";
+                    let ai_bench_title = benchmark_banner_title(ms);
                     render_progress_banner(
                         ui,
                         p,
-                        ms.benchmark_active,
-                        "Benchmarking installed Ollama models",
+                        ms.benchmark_active && ai_bench_scope,
+                        &ai_bench_title,
                         ms.benchmark_progress,
                         &ms.benchmark_stage,
-                        ms.benchmark_error.as_deref(),
+                        ms.benchmark_error.as_deref().filter(|_| ai_bench_scope),
                         UiAction::CancelBenchmark,
                         actions,
                     );
@@ -2780,24 +2983,35 @@ fn modal_model_card(
             if active { p.accent } else { p.line_soft() },
         ))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if ui.available_width() < 320.0 {
+            if ui.available_width() < 340.0 {
                 ui.vertical(|ui| {
                     left(ui);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(right);
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        right(ui);
+                    });
                 });
             } else {
-                ui.horizontal(|ui| {
-                    let left_w = (ui.available_width() - 120.0).max(140.0);
+                ui.horizontal_top(|ui| {
+                    let right_w = 112.0_f32;
+                    let left_w = (ui.available_width() - right_w - 10.0).max(150.0);
                     ui.allocate_ui_with_layout(
                         vec2(left_w, 0.0),
                         Layout::top_down(Align::Min),
                         left,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), right);
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, 0.0),
+                        Layout::top_down(Align::Max),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            right(ui);
+                        },
+                    );
                 });
             }
         });
@@ -2818,6 +3032,7 @@ fn render_download_model_row(
     let render_left = |ui: &mut Ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+            ui.spacing_mut().interact_size.y = 20.0;
             widgets::badge(ui, p, badge_text, Some(badge_color));
             ui.label(RichText::new(name).size(13.0).strong().color(p.fg));
             if let Some(r) = rec_tag {
@@ -2872,8 +3087,8 @@ fn render_voice_modals(
 
     let modal_kind = state.voice_modal;
     let max_w = match modal_kind {
-        1 => 520.0_f32,
-        2 => 620.0_f32,
+        1 => 600.0_f32,
+        2 => 640.0_f32,
         _ => 420.0_f32,
     };
     let modal_w = (screen.width() - 72.0).clamp(260.0, max_w);
@@ -2892,6 +3107,8 @@ fn render_voice_modals(
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
+        .default_height(modal_scroll_h + 72.0)
+        .max_height((screen.height() - 32.0).max(240.0))
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(
             Frame::default()
@@ -2917,14 +3134,40 @@ fn render_voice_modals(
             ui.add_space(10.0);
 
             match modal_kind {
-                // Modal 1: Speech Recognition Model Picker
+                // Modal 1: Speech Recognition Model Picker + Per-Model Speech Benchmarks
                 1 => {
                     egui::ScrollArea::vertical()
                         .id_salt(("voice_modal_scroll", 1u8))
                         .max_height(modal_scroll_h)
                         .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Turns your voice into text locally on CPU. Benchmark any installed model for word accuracy and speed.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
                             render_install_progress_banner(ui, p, ms, actions, false);
+                            let speech_bench_scope = ms.benchmark_target_kind == "speech";
+                            let speech_bench_title = benchmark_banner_title(ms);
+                            render_progress_banner(
+                                ui,
+                                p,
+                                ms.benchmark_active && speech_bench_scope,
+                                &speech_bench_title,
+                                ms.benchmark_progress,
+                                &ms.benchmark_stage,
+                                ms.benchmark_error.as_deref().filter(|_| speech_bench_scope),
+                                UiAction::CancelBenchmark,
+                                actions,
+                            );
                             let action_busy = ms.install_active || ms.benchmark_active;
+                            let top_speech = best_benchmarked_speech(view);
+
                             for entry in SPEECH_CATALOG {
                                 let installed = if entry.id == PARAKEET_ID {
                                     ms.parakeet_installed
@@ -2935,6 +3178,10 @@ fn render_voice_modals(
                                 let installing_this = ms.install_active
                                     && !is_ai_install_kind(&ms.install_kind)
                                     && ms.install_target_id == entry.id;
+                                let benching_this = ms.benchmark_active
+                                    && ms.benchmark_target_kind == "speech"
+                                    && ms.benchmark_target_id == entry.id;
+                                let is_top = top_speech == Some(entry.id);
                                 let rec = if entry.id == PARAKEET_ID {
                                     Some("Recommended for English")
                                 } else if entry.id == "whisper:ggml-large-v3-turbo-q5_0.bin" {
@@ -2942,6 +3189,9 @@ fn render_voice_modals(
                                 } else {
                                     None
                                 };
+                                let bench_key = models::benchmark_key_speech(entry.id);
+                                let saved_rec = ms.saved_benchmarks.results.get(&bench_key);
+
                                 modal_model_card(
                                     ui,
                                     p,
@@ -2955,7 +3205,29 @@ fn render_voice_modals(
                                                     .strong()
                                                     .color(p.fg),
                                             );
-                                            if let Some(r) = rec {
+                                            if entry.id == PARAKEET_ID {
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "Built-in CPU",
+                                                    Some(p.green),
+                                                );
+                                            } else {
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "whisper.cpp",
+                                                    Some(p.accent),
+                                                );
+                                            }
+                                            if is_top {
+                                                ui.label(
+                                                    RichText::new("Top benchmarked")
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(p.green),
+                                                );
+                                            } else if let Some(r) = rec {
                                                 ui.label(
                                                     RichText::new(r)
                                                         .size(11.5)
@@ -2975,6 +3247,15 @@ fn render_voice_modals(
                                             )
                                             .wrap(),
                                         );
+                                        if installed {
+                                            ui.add_space(4.0);
+                                            render_benchmark_score_strip(
+                                                ui,
+                                                p,
+                                                saved_rec,
+                                                "Not benchmarked yet — click Benchmark to measure word accuracy & speed",
+                                            );
+                                        }
                                     },
                                     |ui| {
                                         if installing_this {
@@ -2984,15 +3265,46 @@ fn render_voice_modals(
                                                 "Installing...",
                                                 Some(p.amber),
                                             );
-                                        } else if active {
-                                            render_active_tag(ui, p);
                                         } else if installed {
-                                            if widgets::secondary_btn(ui, p, "Use", !action_busy)
-                                                .clicked()
+                                            if active {
+                                                ui.horizontal(|ui| {
+                                                    render_active_tag(ui, p);
+                                                });
+                                            } else if widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Use",
+                                                !action_busy,
+                                            )
+                                            .clicked()
                                             {
                                                 actions.push(UiAction::SelectSpeechModel(
                                                     entry.id.to_owned(),
                                                 ));
+                                            }
+                                            if benching_this {
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "Testing...",
+                                                    Some(p.accent),
+                                                );
+                                            } else {
+                                                let bench_lbl = if saved_rec.is_some() {
+                                                    "Re-test"
+                                                } else {
+                                                    "Benchmark"
+                                                };
+                                                if widgets::ghost_btn(ui, p, bench_lbl, !action_busy)
+                                                    .on_hover_text(
+                                                        "Synthesizes offline speech clips and scores word accuracy & speed for this model",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::StartSpeechBenchmark(
+                                                        entry.id.to_owned(),
+                                                    ));
+                                                }
                                             }
                                         } else if widgets::secondary_btn(
                                             ui,
@@ -3010,6 +3322,38 @@ fn render_voice_modals(
                                 );
                             }
 
+                            ui.add_space(4.0);
+                            widgets::hline_soft(ui, p);
+                            ui.add_space(6.0);
+                            setting_row(
+                                ui,
+                                p,
+                                "Speech language",
+                                Some("Used by multilingual Whisper models — English is fastest; Auto-detect runs twice as slow"),
+                                |ui| {
+                                    let normalized = crate::storage::normalize_speech_language(
+                                        &view.settings.speech_language,
+                                    );
+                                    let mut lang_sel: &str = normalized.as_str();
+                                    let lang_label = crate::storage::SPEECH_LANGUAGE_OPTIONS
+                                        .iter()
+                                        .find(|&&(code, _)| code == lang_sel)
+                                        .map_or(lang_sel, |&(_, lbl)| lbl);
+                                    let w = 160.0_f32.min(ui.available_width().max(80.0));
+                                    if widgets::styled_combo(
+                                        ui,
+                                        "settings_speech_language",
+                                        &mut lang_sel,
+                                        lang_label,
+                                        w,
+                                        crate::storage::SPEECH_LANGUAGE_OPTIONS,
+                                    ) {
+                                        actions.push(UiAction::SetSpeechLanguage(
+                                            lang_sel.to_owned(),
+                                        ));
+                                    }
+                                },
+                            );
                             ui.add_space(4.0);
                             setting_row(
                                 ui,
@@ -3039,12 +3383,32 @@ fn render_voice_modals(
                         });
                 }
 
-                // Modal 2: AI Models, Recommended Cues, Live Benchmark Bars & Downloads
+                // Modal 2: AI Writing Models, Grouped Routing, Per-Model Benchmarks & Downloads
                 2 => {
                     egui::ScrollArea::vertical()
                         .id_salt(("voice_modal_scroll", 2u8))
                         .max_height(modal_scroll_h)
                         .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Cleans up dictation, matches app tone, and runs local transforms. Benchmark models individually or all at once.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+
+                            let any_builtin_installed = !view.installed_local_llm_ids.is_empty()
+                                && view.local_llm_status.runtime_installed;
+                            let any_ollama_ready = view.ollama_available && !view.models.is_empty();
+                            let can_bench_all = (any_builtin_installed || any_ollama_ready)
+                                && !ms.install_active
+                                && !ms.benchmark_active;
+
+                            // Row 1: View tabs (left) + Batch benchmark / Refresh (right)
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                                 for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
@@ -3054,44 +3418,74 @@ fn render_voice_modals(
                                         state.voice_ai_tab = tab_idx;
                                     }
                                 }
-                                ui.separator();
-                                for (backend, lbl) in [
-                                    (LocalAiBackend::Auto, "Automatic"),
-                                    (LocalAiBackend::BuiltIn, "Built-in"),
-                                    (LocalAiBackend::Ollama, "Ollama"),
-                                ] {
-                                    let sel = view.settings.local_ai_backend == backend;
-                                    if pill_toggle_btn(ui, p, lbl, sel).clicked() && !sel {
-                                        actions.push(UiAction::SetLocalAiBackend(backend));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    if widgets::ghost_btn(ui, p, "Refresh", true).clicked() {
+                                        actions.push(UiAction::RefreshModels);
                                     }
-                                }
-                                let can_bench = view.ollama_available
-                                    && !view.models.is_empty()
-                                    && !ms.install_active
-                                    && !ms.benchmark_active;
-                                if widgets::secondary_btn(ui, p, "Run benchmark", can_bench)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::StartBenchmark);
-                                }
-                                if widgets::ghost_btn(ui, p, "Refresh", true).clicked() {
-                                    actions.push(UiAction::RefreshModels);
-                                }
+                                    if widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all)
+                                        .on_hover_text("Run dictation cleanup benchmark on every available local model")
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::StartBenchmark);
+                                    }
+                                });
                             });
+
+                            ui.add_space(6.0);
+
+                            // Row 2: Dedicated Engine Routing Strip
+                            Frame::default()
+                                .fill(p.bg)
+                                .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                        ui.label(
+                                            RichText::new("Engine:")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(p.muted),
+                                        );
+                                        for (backend, lbl) in [
+                                            (LocalAiBackend::Auto, "Automatic"),
+                                            (LocalAiBackend::BuiltIn, "Built-in"),
+                                            (LocalAiBackend::Ollama, "Ollama"),
+                                        ] {
+                                            let sel = view.settings.local_ai_backend == backend;
+                                            if pill_toggle_btn(ui, p, lbl, sel).clicked() && !sel {
+                                                actions.push(UiAction::SetLocalAiBackend(backend));
+                                            }
+                                        }
+                                        let route_hint = match view.settings.local_ai_backend {
+                                            LocalAiBackend::Auto => "Prefers Built-in AI",
+                                            LocalAiBackend::BuiltIn => "Built-in only",
+                                            LocalAiBackend::Ollama => "Ollama only",
+                                        };
+                                        ui.label(
+                                            RichText::new(route_hint).size(11.5).color(p.muted),
+                                        );
+                                    });
+                                });
 
                             if !view.ollama_available && !ai.selected_builtin {
                                 ui.add_space(8.0);
                                 render_ollama_offline_callout(ui, p, view, actions);
                             }
                             render_install_progress_banner(ui, p, ms, actions, true);
+                            let ai_bench_scope = ms.benchmark_target_kind != "speech";
+                            let ai_bench_title = benchmark_banner_title(ms);
                             render_progress_banner(
                                 ui,
                                 p,
-                                ms.benchmark_active,
-                                "Benchmarking installed Ollama models",
+                                ms.benchmark_active && ai_bench_scope,
+                                &ai_bench_title,
                                 ms.benchmark_progress,
                                 &ms.benchmark_stage,
-                                ms.benchmark_error.as_deref(),
+                                ms.benchmark_error.as_deref().filter(|_| ai_bench_scope),
                                 UiAction::CancelBenchmark,
                                 actions,
                             );
@@ -3099,69 +3493,169 @@ fn render_voice_modals(
 
                             let action_busy = ms.install_active || ms.benchmark_active;
                             if state.voice_ai_tab == 0 {
-                                let top_bench = best_benchmarked_model(ms);
+                                let top_key = best_benchmarked_writing(view);
                                 let resolved_builtin = resolved_builtin_model_id(view);
                                 let mut any_installed = false;
 
-                                for entry in LOCAL_LLM_CATALOG {
-                                    if !view.installed_local_llm_ids.contains(entry.id) {
-                                        continue;
-                                    }
+                                let installed_builtins: Vec<_> = LOCAL_LLM_CATALOG
+                                    .iter()
+                                    .filter(|e| view.installed_local_llm_ids.contains(e.id))
+                                    .collect();
+                                if !installed_builtins.is_empty() {
                                     any_installed = true;
-                                    let active = ai.using_builtin && resolved_builtin == entry.id;
-                                    modal_model_card(
-                                        ui,
-                                        p,
-                                        active,
-                                        |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    RichText::new(entry.name)
-                                                        .size(13.5)
-                                                        .strong()
-                                                        .color(p.fg),
-                                                );
-                                                widgets::badge(ui, p, "Built-in", Some(p.green));
-                                                if let Some(r) = builtin_rec_tag(entry.id) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                                        section_overline(ui, p, "Built-in local AI");
+                                        ui.label(
+                                            RichText::new("Zero setup · 0 MB idle VRAM")
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    for entry in installed_builtins {
+                                        let active =
+                                            ai.using_builtin && resolved_builtin == entry.id;
+                                        let bench_key = models::benchmark_key_builtin(entry.id);
+                                        let is_top = top_key.as_deref() == Some(bench_key.as_str());
+                                        let benching_this = ms.benchmark_active
+                                            && ms.benchmark_target_kind == "builtin"
+                                            && ms.benchmark_target_id == entry.id;
+                                        let saved_rec = ms.saved_benchmarks.results.get(&bench_key);
+                                        modal_model_card(
+                                            ui,
+                                            p,
+                                            active,
+                                            |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
                                                     ui.label(
-                                                        RichText::new(r)
-                                                            .size(11.5)
+                                                        RichText::new(entry.name)
+                                                            .size(13.5)
                                                             .strong()
                                                             .color(p.fg),
                                                     );
-                                                }
-                                            });
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} (~{} MB GPU active, 0 MB idle, {})",
-                                                    entry.note, entry.est_vram_mb, entry.license
-                                                ))
-                                                .size(12.0)
-                                                .color(p.muted),
-                                            );
-                                        },
-                                        |ui| {
-                                            if active {
-                                                render_active_tag(ui, p);
-                                            } else if widgets::secondary_btn(
-                                                ui,
-                                                p,
-                                                "Use",
-                                                !action_busy,
-                                            )
-                                            .clicked()
-                                            {
-                                                actions.push(UiAction::ActivateAiModel {
-                                                    backend: LocalAiBackend::BuiltIn,
-                                                    model_id: entry.id.to_owned(),
+                                                    widgets::badge(
+                                                        ui,
+                                                        p,
+                                                        "Built-in",
+                                                        Some(p.green),
+                                                    );
+                                                    if is_top {
+                                                        ui.label(
+                                                            RichText::new("Top benchmarked")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(p.green),
+                                                        );
+                                                    } else if let Some(r) = builtin_rec_tag(entry.id)
+                                                    {
+                                                        ui.label(
+                                                            RichText::new(r)
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(p.fg),
+                                                        );
+                                                    }
                                                 });
-                                            }
-                                        },
-                                    );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} (~{} MB GPU active, 0 MB idle, {})",
+                                                            entry.note,
+                                                            entry.est_vram_mb,
+                                                            entry.license
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(p.muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add_space(4.0);
+                                                render_benchmark_score_strip(
+                                                    ui,
+                                                    p,
+                                                    saved_rec,
+                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                                );
+                                            },
+                                            |ui| {
+                                                if active {
+                                                    ui.horizontal(|ui| {
+                                                        render_active_tag(ui, p);
+                                                    });
+                                                } else if widgets::secondary_btn(
+                                                    ui,
+                                                    p,
+                                                    "Use",
+                                                    !action_busy,
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(UiAction::ActivateAiModel {
+                                                        backend: LocalAiBackend::BuiltIn,
+                                                        model_id: entry.id.to_owned(),
+                                                    });
+                                                }
+                                                if benching_this {
+                                                    widgets::badge(
+                                                        ui,
+                                                        p,
+                                                        "Testing...",
+                                                        Some(p.accent),
+                                                    );
+                                                } else {
+                                                    let bench_lbl = if saved_rec.is_some() {
+                                                        "Re-test"
+                                                    } else {
+                                                        "Benchmark"
+                                                    };
+                                                    if widgets::ghost_btn(
+                                                        ui,
+                                                        p,
+                                                        bench_lbl,
+                                                        !action_busy,
+                                                    )
+                                                    .on_hover_text(
+                                                        "Run 12-case dictation cleanup benchmark on this Built-in model",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(
+                                                            UiAction::StartBuiltInBenchmark(
+                                                                entry.id.to_owned(),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+
+                                if !view.models.is_empty() {
+                                    if any_installed {
+                                        ui.add_space(6.0);
+                                    }
+                                    any_installed = true;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                                        section_overline(ui, p, "Ollama models");
+                                        widgets::badge(
+                                            ui,
+                                            p,
+                                            if view.ollama_available { "Online" } else { "Offline" },
+                                            Some(if view.ollama_available {
+                                                p.green
+                                            } else {
+                                                p.amber
+                                            }),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
                                 }
 
                                 for m in view.models {
-                                    any_installed = true;
                                     let active = !ai.using_builtin
                                         && (view.settings.local_model == *m
                                             || find_installed_ollama_model(
@@ -3169,15 +3663,21 @@ fn render_voice_modals(
                                                 &view.settings.local_model,
                                             )
                                             .is_some());
-                                    let is_top = top_bench == Some(m.as_str());
+                                    let bench_key = models::benchmark_key_ollama(m);
+                                    let is_top = top_key.as_deref() == Some(bench_key.as_str());
                                     let is_rec =
                                         m == "qwen3.5:4b" || m.starts_with("qwen3.5:4b:");
+                                    let benching_this = ms.benchmark_active
+                                        && ms.benchmark_target_kind == "ollama"
+                                        && ms.benchmark_target_id == *m;
+                                    let saved_rec = ms.saved_benchmarks.results.get(&bench_key);
                                     modal_model_card(
                                         ui,
                                         p,
                                         active,
                                         |ui| {
                                             ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
                                                 ui.label(
                                                     RichText::new(m)
                                                         .size(13.5)
@@ -3203,7 +3703,7 @@ fn render_voice_modals(
                                                         RichText::new("Top benchmarked")
                                                             .size(11.5)
                                                             .strong()
-                                                            .color(p.fg),
+                                                            .color(p.green),
                                                     );
                                                 } else if is_rec {
                                                     ui.label(
@@ -3214,49 +3714,19 @@ fn render_voice_modals(
                                                     );
                                                 }
                                             });
-                                            ui.add_space(3.0);
-                                            if let Some(rec) =
-                                                ms.saved_benchmarks.results.get(m.as_str())
-                                            {
-                                                let ratio = if rec.cases > 0 {
-                                                    rec.passed as f32 / rec.cases as f32
-                                                } else {
-                                                    0.0
-                                                };
-                                                let bar_col = if ratio >= 0.85 {
-                                                    p.green
-                                                } else if ratio >= 0.6 {
-                                                    p.amber
-                                                } else {
-                                                    p.rec
-                                                };
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
-                                                    paint_bench_bar(ui, p, ratio, bar_col);
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{}/{} passed  {:.2}s median",
-                                                            rec.passed,
-                                                            rec.cases,
-                                                            rec.median_seconds
-                                                        ))
-                                                        .font(FontId::monospace(11.5))
-                                                        .color(p.fg),
-                                                    );
-                                                });
-                                            } else {
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Not benchmarked yet — click Run benchmark above",
-                                                    )
-                                                    .size(12.0)
-                                                    .color(p.muted),
-                                                );
-                                            }
+                                            ui.add_space(4.0);
+                                            render_benchmark_score_strip(
+                                                ui,
+                                                p,
+                                                saved_rec,
+                                                "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                            );
                                         },
                                         |ui| {
                                             if active {
-                                                render_active_tag(ui, p);
+                                                ui.horizontal(|ui| {
+                                                    render_active_tag(ui, p);
+                                                });
                                             } else if widgets::secondary_btn(
                                                 ui,
                                                 p,
@@ -3269,6 +3739,42 @@ fn render_voice_modals(
                                                     backend: LocalAiBackend::Ollama,
                                                     model_id: m.clone(),
                                                 });
+                                            }
+                                            if benching_this {
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "Testing...",
+                                                    Some(p.accent),
+                                                );
+                                            } else {
+                                                let bench_lbl = if saved_rec.is_some() {
+                                                    "Re-test"
+                                                } else {
+                                                    "Benchmark"
+                                                };
+                                                let can_bench_one =
+                                                    view.ollama_available && !action_busy;
+                                                let mut btn = widgets::ghost_btn(
+                                                    ui,
+                                                    p,
+                                                    bench_lbl,
+                                                    can_bench_one,
+                                                );
+                                                btn = if !view.ollama_available {
+                                                    btn.on_hover_text(
+                                                        "Start Ollama to benchmark this model",
+                                                    )
+                                                } else {
+                                                    btn.on_hover_text(
+                                                        "Run 12-case dictation cleanup benchmark on this Ollama model",
+                                                    )
+                                                };
+                                                if btn.clicked() {
+                                                    actions.push(UiAction::StartOllamaBenchmark(
+                                                        m.clone(),
+                                                    ));
+                                                }
                                             }
                                         },
                                     );
@@ -3953,18 +4459,30 @@ fn render_prompt_lab_targets_card(
                 view.models,
                 |m| actions.push(UiAction::SetEngineLocalModel(m)),
             );
-        } else if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
-            view.settings.prompt_engine,
-            view.settings.cloud_enabled,
-            view.api_keys_present,
-        ) {
-            ui.add_space(4.0);
-            widgets::badge(
+        } else {
+            ui.add_space(6.0);
+            render_provider_cloud_model_row(
                 ui,
                 p,
-                warn,
-                Some(if is_missing_key { p.rec } else { p.amber }),
+                "settings_engine_cloud_model",
+                "Cloud model for writing",
+                view.settings.prompt_engine,
+                view.settings,
+                actions,
             );
+            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+                view.settings.prompt_engine,
+                view.settings.cloud_enabled,
+                view.api_keys_present,
+            ) {
+                ui.add_space(4.0);
+                widgets::badge(
+                    ui,
+                    p,
+                    warn,
+                    Some(if is_missing_key { p.rec } else { p.amber }),
+                );
+            }
         }
 
         ui.add_space(8.0);
@@ -4003,20 +4521,213 @@ fn render_prompt_lab_targets_card(
                 view.models,
                 |m| actions.push(UiAction::SetJudgeLocalModel(m)),
             );
-        } else if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
-            view.settings.prompt_judge,
-            view.settings.cloud_enabled,
-            view.api_keys_present,
-        ) {
-            ui.add_space(4.0);
-            widgets::badge(
+        } else {
+            ui.add_space(6.0);
+            render_provider_cloud_model_row(
                 ui,
                 p,
-                warn,
-                Some(if is_missing_key { p.rec } else { p.amber }),
+                "settings_judge_cloud_model",
+                "Cloud model for checking",
+                view.settings.prompt_judge,
+                view.settings,
+                actions,
             );
+            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
+                view.settings.prompt_judge,
+                view.settings.cloud_enabled,
+                view.api_keys_present,
+            ) {
+                ui.add_space(4.0);
+                widgets::badge(
+                    ui,
+                    p,
+                    warn,
+                    Some(if is_missing_key { p.rec } else { p.amber }),
+                );
+            }
         }
     });
+}
+
+fn render_provider_cloud_model_row(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    label: &str,
+    provider: PromptProvider,
+    settings: &crate::storage::Settings,
+    actions: &mut Vec<UiAction>,
+) {
+    let (current, presets): (&str, &[(&str, &str)]) = match provider {
+        PromptProvider::Local => return,
+        PromptProvider::Anthropic => (settings.claude_model.as_str(), CLAUDE_MODEL_PRESETS),
+        PromptProvider::OpenAi => (settings.openai_model.as_str(), OPENAI_MODEL_PRESETS),
+        PromptProvider::Gemini => (settings.gemini_model.as_str(), GEMINI_MODEL_PRESETS),
+    };
+    let display = presets
+        .iter()
+        .find_map(|&(model_id, preset_lbl)| (model_id == current).then_some(preset_lbl))
+        .unwrap_or(current);
+    setting_row(ui, p, label, None, |ui| {
+        let mut selected = current.to_owned();
+        let mut changed = false;
+        widgets::bounded_combo(ui, id, display, Some(display), 210.0, |ui| {
+            for &(model_id, preset_lbl) in presets {
+                if ui
+                    .selectable_value(&mut selected, model_id.to_owned(), preset_lbl)
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+            if !presets.iter().any(|&(id, _)| id == current) {
+                let custom_lbl = format!("Custom: {current}");
+                let _ = ui.selectable_value(&mut selected, current.to_owned(), custom_lbl);
+            }
+        });
+        if changed {
+            match provider {
+                PromptProvider::Anthropic => {
+                    actions.push(UiAction::SetClaudeModel(selected));
+                    actions.push(UiAction::FlushClaudeModel);
+                }
+                PromptProvider::OpenAi => actions.push(UiAction::SetOpenAiModel(selected)),
+                PromptProvider::Gemini => actions.push(UiAction::SetGeminiModel(selected)),
+                PromptProvider::Local => {}
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cloud_model_selector(
+    ui: &mut Ui,
+    p: &Palette,
+    provider: PromptProvider,
+    combo_id: &str,
+    input_id_name: &str,
+    title: &str,
+    subtitle: &str,
+    current: &str,
+    presets: &[(&str, &str)],
+    hint: &str,
+    input: &mut String,
+    error: &Option<String>,
+    custom_open: &mut bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let is_custom = *custom_open
+        || !presets.iter().any(|&(id, _)| id == current)
+        || !presets.iter().any(|&(id, _)| id == input.as_str());
+
+    let display = if *custom_open && presets.iter().any(|&(id, _)| id == current) {
+        "Custom model ID…".to_owned()
+    } else if let Some((_, preset_lbl)) = presets.iter().find(|&&(id, _)| id == current) {
+        (*preset_lbl).to_owned()
+    } else {
+        format!("Custom: {current}")
+    };
+
+    const CUSTOM_SENTINEL: &str = "__custom__";
+    setting_row(ui, p, title, Some(subtitle), |ui| {
+        let mut selected = if is_custom {
+            CUSTOM_SENTINEL.to_owned()
+        } else {
+            current.to_owned()
+        };
+        let mut picked_val: Option<String> = None;
+        widgets::bounded_combo(ui, combo_id, &display, Some(&display), 210.0, |ui| {
+            for &(model_id, preset_lbl) in presets {
+                if ui
+                    .selectable_value(&mut selected, model_id.to_owned(), preset_lbl)
+                    .changed()
+                {
+                    picked_val = Some(model_id.to_owned());
+                }
+            }
+            if ui
+                .selectable_value(
+                    &mut selected,
+                    CUSTOM_SENTINEL.to_owned(),
+                    "Custom model ID…",
+                )
+                .changed()
+            {
+                picked_val = Some(CUSTOM_SENTINEL.to_owned());
+            }
+        });
+        if let Some(val) = picked_val {
+            if val == CUSTOM_SENTINEL {
+                *custom_open = true;
+            } else {
+                *custom_open = false;
+                *input = val.clone();
+                match provider {
+                    PromptProvider::Anthropic => {
+                        actions.push(UiAction::SetClaudeModel(val));
+                        actions.push(UiAction::FlushClaudeModel);
+                    }
+                    PromptProvider::OpenAi => actions.push(UiAction::SetOpenAiModel(val)),
+                    PromptProvider::Gemini => actions.push(UiAction::SetGeminiModel(val)),
+                    PromptProvider::Local => {}
+                }
+            }
+        }
+    });
+
+    if is_custom {
+        ui.add_space(6.0);
+        setting_row(
+            ui,
+            p,
+            "Custom model ID",
+            Some("Enter an exact API model identifier if not listed above."),
+            |ui| {
+                let edit_id = egui::Id::new(input_id_name);
+                let was_focused_id = edit_id.with("was_focused");
+                let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
+                let had_focus = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(was_focused_id))
+                    .unwrap_or(false);
+                if !focused && !had_focus && error.is_none() && input.as_str() != current {
+                    *input = current.to_owned();
+                }
+                let input_w = 195.0_f32.min(ui.available_width().max(100.0));
+                let resp = ui.add(
+                    TextEdit::singleline(input)
+                        .id(edit_id)
+                        .margin(Margin::symmetric(10, 7))
+                        .hint_text(hint)
+                        .desired_width(input_w),
+                );
+                if resp.changed() {
+                    match provider {
+                        PromptProvider::Anthropic => {
+                            actions.push(UiAction::SetClaudeModel(input.clone()));
+                        }
+                        PromptProvider::OpenAi => {
+                            actions.push(UiAction::SetOpenAiModel(input.clone()));
+                        }
+                        PromptProvider::Gemini => {
+                            actions.push(UiAction::SetGeminiModel(input.clone()));
+                        }
+                        PromptProvider::Local => {}
+                    }
+                }
+                if resp.lost_focus() && provider == PromptProvider::Anthropic {
+                    actions.push(UiAction::FlushClaudeModel);
+                }
+                let still_focused = resp.has_focus();
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(was_focused_id, still_focused));
+            },
+        );
+        if let Some(err) = error.as_deref() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).size(12.0).color(p.rec));
+        }
+    }
 }
 
 fn render_prompt_lab_cloud_card(
@@ -4032,7 +4743,7 @@ fn render_prompt_lab_cloud_card(
             ui,
             p,
             "Allow paid cloud APIs",
-            Some("Enable Anthropic, OpenAI, or Gemini when selected above."),
+            Some("Allow Anthropic, OpenAI, and Gemini cloud requests when selected in Prompt Lab or Screen Assistant."),
             &mut cloud,
         ) {
             actions.push(UiAction::SetCloudEnabled(cloud));
@@ -4049,55 +4760,6 @@ fn render_prompt_lab_cloud_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        setting_row(
-            ui,
-            p,
-            "Claude model",
-            Some("Model identifier used when Claude is selected."),
-            |ui| {
-                let claude_id = egui::Id::new("settings_claude_model");
-                let was_focused_id = claude_id.with("was_focused");
-                let claude_focused = ui.ctx().memory(|m| m.has_focus(claude_id));
-                let claude_had_focus = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(was_focused_id))
-                    .unwrap_or(false);
-                // Skip syncing on the focus-lost frame itself so a still-debouncing edit
-                // cannot briefly reset to the pre-debounce settings value before FlushClaudeModel runs.
-                if !claude_focused
-                    && !claude_had_focus
-                    && state.claude_model_error.is_none()
-                    && state.claude_model_input != view.settings.claude_model
-                {
-                    state.claude_model_input = view.settings.claude_model.clone();
-                }
-                let resp = ui.add(
-                    TextEdit::singleline(&mut state.claude_model_input)
-                        .id(claude_id)
-                        .margin(Margin::symmetric(10, 7))
-                        .hint_text("claude-haiku-5-5")
-                        .desired_width(185.0),
-                );
-                if resp.changed() {
-                    actions.push(UiAction::SetClaudeModel(state.claude_model_input.clone()));
-                }
-                if resp.lost_focus() {
-                    actions.push(UiAction::FlushClaudeModel);
-                }
-                let still_focused = resp.has_focus();
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(was_focused_id, still_focused));
-            },
-        );
-        if let Some(err) = state.claude_model_error.as_deref() {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
-        }
-
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
         section_overline(ui, p, "Environment API keys");
         ui.add_space(6.0);
         let (has_anthropic, has_openai, has_gemini) = view.api_keys_present;
@@ -4107,6 +4769,76 @@ fn render_prompt_lab_cloud_card(
             render_env_key_badge(ui, p, "OPENAI_API_KEY", has_openai);
             render_env_key_badge(ui, p, "GEMINI_API_KEY", has_gemini);
         });
+
+        ui.add_space(10.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        section_overline(ui, p, "Cloud models");
+        if !cloud {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Enable the switch above to use these cloud models.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        }
+        ui.add_space(6.0);
+
+        render_cloud_model_selector(
+            ui,
+            p,
+            PromptProvider::Anthropic,
+            "settings_claude_model_combo",
+            "settings_claude_model",
+            "Claude (Anthropic)",
+            "Model used when Claude is selected.",
+            &view.settings.claude_model,
+            CLAUDE_MODEL_PRESETS,
+            "claude-haiku-5-5",
+            &mut state.claude_model_input,
+            &state.claude_model_error,
+            &mut state.claude_custom_open,
+            actions,
+        );
+
+        ui.add_space(8.0);
+
+        render_cloud_model_selector(
+            ui,
+            p,
+            PromptProvider::OpenAi,
+            "settings_openai_model_combo",
+            "settings_openai_model",
+            "OpenAI",
+            "Model used when OpenAI is selected.",
+            &view.settings.openai_model,
+            OPENAI_MODEL_PRESETS,
+            "gpt-5-mini",
+            &mut state.openai_model_input,
+            &state.openai_model_error,
+            &mut state.openai_custom_open,
+            actions,
+        );
+
+        ui.add_space(8.0);
+
+        render_cloud_model_selector(
+            ui,
+            p,
+            PromptProvider::Gemini,
+            "settings_gemini_model_combo",
+            "settings_gemini_model",
+            "Gemini",
+            "Model used when Gemini is selected.",
+            &view.settings.gemini_model,
+            GEMINI_MODEL_PRESETS,
+            "gemini-3.5-flash-lite",
+            &mut state.gemini_model_input,
+            &state.gemini_model_error,
+            &mut state.gemini_custom_open,
+            actions,
+        );
     });
 }
 
@@ -4127,22 +4859,19 @@ fn render_provider_local_model_row(
             selected.clone()
         };
         let mut changed = false;
-        ComboBox::from_id_salt(id)
-            .width(190.0)
-            .selected_text(display)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_value(&mut selected, String::new(), "Use default Ollama model")
-                    .changed()
-                {
+        widgets::bounded_combo(ui, id, &display, Some(&display), 190.0, |ui| {
+            if ui
+                .selectable_value(&mut selected, String::new(), "Use default Ollama model")
+                .changed()
+            {
+                changed = true;
+            }
+            for m in models {
+                if ui.selectable_value(&mut selected, m.clone(), m).changed() {
                     changed = true;
                 }
-                for m in models {
-                    if ui.selectable_value(&mut selected, m.clone(), m).changed() {
-                        changed = true;
-                    }
-                }
-            });
+            }
+        });
         if changed {
             on_change(selected);
         }
@@ -4178,12 +4907,14 @@ fn render_system(
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
+                ui.set_max_width(col_w);
                 render_system_updates_card(ui, p, view, actions);
                 ui.add_space(12.0);
                 render_system_maintenance_card(ui, p, state, actions);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
+                ui.set_max_width(col_w);
                 render_system_shortcuts_card(ui, p, view);
                 ui.add_space(12.0);
                 render_system_diagnostics_card(ui, p, state, actions);
@@ -4361,24 +5092,63 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
                 widgets::hline_soft(ui, p);
                 ui.add_space(5.0);
             }
+            let row_w = ui.available_width().max(120.0);
+            let gap = 8.0_f32;
+            let max_badge_text_w = (row_w * 0.46 - 16.0).max(48.0);
+            let key_font = FontId::monospace(12.0);
+            let key_gal = widgets::layout_clipped_legend(
+                ui.painter(),
+                key_lbl,
+                key_font,
+                p.fg,
+                max_badge_text_w,
+            );
+            let badge_size = vec2(
+                (key_gal.size().x + 16.0).min(row_w * 0.48),
+                (key_gal.size().y + 6.0).max(22.0),
+            );
+            let desc_w = (row_w - badge_size.x - gap).max(72.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(*desc).size(13.0).color(p.muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    Frame::default()
-                        .fill(p.bg)
-                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(*key_lbl)
-                                    .size(12.0)
-                                    .monospace()
-                                    .strong()
-                                    .color(p.fg),
-                            );
-                        });
-                });
+                ui.spacing_mut().item_spacing.x = gap;
+                let left_resp = ui.allocate_ui_with_layout(
+                    vec2(desc_w, badge_size.y),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(desc_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(*desc).size(13.0).color(p.muted))
+                                .wrap(),
+                        );
+                    },
+                );
+                let row_h = left_resp.response.rect.height().max(badge_size.y);
+                let right_w = (row_w - desc_w - gap).max(badge_size.x);
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, row_h),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let (rect, resp) = ui.allocate_exact_size(badge_size, Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, CornerRadius::same(6), p.bg);
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, p.line_soft()),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(
+                                rect.center().x - key_gal.size().x * 0.5,
+                                rect.center().y - key_gal.size().y * 0.5,
+                            ),
+                            key_gal,
+                            p.fg,
+                        );
+                        if resp.hovered() {
+                            resp.on_hover_text(*key_lbl);
+                        }
+                    },
+                );
             });
         }
     });
@@ -5076,7 +5846,11 @@ mod tests {
             collect_texts(&c.shape, &mut texts);
         }
         assert!(texts.iter().any(|(t, _)| t == "AI writing model & benchmarks"));
-        assert!(texts.iter().any(|(t, _)| t == "Qwen 3.5 4B"));
+        assert!(
+            texts.iter().any(|(t, _)| t == "Qwen 3.5 4B"),
+            "Expected Qwen 3.5 4B in texts: {:?}",
+            texts.iter().map(|(t, r)| (t.as_str(), r.min.y, r.max.y)).collect::<Vec<_>>()
+        );
         assert!(
             !texts.iter().any(|(t, _)| t == "Active"),
             "Saved-but-uninstalled local_model must show Download rather than a false Active badge"
@@ -6075,7 +6849,7 @@ mod tests {
         out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
         assert!(texts.iter().any(|(t, _)| t == "GPU memory"));
         assert!(texts.iter().any(|(t, _)| t.contains("Installing Qwen 2.5 1.5B")));
-        assert!(texts.iter().any(|(t, _)| t.contains("Benchmarking installed Ollama models")));
+        assert!(texts.iter().any(|(t, _)| t.contains("Benchmarking local AI writing models")));
 
         let casual_pos = texts
             .iter()
@@ -6275,7 +7049,7 @@ mod tests {
             !off_joined.contains("Ollama isn't responding") && !off_joined.contains("Ollama isn't running"),
             "cleanup=false with BuiltIn must not show Ollama offline callout"
         );
-        assert_no_overlap(&off_texts, "Ollama", "Run benchmark", "Modal 2 toolbar 900x900");
+        assert_no_overlap(&off_texts, "Ollama", "Benchmark all", "Modal 2 toolbar 900x900");
         assert!(off_joined.contains("Qwen 3 4B (Q4_K_M)"));
         let active_y = off_texts
             .iter()
@@ -6370,5 +7144,665 @@ mod tests {
         );
         assert_eq!(ui_state.voice_modal, 0, "Leaving VoiceAi section must reset voice_modal");
         assert!(ui_state.tone_app_input.is_empty());
+    }
+
+    #[test]
+    fn settings_general_long_microphone_name_never_overflows_across_layouts() {
+        use crate::engine::{EngineState, FileImportSnapshot, Phase};
+        use crate::models::PARAKEET_ID;
+        use crate::storage::{LocalAiBackend, Settings};
+        use crate::theme::{LayoutId, ThemeId};
+        use crate::updater::UpdateSnapshot;
+        use std::collections::VecDeque;
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::CadSlate.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        let long_mic = "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)";
+        let long_model = "qwen2.5-coder-32b-instruct-extremely-long-quant-tag:q4_K_M".to_owned();
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            ..Default::default()
+        };
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = crate::ui::test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let mics = vec![long_mic.to_owned()];
+        let models = vec![long_model.clone()];
+
+        fn walk_bounds(
+            shape: &egui::epaint::Shape,
+            rects: &mut Vec<egui::Rect>,
+            texts: &mut Vec<(String, egui::Rect)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Rect(r) => {
+                    rects.push(r.rect);
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let b = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    rects.push(b);
+                    texts.push((t.galley.text().to_owned(), b));
+                }
+                egui::epaint::Shape::Vec(items) => {
+                    for s in items {
+                        walk_bounds(s, rects, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let cases = [
+            ("General Sidebar 920x720 collapsed (2-col)", SettingsSection::General, LayoutId::Sidebar, 920.0_f32, 720.0_f32, 790.0_f32, true),
+            ("General Sidebar 820x720 collapsed (1-col)", SettingsSection::General, LayoutId::Sidebar, 820.0_f32, 720.0_f32, 690.0_f32, false),
+            ("General Desk 760x720 (1-col)", SettingsSection::General, LayoutId::Desk, 760.0_f32, 720.0_f32, 690.0_f32, false),
+            ("General Compact 480x760 (1-col)", SettingsSection::General, LayoutId::Compact, 480.0_f32, 760.0_f32, 438.0_f32, false),
+            ("PromptLab Sidebar 920x720 collapsed (2-col)", SettingsSection::PromptLab, LayoutId::Sidebar, 920.0_f32, 720.0_f32, 790.0_f32, false),
+            ("Integrations Sidebar 920x720 collapsed (2-col)", SettingsSection::Integrations, LayoutId::Sidebar, 920.0_f32, 720.0_f32, 790.0_f32, false),
+            ("System Sidebar 920x720 collapsed (2-col)", SettingsSection::System, LayoutId::Sidebar, 920.0_f32, 720.0_f32, 790.0_f32, false),
+        ];
+
+        for (label, section, layout, win_w, win_h, content_w, expect_two_col) in cases {
+            let settings = Settings {
+                layout,
+                sidebar_collapsed: layout == LayoutId::Sidebar,
+                microphone: long_mic.to_owned(),
+                local_ai_backend: LocalAiBackend::BuiltIn,
+                prompt_engine: crate::storage::PromptProvider::Local,
+                prompt_judge: crate::storage::PromptProvider::Local,
+                engine_local_model: long_model.clone(),
+                judge_local_model: long_model.clone(),
+                ..Settings::default()
+            };
+            let view = UiView {
+                page: crate::app::Page::Settings,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &models,
+                ollama_available: true,
+                mics: &mics,
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Ctrl + Left Arrow",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &stores.unified_tasks,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let mut ui_state = SettingsUiState {
+                section,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut alloc_rect = egui::Rect::NOTHING;
+
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, win_h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::default().inner_margin(Margin::ZERO))
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let resp = ui.allocate_ui_with_layout(
+                                    vec2(content_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(content_w);
+                                        render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                                    },
+                                );
+                                alloc_rect = resp.response.rect;
+                            });
+                        });
+                },
+            );
+
+            let content_right = alloc_rect.left() + content_w;
+            assert!(
+                alloc_rect.right() <= content_right + 1.0,
+                "{label}: allocated right {:.1} exceeded content_right {:.1}",
+                alloc_rect.right(),
+                content_right
+            );
+
+            let mut rects = Vec::new();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                walk_bounds(&clipped.shape, &mut rects, &mut texts);
+            }
+            for r in &rects {
+                let is_panel_bg = r.min == pos2(0.0, 0.0)
+                    && (r.width() - win_w).abs() < 1.0
+                    && (r.height() - win_h).abs() < 1.0;
+                if is_panel_bg {
+                    continue;
+                }
+                assert!(
+                    r.left() >= alloc_rect.left() - 1.0 && r.right() <= content_right + 1.0,
+                    "{label}: painted shape {r:?} out of horizontal bounds [{:.1}, {:.1}]; matching texts={:?}",
+                    alloc_rect.left(),
+                    content_right,
+                    texts
+                        .iter()
+                        .filter(|(_, tr)| tr.right() > content_right + 1.0 || tr.left() < alloc_rect.left() - 1.0)
+                        .collect::<Vec<_>>()
+                );
+            }
+
+            if expect_two_col {
+                let dict_r = texts
+                    .iter()
+                    .find(|(t, _)| t == "Dictation")
+                    .map(|(_, r)| *r)
+                    .expect("Dictation card title must render");
+                let beh_r = texts
+                    .iter()
+                    .find(|(t, _)| t == "Behavior")
+                    .map(|(_, r)| *r)
+                    .expect("Behavior card title must render");
+                assert!(
+                    beh_r.left() > dict_r.right(),
+                    "{label}: Behavior ({beh_r:?}) should sit right of Dictation ({dict_r:?})"
+                );
+                let toggles: Vec<egui::Rect> = rects
+                    .iter()
+                    .copied()
+                    .filter(|r| (r.width() - widgets::TOGGLE_WIDTH).abs() < 0.5 && (r.height() - 20.0).abs() < 0.5)
+                    .collect();
+                assert!(
+                    toggles.len() >= 5,
+                    "{label}: expected Behavior toggle switches, got {}",
+                    toggles.len()
+                );
+                for tr in toggles {
+                    assert!(
+                        tr.right() <= content_right + 1.0,
+                        "{label}: Behavior toggle {tr:?} overflowed content_right {content_right:.1}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setting_row_wide_vertically_centers_control_without_bloat() {
+        use crate::theme::ThemeId;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let mut single_ctrl_rect = egui::Rect::NOTHING;
+        let mut single_row_rect = egui::Rect::NOTHING;
+        let mut two_ctrl_rect = egui::Rect::NOTHING;
+        let mut two_title_rect = egui::Rect::NOTHING;
+        let mut two_sub_rect = egui::Rect::NOTHING;
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 300.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    single_row_rect = ui
+                        .scope(|ui| {
+                            setting_row(ui, &p, "Single line row", None, |ui| {
+                                single_ctrl_rect = widgets::secondary_btn(ui, &p, "Action", true).rect;
+                            });
+                        })
+                        .response
+                        .rect;
+                    ui.add_space(12.0);
+                    setting_row(
+                        ui,
+                        &p,
+                        "Two line row",
+                        Some("Detailed explanatory subtitle that wraps cleanly beside control."),
+                        |ui| {
+                            two_ctrl_rect = widgets::secondary_btn(ui, &p, "Choose", true).rect;
+                        },
+                    );
+                });
+            },
+        );
+
+        let mut single_title_rect = egui::Rect::NOTHING;
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                let b = egui::Rect::from_min_size(t.pos, t.galley.size());
+                let txt = t.galley.text();
+                if txt == "Single line row" {
+                    single_title_rect = b;
+                } else if txt == "Two line row" {
+                    two_title_rect = b;
+                } else if txt.contains("Detailed explanatory subtitle") {
+                    two_sub_rect = b;
+                }
+            }
+        }
+
+        assert!(
+            single_row_rect.height() <= 38.0,
+            "1-line wide setting_row height {:.1} bloated past 38.0",
+            single_row_rect.height()
+        );
+        assert!(
+            (single_ctrl_rect.center().y - single_title_rect.center().y).abs() <= 3.0,
+            "1-line control center {:.1} drifted from label center {:.1}",
+            single_ctrl_rect.center().y,
+            single_title_rect.center().y
+        );
+        let two_left_center_y = (two_title_rect.top() + two_sub_rect.bottom()) * 0.5;
+        assert!(
+            (two_ctrl_rect.center().y - two_left_center_y).abs() <= 3.0,
+            "2-line control center {:.1} drifted from left block center {:.1}",
+            two_ctrl_rect.center().y,
+            two_left_center_y
+        );
+    }
+
+    #[test]
+    fn model_modals_per_model_benchmarks_and_cloud_presets_render_cleanly() {
+        use crate::engine::{EngineState, FileImportSnapshot, Phase};
+        use crate::models::{
+            benchmark_key_builtin, benchmark_key_speech, BenchmarkRecord, SavedBenchmarks,
+            PARAKEET_ID,
+        };
+        use crate::storage::{LocalAiBackend, PromptProvider, Settings};
+        use crate::theme::{LayoutId, ThemeId};
+        use crate::updater::UpdateSnapshot;
+        use std::collections::{BTreeMap, HashSet, VecDeque};
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let stores = crate::ui::test_stores();
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+
+        let mut results = BTreeMap::new();
+        results.insert(
+            benchmark_key_speech(PARAKEET_ID),
+            BenchmarkRecord {
+                model: PARAKEET_ID.into(),
+                passed: 4,
+                cases: 4,
+                median_seconds: 0.19,
+                recorded: "2026-12-02".into(),
+                style: "speech".into(),
+                task: "speech".into(),
+                backend: "parakeet".into(),
+                score_pct: Some(96),
+                rtf: Some(0.05),
+                load_seconds: Some(0.8),
+                ..Default::default()
+            },
+        );
+        results.insert(
+            benchmark_key_builtin("qwen2.5-1.5b"),
+            BenchmarkRecord {
+                model: "qwen2.5-1.5b".into(),
+                passed: 11,
+                cases: 12,
+                median_seconds: 0.34,
+                recorded: "2026-12-02".into(),
+                style: "tighten".into(),
+                task: "writing".into(),
+                backend: "builtin".into(),
+                score_pct: Some(92),
+                ..Default::default()
+            },
+        );
+
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            saved_benchmarks: SavedBenchmarks { results },
+            ..Default::default()
+        };
+        let mut builtin_ids = HashSet::new();
+        builtin_ids.insert("qwen2.5-1.5b".to_owned());
+        let running_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            running: false,
+            ..stores.local_llm_status.clone()
+        };
+        let ollama_models = vec!["qwen3.5:4b".to_owned()];
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            prompt_engine: PromptProvider::OpenAi,
+            prompt_judge: PromptProvider::Gemini,
+            cloud_enabled: false,
+            ..Settings::default()
+        };
+
+        let view = UiView {
+            page: Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &ollama_models,
+            ollama_available: true,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (true, true, true),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &running_status,
+            installed_local_llm_ids: &builtin_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &stores.tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_t(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Modal 1 shows speech benchmark metrics and emits StartSpeechBenchmark on click.
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 1,
+            claude_model_input: settings.claude_model.clone(),
+            openai_model_input: settings.openai_model.clone(),
+            gemini_model_input: settings.gemini_model.clone(),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut m1_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            m1_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut m1_texts = Vec::new();
+        m1_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut m1_texts));
+        let m1_joined: String = m1_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(m1_joined.contains("96% accuracy"));
+        assert!(m1_joined.contains("20.0x realtime"));
+        let retest_rect = m1_texts
+            .iter()
+            .find(|(t, _)| t == "Re-test")
+            .map(|(_, r)| *r)
+            .expect("Saved speech model must show Re-test button");
+        let click_pos = retest_rect.center();
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    events: vec![
+                        Event::PointerMoved(click_pos),
+                        Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::StartSpeechBenchmark(id) if id == PARAKEET_ID)),
+            "Clicking Re-test on Parakeet must emit StartSpeechBenchmark, got {actions:?}"
+        );
+
+        // 2. Modal 2 shows Built-in + Ollama groups, separate Engine strip, and per-model Benchmark buttons.
+        ui_state.voice_modal = 2;
+        ui_state.voice_ai_tab = 0;
+        let mut m2_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            m2_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut m2_texts = Vec::new();
+        m2_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut m2_texts));
+        let m2_joined: String = m2_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(m2_joined.contains("Built-in local AI"));
+        assert!(m2_joined.contains("Ollama models"));
+        assert!(m2_joined.contains("11/12 (92%)"));
+        assert!(m2_joined.contains("Benchmark all"));
+        let ollama_bench_rect = m2_texts
+            .iter()
+            .find(|(t, _)| t == "Benchmark")
+            .map(|(_, r)| *r)
+            .expect("Unbenchmarked Ollama model must show Benchmark button");
+        let click_pos = ollama_bench_rect.center();
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    events: vec![
+                        Event::PointerMoved(click_pos),
+                        Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::StartOllamaBenchmark(m) if m == "qwen3.5:4b")),
+            "Clicking Benchmark on Ollama model must emit StartOllamaBenchmark, got {actions:?}"
+        );
+
+        // 3. Prompt Lab & Paid Cloud APIs card shows presets for Claude/OpenAI/Gemini with no manual Custom ID box by default.
+        ui_state.voice_modal = 0;
+        ui_state.section = SettingsSection::PromptLab;
+        let mut pl_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            pl_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_prompt_lab(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut pl_texts = Vec::new();
+        pl_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut pl_texts));
+        let pl_joined: String = pl_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(pl_joined.contains("Claude (Anthropic)"));
+        assert!(pl_joined.contains("OpenAI"));
+        assert!(pl_joined.contains("Gemini"));
+        assert!(pl_joined.contains("Cloud model for writing"));
+        assert!(pl_joined.contains("Cloud model for checking"));
+        assert!(!pl_joined.contains("when selected above"));
+        assert!(!pl_joined.contains("Custom model ID"));
     }
 }

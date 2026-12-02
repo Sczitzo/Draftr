@@ -851,18 +851,44 @@ fn speak_windows_sapi(text: &str, stop_flag: &Arc<AtomicBool>) -> Result<(), Str
     }
 }
 
+/// Synthesize spoken audio silently to an in-memory 16 kHz mono `f32` buffer using Windows SAPI
+/// (used to benchmark local speech recognition models offline without touching audio output).
+pub(crate) fn synthesize_sapi_wav_16k(text: &str) -> Result<Vec<f32>, String> {
+    #[cfg(windows)]
+    {
+        imp::synthesize_sapi_wav_16k(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Speech recognition benchmarking requires Windows SAPI.".into())
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE};
+    use windows::Win32::Media::Audio::WAVEFORMATEX;
     use windows::Win32::Media::Speech::{
-        ISpVoice, SpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SPRS_DONE,
-        SPVOICESTATUS,
+        ISpStream, ISpVoice, SpStream, SpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK,
+        SPFM_CREATE_ALWAYS, SPRS_DONE, SPVOICESTATUS,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
+
+    const SPDFID_WAVE_FORMAT_EX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+    static SYNTH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFileGuard(std::path::PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     struct ComInitGuard {
         should_uninit: bool,
@@ -915,6 +941,72 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn synthesize_sapi_wav_16k(text: &str) -> Result<Vec<f32>, String> {
+        let clean = sanitize_for_speech(text);
+        if clean.is_empty() {
+            return Err("Speech benchmark prompt text is empty.".into());
+        }
+        let _com = ComInitGuard::init_sta()?;
+        let voice: ISpVoice = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }
+            .map_err(|e| format!("Windows SAPI voice unavailable: {e}"))?;
+        let stream: ISpStream = unsafe { CoCreateInstance(&SpStream, None, CLSCTX_ALL) }
+            .map_err(|e| format!("Windows SAPI audio stream unavailable: {e}"))?;
+
+        let seq = SYNTH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir()
+            .join(format!("draftr-sbench-{}-{seq}.wav", std::process::id()));
+        let _cleanup = TempFileGuard(tmp_path.clone());
+
+        let path_wide: Vec<u16> = tmp_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wfex = WAVEFORMATEX {
+            wFormatTag: 1, // WAVE_FORMAT_PCM
+            nChannels: 1,
+            nSamplesPerSec: 16_000,
+            nAvgBytesPerSec: 32_000,
+            nBlockAlign: 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        unsafe {
+            stream.BindToFile(
+                PCWSTR(path_wide.as_ptr()),
+                SPFM_CREATE_ALWAYS,
+                Some(&SPDFID_WAVE_FORMAT_EX),
+                Some(&wfex),
+                0,
+            )
+        }
+        .map_err(|e| format!("Could not bind SAPI WAV output: {e}"))?;
+
+        unsafe { voice.SetOutput(&stream, BOOL(0)) }
+            .map_err(|e| format!("Could not route SAPI voice to WAV stream: {e}"))?;
+
+        let text_wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+        let speak_res = unsafe {
+            voice.Speak(
+                PCWSTR(text_wide.as_ptr()),
+                SPF_IS_NOT_XML.0 as u32,
+                None,
+            )
+        };
+        let _ = unsafe { stream.Close() };
+        drop(voice);
+        drop(stream);
+        speak_res.map_err(|e| format!("Windows SAPI speech synthesis failed: {e}"))?;
+
+        let samples = crate::file_import::decode_wav_to_16k_mono(&tmp_path)?;
+        if crate::speech::peak_window_rms(&samples) <= 1e-4 {
+            return Err(
+                "Windows SAPI produced silent audio; cannot benchmark speech recognition.".into(),
+            );
+        }
+        Ok(samples)
     }
 }
 
@@ -999,5 +1091,35 @@ mod tests {
         assert!(tts.take_note().is_none());
         tts.stop();
         assert!(!tts.is_speaking());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn synthesize_sapi_wav_16k_produces_audible_mono_samples_and_cleans_up() {
+        let samples = synthesize_sapi_wav_16k("Testing speech benchmark audio.").unwrap();
+        assert!(
+            samples.len() > crate::speech::SAMPLE_RATE / 4,
+            "expected at least 0.25s of synthesized audio, got {} samples",
+            samples.len()
+        );
+        assert!(
+            crate::speech::peak_window_rms(&samples) > 1e-4,
+            "synthesized SAPI WAV should contain non-silent speech"
+        );
+        let prefix = format!("draftr-sbench-{}-", std::process::id());
+        let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp SAPI WAV files must be cleaned up on drop: {leftovers:?}"
+        );
     }
 }

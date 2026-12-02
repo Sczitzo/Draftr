@@ -222,19 +222,17 @@ fn main() -> eframe::Result<()> {
     let layout = if preview { opts.layout.unwrap_or(LayoutId::Desk) } else { opts.layout.unwrap_or(settings.layout) };
     let size = if opts.demo_lantern {
         [lantern::WIDTH, 247.0]
-    } else if layout == LayoutId::Compact {
-        [480.0, 760.0]
-    } else if preview {
+    } else if preview && layout != LayoutId::Compact {
         [920.0, 760.0]
     } else {
-        [920.0, 720.0]
+        layout.default_inner_size()
     };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if opts.hardware_trial.is_some() { "Draftr Trial" } else { "Draftr" })
         .with_app_id("draftr")
         .with_inner_size(size)
-        .with_min_inner_size([480.0, 520.0])
+        .with_min_inner_size(layout.min_inner_size())
         .with_icon(std::sync::Arc::new(icon(256)));
     if opts.hardware_trial.is_some() {
         viewport = viewport.with_active(false);

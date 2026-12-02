@@ -4,25 +4,72 @@
 //! 2. A whisper.cpp command-line program, if the person points us at one.
 
 use crate::storage::{Settings, SpeechChoice};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: usize = 16_000;
+/// Maximum audio slice per `whisper-server.exe` request (8.5 s leaves ~1.74 s headroom inside fixed `-ac 512`).
+pub const WHISPER_SERVER_MAX_CHUNK_SAMPLES: usize = 8 * SAMPLE_RATE + SAMPLE_RATE / 2;
+pub const WHISPER_SERVER_SEARCH_MIN_SAMPLES: usize = 6 * SAMPLE_RATE;
+const WHISPER_SERVER_AUDIO_CTX: usize = 512;
+const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+const WHISPER_SERVER_INFER_TIMEOUT: Duration = Duration::from_secs(60);
+const WHISPER_STDERR_CAP: usize = 8 * 1024;
 
 pub enum Speech {
     Dll(DllEngine),
-    Cli { exe: PathBuf, model: PathBuf, threads: i32 },
+    WhisperServer(WhisperServerEngine),
+    Cli { exe: PathBuf, model: PathBuf, threads: i32, language: String },
 }
 
 impl Speech {
     pub fn label(&self) -> String {
         match self {
             Speech::Dll(_) => "Parakeet 0.6B · CPU".into(),
+            Speech::WhisperServer(srv) => format!(
+                "whisper.cpp · {}",
+                srv.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            ),
             Speech::Cli { model, .. } => format!(
                 "whisper.cpp · {}",
                 model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ),
+        }
+    }
+
+    /// Whether `live_preview` can commit incremental finalized pieces while speaking.
+    pub fn supports_live_preview(&self) -> bool {
+        matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+    }
+
+    /// Whether `live_preview` should also run speculative mid-sentence tail transcription.
+    pub fn supports_speculative_tail(&self) -> bool {
+        matches!(self, Speech::Dll(_))
+    }
+
+    /// `(max_chunk_samples, search_min_samples)` used by `live_preview` commit cuts.
+    pub fn live_chunk_bounds(&self) -> (usize, usize) {
+        match self {
+            Speech::Dll(_) => (18 * SAMPLE_RATE, 15 * SAMPLE_RATE),
+            Speech::WhisperServer(_) | Speech::Cli { .. } => {
+                (WHISPER_SERVER_MAX_CHUNK_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
+            }
+        }
+    }
+
+    /// Updates the configured speech language in-place without reloading the engine.
+    pub fn set_language(&mut self, language: &str) {
+        let normalized = crate::storage::normalize_speech_language(language);
+        match self {
+            Speech::Dll(_) => {}
+            Speech::WhisperServer(srv) => srv.language = normalized,
+            Speech::Cli { language: lang, .. } => *lang = normalized,
         }
     }
 
@@ -41,7 +88,10 @@ impl Speech {
                 }
                 Ok(parts.join(" "))
             }
-            Speech::Cli { exe, model, threads } => run_cli(exe, model, *threads, samples, vocab),
+            Speech::WhisperServer(srv) => srv.transcribe(samples, vocab),
+            Speech::Cli { exe, model, threads, language } => {
+                run_cli(exe, model, *threads, language, samples, vocab)
+            }
         }
     }
 }
@@ -58,16 +108,18 @@ pub fn peak_window_rms(s: &[f32]) -> f32 {
     s.chunks(1600).map(rms).fold(0.0, f32::max)
 }
 
-/// Same rule as the original: pieces of at most 20 s, each cut at the quietest
-/// 100 ms window in the last 3 s before the limit, with no overlap.
-pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
+/// Cuts `s` into non-overlapping chunks of at most `max_samples`, picking the quietest 100 ms
+/// window inside `[search_min_samples, max_samples]` before each forced cut.
+pub fn split_chunks_max(s: &[f32], max_samples: usize, search_min_samples: usize) -> Vec<&[f32]> {
     let n = s.len();
+    let max_samples = max_samples.max(SAMPLE_RATE);
+    let search_min_samples = search_min_samples.min(max_samples);
     let mut out = Vec::new();
     let mut start = 0;
     while start < n {
-        let mut end = (start + 20 * SAMPLE_RATE).min(n);
+        let mut end = (start + max_samples).min(n);
         if end < n {
-            let lo = (start + 15 * SAMPLE_RATE).max(end.saturating_sub(3 * SAMPLE_RATE));
+            let lo = (start + search_min_samples).max(end.saturating_sub(3 * SAMPLE_RATE));
             let (mut best, mut best_e) = (lo, f64::MAX);
             let mut at = lo;
             while at < end {
@@ -85,6 +137,25 @@ pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
         start = end;
     }
     out
+}
+
+/// Same rule as the original: pieces of at most 20 s, each cut at the quietest
+/// 100 ms window in the last 3 s before the limit, with no overlap.
+pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
+    split_chunks_max(s, 20 * SAMPLE_RATE, 15 * SAMPLE_RATE)
+}
+
+/// Resolves the Whisper `-l` flag: English-only (`*.en*`) models always force `"en"`, while
+/// multilingual models use the normalized configured language (defaulting to `"en"`).
+pub fn effective_whisper_language(model: &Path, configured: &str) -> String {
+    if model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains(".en"))
+    {
+        return "en".into();
+    }
+    crate::storage::normalize_speech_language(configured)
 }
 
 /// Check that an engine's files are there, without loading anything.
@@ -113,6 +184,21 @@ pub fn probe(s: &Settings) -> Result<String, String> {
     }
 }
 
+fn load_whisper_backend(exe: PathBuf, model: PathBuf, threads: i32, language: String) -> Speech {
+    if let Some(server_exe) = crate::models::find_whisper_server_for_cli(&exe) {
+        match WhisperServerEngine::spawn(&server_exe, &model, threads, &language) {
+            Ok(srv) => return Speech::WhisperServer(srv),
+            Err(err) => {
+                crate::diagnostics::record_event(
+                    "whisper-server",
+                    &format!("Startup failed, falling back to whisper-cli: {err}"),
+                );
+            }
+        }
+    }
+    Speech::Cli { exe, model, threads, language }
+}
+
 pub fn load(s: &Settings) -> Result<Speech, String> {
     let dll = || {
         DllEngine::load(
@@ -126,7 +212,12 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
         let exe = PathBuf::from(&s.whisper_cli);
         let model = PathBuf::from(&s.whisper_model);
         if exe.is_file() && model.is_file() {
-            Ok(Speech::Cli { exe, model, threads: s.speech_threads.clamp(1, 32) })
+            Ok(load_whisper_backend(
+                exe,
+                model,
+                s.speech_threads.clamp(1, 32),
+                crate::storage::normalize_speech_language(&s.speech_language),
+            ))
         } else {
             Err("no whisper.cpp program and model are set".to_string())
         }
@@ -136,6 +227,36 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
         SpeechChoice::WhisperCli => cli(),
         SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
     }
+}
+
+/// Loads a specific catalog speech model (`PARAKEET_ID` or `whisper:*`) without mutating settings.
+pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech, String> {
+    if speech_id == crate::models::PARAKEET_ID {
+        return DllEngine::load(
+            &crate::storage::effective_transcribe_dir(&settings.transcribe_dir),
+            &crate::storage::effective_speech_model(&settings.speech_model),
+            settings.speech_threads.clamp(1, 32),
+        )
+        .map(Speech::Dll);
+    }
+    let Some(entry) = crate::models::find_speech_entry(speech_id) else {
+        return Err(format!("Unknown speech model: {speech_id}"));
+    };
+    let Some(exe) = crate::models::find_whisper_cli(settings) else {
+        return Err("whisper.cpp runtime is not installed.".into());
+    };
+    let Some(model) = crate::models::managed_whisper_model_path(entry) else {
+        return Err(format!("{} has no managed model file.", entry.name));
+    };
+    if !model.is_file() {
+        return Err(format!("{} is not installed.", entry.name));
+    }
+    Ok(load_whisper_backend(
+        exe,
+        model,
+        settings.speech_threads.clamp(1, 32),
+        crate::storage::normalize_speech_language(&settings.speech_language),
+    ))
 }
 
 #[repr(C)]
@@ -840,49 +961,431 @@ fn set_dll_dir(dir: &Path) {
     }
 }
 
-fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
-    use std::io::Write;
+fn write_wav_bytes(samples: &[f32]) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data_len).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    f.write_all(&1u16.to_le_bytes())?; // PCM
-    f.write_all(&1u16.to_le_bytes())?; // mono
-    f.write_all(&(SAMPLE_RATE as u32).to_le_bytes())?;
-    f.write_all(&(SAMPLE_RATE as u32 * 2).to_le_bytes())?;
-    f.write_all(&2u16.to_le_bytes())?;
-    f.write_all(&16u16.to_le_bytes())?;
-    f.write_all(b"data")?;
-    f.write_all(&data_len.to_le_bytes())?;
-    for s in samples {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-        f.write_all(&v.to_le_bytes())?;
+    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&(SAMPLE_RATE as u32).to_le_bytes());
+    buf.extend_from_slice(&(SAMPLE_RATE as u32 * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let clean = if s.is_finite() { s } else { 0.0 };
+        let v = (clean.clamp(-1.0, 1.0) * 32767.0) as i16;
+        buf.extend_from_slice(&v.to_le_bytes());
     }
-    f.flush()
+    buf
 }
 
-fn run_cli(exe: &Path, model: &Path, threads: i32, samples: &[f32], vocab: &str) -> Result<String, String> {
-    let wav = std::env::temp_dir().join(format!("draftr-{}.wav", std::process::id()));
-    write_wav(&wav, samples).map_err(|e| format!("couldn't write audio: {e}"))?;
-    let mut cmd = std::process::Command::new(exe);
-    let lang = if model.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".en")) {
-        "en"
-    } else {
-        "auto"
-    };
-    cmd.arg("-m")
-        .arg(model)
-        .arg("-f")
-        .arg(&wav)
-        .args(["-l", lang, "-nt", "-np", "-t"])
-        .arg(threads.to_string());
+#[allow(dead_code)]
+fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
+    let bytes = write_wav_bytes(samples);
+    std::fs::write(path, bytes)
+}
+
+fn bounded_whisper_prompt(vocab: &str) -> String {
     let prompt = crate::storage::vocab_words(vocab).join(", ");
-    if !prompt.is_empty() {
-        let bounded: String = prompt.chars().take(500).collect();
-        cmd.arg("--prompt").arg(bounded);
+    if prompt.is_empty() {
+        return String::new();
     }
+    prompt
+        .chars()
+        .take(500)
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
+pub fn build_whisper_server_args(
+    model: &Path,
+    port: u16,
+    threads: i32,
+    language: &str,
+) -> Vec<String> {
+    let eff_lang = effective_whisper_language(model, language);
+    vec![
+        "-m".into(),
+        model.to_string_lossy().into_owned(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "-t".into(),
+        threads.clamp(1, 32).to_string(),
+        "-l".into(),
+        eff_lang,
+        "-bo".into(),
+        "1".into(),
+        "-bs".into(),
+        "1".into(),
+        "-nf".into(),
+        "-nt".into(),
+        "-ng".into(),
+        "-ac".into(),
+        WHISPER_SERVER_AUDIO_CTX.to_string(),
+    ]
+}
+
+/// Builds an RFC 7578 `multipart/form-data` request body for `whisper-server.exe /inference`.
+/// Deliberately omits `audio_ctx`: shrinking per-request `audio_ctx` on reused server contexts
+/// triggers corruption in `whisper.cpp` `b5907`.
+pub fn build_multipart_inference_body(
+    boundary: &str,
+    wav_bytes: &[u8],
+    language: &str,
+    prompt: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+    let push_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        buf.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+    body.extend_from_slice(wav_bytes);
+    body.extend_from_slice(b"\r\n");
+
+    push_field(&mut body, "response_format", "json");
+    push_field(&mut body, "language", language);
+    if !prompt.is_empty() {
+        push_field(&mut body, "prompt", prompt);
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+pub fn compute_whisper_cli_audio_ctx(samples_len: usize) -> Option<usize> {
+    let secs = samples_len as f64 / SAMPLE_RATE as f64;
+    if secs > 25.0 {
+        return None;
+    }
+    let raw = ((secs + 2.0) * 50.0).ceil() as usize;
+    let ac = raw.next_multiple_of(64).clamp(256, 1500);
+    (ac < 1500).then_some(ac)
+}
+
+pub fn build_whisper_cli_args(
+    model: &Path,
+    wav: &Path,
+    threads: i32,
+    language: &str,
+    samples_len: usize,
+    vocab: &str,
+) -> Vec<String> {
+    let eff_lang = effective_whisper_language(model, language);
+    let mut args = vec![
+        "-m".into(),
+        model.to_string_lossy().into_owned(),
+        "-f".into(),
+        wav.to_string_lossy().into_owned(),
+        "-l".into(),
+        eff_lang,
+        "-nt".into(),
+        "-np".into(),
+        "-bo".into(),
+        "1".into(),
+        "-bs".into(),
+        "1".into(),
+        "-nf".into(),
+        "-ng".into(),
+        "-t".into(),
+        threads.clamp(1, 32).to_string(),
+    ];
+    if let Some(ac) = compute_whisper_cli_audio_ctx(samples_len) {
+        args.push("-ac".into());
+        args.push(ac.to_string());
+    }
+    let prompt = bounded_whisper_prompt(vocab);
+    if !prompt.is_empty() {
+        args.push("--prompt".into());
+        args.push(prompt);
+    }
+    args
+}
+
+fn spawn_whisper_stderr_ring(stderr: std::process::ChildStderr) -> Arc<Mutex<VecDeque<u8>>> {
+    let ring = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
+    let sink = Arc::clone(&ring);
+    let _ = std::thread::Builder::new()
+        .name("whisper-server-stderr".into())
+        .spawn(move || {
+            let mut reader = stderr;
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut g = sink.lock().unwrap_or_else(|e| e.into_inner());
+                for &b in &buf[..n] {
+                    if g.len() >= WHISPER_STDERR_CAP {
+                        g.pop_front();
+                    }
+                    g.push_back(b);
+                }
+            }
+        });
+    ring
+}
+
+fn read_whisper_stderr_tail(ring: &Arc<Mutex<VecDeque<u8>>>) -> String {
+    let bytes: Vec<u8> = ring.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+pub struct WhisperServerEngine {
+    server_exe: PathBuf,
+    model: PathBuf,
+    threads: i32,
+    language: String,
+    port: u16,
+    child: Child,
+    #[cfg(windows)]
+    _job: Option<JobGuard>,
+    agent: ureq::Agent,
+}
+
+impl WhisperServerEngine {
+    pub fn spawn(
+        server_exe: &Path,
+        model: &Path,
+        threads: i32,
+        language: &str,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("couldn't reserve loopback port for whisper-server: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("couldn't read loopback port for whisper-server: {e}"))?
+            .port();
+        drop(listener);
+
+        let norm_lang = crate::storage::normalize_speech_language(language);
+        let args = build_whisper_server_args(model, port, threads, &norm_lang);
+        let mut cmd = Command::new(server_exe);
+        cmd.args(&args)
+            .env("VK_DRIVER_FILES", "nonexistent")
+            .env("VK_ICD_FILENAMES", "nonexistent")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(dir) = server_exe.parent() {
+            cmd.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("couldn't start whisper-server: {e}"))?;
+
+        #[cfg(windows)]
+        let job = {
+            let j = JobGuard::create();
+            if let Some(ref g) = j {
+                let _ = g.assign(&child);
+            }
+            j
+        };
+
+        let stderr_ring = child.stderr.take().map(spawn_whisper_stderr_ring);
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .try_proxy_from_env(false)
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(WHISPER_SERVER_INFER_TIMEOUT)
+            .build();
+
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        let deadline = Instant::now() + WHISPER_SERVER_HEALTH_TIMEOUT;
+        std::thread::sleep(Duration::from_millis(80));
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let tail = stderr_ring
+                        .as_ref()
+                        .map(read_whisper_stderr_tail)
+                        .filter(|s| !s.is_empty());
+                    return Err(match tail {
+                        Some(msg) => format!("whisper-server exited ({status}): {msg}"),
+                        None => format!("whisper-server exited ({status})"),
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("couldn't monitor whisper-server: {e}"));
+                }
+            }
+            if let Ok(resp) = agent.get(&health_url).timeout(Duration::from_secs(1)).call() {
+                if resp.status() == 200 {
+                    return Ok(Self {
+                        server_exe: server_exe.to_path_buf(),
+                        model: model.to_path_buf(),
+                        threads: threads.clamp(1, 32),
+                        language: norm_lang,
+                        port,
+                        child,
+                        #[cfg(windows)]
+                        _job: job,
+                        agent,
+                    });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let tail = stderr_ring
+            .as_ref()
+            .map(read_whisper_stderr_tail)
+            .filter(|s| !s.is_empty());
+        Err(match tail {
+            Some(msg) => format!("timed out waiting for whisper-server /health: {msg}"),
+            None => "timed out waiting for whisper-server /health".into(),
+        })
+    }
+
+    fn infer_chunk(&self, chunk: &[f32], prompt: &str) -> Result<String, (bool, String)> {
+        static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let boundary = format!("----DraftrWhisperBoundary{}-{seq}", std::process::id());
+        let wav_bytes = write_wav_bytes(chunk);
+        let eff_lang = effective_whisper_language(&self.model, &self.language);
+        let body = build_multipart_inference_body(&boundary, &wav_bytes, &eff_lang, prompt);
+        let url = format!("http://127.0.0.1:{}/inference", self.port);
+        let ctype = format!("multipart/form-data; boundary={boundary}");
+
+        match self
+            .agent
+            .post(&url)
+            .set("Content-Type", &ctype)
+            .timeout(WHISPER_SERVER_INFER_TIMEOUT)
+            .send_bytes(&body)
+        {
+            Ok(resp) => {
+                let raw = resp
+                    .into_string()
+                    .map_err(|e| (true, format!("couldn't read whisper-server response: {e}")))?;
+                let val: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|e| (false, format!("invalid whisper-server JSON: {e}")))?;
+                Ok(val["text"].as_str().unwrap_or("").trim().to_owned())
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body_txt = resp.into_string().unwrap_or_default();
+                let snippet = body_txt.lines().next().unwrap_or("").trim();
+                Err((
+                    code >= 500,
+                    if snippet.is_empty() {
+                        format!("whisper-server returned HTTP {code}")
+                    } else {
+                        format!("whisper-server returned HTTP {code}: {snippet}")
+                    },
+                ))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err((true, format!("whisper-server connection error: {t}")))
+            }
+        }
+    }
+
+    pub fn transcribe(&mut self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        let prompt = bounded_whisper_prompt(vocab);
+        let mut parts = Vec::new();
+        for chunk in split_chunks_max(
+            samples,
+            WHISPER_SERVER_MAX_CHUNK_SAMPLES,
+            WHISPER_SERVER_SEARCH_MIN_SAMPLES,
+        ) {
+            if rms(chunk) < 1e-4 {
+                continue;
+            }
+            let text = match self.infer_chunk(chunk, &prompt) {
+                Ok(t) => t,
+                Err((true, err)) => {
+                    crate::diagnostics::record_event(
+                        "whisper-server",
+                        &format!("Worker failed ({err}), respawning"),
+                    );
+                    self.shutdown_child();
+                    let fresh = Self::spawn(
+                        &self.server_exe,
+                        &self.model,
+                        self.threads,
+                        &self.language,
+                    )?;
+                    *self = fresh;
+                    self.infer_chunk(chunk, &prompt).map_err(|(_, e)| e)?
+                }
+                Err((false, err)) => return Err(err),
+            };
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+        Ok(parts.join(" "))
+    }
+
+    fn shutdown_child(&mut self) {
+        let _ = self.child.kill();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+impl Drop for WhisperServerEngine {
+    fn drop(&mut self) {
+        self.shutdown_child();
+    }
+}
+
+fn run_cli(
+    exe: &Path,
+    model: &Path,
+    threads: i32,
+    language: &str,
+    samples: &[f32],
+    vocab: &str,
+) -> Result<String, String> {
+    static WAV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WAV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let wav = std::env::temp_dir().join(format!("draftr-{}-{seq}.wav", std::process::id()));
+    write_wav(&wav, samples).map_err(|e| format!("couldn't write audio: {e}"))?;
+    let args = build_whisper_cli_args(model, &wav, threads, language, samples.len(), vocab);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -892,7 +1395,10 @@ fn run_cli(exe: &Path, model: &Path, threads: i32, samples: &[f32], vocab: &str)
     let _ = std::fs::remove_file(&wav);
     let out = out.map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
     if !out.status.success() {
-        return Err(format!("whisper.cpp failed: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")));
+        return Err(format!(
+            "whisper.cpp failed: {}",
+            String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
@@ -952,5 +1458,130 @@ mod tests {
     #[test]
     fn job_guard_creates_kill_on_close_job() {
         assert!(JobGuard::create().is_some());
+    }
+
+    #[test]
+    fn whisper_cli_args_default_en_greedy_and_dynamic_ac() {
+        let turbo = Path::new(r"C:\models\ggml-large-v3-turbo-q5_0.bin");
+        let en_model = Path::new(r"C:\models\ggml-small.en-q5_1.bin");
+        let wav = Path::new(r"C:\temp\clip.wav");
+
+        assert_eq!(compute_whisper_cli_audio_ctx(SAMPLE_RATE), Some(256));
+        assert_eq!(compute_whisper_cli_audio_ctx(4 * SAMPLE_RATE), Some(320));
+        assert_eq!(compute_whisper_cli_audio_ctx(15 * SAMPLE_RATE), Some(896));
+        assert_eq!(compute_whisper_cli_audio_ctx(25 * SAMPLE_RATE), Some(1408));
+        assert_eq!(compute_whisper_cli_audio_ctx(30 * SAMPLE_RATE), None);
+
+        let args_4s = build_whisper_cli_args(turbo, wav, 8, "en", 4 * SAMPLE_RATE, "Draftr, Rust");
+        assert!(args_4s.windows(2).any(|w| w == ["-l", "en"]));
+        assert!(args_4s.windows(2).any(|w| w == ["-bo", "1"]));
+        assert!(args_4s.windows(2).any(|w| w == ["-bs", "1"]));
+        assert!(args_4s.contains(&"-nf".to_string()));
+        assert!(args_4s.contains(&"-ng".to_string()));
+        assert!(args_4s.windows(2).any(|w| w == ["-ac", "320"]));
+        assert!(args_4s.windows(2).any(|w| w == ["--prompt", "Draftr, Rust"]));
+
+        // .en models must always override "auto" to "en".
+        let args_en = build_whisper_cli_args(en_model, wav, 8, "auto", 30 * SAMPLE_RATE, "");
+        assert!(args_en.windows(2).any(|w| w == ["-l", "en"]));
+        assert!(!args_en.contains(&"-ac".to_string()));
+    }
+
+    #[test]
+    fn whisper_server_args_fixed_ac_512_and_no_gpu() {
+        let turbo = Path::new(r"C:\models\ggml-large-v3-turbo-q5_0.bin");
+        let args = build_whisper_server_args(turbo, 54321, 8, "en");
+        assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "54321"]));
+        assert!(args.windows(2).any(|w| w == ["-l", "en"]));
+        assert!(args.windows(2).any(|w| w == ["-bo", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-bs", "1"]));
+        assert!(args.contains(&"-nf".to_string()));
+        assert!(args.contains(&"-nt".to_string()));
+        assert!(args.contains(&"-ng".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-ac", "512"]));
+    }
+
+    #[test]
+    fn multipart_inference_body_omits_audio_ctx_and_encodes_wav() {
+        let wav = write_wav_bytes(&[0.0, 0.5, f32::NAN, -0.5]);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 8);
+
+        let body = build_multipart_inference_body("BOUNDARY123", &wav, "en", "Draftr, Rust");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--BOUNDARY123\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"audio.wav\""));
+        assert!(text.contains("name=\"response_format\"\r\n\r\njson"));
+        assert!(text.contains("name=\"language\"\r\n\r\nen"));
+        assert!(text.contains("name=\"prompt\"\r\n\r\nDraftr, Rust"));
+        assert!(
+            !text.contains("audio_ctx"),
+            "per-request audio_ctx corrupts reused whisper-server contexts"
+        );
+        assert!(text.ends_with("--BOUNDARY123--\r\n"));
+    }
+
+    #[test]
+    fn split_chunks_max_caps_whisper_chunks_at_8_5s() {
+        let audio = vec![0.05f32; 22 * SAMPLE_RATE];
+        let chunks = split_chunks_max(
+            &audio,
+            WHISPER_SERVER_MAX_CHUNK_SAMPLES,
+            WHISPER_SERVER_SEARCH_MIN_SAMPLES,
+        );
+        assert!(chunks.len() >= 3);
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(total, audio.len());
+        for c in chunks {
+            assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "live binary smoke test requires installed whisper-server.exe and ggml-large-v3-turbo-q5_0.bin"]
+    fn whisper_server_live_smoke() {
+        let s = Settings::default();
+        let Some(cli) = crate::models::find_whisper_cli(&s) else {
+            return;
+        };
+        let Some(srv_exe) = crate::models::find_whisper_server_for_cli(&cli) else {
+            return;
+        };
+        let model = crate::storage::data_dir()
+            .join("models")
+            .join("speech")
+            .join("ggml-large-v3-turbo-q5_0.bin");
+        if !model.is_file() {
+            return;
+        }
+        let samples_short = crate::tts::synthesize_sapi_wav_16k(
+            "Testing a quick four second dictation to verify whisper server speed.",
+        )
+        .expect("SAPI synthesis");
+        let samples_long = crate::tts::synthesize_sapi_wav_16k(
+            "This is a longer sentence to confirm that repeated requests through the persistent whisper server stay accurate and fast without dropping words.",
+        )
+        .expect("SAPI synthesis");
+
+        let t_spawn = Instant::now();
+        let mut engine = WhisperServerEngine::spawn(&srv_exe, &model, 8, "en")
+            .expect("spawn whisper-server");
+        let spawn_secs = t_spawn.elapsed().as_secs_f32();
+
+        let t1 = Instant::now();
+        let out1 = engine.transcribe(&samples_short, "Draftr, Rust").expect("transcribe short");
+        let d1 = t1.elapsed().as_secs_f32();
+
+        let t2 = Instant::now();
+        let out2 = engine.transcribe(&samples_long, "Draftr, Rust").expect("transcribe long");
+        let d2 = t2.elapsed().as_secs_f32();
+
+        eprintln!("whisper_server_live_smoke: spawn={spawn_secs:.2}s short={d1:.2}s ({out1:?}) long={d2:.2}s ({out2:?})");
+        assert!(out1.to_ascii_lowercase().contains("whisper"), "unexpected short: {out1}");
+        assert!(out2.to_ascii_lowercase().contains("accurate"), "unexpected long: {out2}");
+        assert!(d1 <= 6.5, "short clip too slow: {d1:.2}s");
     }
 }

@@ -1842,9 +1842,19 @@ pub fn disclosure_btn(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Collect the sharpest available base64 PNG icon per lowercased app name.
-pub fn build_app_icon_map(history: &[crate::storage::HistoryEntry]) -> HashMap<String, &str> {
-    let mut map: HashMap<String, &str> = HashMap::new();
+/// Collect the sharpest available base64 PNG icon per lowercased app name, merging
+/// deduplicated `app-icons.json` entries with legacy inline `HistoryEntry.app_icon` rows.
+pub fn build_app_icon_map<'a>(
+    history: &'a [crate::storage::HistoryEntry],
+    stored: &'a HashMap<String, String>,
+) -> HashMap<String, &'a str> {
+    let mut map: HashMap<String, &'a str> = HashMap::new();
+    for (k, v) in stored {
+        let key = k.trim().to_ascii_lowercase();
+        if !key.is_empty() && !v.is_empty() {
+            map.insert(key, v.as_str());
+        }
+    }
     for entry in history {
         let name = entry.app_name.trim();
         let Some(icon) = entry.app_icon.as_deref().filter(|s| !s.is_empty()) else {
@@ -1854,13 +1864,13 @@ pub fn build_app_icon_map(history: &[crate::storage::HistoryEntry]) -> HashMap<S
             continue;
         }
         let key = name.to_ascii_lowercase();
-        let is_sharp = icon.starts_with("iVBORw0KGgoAAAANSUhEUgAAAIAAAACA");
+        let is_sharp = crate::storage::is_sharp_app_icon(icon);
         match map.get(&key) {
             None => {
                 map.insert(key, icon);
             }
             Some(prev) => {
-                let prev_sharp = prev.starts_with("iVBORw0KGgoAAAANSUhEUgAAAIAAAACA");
+                let prev_sharp = crate::storage::is_sharp_app_icon(prev);
                 if is_sharp && !prev_sharp {
                     map.insert(key, icon);
                 }
@@ -1957,6 +1967,44 @@ pub fn app_icon(
     resp.on_hover_text(tip)
 }
 
+/// Width-capped dropdown combo box that wraps cleanly inside `horizontal_wrapped`,
+/// truncates overflowing labels with an ellipsis, and exposes the full label on hover.
+pub fn bounded_combo<R>(
+    ui: &mut Ui,
+    id: impl Hash,
+    selected_text: impl Into<egui::WidgetText>,
+    hover_text: Option<&str>,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let box_w = width.min(avail_w.max(80.0));
+    let slot_h = ui.spacing().interact_size.y;
+    let allocated = ui.allocate_ui_with_layout(
+        vec2(box_w, slot_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(box_w);
+            let inner = ComboBox::from_id_salt(id)
+                .width(box_w)
+                .truncate()
+                .selected_text(selected_text)
+                .show_ui(ui, add_contents);
+            let response = if let Some(tip) = hover_text.filter(|t| !t.is_empty()) {
+                inner.response.on_hover_text(tip)
+            } else {
+                inner.response
+            };
+            egui::InnerResponse::new(inner.inner, response)
+        },
+    );
+    allocated.inner
+}
+
 /// Consistent unified dropdown combo box helper matching all Settings selects.
 pub fn styled_combo<T: PartialEq + Copy>(
     ui: &mut Ui,
@@ -1967,16 +2015,13 @@ pub fn styled_combo<T: PartialEq + Copy>(
     options: &[(T, &str)],
 ) -> bool {
     let mut changed = false;
-    ComboBox::from_id_salt(id)
-        .width(width)
-        .selected_text(selected_text)
-        .show_ui(ui, |ui| {
-            for &(val, label) in options {
-                if ui.selectable_value(current, val, label).changed() {
-                    changed = true;
-                }
+    bounded_combo(ui, id, selected_text, Some(selected_text), width, |ui| {
+        for &(val, label) in options {
+            if ui.selectable_value(current, val, label).changed() {
+                changed = true;
             }
-        });
+        }
+    });
     changed
 }
 
@@ -2421,6 +2466,76 @@ mod tests {
         assert!(
             (title_y - icon_top).abs() <= 4.0,
             "info_banner_card title y ({title_y}) drifted from icon top ({icon_top})"
+        );
+    }
+
+    #[test]
+    fn bounded_combo_wraps_cleanly_in_horizontal_wrapped_and_never_overflows() {
+        let ctx = egui::Context::default();
+        let long_label = "Very Long Microphone Or Model Name That Exceeds A 168px Combo Box Budget By Far";
+        let mut combo_rect = Rect::NOTHING;
+        let mut prefix_rect = Rect::NOTHING;
+        let mut max_right = 0.0_f32;
+        let row_w = 240.0_f32;
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(row_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(row_w);
+                            max_right = ui.max_rect().right();
+                            ui.horizontal_wrapped(|ui| {
+                                prefix_rect = ui.label("Leading status text taking space:").rect;
+                                combo_rect = bounded_combo(
+                                    ui,
+                                    "test_wrapped_combo",
+                                    long_label,
+                                    Some(long_label),
+                                    168.0,
+                                    |ui| {
+                                        let _ = ui.selectable_label(true, long_label);
+                                    },
+                                )
+                                .response
+                                .rect;
+                            });
+                        },
+                    );
+                });
+            },
+        );
+
+        assert!(
+            combo_rect.top() >= prefix_rect.bottom() - 1.0,
+            "bounded_combo ({combo_rect:?}) should wrap below prefix ({prefix_rect:?}) when < 168px remains"
+        );
+        assert!(
+            combo_rect.right() <= max_right + 1.0,
+            "bounded_combo right {:.1} exceeded row max_right {:.1}",
+            combo_rect.right(),
+            max_right
+        );
+        assert!(
+            combo_rect.width() <= 169.0 && combo_rect.width() >= 160.0,
+            "bounded_combo should keep ~168px width on wrapped line, got {:.1}",
+            combo_rect.width()
+        );
+        let mut text_right = 0.0_f32;
+        for clipped in &out.shapes {
+            if let Shape::Text(t) = &clipped.shape {
+                text_right = text_right.max(t.pos.x + t.galley.size().x);
+            }
+        }
+        assert!(
+            text_right <= max_right + 1.0,
+            "truncated galley text right {text_right:.1} overflowed {max_right:.1}"
         );
     }
 }
