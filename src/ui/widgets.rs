@@ -2,7 +2,7 @@
 //!
 //! Matches Draftr's visual grammar across all WCAG AA themes:
 //! - Rounded bordered cards (`12 px` radius)
-//! - Border-inline legend frames (`frame_titled` left-aligned & `hotkey_card` centered)
+//! - Border-inline legend frames (`frame_titled` left-aligned) and individual shortcut keycaps
 //! - Crisp pill toggles, unified dropdown combos, stat cards with Painter sparklines,
 //!   compact 6×2 bold 3-band theme tiles, and miniature layout thumbnails.
 
@@ -43,8 +43,10 @@ pub enum Icon {
     Star,
     Pin,
     Play,
+    Stop,
     Copy,
     Plug,
+    Edit,
 }
 
 #[allow(dead_code)]
@@ -322,6 +324,10 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             ];
             painter.add(Shape::line(tri, st));
         }
+        Icon::Stop => {
+            let sq = Rect::from_center_size(c, vec2(8.4 * s, 8.4 * s));
+            painter.rect_filled(sq, CornerRadius::same((1.5 * s).round() as u8), color);
+        }
         Icon::Copy => {
             let front = Rect::from_min_max(
                 pos2(c.x - 4.8 * s, c.y - 1.6 * s),
@@ -348,7 +354,126 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             painter.rect_stroke(body, CornerRadius::same((2.0 * s).round() as u8), st, StrokeKind::Inside);
             painter.line_segment([pos2(c.x, c.y + 2.6 * s), pos2(c.x, c.y + 6.0 * s)], st);
         }
+        Icon::Edit => {
+            // Crisp diagonal pencil with pointed nib.
+            let body = vec![
+                pos2(c.x - 4.8 * s, c.y + 4.8 * s),
+                pos2(c.x - 4.2 * s, c.y + 1.6 * s),
+                pos2(c.x + 2.4 * s, c.y - 5.0 * s),
+                pos2(c.x + 5.0 * s, c.y - 2.4 * s),
+                pos2(c.x - 1.6 * s, c.y + 4.2 * s),
+                pos2(c.x - 4.8 * s, c.y + 4.8 * s),
+            ];
+            painter.add(Shape::line(body, st));
+            painter.line_segment(
+                [pos2(c.x + 1.0 * s, c.y - 3.6 * s), pos2(c.x + 3.6 * s, c.y - 1.0 * s)],
+                st,
+            );
+        }
     }
+}
+
+/// Paints a subtle circular `(?)` help indicator using crisp vector strokes.
+pub fn paint_help_circle(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    p: &Palette,
+    hovered: bool,
+) {
+    let stroke_col = if hovered {
+        p.accent
+    } else {
+        p.muted.gamma_multiply(0.85)
+    };
+    if hovered {
+        painter.circle_filled(center, radius, blend(p.surface, p.accent, 0.14));
+    }
+    painter.circle_stroke(center, radius, Stroke::new(1.25_f32, stroke_col));
+
+    let s = (radius / 7.0).clamp(0.75, 1.35);
+    let q_st = Stroke::new((1.25 * s).clamp(1.1, 1.7), stroke_col);
+    let q = vec![
+        pos2(center.x - 1.7 * s, center.y - 1.5 * s),
+        pos2(center.x - 1.1 * s, center.y - 2.9 * s),
+        pos2(center.x + 0.8 * s, center.y - 2.9 * s),
+        pos2(center.x + 1.7 * s, center.y - 1.5 * s),
+        pos2(center.x + 0.2 * s, center.y + 0.1 * s),
+        pos2(center.x, center.y + 1.2 * s),
+    ];
+    painter.add(Shape::line(q, q_st));
+    painter.circle_filled(
+        pos2(center.x, center.y + 3.1 * s),
+        (0.95 * s).clamp(0.85, 1.4),
+        stroke_col,
+    );
+}
+
+/// Interactive `(?)` icon that reveals a clean wrapped tooltip on hover.
+pub fn help_tip_icon(ui: &mut Ui, p: &Palette, tip: &str) -> Response {
+    let tip_trimmed = tip.trim();
+    if tip_trimmed.is_empty() {
+        return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
+    }
+    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tip_trimmed));
+    paint_help_circle(ui.painter(), rect.center(), 7.0, p, resp.hovered());
+    resp.on_hover_cursor(egui::CursorIcon::Help)
+        .on_hover_ui(|ui| {
+            ui.set_max_width(280.0);
+            ui.add(egui::Label::new(RichText::new(tip_trimmed).size(12.2).color(p.fg)).wrap());
+        })
+}
+
+fn text_with_help(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    font: FontId,
+    strong: bool,
+    gap: f32,
+    help: Option<&str>,
+) {
+    let tip = help.map(str::trim).filter(|s| !s.is_empty());
+    let mut rt = RichText::new(text).font(font.clone()).color(p.fg);
+    if strong {
+        rt = rt.strong();
+    }
+    if let Some(tip) = tip {
+        let max_text_w = (ui.available_width() - 20.0 - gap).max(48.0);
+        let natural_w = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, p.fg).size().x);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            if natural_w <= max_text_w {
+                ui.label(rt);
+            } else {
+                ui.allocate_ui_with_layout(
+                    vec2(max_text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(max_text_w);
+                        ui.add(egui::Label::new(rt).wrap());
+                    },
+                );
+            }
+            help_tip_icon(ui, p, tip);
+        });
+    } else {
+        ui.add(egui::Label::new(rt).wrap());
+    }
+}
+
+/// Renders a crisp label paired with an optional inline `(?)` help tooltip icon
+/// sitting directly beside the text (wrapping cleanly only when text exceeds budget).
+pub fn label_with_help(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    size: f32,
+    strong: bool,
+    help: Option<&str>,
+) {
+    text_with_help(ui, p, text, FontId::proportional(size), strong, 6.0, help);
 }
 
 /// Draw a crisp Painter `×` close/dismiss icon (zero Unicode dingbats).
@@ -644,6 +769,16 @@ pub fn page_title(ui: &mut Ui, p: &Palette, text: &str) {
         type_scale::DISPLAY
     };
     ui.label(RichText::new(text).font(serif_font(ui, size)).color(p.fg));
+}
+
+/// Editorial page title paired with an optional inline `(?)` tooltip icon.
+pub fn page_title_with_help(ui: &mut Ui, p: &Palette, text: &str, help: Option<&str>) {
+    let size = if ui.available_width() < 520.0 {
+        22.0
+    } else {
+        type_scale::DISPLAY
+    };
+    text_with_help(ui, p, text, serif_font(ui, size), false, 8.0, help);
 }
 
 fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
@@ -1124,6 +1259,8 @@ pub struct TitledFrame<'a> {
     pub width: Option<f32>,
     /// Optional custom inner margins.
     pub margin: Option<Margin>,
+    /// Optional `(?)` hover tooltip displayed directly beside the card title.
+    pub help: Option<&'a str>,
 }
 
 pub(crate) fn layout_clipped_legend(
@@ -1251,21 +1388,29 @@ fn frame_titled_ext_with_badges(
             + 6.0 * laid_out_badges.len().saturating_sub(1) as f32
     };
 
+    let help_tip = cfg.help.map(str::trim).filter(|s| !s.is_empty());
+    let help_w = if help_tip.is_some() { 20.0_f32 } else { 0.0_f32 };
+    let help_id = ui.id().with(("frame_help", cfg.title));
+    let prev_help_hovered = help_tip.is_some()
+        && ui.ctx().data(|d| d.get_temp::<bool>(help_id).unwrap_or(false));
+
     let (title_font, title_col) = if cfg.compact {
         (FontId::new(11.0, FontFamily::Name("semibold".into())), p.muted)
     } else {
         (FontId::new(15.5, FontFamily::Name("humanist".into())), p.fg)
     };
-    let full_title_budget = (right_limit - pad_x - (cursor_x + lead_w)).max(24.0);
+    let full_title_budget = (right_limit - pad_x - help_w - (cursor_x + lead_w)).max(24.0);
     let badge_reserve = total_badges_w.min((full_title_budget - 72.0).max(0.0));
     let max_title_w = (full_title_budget - badge_reserve).max(24.0);
     let galley = layout_clipped_legend(painter, cfg.title, title_font, title_col, max_title_w);
     let title_w = galley.size().x;
     let title_h = galley.size().y;
 
-    let mask_right = (cursor_x + lead_w + title_w + pad_x).min(right_limit);
+    let mask_right = (cursor_x + lead_w + title_w + help_w + pad_x).min(right_limit);
     let mask_w = (mask_right - mask_left).max(0.0);
-    let half_h = (title_h * 0.56).max(min_half_h).max(7.0);
+    let half_h = (title_h * 0.56)
+        .max(min_half_h)
+        .max(if help_tip.is_some() { 8.5 } else { 7.0 });
 
     if p.grid.is_some() {
         // Erase only the 1px top border behind the inline title so the background grid stays intact.
@@ -1313,6 +1458,15 @@ fn frame_titled_ext_with_badges(
     let tl = pos2(cursor_x, rect.top() - title_h * 0.5);
     painter.galley(tl, galley, title_col);
 
+    let help_rect = if help_tip.is_some() {
+        let help_cx = (cursor_x + title_w + 11.0).min(right_limit - 8.0);
+        let hr = Rect::from_center_size(pos2(help_cx, rect.top()), vec2(20.0, 20.0));
+        paint_help_circle(painter, hr.center(), 6.8, p, prev_help_hovered);
+        Some(hr)
+    } else {
+        None
+    };
+
     // Paint pre-laid-out inline pill badges on the top border
     let mut bx = mask_right + 4.0;
     let mut badge_rects = Vec::with_capacity(laid_out_badges.len());
@@ -1330,6 +1484,22 @@ fn frame_titled_ext_with_badges(
         );
         badge_rects.push(b_rect);
         bx += bw + 6.0;
+    }
+
+    if let (Some(tip), Some(hr)) = (help_tip, help_rect) {
+        let resp = ui
+            .interact(hr, help_id, Sense::hover())
+            .on_hover_cursor(egui::CursorIcon::Help)
+            .on_hover_ui(|ui| {
+                ui.set_max_width(280.0);
+                ui.add(egui::Label::new(RichText::new(tip).size(12.2).color(p.fg)).wrap());
+            });
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tip));
+        let hovered = resp.hovered();
+        if hovered != prev_help_hovered {
+            ui.ctx().request_repaint();
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(help_id, hovered));
     }
 
     let legend_rect = Rect::from_min_max(
@@ -1363,6 +1533,7 @@ pub fn frame_titled_interactive_badge(
         compact: false,
         width: None,
         margin: None,
+        help: None,
     };
     let (card_rect, _legend_rect, badge_rects) =
         frame_titled_ext_with_badges(ui, p, &cfg, &[prev_active], add);
@@ -1395,6 +1566,29 @@ pub fn frame_titled_interactive_badge(
     }
 }
 
+fn frame_titled_inner(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    badge: Option<(&str, Option<Color32>)>,
+    help: Option<&str>,
+    focused: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let badge_arr = badge.map(|(text, tint)| [LegendBadge { text, tint }]);
+    let cfg = TitledFrame {
+        title,
+        lead: LegendLead::None,
+        badges: badge_arr.as_ref().map_or(&[], |a| a.as_slice()),
+        focused,
+        compact: false,
+        width: None,
+        margin: None,
+        help,
+    };
+    frame_titled_ext(ui, p, &cfg, add);
+}
+
 /// Bordered card whose title cuts cleanly through the top border like `<fieldset><legend>`.
 /// Seamlessly masks the border with `p.bg` above and `p.surface` below.
 pub fn frame_titled(
@@ -1405,17 +1599,20 @@ pub fn frame_titled(
     focused: bool,
     add: impl FnOnce(&mut Ui),
 ) {
-    let badge_arr = badge_text.map(|text| [LegendBadge { text, tint: None }]);
-    let cfg = TitledFrame {
-        title,
-        lead: LegendLead::None,
-        badges: badge_arr.as_ref().map_or(&[], |a| a.as_slice()),
-        focused,
-        compact: false,
-        width: None,
-        margin: None,
-    };
-    frame_titled_ext(ui, p, &cfg, add);
+    frame_titled_inner(ui, p, title, badge_text.map(|t| (t, None)), None, focused, add);
+}
+
+/// Bordered card with an inline `(?)` hover tooltip beside the top-border title.
+pub fn frame_titled_help(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    badge_text: Option<&str>,
+    help: Option<&str>,
+    focused: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    frame_titled_inner(ui, p, title, badge_text.map(|t| (t, None)), help, focused, add);
 }
 
 /// Bordered card with an optional tinted badge inline on the top border.
@@ -1428,17 +1625,22 @@ pub fn frame_titled_badge(
     focused: bool,
     add: impl FnOnce(&mut Ui),
 ) {
-    let badges = [LegendBadge { text: badge_text, tint: badge_tint }];
-    let cfg = TitledFrame {
-        title,
-        lead: LegendLead::None,
-        badges: &badges,
-        focused,
-        compact: false,
-        width: None,
-        margin: None,
-    };
-    frame_titled_ext(ui, p, &cfg, add);
+    frame_titled_inner(ui, p, title, Some((badge_text, badge_tint)), None, focused, add);
+}
+
+/// Bordered card with an inline `(?)` hover tooltip beside the title and a tinted top-border badge.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_titled_badge_help(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    badge_text: &str,
+    badge_tint: Option<Color32>,
+    help: Option<&str>,
+    focused: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    frame_titled_inner(ui, p, title, Some((badge_text, badge_tint)), help, focused, add);
 }
 
 /// Collapsible border-inline titled card whose top-border legend toggles open/closed.
@@ -1469,6 +1671,7 @@ pub fn frame_titled_disclosure(
         compact: false,
         width: None,
         margin: Some(margin),
+        help: None,
     };
     let (_card_rect, legend_rect) = frame_titled_ext(ui, p, &cfg, |ui| add(ui, is_open));
     let hit = legend_rect.expand2(vec2(4.0, 2.0));
@@ -1488,79 +1691,559 @@ pub fn frame_titled_disclosure(
     false
 }
 
-/// Interactive Dictation Hotkey card with **"Hotkey" centered inline with the top border**
-/// and individual rounded keycap pills inside (e.g. `[Ctrl] + [→]` or `[Right Ctrl]`).
-#[allow(dead_code)]
-pub fn hotkey_card(ui: &mut Ui, p: &Palette, parts: &[String], active: bool) -> Response {
-    let display_parts: Vec<&str> = if parts.is_empty() {
-        vec!["Right Ctrl"]
-    } else {
-        parts.iter().map(String::as_str).collect()
-    };
+/// Visual token inside a single keyboard/mouse keycap outline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeycapToken {
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    Win,
+    Text(String),
+}
 
-    // Measure keycaps width so card hugs content cleanly
-    let key_font = FontId::new(16.0, FontFamily::Proportional);
-    let plus_font = FontId::proportional(13.0);
-    let mut inner_w = 0.0_f32;
-    let mut cap_widths = Vec::with_capacity(display_parts.len());
-    for (idx, part) in display_parts.iter().enumerate() {
-        let tw = ui.fonts(|f| f.layout_no_wrap((*part).to_owned(), key_font.clone(), p.fg).size().x);
-        let cw = (tw + 18.0).max(38.0);
-        cap_widths.push(cw);
-        inner_w += cw;
-        if idx + 1 < display_parts.len() {
-            inner_w += 20.0; // space for '+'
+impl KeycapToken {
+    fn is_icon(&self) -> bool {
+        !matches!(self, Self::Text(_))
+    }
+}
+
+/// Segment of a parsed shortcut display sequence: either a keycap or a muted plain-text word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeycapSegment {
+    Prefix(String),
+    Key(KeycapToken),
+}
+
+/// Sizing and spacing preset for Wispr Flow-style individual keycap sequences.
+#[derive(Clone, Copy, Debug)]
+pub struct KeycapStyle {
+    pub cap_h: f32,
+    pub font_size: f32,
+    pub cap_gap: f32,
+    pub pad_x: f32,
+    pub radius: u8,
+}
+
+impl KeycapStyle {
+    pub const MINI: Self = Self {
+        cap_h: 18.0,
+        font_size: 10.5,
+        cap_gap: 3.5,
+        pad_x: 5.5,
+        radius: 4,
+    };
+    pub const COMPACT: Self = Self {
+        cap_h: 22.0,
+        font_size: 11.5,
+        cap_gap: 4.0,
+        pad_x: 7.0,
+        radius: 5,
+    };
+    pub const STANDARD: Self = Self {
+        cap_h: 24.0,
+        font_size: 12.0,
+        cap_gap: 5.0,
+        pad_x: 8.0,
+        radius: 5,
+    };
+    pub const LARGE: Self = Self {
+        cap_h: 28.0,
+        font_size: 13.5,
+        cap_gap: 6.0,
+        pad_x: 10.0,
+        radius: 6,
+    };
+}
+
+fn normalize_keycap_token(raw: &str) -> KeycapToken {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "arrow_left" | "left arrow" | "left" | "←" => KeycapToken::ArrowLeft,
+        "arrow_right" | "right arrow" | "right" | "→" => KeycapToken::ArrowRight,
+        "arrow_up" | "up arrow" | "up" | "↑" => KeycapToken::ArrowUp,
+        "arrow_down" | "down arrow" | "down" | "↓" => KeycapToken::ArrowDown,
+        "win" | "windows" | "meta" | "super" | "⊞" => KeycapToken::Win,
+        "control" => KeycapToken::Text("Ctrl".into()),
+        "return" => KeycapToken::Text("Enter".into()),
+        "esc" | "escape" => KeycapToken::Text("Esc".into()),
+        "page_up" | "page up" => KeycapToken::Text("PgUp".into()),
+        "page_down" | "page down" => KeycapToken::Text("PgDn".into()),
+        "ctrl" | "alt" | "shift" | "space" | "enter" | "backspace" | "home" | "end" | "insert"
+        | "delete" => KeycapToken::Text(crate::winput::hotkey_label(&lower)),
+        _ if lower.starts_with("controller_")
+            || crate::settings_bridge::parse_hotkey(&lower).is_some()
+            || crate::winput::mouse_button_binding(&lower).is_some()
+            || (lower.len() == 1 && lower.as_bytes()[0].is_ascii_lowercase())
+            || (lower.starts_with('f') && lower.len() <= 3 && lower[1..].parse::<u8>().is_ok()) =>
+        {
+            KeycapToken::Text(crate::winput::hotkey_label(&lower))
+        }
+        _ => KeycapToken::Text(trimmed.to_owned()),
+    }
+}
+
+fn push_chord_tokens(chord: &str, out: &mut Vec<KeycapSegment>) {
+    for part in chord.split('+') {
+        let p = part.trim();
+        if !p.is_empty() {
+            out.push(KeycapSegment::Key(normalize_keycap_token(p)));
         }
     }
-    let card_w = (inner_w + 28.0).clamp(112.0, 240.0);
-    let card_h = 68.0;
+}
 
-    let (outer, resp) = ui.allocate_exact_size(vec2(card_w, card_h + 7.0), Sense::click());
-    let rect = Rect::from_min_size(pos2(outer.left(), outer.top() + 7.0), vec2(card_w, card_h));
-    let fill = if resp.hovered() { p.surface2 } else { p.surface };
-    let border = if active || resp.hovered() { p.accent } else { p.line };
+/// Parses a human-readable or canonical shortcut string (e.g. `"Ctrl + Left Arrow"`,
+/// `"ctrl+win+space"`, `"Tap Right Ctrl"`, `"Ctrl+1 to Ctrl+5"`, `"Off"`) into
+/// individual keycaps and plain-text prefixes.
+pub fn parse_shortcut_tokens(raw: &str) -> Vec<KeycapSegment> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("off (settings)") {
+        return vec![KeycapSegment::Prefix(trimmed.to_owned())];
+    }
+    if trimmed.eq_ignore_ascii_case("xbox / xinput button") {
+        return vec![KeycapSegment::Key(KeycapToken::Text(trimmed.to_owned()))];
+    }
 
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(12), fill);
-    painter.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, border), StrokeKind::Inside);
-
-    // Centered border-inline "Hotkey" label with two-tone seamless seam mask
-    let title_font = FontId::proportional(12.0);
-    let title_col = if resp.hovered() { p.fg } else { p.muted };
-    let title_gal = painter.layout_no_wrap("Hotkey".into(), title_font, title_col);
-    let tw = title_gal.size().x;
-    let th = title_gal.size().y;
-    let cx = rect.center().x;
-    let mask_rect_top = Rect::from_min_size(pos2(cx - tw * 0.5 - 7.0, rect.top() - th * 0.55), vec2(tw + 14.0, th * 0.55));
-    let mask_rect_bot = Rect::from_min_size(pos2(cx - tw * 0.5 - 7.0, rect.top()), vec2(tw + 14.0, th * 0.55));
-    painter.rect_filled(mask_rect_top, CornerRadius::ZERO, p.bg);
-    painter.rect_filled(mask_rect_bot, CornerRadius::ZERO, fill);
-    painter.galley(pos2(cx - tw * 0.5, rect.top() - th * 0.5), title_gal, title_col);
-
-    // Draw centered keycaps
-    let mut x = rect.center().x - inner_w * 0.5;
-    let cy = rect.center().y + 3.0;
-    let cap_h = 34.0;
-    for (idx, part) in display_parts.iter().enumerate() {
-        let cw = cap_widths[idx];
-        let cap = Rect::from_min_size(pos2(x, cy - cap_h * 0.5), vec2(cw, cap_h));
-        painter.rect_filled(cap, CornerRadius::same(7), p.bg);
-        painter.rect_stroke(cap, CornerRadius::same(7), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-        // Subtle tactile bottom keycap edge
-        painter.line_segment(
-            [pos2(cap.left() + 4.0, cap.bottom() - 1.0), pos2(cap.right() - 4.0, cap.bottom() - 1.0)],
-            Stroke::new(2.0_f32, p.line),
-        );
-        painter.text(cap.center(), Align2::CENTER_CENTER, *part, key_font.clone(), p.fg);
-        x += cw;
-        if idx + 1 < display_parts.len() {
-            painter.text(pos2(x + 10.0, cy), Align2::CENTER_CENTER, "+", plus_font.clone(), p.muted);
-            x += 20.0;
+    let mut out = Vec::new();
+    for (g_idx, group) in trimmed.split(" / ").enumerate() {
+        if g_idx > 0 {
+            out.push(KeycapSegment::Prefix("/".into()));
         }
+        let mut rest = group.trim();
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("double tap ") {
+            out.push(KeycapSegment::Prefix("Double tap".into()));
+            rest = rest[11..].trim();
+        } else if lower.starts_with("tap ") {
+            out.push(KeycapSegment::Prefix("Tap".into()));
+            rest = rest[4..].trim();
+        }
+
+        for (r_idx, part) in rest.split(" to ").enumerate() {
+            if r_idx > 0 {
+                out.push(KeycapSegment::Prefix("to".into()));
+            }
+            push_chord_tokens(part, &mut out);
+        }
+    }
+    out
+}
+
+fn paint_keycap_token(
+    painter: &egui::Painter,
+    rect: Rect,
+    token: &KeycapToken,
+    font: &FontId,
+    fg: Color32,
+) {
+    let c = rect.center();
+    match token {
+        KeycapToken::ArrowLeft
+        | KeycapToken::ArrowRight
+        | KeycapToken::ArrowUp
+        | KeycapToken::ArrowDown => {
+            let dir = match token {
+                KeycapToken::ArrowLeft => vec2(-1.0, 0.0),
+                KeycapToken::ArrowRight => vec2(1.0, 0.0),
+                KeycapToken::ArrowUp => vec2(0.0, -1.0),
+                KeycapToken::ArrowDown => vec2(0.0, 1.0),
+                _ => Vec2::ZERO,
+            };
+            let perp = vec2(-dir.y, dir.x);
+            let s = (rect.height() * 0.27).clamp(3.8, 6.2);
+            let h = (s * 0.62).clamp(2.5, 4.0);
+            let st = Stroke::new((rect.height() * 0.068).clamp(1.3, 1.8), fg);
+            let tip = c + dir * s;
+            painter.line_segment([c - dir * s, tip], st);
+            painter.add(Shape::line(
+                vec![tip - dir * h + perp * h, tip, tip - dir * h - perp * h],
+                st,
+            ));
+        }
+        KeycapToken::Win => {
+            let total = (rect.height() * 0.44).clamp(8.4, 12.0);
+            let gap = 1.5_f32;
+            let cell = ((total - gap) * 0.5).max(3.0);
+            let left = c.x - total * 0.5;
+            let top = c.y - total * 0.5;
+            for row in 0..2 {
+                for col in 0..2 {
+                    let r = Rect::from_min_size(
+                        pos2(left + col as f32 * (cell + gap), top + row as f32 * (cell + gap)),
+                        vec2(cell, cell),
+                    );
+                    painter.rect_filled(r, CornerRadius::same(1), fg);
+                }
+            }
+        }
+        KeycapToken::Text(txt) => {
+            let max_text_w = (rect.width() - 6.0).max(8.0);
+            let gal = layout_clipped_legend(painter, txt, font.clone(), fg, max_text_w);
+            painter.galley(
+                pos2(c.x - gal.size().x * 0.5, c.y - gal.size().y * 0.5),
+                gal,
+                fg,
+            );
+        }
+    }
+}
+
+enum LaidOutKeySeg {
+    Prefix(std::sync::Arc<egui::Galley>),
+    Key { token: KeycapToken, w: f32 },
+}
+
+struct KeycapLayoutPlan {
+    items: Vec<LaidOutKeySeg>,
+    ellipsis: Option<std::sync::Arc<egui::Galley>>,
+    size: Vec2,
+    gap: f32,
+    font: FontId,
+    clipped: bool,
+    has_icon: bool,
+}
+
+fn keycap_font(painter: &egui::Painter, size: f32) -> FontId {
+    let has_semi = painter
+        .ctx()
+        .fonts(|f| f.families().contains(&FontFamily::Name("semibold".into())));
+    if has_semi {
+        FontId::new(size, FontFamily::Name("semibold".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+fn layout_shortcut_keycaps(
+    painter: &egui::Painter,
+    p: &Palette,
+    raw: &str,
+    style: KeycapStyle,
+    max_w: Option<f32>,
+) -> KeycapLayoutPlan {
+    let segments = parse_shortcut_tokens(raw);
+    let has_icon = segments
+        .iter()
+        .any(|seg| matches!(seg, KeycapSegment::Key(tok) if tok.is_icon()));
+    let font = keycap_font(painter, style.font_size);
+    let prefix_font = FontId::proportional((style.font_size - 0.5).max(10.0));
+    let min_cap_w = style.cap_h;
+
+    let build_items = |pad_x: f32| -> Vec<(LaidOutKeySeg, f32)> {
+        segments
+            .iter()
+            .map(|seg| match seg {
+                KeycapSegment::Prefix(txt) => {
+                    let gal = painter.layout_no_wrap(txt.clone(), prefix_font.clone(), p.muted);
+                    let w = gal.size().x;
+                    (LaidOutKeySeg::Prefix(gal), w)
+                }
+                KeycapSegment::Key(tok) => {
+                    let w = match tok {
+                        KeycapToken::Text(txt) => {
+                            let tw = painter
+                                .layout_no_wrap(txt.clone(), font.clone(), p.fg)
+                                .size()
+                                .x;
+                            (tw + pad_x * 2.0).max(min_cap_w)
+                        }
+                        _ => min_cap_w,
+                    };
+                    (
+                        LaidOutKeySeg::Key {
+                            token: tok.clone(),
+                            w,
+                        },
+                        w,
+                    )
+                }
+            })
+            .collect()
+    };
+
+    let mut gap = style.cap_gap;
+    let mut pairs = build_items(style.pad_x);
+    let calc_w = |items: &[(LaidOutKeySeg, f32)], g: f32| -> f32 {
+        if items.is_empty() {
+            0.0
+        } else {
+            items.iter().map(|(_, w)| *w).sum::<f32>() + g * items.len().saturating_sub(1) as f32
+        }
+    };
+    let mut total_w = calc_w(&pairs, gap);
+
+    if let Some(limit) = max_w {
+        if total_w > limit {
+            gap = (style.cap_gap - 1.5).max(2.5);
+            pairs = build_items((style.pad_x - 2.0).max(4.0));
+            total_w = calc_w(&pairs, gap);
+        }
+        if total_w > limit {
+            let ell = (pairs.len() > 1)
+                .then(|| painter.layout_no_wrap("…".into(), prefix_font.clone(), p.muted));
+            let ell_w = ell.as_ref().map_or(0.0, |e| e.size().x + gap);
+            let first_budget = (limit - ell_w).max(8.0);
+            let mut kept = Vec::new();
+            let mut acc = 0.0_f32;
+            for (seg, w) in pairs {
+                if !kept.is_empty() && acc + gap + w + ell_w > limit {
+                    break;
+                }
+                let clamped_w = if kept.is_empty() && w > first_budget {
+                    first_budget
+                } else {
+                    w
+                };
+                acc += if kept.is_empty() {
+                    clamped_w
+                } else {
+                    gap + clamped_w
+                };
+                let fixed_seg = match seg {
+                    LaidOutKeySeg::Key { token, .. } => LaidOutKeySeg::Key {
+                        token,
+                        w: clamped_w,
+                    },
+                    LaidOutKeySeg::Prefix(gal) if gal.size().x > clamped_w => {
+                        LaidOutKeySeg::Prefix(layout_clipped_legend(
+                            painter,
+                            gal.text(),
+                            prefix_font.clone(),
+                            p.muted,
+                            clamped_w,
+                        ))
+                    }
+                    other => other,
+                };
+                kept.push(fixed_seg);
+            }
+            let final_w = (acc + ell_w).min(limit);
+            return KeycapLayoutPlan {
+                items: kept,
+                ellipsis: ell,
+                size: vec2(final_w, style.cap_h),
+                gap,
+                font,
+                clipped: true,
+                has_icon,
+            };
+        }
+    }
+
+    let items = pairs.into_iter().map(|(seg, _)| seg).collect();
+    KeycapLayoutPlan {
+        items,
+        ellipsis: None,
+        size: vec2(total_w, style.cap_h),
+        gap,
+        font,
+        clipped: false,
+        has_icon,
+    }
+}
+
+fn paint_keycap_plan(
+    painter: &egui::Painter,
+    origin_left_center: Pos2,
+    p: &Palette,
+    style: KeycapStyle,
+    plan: KeycapLayoutPlan,
+) {
+    let cap_fill = if p.dark {
+        blend(p.bg, p.surface2, 0.55)
+    } else {
+        p.surface
+    };
+    let cap_stroke = Stroke::new(1.0_f32, p.line);
+    let lip_stroke = Stroke::new(1.5_f32, p.line_soft());
+    let mut x = origin_left_center.x;
+    let cy = origin_left_center.y;
+
+    for (idx, item) in plan.items.into_iter().enumerate() {
+        if idx > 0 {
+            x += plan.gap;
+        }
+        match item {
+            LaidOutKeySeg::Prefix(gal) => {
+                let gw = gal.size().x;
+                let gh = gal.size().y;
+                painter.galley(pos2(x, cy - gh * 0.5), gal, p.muted);
+                x += gw;
+            }
+            LaidOutKeySeg::Key { token, w } => {
+                let cap_rect = Rect::from_min_size(pos2(x, cy - style.cap_h * 0.5), vec2(w, style.cap_h));
+                painter.rect_filled(cap_rect, CornerRadius::same(style.radius), cap_fill);
+                painter.rect_stroke(
+                    cap_rect,
+                    CornerRadius::same(style.radius),
+                    cap_stroke,
+                    StrokeKind::Inside,
+                );
+                let inset = (style.radius as f32 * 0.7).max(2.5);
+                if cap_rect.width() > inset * 2.0 + 2.0 {
+                    painter.line_segment(
+                        [
+                            pos2(cap_rect.left() + inset, cap_rect.bottom() - 1.0),
+                            pos2(cap_rect.right() - inset, cap_rect.bottom() - 1.0),
+                        ],
+                        lip_stroke,
+                    );
+                }
+                paint_keycap_token(painter, cap_rect, &token, &plan.font, p.fg);
+                x += w;
+            }
+        }
+    }
+    if let Some(ell) = plan.ellipsis {
+        let gh = ell.size().y;
+        painter.galley(pos2(x + plan.gap, cy - gh * 0.5), ell, p.muted);
+    }
+}
+
+/// Paints individual rounded keycaps directly at `origin_left_center` with zero `Frame` nesting.
+pub fn paint_shortcut_keycaps(
+    painter: &egui::Painter,
+    origin_left_center: Pos2,
+    p: &Palette,
+    raw: &str,
+    style: KeycapStyle,
+    max_w: Option<f32>,
+) {
+    let plan = layout_shortcut_keycaps(painter, p, raw, style, max_w);
+    paint_keycap_plan(painter, origin_left_center, p, style, plan);
+}
+
+/// Non-interactive individual keycap strip (e.g., shortcut tables and modal live preview).
+pub fn shortcut_keycaps(
+    ui: &mut Ui,
+    p: &Palette,
+    raw: &str,
+    style: KeycapStyle,
+    max_w: Option<f32>,
+) -> Response {
+    let plan = layout_shortcut_keycaps(ui.painter(), p, raw, style, max_w);
+    let show_tip = plan.clipped || plan.has_icon;
+    let size = vec2(plan.size.x.max(8.0), plan.size.y);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::hover());
+    paint_keycap_plan(ui.painter(), pos2(rect.left(), rect.center().y), p, style, plan);
+    if show_tip {
+        resp = resp.on_hover_text(raw);
+    }
+    resp
+}
+
+/// Two-column shortcut reference row: left label/help + right-aligned `COMPACT` keycaps
+/// (stacking vertically below `360px` so narrow surfaces never crush labels or keycaps).
+pub fn shortcut_row(
+    ui: &mut Ui,
+    p: &Palette,
+    key_lbl: &str,
+    max_key_ratio: f32,
+    add_left: impl FnOnce(&mut Ui),
+) {
+    let row_w = ui.available_width().max(120.0);
+    if row_w < 360.0 {
+        ui.vertical(|ui| {
+            add_left(ui);
+            ui.add_space(4.0);
+            shortcut_keycaps(ui, p, key_lbl, KeycapStyle::COMPACT, Some(row_w.max(80.0)));
+        });
+        return;
+    }
+    let gap = 10.0_f32;
+    let max_key_w = (row_w * max_key_ratio).max(56.0);
+    // Wrap right_to_left inside ui.horizontal so egui caps the row height to one line
+    // instead of centering vertically across the full remaining scroll viewport.
+    ui.horizontal(|ui| {
+        ui.set_width(row_w);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            shortcut_keycaps(ui, p, key_lbl, KeycapStyle::COMPACT, Some(max_key_w));
+            ui.add_space(gap);
+            let left_w = ui.available_width().max(72.0);
+            ui.allocate_ui_with_layout(
+                vec2(left_w, KeycapStyle::COMPACT.cap_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    add_left(ui);
+                },
+            );
+        });
+    });
+}
+
+/// Interactive Wispr Flow-style outer shortcut well containing individual keycaps
+/// and a trailing pencil edit icon.
+pub fn shortcut_well(
+    ui: &mut Ui,
+    p: &Palette,
+    raw: &str,
+    style: KeycapStyle,
+    max_w: Option<f32>,
+) -> Response {
+    let pad_x = 6.0_f32;
+    let pad_y = 4.0_f32;
+    let edit_gap = 10.0_f32;
+    let edit_w = 13.0_f32;
+    let inner_max = max_w.map(|w| (w - pad_x * 2.0 - edit_gap - edit_w).max(32.0));
+    let plan = layout_shortcut_keycaps(ui.painter(), p, raw, style, inner_max);
+    let well_w = (plan.size.x + pad_x * 2.0 + edit_gap + edit_w).max(40.0);
+    let well_h = style.cap_h + pad_y * 2.0;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(well_w, well_h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, raw));
+
+    let hovered = resp.hovered();
+    let fill = if hovered {
+        blend(p.bg, p.surface2, 0.45)
+    } else {
+        p.bg
+    };
+    let border = if hovered { p.accent } else { p.line_soft() };
+    let outer_radius = style.radius.saturating_add(4);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(outer_radius), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(outer_radius),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+
+    paint_keycap_plan(
+        painter,
+        pos2(rect.left() + pad_x, rect.center().y),
+        p,
+        style,
+        plan,
+    );
+
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.right() - pad_x - edit_w * 0.5, rect.center().y),
+        vec2(edit_w, edit_w),
+    );
+    draw_icon(
+        painter,
+        icon_rect,
+        Icon::Edit,
+        if hovered { p.fg } else { p.muted },
+    );
+
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(outer_radius.saturating_add(1)),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Click to change dictation hotkey")
 }
 
 /// Live audio meter bars on the right side of the Dictate hero.
@@ -1842,9 +2525,19 @@ pub fn disclosure_btn(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Collect the sharpest available base64 PNG icon per lowercased app name.
-pub fn build_app_icon_map(history: &[crate::storage::HistoryEntry]) -> HashMap<String, &str> {
-    let mut map: HashMap<String, &str> = HashMap::new();
+/// Collect the sharpest available base64 PNG icon per lowercased app name, merging
+/// deduplicated `app-icons.json` entries with legacy inline `HistoryEntry.app_icon` rows.
+pub fn build_app_icon_map<'a>(
+    history: &'a [crate::storage::HistoryEntry],
+    stored: &'a HashMap<String, String>,
+) -> HashMap<String, &'a str> {
+    let mut map: HashMap<String, &'a str> = HashMap::new();
+    for (k, v) in stored {
+        let key = k.trim().to_ascii_lowercase();
+        if !key.is_empty() && !v.is_empty() {
+            map.insert(key, v.as_str());
+        }
+    }
     for entry in history {
         let name = entry.app_name.trim();
         let Some(icon) = entry.app_icon.as_deref().filter(|s| !s.is_empty()) else {
@@ -1854,13 +2547,13 @@ pub fn build_app_icon_map(history: &[crate::storage::HistoryEntry]) -> HashMap<S
             continue;
         }
         let key = name.to_ascii_lowercase();
-        let is_sharp = icon.starts_with("iVBORw0KGgoAAAANSUhEUgAAAIAAAACA");
+        let is_sharp = crate::storage::is_sharp_app_icon(icon);
         match map.get(&key) {
             None => {
                 map.insert(key, icon);
             }
             Some(prev) => {
-                let prev_sharp = prev.starts_with("iVBORw0KGgoAAAANSUhEUgAAAIAAAACA");
+                let prev_sharp = crate::storage::is_sharp_app_icon(prev);
                 if is_sharp && !prev_sharp {
                     map.insert(key, icon);
                 }
@@ -1957,6 +2650,44 @@ pub fn app_icon(
     resp.on_hover_text(tip)
 }
 
+/// Width-capped dropdown combo box that wraps cleanly inside `horizontal_wrapped`,
+/// truncates overflowing labels with an ellipsis, and exposes the full label on hover.
+pub fn bounded_combo<R>(
+    ui: &mut Ui,
+    id: impl Hash,
+    selected_text: impl Into<egui::WidgetText>,
+    hover_text: Option<&str>,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let box_w = width.min(avail_w.max(80.0));
+    let slot_h = ui.spacing().interact_size.y;
+    let allocated = ui.allocate_ui_with_layout(
+        vec2(box_w, slot_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(box_w);
+            let inner = ComboBox::from_id_salt(id)
+                .width(box_w)
+                .truncate()
+                .selected_text(selected_text)
+                .show_ui(ui, add_contents);
+            let response = if let Some(tip) = hover_text.filter(|t| !t.is_empty()) {
+                inner.response.on_hover_text(tip)
+            } else {
+                inner.response
+            };
+            egui::InnerResponse::new(inner.inner, response)
+        },
+    );
+    allocated.inner
+}
+
 /// Consistent unified dropdown combo box helper matching all Settings selects.
 pub fn styled_combo<T: PartialEq + Copy>(
     ui: &mut Ui,
@@ -1967,17 +2698,304 @@ pub fn styled_combo<T: PartialEq + Copy>(
     options: &[(T, &str)],
 ) -> bool {
     let mut changed = false;
-    ComboBox::from_id_salt(id)
-        .width(width)
-        .selected_text(selected_text)
-        .show_ui(ui, |ui| {
-            for &(val, label) in options {
-                if ui.selectable_value(current, val, label).changed() {
-                    changed = true;
-                }
+    bounded_combo(ui, id, selected_text, Some(selected_text), width, |ui| {
+        for &(val, label) in options {
+            if ui.selectable_value(current, val, label).changed() {
+                changed = true;
             }
-        });
+        }
+    });
     changed
+}
+
+pub struct VoicePickerItem<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub subtitle: Option<&'a str>,
+    pub preview_key: String,
+    pub preview_enabled: bool,
+    pub preview_disabled_reason: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePickerEvent {
+    Selected(usize),
+    Preview(usize),
+    StopPreview,
+}
+
+/// Width-clamped voice dropdown with inline per-voice Play/Stop preview buttons (which keep the
+/// popup open for rapid comparison) plus an adjacent Preview/Stop button for the selected voice.
+#[allow(clippy::too_many_arguments)]
+pub fn voice_picker_combo(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    selected_idx: usize,
+    selected_text: &str,
+    max_combo_w: f32,
+    items: &[VoicePickerItem<'_>],
+    active_preview_key: Option<&str>,
+    preview_loading: bool,
+    mut filter: Option<&mut String>,
+) -> Option<VoicePickerEvent> {
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let btn_w = 82.0_f32;
+    let gap = 6.0_f32;
+    let combo_w = (avail_w - btn_w - gap).clamp(80.0, max_combo_w);
+    let total_w = (combo_w + gap + btn_w).min(avail_w.max(80.0 + gap + btn_w));
+    let slot_h = ui.spacing().interact_size.y.max(30.0);
+    let mut event: Option<VoicePickerEvent> = None;
+
+    ui.allocate_ui_with_layout(
+        vec2(total_w, slot_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+        ui.set_width(total_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            vec2(combo_w, slot_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(combo_w);
+                let inner = ComboBox::from_id_salt(id)
+                    .width(combo_w)
+                    .height(260.0)
+                    .truncate()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        let popup_w = 270.0_f32.max(combo_w).min(340.0);
+                        ui.set_min_width(popup_w);
+                        ui.set_max_width(popup_w);
+                        let show_filter = filter.is_some() && items.len() > 8;
+                        if show_filter {
+                            if let Some(q) = filter.as_deref_mut() {
+                                ui.add(
+                                    egui::TextEdit::singleline(q)
+                                        .id(Id::new((id, "filter")))
+                                        .hint_text("Filter voices…")
+                                        .desired_width(popup_w - 8.0),
+                                );
+                                ui.add_space(4.0);
+                            }
+                        }
+                        let needle = if show_filter {
+                            filter
+                                .as_deref()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let mut any_shown = false;
+                        for (idx, item) in items.iter().enumerate() {
+                            if !needle.is_empty() {
+                                let matches_label =
+                                    item.label.to_ascii_lowercase().contains(&needle);
+                                let matches_sub = item
+                                    .subtitle
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+                                let matches_id = item.id.to_ascii_lowercase().contains(&needle);
+                                if !matches_label && !matches_sub && !matches_id {
+                                    continue;
+                                }
+                            }
+                            any_shown = true;
+                            let is_selected = idx == selected_idx;
+                            let is_active = active_preview_key
+                                .is_some_and(|k| k == item.preview_key.as_str());
+                            ui.horizontal(|ui| {
+                                ui.set_max_width(popup_w);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let can_preview_row = is_active || item.preview_enabled;
+                                let (icon_rect, icon_resp) = ui.allocate_exact_size(
+                                    vec2(24.0, 22.0),
+                                    if can_preview_row {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    },
+                                );
+                                let bg = if is_active {
+                                    blend(p.surface2, p.accent, 0.22)
+                                } else if can_preview_row && icon_resp.hovered() {
+                                    p.surface2
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let border = if is_active {
+                                    Stroke::new(1.0_f32, p.accent)
+                                } else if can_preview_row && icon_resp.hovered() {
+                                    Stroke::new(1.0_f32, p.line)
+                                } else {
+                                    Stroke::NONE
+                                };
+                                ui.painter().rect(
+                                    icon_rect,
+                                    CornerRadius::same(6),
+                                    bg,
+                                    border,
+                                    StrokeKind::Inside,
+                                );
+                                let fg = if is_active {
+                                    p.accent
+                                } else if !can_preview_row {
+                                    p.disabled_btn_fg()
+                                } else if icon_resp.hovered() {
+                                    p.fg
+                                } else {
+                                    p.muted
+                                };
+                                draw_icon(
+                                    ui.painter(),
+                                    icon_rect.shrink(5.0),
+                                    if is_active { Icon::Stop } else { Icon::Play },
+                                    fg,
+                                );
+                                let row_tip = if is_active {
+                                    if preview_loading {
+                                        "Loading preview… click to stop"
+                                    } else {
+                                        "Stop voice preview"
+                                    }
+                                } else if can_preview_row {
+                                    "Preview this voice"
+                                } else {
+                                    item.preview_disabled_reason
+                                        .unwrap_or("Voice preview is currently unavailable.")
+                                };
+                                let icon_resp = icon_resp.on_hover_text(row_tip);
+                                if can_preview_row
+                                    && icon_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    event = Some(if is_active {
+                                        VoicePickerEvent::StopPreview
+                                    } else {
+                                        VoicePickerEvent::Preview(idx)
+                                    });
+                                }
+
+                                let row_text = if let Some(sub) = item.subtitle.filter(|s| !s.is_empty()) {
+                                    format!("{} ({sub})", item.label)
+                                } else {
+                                    item.label.to_owned()
+                                };
+                                let sel_w = ui.available_width().max(80.0);
+                                let mut sel_resp = ui.add_sized(
+                                    vec2(sel_w, 22.0),
+                                    egui::SelectableLabel::new(
+                                        is_selected,
+                                        RichText::new(&row_text).size(12.5),
+                                    ),
+                                );
+                                let full_tip = if let Some(sub) = item.subtitle.filter(|s| !s.is_empty()) {
+                                    format!("{} — {sub}", item.label)
+                                } else {
+                                    item.label.to_owned()
+                                };
+                                sel_resp = sel_resp.on_hover_text(full_tip);
+                                if sel_resp.clicked() {
+                                    event = Some(VoicePickerEvent::Selected(idx));
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            });
+                        }
+                        if !any_shown {
+                            ui.label(RichText::new("No matching voices").size(12.0).color(p.muted));
+                        }
+                    });
+                inner.response.on_hover_text(selected_text);
+            },
+        );
+
+        let selected_item = items.get(selected_idx);
+        let selected_active = selected_item.is_some_and(|it| {
+            active_preview_key.is_some_and(|k| k == it.preview_key.as_str())
+        });
+        let can_click_btn = selected_active || selected_item.is_some_and(|it| it.preview_enabled);
+        let (btn_rect, btn_resp) = ui.allocate_exact_size(
+            vec2(btn_w, slot_h),
+            if can_click_btn {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let (fg, fill, stroke) = if selected_active {
+            (
+                p.accent,
+                blend(p.surface, p.accent, if p.dark { 0.18 } else { 0.10 }),
+                Stroke::new(1.0_f32, p.accent),
+            )
+        } else if !can_click_btn {
+            (
+                p.disabled_btn_fg(),
+                p.disabled_btn_fill(),
+                Stroke::new(1.0_f32, p.line_soft()),
+            )
+        } else if btn_resp.hovered() {
+            (p.fg, p.surface2, Stroke::new(1.0_f32, p.accent))
+        } else {
+            (p.fg, p.surface, Stroke::new(1.0_f32, p.line))
+        };
+        ui.painter().rect(
+            btn_rect,
+            CornerRadius::same(8),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
+        let icon = if selected_active { Icon::Stop } else { Icon::Play };
+        let icon_rect = Rect::from_center_size(
+            pos2(btn_rect.left() + 15.0, btn_rect.center().y),
+            vec2(11.0, 11.0),
+        );
+        draw_icon(ui.painter(), icon_rect, icon, fg);
+        let btn_lbl = if selected_active {
+            if preview_loading { "…" } else { "Stop" }
+        } else {
+            "Preview"
+        };
+        ui.painter().text(
+            pos2(btn_rect.left() + 25.0, btn_rect.center().y),
+            Align2::LEFT_CENTER,
+            btn_lbl,
+            FontId::new(12.5, FontFamily::Name("semibold".into())),
+            fg,
+        );
+        let btn_tip = if selected_active {
+            "Stop voice preview"
+        } else if can_click_btn {
+            "Preview selected voice"
+        } else {
+            selected_item
+                .and_then(|it| it.preview_disabled_reason)
+                .unwrap_or("Voice preview is currently unavailable.")
+        };
+        let btn_resp = btn_resp.on_hover_text(btn_tip);
+        if can_click_btn
+            && btn_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            if selected_active {
+                event = Some(VoicePickerEvent::StopPreview);
+            } else if selected_item.is_some() {
+                event = Some(VoicePickerEvent::Preview(selected_idx));
+            }
+        }
+        },
+    );
+
+    event
 }
 
 #[cfg(test)]
@@ -2225,6 +3243,7 @@ mod tests {
             Icon::Play,
             Icon::Copy,
             Icon::Plug,
+            Icon::Edit,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;
@@ -2422,5 +3441,734 @@ mod tests {
             (title_y - icon_top).abs() <= 4.0,
             "info_banner_card title y ({title_y}) drifted from icon top ({icon_top})"
         );
+    }
+
+    #[test]
+    fn bounded_combo_wraps_cleanly_in_horizontal_wrapped_and_never_overflows() {
+        let ctx = egui::Context::default();
+        let long_label = "Very Long Microphone Or Model Name That Exceeds A 168px Combo Box Budget By Far";
+        let mut combo_rect = Rect::NOTHING;
+        let mut prefix_rect = Rect::NOTHING;
+        let mut max_right = 0.0_f32;
+        let row_w = 240.0_f32;
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(row_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(row_w);
+                            max_right = ui.max_rect().right();
+                            ui.horizontal_wrapped(|ui| {
+                                prefix_rect = ui.label("Leading status text taking space:").rect;
+                                combo_rect = bounded_combo(
+                                    ui,
+                                    "test_wrapped_combo",
+                                    long_label,
+                                    Some(long_label),
+                                    168.0,
+                                    |ui| {
+                                        let _ = ui.selectable_label(true, long_label);
+                                    },
+                                )
+                                .response
+                                .rect;
+                            });
+                        },
+                    );
+                });
+            },
+        );
+
+        assert!(
+            combo_rect.top() >= prefix_rect.bottom() - 1.0,
+            "bounded_combo ({combo_rect:?}) should wrap below prefix ({prefix_rect:?}) when < 168px remains"
+        );
+        assert!(
+            combo_rect.right() <= max_right + 1.0,
+            "bounded_combo right {:.1} exceeded row max_right {:.1}",
+            combo_rect.right(),
+            max_right
+        );
+        assert!(
+            combo_rect.width() <= 169.0 && combo_rect.width() >= 160.0,
+            "bounded_combo should keep ~168px width on wrapped line, got {:.1}",
+            combo_rect.width()
+        );
+        let mut text_right = 0.0_f32;
+        for clipped in &out.shapes {
+            if let Shape::Text(t) = &clipped.shape {
+                text_right = text_right.max(t.pos.x + t.galley.size().x);
+            }
+        }
+        assert!(
+            text_right <= max_right + 1.0,
+            "truncated galley text right {text_right:.1} overflowed {max_right:.1}"
+        );
+    }
+
+    #[test]
+    fn voice_picker_combo_inline_preview_keeps_popup_open_and_selection_closes_it() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("semibold".into()), prop);
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let items = [
+            VoicePickerItem {
+                id: "v0",
+                label: "Alpha",
+                subtitle: Some("Warm"),
+                preview_key: "test:v0".into(),
+                preview_enabled: true,
+                preview_disabled_reason: None,
+            },
+            VoicePickerItem {
+                id: "v1",
+                label: "Beta",
+                subtitle: Some("Crisp"),
+                preview_key: "test:v1".into(),
+                preview_enabled: true,
+                preview_disabled_reason: None,
+            },
+        ];
+
+        let run_step = |selected: usize,
+                        active: Option<&str>,
+                        events: Vec<egui::Event>,
+                        t: f64|
+         -> (Option<VoicePickerEvent>, egui::FullOutput, Vec<(String, Rect)>, Vec<Rect>) {
+            let mut ev = None;
+            let mut text_rects = Vec::new();
+            let mut icon_rects = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 400.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ev = voice_picker_combo(
+                            ui,
+                            &p,
+                            "test_voice_picker",
+                            selected,
+                            items[selected].label,
+                            195.0,
+                            &items,
+                            active,
+                            false,
+                            None,
+                        );
+                    });
+                },
+            );
+            fn walk_texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    Shape::Text(t) => {
+                        out.push((
+                            t.galley.text().to_owned(),
+                            Rect::from_min_size(t.pos, t.galley.size()),
+                        ));
+                    }
+                    Shape::Vec(v) => v.iter().for_each(|s| walk_texts(s, out)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk_texts(&c.shape, &mut text_rects);
+                find_rects_of_size(&c.shape, 24.0, 22.0, &mut icon_rects);
+            }
+            icon_rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            (ev, out, text_rects, icon_rects)
+        };
+
+        let mut time_cursor = 0.0_f64;
+        let click_at = |selected: usize,
+                        active: Option<&str>,
+                        pos: Pos2,
+                        tc: &mut f64|
+         -> (Option<VoicePickerEvent>, Vec<(String, Rect)>, Vec<Rect>) {
+            for evs in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                *tc += 0.05;
+                let _ = run_step(selected, active, evs, *tc);
+            }
+            *tc += 0.05;
+            let (ev, _, texts, icons) = run_step(
+                selected,
+                active,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                *tc,
+            );
+            (ev, texts, icons)
+        };
+
+        // Frame 1: find the Preview button and ComboBox button.
+        let (ev1, _, texts1, _) = run_step(0, None, Vec::new(), time_cursor);
+        assert!(ev1.is_none());
+        let preview_pos = texts1
+            .iter()
+            .find(|(t, _)| t == "Preview")
+            .expect("Preview button")
+            .1
+            .center();
+        let combo_pos = texts1
+            .iter()
+            .find(|(t, _)| t == "Alpha")
+            .expect("ComboBox label")
+            .1
+            .center();
+
+        // Clicking Preview when idle emits Preview(0).
+        let (ev_btn, _, _) = click_at(0, None, preview_pos, &mut time_cursor);
+        assert_eq!(ev_btn, Some(VoicePickerEvent::Preview(0)));
+
+        // Clicking Stop when active emits StopPreview.
+        time_cursor += 0.05;
+        let (ev_stop, _, texts_active, _) = run_step(0, Some("test:v0"), Vec::new(), time_cursor);
+        assert!(ev_stop.is_none());
+        let stop_pos = texts_active
+            .iter()
+            .find(|(t, _)| t == "Stop")
+            .expect("Stop button")
+            .1
+            .center();
+        let (ev_stop_click, _, _) = click_at(0, Some("test:v0"), stop_pos, &mut time_cursor);
+        assert_eq!(ev_stop_click, Some(VoicePickerEvent::StopPreview));
+
+        // Open the dropdown popup by clicking the ComboBox.
+        let (_, mut texts_open, mut icons_open) = click_at(0, None, combo_pos, &mut time_cursor);
+        if !texts_open.iter().any(|(t, _)| t.contains("Beta")) {
+            time_cursor += 0.05;
+            let step = run_step(0, None, Vec::new(), time_cursor);
+            texts_open = step.2;
+            icons_open = step.3;
+        }
+        assert_eq!(icons_open.len(), 2, "expected 2 inline preview buttons in open popup");
+        let beta_row = texts_open
+            .iter()
+            .find(|(t, _)| t.contains("Beta"))
+            .expect("Beta item in open popup")
+            .1;
+        let inline_play_pos = icons_open[1].center();
+        let (ev_inline, _, _) = click_at(0, None, inline_play_pos, &mut time_cursor);
+        assert_eq!(ev_inline, Some(VoicePickerEvent::Preview(1)));
+        time_cursor += 0.05;
+        let (_, _, texts_after_inline, _) = run_step(0, Some("test:v1"), Vec::new(), time_cursor);
+        assert!(
+            texts_after_inline.iter().any(|(t, _)| t.contains("Beta")),
+            "inline preview click must keep the voice dropdown open"
+        );
+
+        // Clicking the Beta label selects index 1 and closes the popup on the next frame.
+        let (ev_sel, _, _) = click_at(0, Some("test:v1"), beta_row.center(), &mut time_cursor);
+        assert_eq!(ev_sel, Some(VoicePickerEvent::Selected(1)));
+        time_cursor += 0.05;
+        let (_, _, texts_closed, _) = run_step(1, Some("test:v1"), Vec::new(), time_cursor);
+        assert!(
+            !texts_closed.iter().any(|(t, _)| t.contains("Alpha (Warm)")),
+            "selecting a voice must close the popup"
+        );
+    }
+
+    #[test]
+    fn parse_shortcut_tokens_handles_arrows_win_prefixes_ranges_and_off() {
+        assert_eq!(
+            parse_shortcut_tokens("Ctrl + Left Arrow"),
+            vec![
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::ArrowLeft),
+            ]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("ctrl+arrow_left"),
+            vec![
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::ArrowLeft),
+            ]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Ctrl + Win + Space"),
+            vec![
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::Win),
+                KeycapSegment::Key(KeycapToken::Text("Space".into())),
+            ]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Tap Ctrl + Left Arrow"),
+            vec![
+                KeycapSegment::Prefix("Tap".into()),
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::ArrowLeft),
+            ]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Ctrl+1 to Ctrl+5"),
+            vec![
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::Text("1".into())),
+                KeycapSegment::Prefix("to".into()),
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::Text("5".into())),
+            ]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Ctrl+Enter / Ctrl+Shift+Enter"),
+            vec![
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::Text("Enter".into())),
+                KeycapSegment::Prefix("/".into()),
+                KeycapSegment::Key(KeycapToken::Text("Ctrl".into())),
+                KeycapSegment::Key(KeycapToken::Text("Shift".into())),
+                KeycapSegment::Key(KeycapToken::Text("Enter".into())),
+            ]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Right Ctrl"),
+            vec![KeycapSegment::Key(KeycapToken::Text("Right Ctrl".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Mouse Back"),
+            vec![KeycapSegment::Key(KeycapToken::Text("Mouse Back".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("ctrl_r"),
+            vec![KeycapSegment::Key(KeycapToken::Text("Right Ctrl".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("mouse_back"),
+            vec![KeycapSegment::Key(KeycapToken::Text("Mouse Back".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("scroll_lock"),
+            vec![KeycapSegment::Key(KeycapToken::Text("Scroll Lock".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("f5"),
+            vec![KeycapSegment::Key(KeycapToken::Text("F5".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("k"),
+            vec![KeycapSegment::Key(KeycapToken::Text("K".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("custom_key"),
+            vec![KeycapSegment::Key(KeycapToken::Text("custom_key".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("CONTROLLER_A"),
+            vec![KeycapSegment::Key(KeycapToken::Text("Controller A".into()))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("controller_left_bumper"),
+            vec![KeycapSegment::Key(KeycapToken::Text(
+                "Controller Left Bumper".into()
+            ))]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Off"),
+            vec![KeycapSegment::Prefix("Off".into())]
+        );
+        assert_eq!(
+            parse_shortcut_tokens("Off (Settings)"),
+            vec![KeycapSegment::Prefix("Off (Settings)".into())]
+        );
+    }
+
+    #[test]
+    fn shortcut_well_and_keycaps_render_individual_outlines_and_vector_icons() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut well_rect = Rect::NOTHING;
+        let mut constrained_rect = Rect::NOTHING;
+        let mut single_tight_rect = Rect::NOTHING;
+        let mut tight_well_rect = Rect::NOTHING;
+        let mut win_rect = Rect::NOTHING;
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 280.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    well_rect = shortcut_well(
+                        ui,
+                        &p,
+                        "Ctrl + Left Arrow",
+                        KeycapStyle::STANDARD,
+                        Some(240.0),
+                    )
+                    .rect;
+                    ui.add_space(8.0);
+                    win_rect = shortcut_keycaps(
+                        ui,
+                        &p,
+                        "Ctrl + Win + Space",
+                        KeycapStyle::COMPACT,
+                        Some(240.0),
+                    )
+                    .rect;
+                    ui.add_space(8.0);
+                    constrained_rect = shortcut_keycaps(
+                        ui,
+                        &p,
+                        "Ctrl+Enter / Ctrl+Shift+Enter",
+                        KeycapStyle::COMPACT,
+                        Some(95.0),
+                    )
+                    .rect;
+                    ui.add_space(8.0);
+                    single_tight_rect = shortcut_keycaps(
+                        ui,
+                        &p,
+                        "Xbox / XInput Button",
+                        KeycapStyle::COMPACT,
+                        Some(72.0),
+                    )
+                    .rect;
+                    ui.add_space(8.0);
+                    tight_well_rect = shortcut_well(
+                        ui,
+                        &p,
+                        "Ctrl + Left Arrow",
+                        KeycapStyle::STANDARD,
+                        Some(78.0),
+                    )
+                    .rect;
+                });
+            },
+        );
+
+        let mut texts = Vec::new();
+        let mut text_bounds = Vec::new();
+        let mut rects = Vec::new();
+        fn walk_shapes(
+            s: &Shape,
+            texts: &mut Vec<String>,
+            text_bounds: &mut Vec<(String, Rect)>,
+            rects: &mut Vec<Rect>,
+        ) {
+            match s {
+                Shape::Text(t) => {
+                    let b = Rect::from_min_size(t.pos, t.galley.size());
+                    texts.push(t.galley.text().to_owned());
+                    text_bounds.push((t.galley.text().to_owned(), b));
+                }
+                Shape::Rect(r) => rects.push(r.rect),
+                Shape::Vec(v) => v.iter().for_each(|x| walk_shapes(x, texts, text_bounds, rects)),
+                _ => {}
+            }
+        }
+        out.shapes
+            .iter()
+            .for_each(|c| walk_shapes(&c.shape, &mut texts, &mut text_bounds, &mut rects));
+
+        assert!(texts.iter().any(|t| t == "Ctrl"), "expected Ctrl keycap label, got {texts:?}");
+        assert!(texts.iter().any(|t| t == "Space"), "expected Space keycap label, got {texts:?}");
+        for t in &texts {
+            assert!(!t.contains("Left Arrow"), "must render vector arrow instead of text, got {t:?}");
+            assert!(!t.contains('+'), "must not render '+' between keycaps, got {t:?}");
+            for ch in ['✓', '▾', '←', '→', '↑', '↓', '⊞'] {
+                assert!(!t.contains(ch), "must never emit Unicode symbol {ch:?} in {t:?}");
+            }
+        }
+
+        // Standard keycaps in shortcut_well have height 24.0; expect >= 2 inner keycap rects.
+        let standard_caps: Vec<Rect> = rects
+            .iter()
+            .copied()
+            .filter(|r| (r.height() - KeycapStyle::STANDARD.cap_h).abs() < 0.5 && well_rect.contains(r.center()))
+            .collect();
+        assert!(
+            standard_caps.len() >= 2,
+            "expected >= 2 keycap rect paints inside shortcut_well, got {standard_caps:?}"
+        );
+
+        // Win key renders 4 small square pane rects inside win_rect.
+        let win_panes: Vec<Rect> = rects
+            .iter()
+            .copied()
+            .filter(|r| win_rect.contains(r.center()) && (r.width() - r.height()).abs() < 0.2 && r.width() < 7.0)
+            .collect();
+        assert_eq!(win_panes.len(), 4, "Win key must paint 4 filled pane rects, got {win_panes:?}");
+
+        assert!(
+            constrained_rect.width() <= 95.5,
+            "constrained shortcut_keycaps width {:.1} exceeded 95.0",
+            constrained_rect.width()
+        );
+        assert!(
+            single_tight_rect.width() <= 72.5,
+            "single tight shortcut_keycaps width {:.1} exceeded 72.0",
+            single_tight_rect.width()
+        );
+        for (txt, b) in &text_bounds {
+            if single_tight_rect.intersects(*b) {
+                assert!(
+                    b.right() <= single_tight_rect.right() + 0.5,
+                    "single tight token {txt:?} overflowed right bound {:.1} > {:.1}",
+                    b.right(),
+                    single_tight_rect.right()
+                );
+            }
+            if tight_well_rect.intersects(*b) {
+                assert!(
+                    b.right() <= tight_well_rect.right() - 18.0,
+                    "tight shortcut_well text {txt:?} overlapped trailing edit icon ({:.1} > {:.1})",
+                    b.right(),
+                    tight_well_rect.right() - 18.0
+                );
+            }
+        }
+        assert!(
+            tight_well_rect.width() <= 78.5,
+            "tight shortcut_well width {:.1} exceeded 78.0",
+            tight_well_rect.width()
+        );
+    }
+
+    #[test]
+    fn shortcut_row_aligns_wide_side_by_side_and_stacks_narrow() {
+        let p = ThemeId::ClassicBlueprint.palette();
+        let label_text = "Command Mode to rewrite or edit highlighted text";
+
+        let collect = |panel_w: f32| -> (Rect, Option<Rect>, Option<f32>, Option<f32>, Option<f32>) {
+            let ctx = egui::Context::default();
+            let mut row_rect = Rect::NOTHING;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(panel_w, 260.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        row_rect = ui
+                            .vertical(|ui| {
+                                shortcut_row(ui, &p, "Ctrl + Left Arrow", 0.50, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label_text).size(13.0).color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            })
+                            .response
+                            .rect;
+                    });
+                },
+            );
+
+            let mut left_rect: Option<Rect> = None;
+            let mut keycap_min_x: Option<f32> = None;
+            let mut keycap_max_x: Option<f32> = None;
+            let mut keycap_min_y: Option<f32> = None;
+            fn walk(
+                s: &Shape,
+                left_rect: &mut Option<Rect>,
+                kmin_x: &mut Option<f32>,
+                kmax_x: &mut Option<f32>,
+                kmin_y: &mut Option<f32>,
+            ) {
+                match s {
+                    Shape::Text(t) => {
+                        let b = Rect::from_min_size(t.pos, t.galley.size());
+                        if t.galley.text().contains("Command Mode") {
+                            *left_rect = Some(left_rect.map_or(b, |prev| prev.union(b)));
+                        }
+                    }
+                    Shape::Rect(r)
+                        if (r.rect.height() - KeycapStyle::COMPACT.cap_h).abs() < 0.5 =>
+                    {
+                        *kmin_x = Some(kmin_x.map_or(r.rect.left(), |m| m.min(r.rect.left())));
+                        *kmax_x = Some(kmax_x.map_or(r.rect.right(), |m| m.max(r.rect.right())));
+                        *kmin_y = Some(kmin_y.map_or(r.rect.top(), |m| m.min(r.rect.top())));
+                    }
+                    Shape::Vec(v) => v
+                        .iter()
+                        .for_each(|x| walk(x, left_rect, kmin_x, kmax_x, kmin_y)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| {
+                walk(
+                    &c.shape,
+                    &mut left_rect,
+                    &mut keycap_min_x,
+                    &mut keycap_max_x,
+                    &mut keycap_min_y,
+                )
+            });
+            (row_rect, left_rect, keycap_min_x, keycap_max_x, keycap_min_y)
+        };
+
+        let (wide_row, wide_left, wide_kmin_x, wide_kmax_x, _) = collect(420.0);
+        let wide_left = wide_left.expect("wide shortcut_row must render left label");
+        let wide_kmin_x = wide_kmin_x.expect("wide shortcut_row must render COMPACT keycaps");
+        let wide_kmax_x = wide_kmax_x.unwrap();
+        assert!(
+            wide_left.right() <= wide_kmin_x + 0.5,
+            "wide left label ({:.1}) overlapped keycaps ({:.1})",
+            wide_left.right(),
+            wide_kmin_x
+        );
+        assert!(
+            wide_kmax_x <= wide_row.right() + 0.5,
+            "wide keycaps overflowed row right ({:.1} > {:.1})",
+            wide_kmax_x,
+            wide_row.right()
+        );
+        assert!(
+            wide_row.height() < 80.0,
+            "wide shortcut_row height {:.1} bloated across viewport",
+            wide_row.height()
+        );
+
+        let (_, narrow_left, _, _, narrow_kmin_y) = collect(300.0);
+        let narrow_left = narrow_left.expect("narrow shortcut_row must render left label");
+        let narrow_kmin_y = narrow_kmin_y.expect("narrow shortcut_row must render COMPACT keycaps");
+        assert!(
+            narrow_kmin_y >= narrow_left.bottom() - 0.5,
+            "narrow keycaps ({:.1}) must stack cleanly below label ({:.1})",
+            narrow_kmin_y,
+            narrow_left.bottom()
+        );
+    }
+
+    #[test]
+    fn help_tip_icon_and_frame_titled_help_show_tooltip_on_hover_across_themes() {
+        let mut icon_rect = Rect::NOTHING;
+        let tip_text = "Explains the setting cleanly on hover without crowding.";
+
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let prop = fonts
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default();
+            for fam in ["semibold", "humanist", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+            ctx.set_fonts(fonts);
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+
+            let out1 = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 220.0))),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        frame_titled_help(ui, &p, "Sample card", None, Some("Card help tip"), false, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Setting");
+                                icon_rect = help_tip_icon(ui, &p, tip_text).rect;
+                            });
+                        });
+                    });
+                },
+            );
+            let mut rest_texts = Vec::new();
+            fn collect_t(s: &Shape, out: &mut Vec<String>) {
+                match s {
+                    Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    Shape::Vec(v) => v.iter().for_each(|x| collect_t(x, out)),
+                    _ => {}
+                }
+            }
+            out1.shapes.iter().for_each(|c| collect_t(&c.shape, &mut rest_texts));
+            assert!(
+                !rest_texts.iter().any(|t| t.contains("without crowding")),
+                "tooltip copy must stay hidden at rest on {:?}",
+                theme
+            );
+
+            // Hover over the help icon and verify tooltip appears.
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 220.0))),
+                    time: Some(2.0),
+                    events: vec![egui::Event::PointerMoved(icon_rect.center())],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        frame_titled_help(ui, &p, "Sample card", None, Some("Card help tip"), false, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Setting");
+                                let _ = help_tip_icon(ui, &p, tip_text);
+                            });
+                        });
+                    });
+                },
+            );
+            let out2 = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 220.0))),
+                    time: Some(2.5),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        frame_titled_help(ui, &p, "Sample card", None, Some("Card help tip"), false, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Setting");
+                                let _ = help_tip_icon(ui, &p, tip_text);
+                            });
+                        });
+                    });
+                },
+            );
+            let mut hover_texts = Vec::new();
+            out2.shapes.iter().for_each(|c| collect_t(&c.shape, &mut hover_texts));
+            let joined = hover_texts.join(" ");
+            assert!(
+                joined.contains("without crowding"),
+                "hovering help_tip_icon must show tooltip on {:?}, got: {joined}",
+                theme
+            );
+        }
     }
 }

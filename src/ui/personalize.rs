@@ -17,8 +17,8 @@ use crate::ui::{
     DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID, TRANSFORMS_INPUT_ID,
 };
 use eframe::egui::{
-    self, vec2, Align, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label,
-    Layout, Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label, Layout,
+    Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
@@ -671,10 +671,13 @@ fn render_selected_transform_sandbox(
                     .hotkey_slot
                     .map(|s| format!("Slot #{s}"))
                     .unwrap_or_else(|| "None".to_owned());
-                ComboBox::from_id_salt(("transform_hotkey_slot", &recipe.id))
-                    .width(96.0)
-                    .selected_text(slot_label)
-                    .show_ui(ui, |ui| {
+                widgets::bounded_combo(
+                    ui,
+                    ("transform_hotkey_slot", &recipe.id),
+                    &slot_label,
+                    Some(&slot_label),
+                    96.0,
+                    |ui| {
                         if ui
                             .selectable_label(recipe.hotkey_slot.is_none(), "None")
                             .clicked()
@@ -1032,25 +1035,15 @@ fn render_dictionary_tab(
 
     // Auto-Learned Suggestions Inbox (when non-empty)
     if !view.dictionary.suggestions.is_empty() {
-        widgets::frame_titled_badge(
+        widgets::frame_titled_badge_help(
             ui,
             p,
             "Auto-Learned Suggestions",
             &format!("{} pending", view.dictionary.suggestions.len()),
             Some(p.accent),
+            Some("Draftr noticed these post-paste corrections. Accept any to make it a permanent local rule."),
             false,
             |ui| {
-                ui.add(
-                    Label::new(
-                        RichText::new(
-                            "Draftr noticed these post-paste corrections. Accept any to make it a permanent local rule.",
-                        )
-                        .size(12.0)
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.0);
                 for (idx, s) in view.dictionary.suggestions.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(6.0);
@@ -1310,22 +1303,13 @@ fn render_snippets_tab(
 ) {
     // Top info card with 3 clickable starter template chips
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
-        ui.label(
-            RichText::new("Expand spoken triggers into dynamic text or rich templates")
-                .size(13.5)
-                .strong()
-                .color(p.fg),
-        );
-        ui.add_space(3.0);
-        ui.add(
-            Label::new(
-                RichText::new(
-                    "Click a starter template below to pre-fill the editor, then customize the trigger phrase.",
-                )
-                .size(12.2)
-                .color(p.muted),
-            )
-            .wrap(),
+        widgets::label_with_help(
+            ui,
+            p,
+            "Starter templates",
+            13.5,
+            true,
+            Some("Expand spoken triggers into dynamic text or rich templates. Click a starter template to pre-fill the editor, then customize the trigger phrase."),
         );
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -1644,17 +1628,11 @@ pub fn render_style(
     actions: &mut Vec<UiAction>,
 ) {
     // Header
-    widgets::page_title(ui, p, "Style & writing samples");
-    ui.add_space(4.0);
-    ui.add(
-        Label::new(
-            RichText::new(
-                "Tune how Draftr shapes tone, casing, and punctuation for each app context — locally on your device.",
-            )
-            .size(13.0)
-            .color(p.muted),
-        )
-        .wrap(),
+    widgets::page_title_with_help(
+        ui,
+        p,
+        "Style & writing samples",
+        Some("Tune how Draftr shapes tone, casing, and punctuation for each app context — locally on your device."),
     );
     ui.add_space(10.0);
 
@@ -1835,26 +1813,15 @@ pub fn render_style(
     let samples = view.style_profile.samples_for(category);
     let sample_focused = ui.ctx().memory(|m| m.has_focus(Id::new(STYLE_SAMPLE_ID)));
 
-    widgets::frame_titled_badge(
+    widgets::frame_titled_badge_help(
         ui,
         p,
         "Writing Samples",
         &format!("{}/{}", samples.len(), MAX_SAMPLES_PER_CATEGORY),
         Some(p.accent),
+        Some("Add up to 5 short, authentic examples of how you write in this category. Draftr uses them locally to match your cadence, casing, and punctuation — never copying their content."),
         sample_focused,
         |ui| {
-            ui.add(
-                Label::new(
-                    RichText::new(
-                        "Add up to 5 short, authentic examples of how you write in this category. Draftr uses them locally to match your cadence, casing, and punctuation — never copying their content.",
-                    )
-                    .size(12.5)
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(10.0);
-
             if !samples.is_empty() {
                 for (idx, sample) in samples.iter().enumerate() {
                     if idx > 0 {

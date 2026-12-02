@@ -655,14 +655,32 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
     Ok(out)
 }
 
-fn write_snapshot_open_clipboard(entries: &[(u32, Vec<u8>)]) -> Result<(), &'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WriteSnapshotError {
+    reason: &'static str,
+    emptied: bool,
+}
+
+impl WriteSnapshotError {
+    const fn before_empty(reason: &'static str) -> Self {
+        Self { reason, emptied: false }
+    }
+
+    const fn after_empty(reason: &'static str) -> Self {
+        Self { reason, emptied: true }
+    }
+}
+
+fn write_snapshot_open_clipboard(entries: &[(u32, Vec<u8>)]) -> Result<(), WriteSnapshotError> {
     let mut allocated = Vec::with_capacity(entries.len());
     for (fmt, bytes) in entries {
         let Some(mem) = alloc_global(bytes) else {
             for (_, h) in allocated {
                 unsafe { GlobalFree(h) };
             }
-            return Err("Cannot allocate clipboard memory.");
+            return Err(WriteSnapshotError::before_empty(
+                "Cannot allocate clipboard memory.",
+            ));
         };
         allocated.push((*fmt, mem));
     }
@@ -670,7 +688,9 @@ fn write_snapshot_open_clipboard(entries: &[(u32, Vec<u8>)]) -> Result<(), &'sta
         for (_, h) in allocated {
             unsafe { GlobalFree(h) };
         }
-        return Err("Cannot clear clipboard.");
+        return Err(WriteSnapshotError::before_empty(
+            "Cannot clear clipboard.",
+        ));
     }
     let mut iter = allocated.into_iter();
     while let Some((fmt, mem)) = iter.next() {
@@ -679,7 +699,9 @@ fn write_snapshot_open_clipboard(entries: &[(u32, Vec<u8>)]) -> Result<(), &'sta
             for (_, rest) in iter {
                 unsafe { GlobalFree(rest) };
             }
-            return Err("Cannot restore clipboard format.");
+            return Err(WriteSnapshotError::after_empty(
+                "Cannot restore clipboard format.",
+            ));
         }
     }
     Ok(())
@@ -817,12 +839,15 @@ fn record_pending(saved: Option<Snapshot>, delivery_seq: u32) {
 }
 
 fn rollback_open_clipboard(owner: HWND, saved: Option<Snapshot>) {
-    let restored = saved.as_ref().is_some_and(|snap| write_snapshot_open_clipboard(snap).is_ok());
-    if restored || unsafe { GetClipboardOwner() } != owner {
+    let outcome = saved.as_ref().map(|snap| write_snapshot_open_clipboard(snap));
+    let restored = matches!(outcome, Some(Ok(())));
+    let emptied = matches!(outcome, Some(Err(err)) if err.emptied);
+    if restored || emptied || unsafe { GetClipboardOwner() } != owner {
         *ACTIVE.lock().unwrap() = None;
-    } else {
+    }
+    if !restored && unsafe { GetClipboardOwner() } == owner {
         let active_seq = active_sequence();
-        let seq = if active_seq != 0 {
+        let seq = if !emptied && active_seq != 0 {
             active_seq
         } else {
             unsafe { GetClipboardSequenceNumber() }
@@ -863,7 +888,7 @@ where
     C: Fn(u32) -> bool,
     B: FnOnce() -> bool,
     A: FnOnce() -> Option<G>,
-    W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), &'static str>,
+    W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), WriteSnapshotError>,
     S: FnOnce() -> u32,
 {
     let mut mr_guard = MANUAL_RESTORE.lock().unwrap();
@@ -1068,6 +1093,24 @@ fn should_defer_stale_clear(
     owner.is_some_and(|o| current_owner == o) && (has_active || clipboard_open_now)
 }
 
+fn failed_restore_state(
+    emptied: bool,
+    expected_seq: u32,
+    post_close_seq: u32,
+    still_owned_by_us: bool,
+) -> (bool, u32) {
+    if emptied {
+        let seq = if still_owned_by_us {
+            post_close_seq
+        } else {
+            expected_seq
+        };
+        (false, seq)
+    } else {
+        (true, expected_seq)
+    }
+}
+
 fn clear_stale_pending_locked(
     pending: &mut Option<PendingRecovery>,
     owner: Option<HWND>,
@@ -1243,14 +1286,28 @@ fn deliver_with_html(
         let res = if ready().is_err() {
             if had_carried {
                 if let Some(ref prev) = saved {
-                    if write_snapshot_open_clipboard(prev).is_err() {
-                        drop(clip);
-                        record_pending(saved, unsafe { GetClipboardSequenceNumber() });
-                        return Err(DeliveryError::NotSentKeepClipboard(
-                            "The original destination lost focus. Resolve clipboard recovery in Draftr.".into(),
-                        ));
+                    match write_snapshot_open_clipboard(prev) {
+                        Ok(()) => {
+                            *ACTIVE.lock().unwrap() = None;
+                        }
+                        Err(err) => {
+                            let seq_before_close = unsafe { GetClipboardSequenceNumber() };
+                            if err.emptied {
+                                *ACTIVE.lock().unwrap() = None;
+                            }
+                            drop(clip);
+                            let (_, seq) = failed_restore_state(
+                                err.emptied,
+                                seq_before_close,
+                                unsafe { GetClipboardSequenceNumber() },
+                                unsafe { GetClipboardOwner() } == owner,
+                            );
+                            record_pending(saved, seq);
+                            return Err(DeliveryError::NotSentKeepClipboard(
+                                "The original destination lost focus. Resolve clipboard recovery in Draftr.".into(),
+                            ));
+                        }
                     }
-                    *ACTIVE.lock().unwrap() = None;
                 }
             }
             Err(DeliveryError::NotSent(
@@ -1295,34 +1352,52 @@ fn deliver_with_html(
 
     if sent_count == 0 {
         let mut restored_clean = false;
+        let mut recovery_seq: Option<u32> = None;
+        let mut emptied_on_fail = false;
         // Nothing was injected. Restore the user's clipboard immediately if we still own it.
-        {
-            if let Some(_clip) = OpenClip::acquire(owner) {
-                let expected = active_sequence();
-                let still_ours = unsafe { GetClipboardOwner() } == owner
-                    && unsafe { GetClipboardSequenceNumber() } == expected;
-                if still_ours {
-                    if let Some(ref snap) = saved {
-                        if write_snapshot_open_clipboard(snap).is_ok() {
+        if let Some(_clip) = OpenClip::acquire(owner) {
+            let expected = active_sequence();
+            let still_ours = unsafe { GetClipboardOwner() } == owner
+                && unsafe { GetClipboardSequenceNumber() } == expected;
+            if still_ours {
+                if let Some(ref snap) = saved {
+                    match write_snapshot_open_clipboard(snap) {
+                        Ok(()) => {
                             *ACTIVE.lock().unwrap() = None;
                             restored_clean = true;
-                        } else {
-                            record_pending(saved, expected);
                         }
-                    } else {
-                        // Nothing to restore; clear our unpublished delayed formats cleanly.
-                        let _ = unsafe { EmptyClipboard() };
-                        *ACTIVE.lock().unwrap() = None;
-                        restored_clean = true;
+                        Err(err) => {
+                            emptied_on_fail = err.emptied;
+                            if err.emptied {
+                                *ACTIVE.lock().unwrap() = None;
+                                recovery_seq = Some(unsafe { GetClipboardSequenceNumber() });
+                            } else {
+                                recovery_seq = Some(expected);
+                            }
+                        }
                     }
                 } else {
-                    // Another app already replaced the clipboard; never record its sequence as ours.
+                    // Nothing to restore; clear our unpublished delayed formats cleanly.
+                    let _ = unsafe { EmptyClipboard() };
                     *ACTIVE.lock().unwrap() = None;
+                    restored_clean = true;
                 }
             } else {
-                // Clipboard busy: keep ACTIVE alive so WM_RENDERFORMAT never serves NULL, and hold saved in PENDING.
-                record_pending(saved, active_sequence());
+                // Another app already replaced the clipboard; never record its sequence as ours.
+                *ACTIVE.lock().unwrap() = None;
             }
+        } else {
+            // Clipboard busy: keep ACTIVE alive so WM_RENDERFORMAT never serves NULL, and hold saved in PENDING.
+            recovery_seq = Some(active_sequence());
+        }
+        if let Some(base_seq) = recovery_seq {
+            let (_, seq) = failed_restore_state(
+                emptied_on_fail,
+                base_seq,
+                unsafe { GetClipboardSequenceNumber() },
+                unsafe { GetClipboardOwner() } == owner,
+            );
+            record_pending(saved, seq);
         }
         let reason = "Automatic paste could not fire because focus or keys changed. Your text is saved in Draftr.".to_owned();
         if restored_clean {
@@ -1364,6 +1439,7 @@ fn deliver_with_html(
             if let Some(snap) = saved {
                 let mut restored_ok = false;
                 let mut keep_active = false;
+                let mut emptied_on_fail = false;
                 let mut recovery_seq = active_sequence();
                 if let Some(_clip) = OpenClip::acquire(owner) {
                     // Sample ACTIVE.sequence AFTER acquiring the clipboard lock so a concurrent
@@ -1375,13 +1451,33 @@ fn deliver_with_html(
                     if !still_ours {
                         // A newer user copy superseded ours; preserve it without touching clipboard.
                         restored_ok = true;
-                    } else if write_snapshot_open_clipboard(&snap).is_ok() {
-                        restored_ok = true;
                     } else {
-                        keep_active = true;
+                        match write_snapshot_open_clipboard(&snap) {
+                            Ok(()) => {
+                                restored_ok = true;
+                            }
+                            Err(err) => {
+                                if err.emptied {
+                                    emptied_on_fail = true;
+                                    recovery_seq = unsafe { GetClipboardSequenceNumber() };
+                                } else {
+                                    keep_active = true;
+                                }
+                            }
+                        }
                     }
                 } else {
                     keep_active = true;
+                }
+                if emptied_on_fail {
+                    let (keep, seq) = failed_restore_state(
+                        true,
+                        recovery_seq,
+                        unsafe { GetClipboardSequenceNumber() },
+                        unsafe { GetClipboardOwner() } == owner,
+                    );
+                    keep_active = keep;
+                    recovery_seq = seq;
                 }
                 if !keep_active {
                     *ACTIVE.lock().unwrap() = None;
@@ -1477,22 +1573,28 @@ fn snapshot_for_command_with<G, A, T, W, S, R, Q>(
 where
     A: FnOnce() -> Result<G, String>,
     T: FnOnce() -> Option<Snapshot>,
-    W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), &'static str>,
+    W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), WriteSnapshotError>,
     S: FnOnce() -> Result<Snapshot, &'static str>,
     R: FnOnce(Option<Snapshot>, u32),
-    Q: FnOnce() -> u32,
+    Q: Fn() -> u32,
 {
     if !restore_clipboard && !manual_pending {
         return Ok(None);
     }
     let clip = acquire()?;
     if let Some(prev) = take_manual() {
-        if write_snapshot(&prev).is_err() {
+        if let Err(err) = write_snapshot(&prev) {
+            let seq_before_close = current_seq();
             drop(clip);
             if prev.is_empty() {
                 return Err("Could not restore staged clipboard.".into());
             }
-            record_pending_fn(Some(prev), current_seq());
+            let seq = if err.emptied {
+                current_seq()
+            } else {
+                seq_before_close
+            };
+            record_pending_fn(Some(prev), seq);
             return Err(
                 "Could not restore staged clipboard. Resolve clipboard recovery in Draftr.".into(),
             );
@@ -1551,17 +1653,19 @@ pub(crate) fn snapshot_for_command(
     )
 }
 
-fn restore_after_command_with<A, G, W, S>(
+fn restore_after_command_with<A, G, W, S, O>(
     snapshot: Option<CommandClipboardSnapshot>,
     post_copy_seq: Option<u32>,
     acquire: A,
     write_snapshot: W,
     current_seq: S,
+    owned_by_us: O,
 ) -> Result<(), String>
 where
     A: FnOnce() -> Result<G, &'static str>,
-    W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), &'static str>,
+    W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), WriteSnapshotError>,
     S: Fn() -> u32,
+    O: FnOnce() -> bool,
 {
     let Some(snapshot) = snapshot else {
         return Ok(());
@@ -1590,15 +1694,28 @@ where
     }
     match write_snapshot(&snapshot.saved) {
         Ok(()) => Ok(()),
-        Err(reason) => {
+        Err(err) => {
+            let seq_before_close = current_seq();
             drop(_clip);
             if snapshot.saved.is_empty() {
-                return Err(format!("Could not restore previous clipboard ({reason})."));
+                return Err(format!(
+                    "Could not restore previous clipboard ({}).",
+                    err.reason
+                ));
             }
-            let seq = current_seq();
-            record_pending_with_owner(Some(snapshot.saved), seq, false);
+            if err.emptied {
+                let seq = if owned_by_us() {
+                    current_seq()
+                } else {
+                    seq_before_close
+                };
+                record_pending_with_owner(Some(snapshot.saved), seq, true);
+            } else {
+                record_pending_with_owner(Some(snapshot.saved), seq_before_close, false);
+            }
             Err(format!(
-                "Could not restore previous clipboard ({reason}). Resolve clipboard recovery in Draftr."
+                "Could not restore previous clipboard ({}). Resolve clipboard recovery in Draftr.",
+                err.reason
             ))
         }
     }
@@ -1621,6 +1738,7 @@ pub(crate) fn restore_after_command(
         },
         write_snapshot_open_clipboard,
         || unsafe { GetClipboardSequenceNumber() },
+        || ensure_owner().is_some_and(|o| unsafe { GetClipboardOwner() } == o),
     )
 }
 
@@ -1657,10 +1775,9 @@ pub(crate) fn restore_pending(confirmed: bool) -> serde_json::Value {
         });
     };
     let current = unsafe { GetClipboardSequenceNumber() };
-    let owned_by_us = !item.require_owner || unsafe { GetClipboardOwner() } == owner;
+    let current_owner = unsafe { GetClipboardOwner() };
     let active_seq = active_sequence();
-    let seq_matches = current == item.delivery_seq || (active_seq != 0 && current == active_seq);
-    if !owned_by_us || !seq_matches {
+    if !is_pending_still_live(item, Some(owner), current_owner, current, active_seq) {
         return serde_json::json!({
             "status": "uncertain",
             "message": "A newer clipboard item is present; previous clipboard remains in memory."
@@ -1675,10 +1792,27 @@ pub(crate) fn restore_pending(confirmed: bool) -> serde_json::Value {
                 "message": "Previous clipboard restored."
             })
         }
-        Err(_) => serde_json::json!({
-            "status": "uncertain",
-            "message": "Clipboard restoration failed; previous clipboard remains in memory."
-        }),
+        Err(err) => {
+            if err.emptied {
+                let seq_before_close = unsafe { GetClipboardSequenceNumber() };
+                *ACTIVE.lock().unwrap() = None;
+                drop(_clip);
+                let (_, seq) = failed_restore_state(
+                    true,
+                    seq_before_close,
+                    unsafe { GetClipboardSequenceNumber() },
+                    unsafe { GetClipboardOwner() } == owner,
+                );
+                if let Some(item_mut) = pending.as_mut() {
+                    item_mut.delivery_seq = seq;
+                    item_mut.require_owner = true;
+                }
+            }
+            serde_json::json!({
+                "status": "uncertain",
+                "message": "Clipboard restoration failed; previous clipboard remains in memory."
+            })
+        }
     }
 }
 
@@ -2196,6 +2330,7 @@ mod tests {
             || Err::<(), &'static str>("Clipboard is busy"),
             |_| panic!("write_snapshot must not run when acquire fails"),
             || 42,
+            || true,
         );
         assert!(acquire_err.is_err());
         {
@@ -2212,8 +2347,9 @@ mod tests {
             Some(CommandClipboardSnapshot { saved: saved.clone() }),
             Some(42),
             || Ok(()),
-            |_| Err("Cannot restore clipboard format."),
+            |_| Err(WriteSnapshotError::after_empty("Cannot restore clipboard format.")),
             || 42,
+            || true,
         );
         assert!(write_err.is_err());
         {
@@ -2221,7 +2357,7 @@ mod tests {
             let pending = guard.as_ref().expect("snapshot must be saved in PENDING on write failure");
             assert_eq!(pending.saved, saved);
             assert_eq!(pending.delivery_seq, 42);
-            assert!(!pending.require_owner);
+            assert!(pending.require_owner);
         }
         *PENDING.lock().unwrap() = None;
 
@@ -2232,6 +2368,7 @@ mod tests {
             || Ok(()),
             |_| panic!("must not clobber newer clipboard item"),
             || 43,
+            || true,
         );
         assert!(superseded.is_ok());
         assert!(PENDING.lock().unwrap().is_none());
@@ -2243,6 +2380,7 @@ mod tests {
             || Ok(()),
             |_| Ok(()),
             || 42,
+            || true,
         );
         assert!(ok.is_ok());
         assert!(PENDING.lock().unwrap().is_none());
@@ -2263,7 +2401,7 @@ mod tests {
         let _reset = PendingReset;
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Guard simulating CloseClipboard synthesizing CF_TEXT/CF_OEMTEXT and bumping seq on drop.
+        // Guard simulating CloseClipboard synthesizing CF_TEXT/CF_OEMTEXT or a foreign copy bumping seq on drop.
         struct CloseBumpGuard(Arc<AtomicU32>);
         impl Drop for CloseBumpGuard {
             fn drop(&mut self) {
@@ -2276,26 +2414,73 @@ mod tests {
         let seq_for_guard = Arc::clone(&seq);
         let seq_for_read = Arc::clone(&seq);
 
+        // 1. after_empty while still owned by Draftr records post-close seq with require_owner = true.
         let err = restore_after_command_with(
             Some(CommandClipboardSnapshot { saved: saved.clone() }),
             Some(50),
             move || Ok(CloseBumpGuard(seq_for_guard)),
-            |_| Err("Cannot restore clipboard format."),
+            |_| Err(WriteSnapshotError::after_empty("Cannot restore clipboard format.")),
             move || seq_for_read.load(AtomicOrdering::SeqCst),
+            || true,
         )
         .unwrap_err();
         assert!(err.contains("Resolve clipboard recovery in Draftr."));
-        let (recorded_saved, recorded_seq) = {
+        let (recorded_saved, recorded_seq, require_owner) = {
             let guard = PENDING.lock().unwrap();
             let pending = guard.as_ref().expect("non-empty snapshot must be recorded in PENDING");
-            (pending.saved.clone(), pending.delivery_seq)
+            (pending.saved.clone(), pending.delivery_seq, pending.require_owner)
         };
         assert_eq!(recorded_saved, saved);
         assert_eq!(
             recorded_seq, 51,
-            "delivery_seq must be sampled AFTER CloseClipboard drop bumps sequence"
+            "delivery_seq must be sampled AFTER CloseClipboard drop bumps sequence when still owned"
         );
+        assert!(require_owner);
         *PENDING.lock().unwrap() = None;
+
+        // 2. before_empty with a foreign copy racing right after CloseClipboard records pre-drop seq (50),
+        //    never adopting the foreign app's seq (51), so subsequent checks refuse to overwrite it.
+        let seq_before = Arc::new(AtomicU32::new(50));
+        let guard_seq_before = Arc::clone(&seq_before);
+        let read_seq_before = Arc::clone(&seq_before);
+        let err_before = restore_after_command_with(
+            Some(CommandClipboardSnapshot { saved: saved.clone() }),
+            Some(50),
+            move || Ok(CloseBumpGuard(guard_seq_before)),
+            |_| Err(WriteSnapshotError::before_empty("Cannot clear clipboard.")),
+            move || read_seq_before.load(AtomicOrdering::SeqCst),
+            || false,
+        )
+        .unwrap_err();
+        assert!(err_before.contains("Resolve clipboard recovery in Draftr."));
+        let mut pending_before = PENDING.lock().unwrap().take();
+        let owner = 0x1234usize as HWND;
+        let foreign_owner = 0x5678usize as HWND;
+        assert_eq!(pending_before.as_ref().unwrap().delivery_seq, 50);
+        assert!(!pending_before.as_ref().unwrap().require_owner);
+        assert!(!is_pending_still_live(pending_before.as_ref().unwrap(), Some(owner), foreign_owner, 51, 0));
+        assert_eq!(reconcile_pending_for_new_paste(&mut pending_before, owner, foreign_owner, 51, 0), None);
+
+        // 3. after_empty where a foreign app steals ownership right after CloseClipboard records pre-drop seq
+        //    with require_owner = true so neither Restore nor the next paste overwrites the foreign copy.
+        let seq_stolen = Arc::new(AtomicU32::new(50));
+        let guard_seq_stolen = Arc::clone(&seq_stolen);
+        let read_seq_stolen = Arc::clone(&seq_stolen);
+        let err_stolen = restore_after_command_with(
+            Some(CommandClipboardSnapshot { saved }),
+            Some(50),
+            move || Ok(CloseBumpGuard(guard_seq_stolen)),
+            |_| Err(WriteSnapshotError::after_empty("Cannot restore clipboard format.")),
+            move || read_seq_stolen.load(AtomicOrdering::SeqCst),
+            || false,
+        )
+        .unwrap_err();
+        assert!(err_stolen.contains("Resolve clipboard recovery in Draftr."));
+        let mut pending_stolen = PENDING.lock().unwrap().take();
+        assert_eq!(pending_stolen.as_ref().unwrap().delivery_seq, 50);
+        assert!(pending_stolen.as_ref().unwrap().require_owner);
+        assert!(!is_pending_still_live(pending_stolen.as_ref().unwrap(), Some(owner), foreign_owner, 51, 51));
+        assert_eq!(reconcile_pending_for_new_paste(&mut pending_stolen, owner, foreign_owner, 51, 51), None);
 
         // Empty snapshot on acquire failure must NOT populate PENDING or mention recovery.
         let empty_acq_err = restore_after_command_with(
@@ -2304,6 +2489,7 @@ mod tests {
             || Err::<(), &'static str>("Clipboard is busy"),
             |_| panic!("write_snapshot must not run"),
             || 60,
+            || true,
         )
         .unwrap_err();
         assert_eq!(
@@ -2317,8 +2503,9 @@ mod tests {
             Some(CommandClipboardSnapshot { saved: Vec::new() }),
             Some(60),
             || Ok(()),
-            |_| Err("Cannot clear clipboard."),
+            |_| Err(WriteSnapshotError::before_empty("Cannot clear clipboard.")),
             || 60,
+            || true,
         )
         .unwrap_err();
         assert_eq!(
@@ -2613,7 +2800,8 @@ mod tests {
         assert!(MANUAL_RESTORE.lock().unwrap().is_none());
         assert!(ACTIVE.lock().unwrap().is_none());
 
-        // 3. If restoring `prev` fails, closes clipboard, records PENDING with post-close seq, and errors.
+        // 3. If restoring `prev` fails, closes clipboard, records PENDING with post-close seq when emptied
+        //    and pre-close seq when before_empty, and errors.
         struct CloseBump(Arc<AtomicU32>);
         impl Drop for CloseBump {
             fn drop(&mut self) {
@@ -2635,7 +2823,7 @@ mod tests {
             true,
             move || Ok(CloseBump(seq_guard)),
             || take_manual_restore_if_owned(|| {}, |s| s == 50),
-            |_| Err("write failed"),
+            |_| Err(WriteSnapshotError::after_empty("write failed")),
             || panic!("must not re-snapshot"),
             record_pending,
             move || seq_read.load(AtomicOrdering::SeqCst),
@@ -2643,10 +2831,41 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("Resolve clipboard recovery in Draftr."));
+        {
+            let pending = PENDING.lock().unwrap();
+            let item = pending.as_ref().expect("prev must be preserved in PENDING");
+            assert_eq!(item.saved, prev);
+            assert_eq!(item.delivery_seq, 51);
+        }
+        *PENDING.lock().unwrap() = None;
+
+        let seq_pre = Arc::new(AtomicU32::new(50));
+        let seq_pre_guard = Arc::clone(&seq_pre);
+        let seq_pre_read = Arc::clone(&seq_pre);
+        *ACTIVE.lock().unwrap() = Some(build_active_with_manual("staged", dummy_target, true));
+        *MANUAL_RESTORE.lock().unwrap() = Some(ManualRestore {
+            saved: prev.clone(),
+            sequence: 50,
+            rendered: false,
+            retries: 0,
+        });
+        let err_pre = snapshot_for_command_with(
+            true,
+            true,
+            move || Ok(CloseBump(seq_pre_guard)),
+            || take_manual_restore_if_owned(|| {}, |s| s == 50),
+            |_| Err(WriteSnapshotError::before_empty("Cannot clear clipboard.")),
+            || panic!("must not re-snapshot"),
+            record_pending,
+            move || seq_pre_read.load(AtomicOrdering::SeqCst),
+        )
+        .err()
+        .unwrap();
+        assert!(err_pre.contains("Resolve clipboard recovery in Draftr."));
         let pending = PENDING.lock().unwrap();
         let item = pending.as_ref().expect("prev must be preserved in PENDING");
         assert_eq!(item.saved, prev);
-        assert_eq!(item.delivery_seq, 51);
+        assert_eq!(item.delivery_seq, 50);
     }
 
     fn parse_cf_html_header(cf: &str) -> (usize, usize, usize, usize) {
@@ -2931,5 +3150,45 @@ mod tests {
             |_, _| panic!("must not overwrite foreign clipboard when LAST_SELF_RESTORE_SEQ is None"),
         );
         assert!(!staged);
+    }
+
+    #[test]
+    fn failed_restore_state_prevents_wedged_active_after_empty_clipboard() {
+        let owner = 0x1234usize as HWND;
+        let foreign_owner = 0x5678usize as HWND;
+        let snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'O', 0, b'K', 0, 0, 0])];
+
+        // Post-EmptyClipboard write failure while still owned clears ACTIVE (keep_active = false)
+        // and updates recovery_seq to post_close_seq (102), so Restore & next paste recover cleanly.
+        let (keep_active, recovery_seq) = failed_restore_state(true, 100, 102, true);
+        assert!(!keep_active);
+        assert_eq!(recovery_seq, 102);
+        assert!(!should_defer_stale_clear(Some(owner), owner, keep_active, false));
+
+        let mut pending = Some(PendingRecovery {
+            saved: snap.clone(),
+            delivery_seq: recovery_seq,
+            require_owner: true,
+        });
+        assert!(is_pending_still_live(pending.as_ref().unwrap(), Some(owner), owner, 102, 0));
+        // Foreign copy afterwards clears recovery cleanly instead of staying wedged.
+        assert!(!clear_stale_pending_locked(&mut pending, Some(owner), foreign_owner, 103, 0));
+        assert!(pending.is_none());
+
+        // Post-EmptyClipboard failure when a foreign app took ownership before close keeps pre-close seq.
+        let (keep_active_stolen, seq_stolen) = failed_restore_state(true, 100, 103, false);
+        assert!(!keep_active_stolen);
+        assert_eq!(seq_stolen, 100);
+
+        // Pre-EmptyClipboard failure (alloc failure / EmptyClipboard failed) keeps ACTIVE and expected_seq.
+        let (keep_active_pre, seq_pre) = failed_restore_state(false, 100, 102, true);
+        assert!(keep_active_pre);
+        assert_eq!(seq_pre, 100);
+        let item_pre = PendingRecovery {
+            saved: snap,
+            delivery_seq: seq_pre,
+            require_owner: true,
+        };
+        assert!(is_pending_still_live(&item_pre, Some(owner), owner, 100, 100));
     }
 }

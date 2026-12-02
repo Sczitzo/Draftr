@@ -10,20 +10,315 @@
 
 use regex::Regex;
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 pub const ELEVENLABS_ENV_VAR: &str = "ELEVENLABS_API_KEY";
-const ELEVENLABS_VOICE_ID: &str = "21m00Tcm4TlvDq8ikWAM"; // Rachel (pre-made voice)
+pub const DEFAULT_ELEVENLABS_VOICE_ID: &str = "21m00Tcm4TlvDq8ikWAM"; // Rachel (pre-made voice)
+pub const DEFAULT_ELEVENLABS_VOICE_NAME: &str = "Rachel";
 const ELEVENLABS_MODEL_ID: &str = "eleven_flash_v2_5";
 const PCM_24K_SAMPLE_RATE: u32 = 24_000;
 const ELEVENLABS_TIMEOUT: Duration = Duration::from_secs(15);
+const ELEVENLABS_META_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SPEECH_CHARS: usize = 1200;
 const MAX_ELEVENLABS_PCM_BYTES: u64 = 6 * 1024 * 1024;
+const MAX_ELEVENLABS_VOICES_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ELEVENLABS_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PREVIEW_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 16;
 const MIN_SENTENCE_SPLIT_CHARS: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsVoiceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElevenLabsVoiceInfo {
+    pub voice_id: String,
+    pub name: String,
+    pub descriptor: String,
+    pub category: String,
+    pub preview_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TtsVoiceOptions {
+    pub use_elevenlabs: bool,
+    pub cloud_enabled: bool,
+    pub windows_voice: String,
+    pub elevenlabs_voice: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoicePreviewStatus {
+    pub active_key: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+pub fn default_elevenlabs_voices() -> Vec<ElevenLabsVoiceInfo> {
+    const PRESETS: [(&str, &str, &str); 8] = [
+        (DEFAULT_ELEVENLABS_VOICE_ID, DEFAULT_ELEVENLABS_VOICE_NAME, "American · female · narration"),
+        ("9BWtsMINqrJLrRacOk9x", "Aria", "American · female · expressive"),
+        ("CwhRBWXzGAHq8TQ4Fs17", "Roger", "American · male · confident"),
+        ("EXAVITQu4vr4xnSDxMaL", "Sarah", "American · female · soft"),
+        ("FGY2WhTYpPnrIDTdsKH5", "Laura", "American · female · upbeat"),
+        ("IKne3meq5aSn9XLyUdCD", "Charlie", "Australian · male · casual"),
+        ("JBFqnCBsd6RMkjVDRZzb", "George", "British · male · warm"),
+        ("nPczCjzI2devNBz1zQrb", "Brian", "American · male · deep"),
+    ];
+    PRESETS
+        .into_iter()
+        .map(|(voice_id, name, descriptor)| ElevenLabsVoiceInfo {
+            voice_id: voice_id.to_owned(),
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+            category: "premade".to_owned(),
+            preview_url: None,
+        })
+        .collect()
+}
+
+pub fn validate_windows_voice_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > 512 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Windows voice identifier contains invalid characters.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_elevenlabs_voice_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("ElevenLabs voice ID contains invalid characters.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn sanitize_elevenlabs_voice_name(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect()
+}
+
+pub fn effective_elevenlabs_voice_id(configured: &str) -> &str {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        trimmed
+    } else {
+        DEFAULT_ELEVENLABS_VOICE_ID
+    }
+}
+
+pub(crate) fn is_allowed_elevenlabs_preview_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let end_auth = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end_auth];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    let host = authority.to_ascii_lowercase();
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    let path = &rest[end_auth..];
+    if path.contains('\\') || path.split(['/', '?', '#']).any(|seg| seg == "..") {
+        return false;
+    }
+    if host == "storage.googleapis.com" {
+        return path.starts_with("/eleven-public-prod/") || path.starts_with("/eleven-public-cdn/");
+    }
+    host == "elevenlabs.io" || host.ends_with(".elevenlabs.io")
+}
+
+pub(crate) fn parse_elevenlabs_voices_json(body: &str) -> Result<Vec<ElevenLabsVoiceInfo>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "ElevenLabs returned unreadable voice data.".to_owned())?;
+    let Some(arr) = v["voices"].as_array() else {
+        return Err("ElevenLabs returned no voices list.".into());
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        let raw_id = item["voice_id"].as_str().unwrap_or("");
+        let Ok(voice_id) = validate_elevenlabs_voice_id(raw_id) else {
+            continue;
+        };
+        if voice_id.is_empty() || !seen.insert(voice_id.clone()) {
+            continue;
+        }
+        let name = item["name"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect::<String>();
+        if name.is_empty() {
+            continue;
+        }
+        let category = item["category"]
+            .as_str()
+            .unwrap_or("premade")
+            .trim()
+            .to_ascii_lowercase();
+        let mut parts = Vec::new();
+        if let Some(labels) = item["labels"].as_object() {
+            for key in ["accent", "gender", "age", "use_case", "description"] {
+                if let Some(val) = labels.get(key).and_then(|s| s.as_str()) {
+                    let clean: String = val
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(36)
+                        .collect();
+                    if !clean.is_empty()
+                        && !parts.iter().any(|p: &String| p.eq_ignore_ascii_case(&clean))
+                    {
+                        parts.push(clean);
+                        if parts.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if parts.is_empty() && !category.is_empty() && category != "premade" {
+            parts.push(category.clone());
+        }
+        let preview_url = item["preview_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|u| is_allowed_elevenlabs_preview_url(u))
+            .map(ToOwned::to_owned);
+        out.push(ElevenLabsVoiceInfo {
+            voice_id,
+            name,
+            descriptor: parts.join(" · "),
+            category,
+            preview_url,
+        });
+    }
+    let rank = |cat: &str| match cat {
+        "cloned" | "personal" | "generated" => 0u8,
+        "professional" => 1,
+        _ => 2,
+    };
+    out.sort_by(|a, b| {
+        rank(&a.category)
+            .cmp(&rank(&b.category))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    Ok(out)
+}
+
+/// Fetch all available ElevenLabs voices for the configured `ELEVENLABS_API_KEY`.
+pub fn fetch_elevenlabs_voices(cloud_enabled: bool) -> Result<Vec<ElevenLabsVoiceInfo>, String> {
+    if !cloud_enabled {
+        return Err("Turn on Paid cloud AI to load ElevenLabs voices.".into());
+    }
+    let Some(key) = elevenlabs_key() else {
+        return Err(format!("Set {ELEVENLABS_ENV_VAR} to load ElevenLabs voices."));
+    };
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(ELEVENLABS_META_TIMEOUT)
+        .try_proxy_from_env(true)
+        .build();
+
+    let call = |url: &str| -> Result<String, (Option<u16>, String)> {
+        let resp = agent
+            .get(url)
+            .set("xi-api-key", &key)
+            .set("Accept", "application/json")
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Status(401 | 403, _) => (
+                    Some(401),
+                    "ElevenLabs rejected ELEVENLABS_API_KEY.".to_owned(),
+                ),
+                ureq::Error::Status(429, _) => (
+                    Some(429),
+                    "ElevenLabs rate or quota limit reached.".to_owned(),
+                ),
+                ureq::Error::Status(code, _) => {
+                    (Some(code), format!("ElevenLabs returned HTTP {code}."))
+                }
+                ureq::Error::Transport(_) => (
+                    None,
+                    "Could not reach ElevenLabs to list voices.".to_owned(),
+                ),
+            })?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_ELEVENLABS_VOICES_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| (None, "Failed reading ElevenLabs voices response.".to_owned()))?;
+        if buf.len() as u64 > MAX_ELEVENLABS_VOICES_BYTES {
+            return Err((None, "ElevenLabs voices response exceeded 2 MB.".to_owned()));
+        }
+        String::from_utf8(buf)
+            .map_err(|_| (None, "ElevenLabs returned invalid UTF-8 voice data.".to_owned()))
+    };
+
+    let body = match call("https://api.elevenlabs.io/v2/voices?page_size=100") {
+        Ok(b) => b,
+        Err((Some(404 | 405 | 422), _)) => {
+            call("https://api.elevenlabs.io/v1/voices").map_err(|(_, msg)| msg)?
+        }
+        Err((_, msg)) => return Err(msg),
+    };
+    let voices = parse_elevenlabs_voices_json(&body)?;
+    if voices.is_empty() {
+        return Err("No voices returned for this ElevenLabs account.".into());
+    }
+    Ok(voices)
+}
+
+/// List installed Windows SAPI5 voices that `ISpVoice::SetVoice` can speak offline.
+pub fn list_windows_voices() -> Vec<WindowsVoiceInfo> {
+    #[cfg(windows)]
+    {
+        imp::list_windows_voices()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 /// Return `true` if `ELEVENLABS_API_KEY` is configured as a non-empty environment variable.
 /// Never returns, formats, or logs the secret value itself.
@@ -524,6 +819,43 @@ struct TtsState {
     active_stop: Option<Arc<AtomicBool>>,
 }
 
+#[derive(Default)]
+struct PreviewAudioCache {
+    entries: VecDeque<(String, Vec<u8>)>,
+    total_bytes: usize,
+}
+
+impl PreviewAudioCache {
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let (k, bytes) = self.entries.remove(pos)?;
+        let out = bytes.clone();
+        self.entries.push_back((k, bytes));
+        Some(out)
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.len() > MAX_PREVIEW_CACHE_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        while (self.entries.len() >= MAX_PREVIEW_CACHE_ENTRIES
+            || self.total_bytes + bytes.len() > MAX_PREVIEW_CACHE_BYTES)
+            && !self.entries.is_empty()
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes += bytes.len();
+        self.entries.push_back((key, bytes));
+    }
+}
+
 /// Manages cancellable spoken playback for Screen Assistant without holding audio devices or
 /// threads open when idle.
 pub struct TtsSpeaker {
@@ -532,6 +864,8 @@ pub struct TtsSpeaker {
     active_gen: Arc<AtomicU64>,
     speaking: Arc<AtomicBool>,
     last_note: Arc<Mutex<Option<String>>>,
+    preview_status: Arc<Mutex<VoicePreviewStatus>>,
+    preview_cache: Arc<Mutex<PreviewAudioCache>>,
 }
 
 impl TtsSpeaker {
@@ -542,6 +876,8 @@ impl TtsSpeaker {
             active_gen: Arc::new(AtomicU64::new(0)),
             speaking: Arc::new(AtomicBool::new(false)),
             last_note: Arc::new(Mutex::new(None)),
+            preview_status: Arc::new(Mutex::new(VoicePreviewStatus::default())),
+            preview_cache: Arc::new(Mutex::new(PreviewAudioCache::default())),
         }
     }
 
@@ -553,11 +889,26 @@ impl TtsSpeaker {
             active_gen: Arc::new(AtomicU64::new(0)),
             speaking: Arc::new(AtomicBool::new(false)),
             last_note: Arc::new(Mutex::new(None)),
+            preview_status: Arc::new(Mutex::new(VoicePreviewStatus::default())),
+            preview_cache: Arc::new(Mutex::new(PreviewAudioCache::default())),
         }
     }
 
     pub fn is_speaking(&self) -> bool {
         self.enabled && self.speaking.load(Ordering::Acquire)
+    }
+
+    pub fn preview_status(&self) -> VoicePreviewStatus {
+        self.preview_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_preview_error(&self) {
+        if let Ok(mut s) = self.preview_status.lock() {
+            s.error = None;
+        }
     }
 
     pub fn take_note(&self) -> Option<String> {
@@ -573,24 +924,13 @@ impl TtsSpeaker {
             self.active_gen.store(st.next_gen, Ordering::Release);
         }
         self.speaking.store(false, Ordering::Release);
+        if let Ok(mut pv) = self.preview_status.lock() {
+            pv.active_key = None;
+            pv.loading = false;
+        }
     }
 
-    /// Open a streaming sentence-by-sentence TTS queue. Cancels any prior playback first.
-    pub fn begin_stream(
-        &self,
-        use_elevenlabs: bool,
-        cloud_enabled: bool,
-        on_done: impl Fn() + Send + Sync + 'static,
-    ) -> TtsStreamHandle {
-        if !self.enabled {
-            return TtsStreamHandle {
-                tx: None,
-                buf: String::new(),
-                remaining_chars: 0,
-                enabled: false,
-            };
-        }
-
+    fn begin_generation(&self, preview_key: Option<String>, loading: bool) -> (u64, Arc<AtomicBool>) {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let my_gen = {
             let mut st = self.state.lock().unwrap();
@@ -605,6 +945,30 @@ impl TtsSpeaker {
             self.active_gen.store(st.next_gen, Ordering::Release);
             st.next_gen
         };
+        if let Ok(mut pv) = self.preview_status.lock() {
+            pv.active_key = preview_key;
+            pv.loading = loading;
+            pv.error = None;
+        }
+        (my_gen, stop_flag)
+    }
+
+    /// Open a streaming sentence-by-sentence TTS queue. Cancels any prior playback first.
+    pub fn begin_stream(
+        &self,
+        opts: TtsVoiceOptions,
+        on_done: impl Fn() + Send + Sync + 'static,
+    ) -> TtsStreamHandle {
+        if !self.enabled {
+            return TtsStreamHandle {
+                tx: None,
+                buf: String::new(),
+                remaining_chars: 0,
+                enabled: false,
+            };
+        }
+
+        let (my_gen, stop_flag) = self.begin_generation(None, false);
 
         if let Ok(mut n) = self.last_note.lock() {
             *n = None;
@@ -623,8 +987,7 @@ impl TtsSpeaker {
             .spawn(move || {
                 run_tts_stream_worker(
                     rx,
-                    use_elevenlabs,
-                    cloud_enabled,
+                    opts,
                     &stop_flag,
                     &last_note,
                 );
@@ -659,17 +1022,333 @@ impl TtsSpeaker {
     pub fn speak(
         &self,
         text: &str,
-        use_elevenlabs: bool,
-        cloud_enabled: bool,
+        opts: TtsVoiceOptions,
         on_done: impl Fn() + Send + Sync + 'static,
     ) {
         let clean = sanitize_for_speech(text);
         if !self.enabled || clean.is_empty() {
             return;
         }
-        let mut handle = self.begin_stream(use_elevenlabs, cloud_enabled, on_done);
+        let mut handle = self.begin_stream(opts, on_done);
         handle.send_sentence(clean);
         handle.finish();
+    }
+
+    /// Preview an installed Windows SAPI voice offline.
+    pub fn preview_windows_voice(
+        &self,
+        voice_id: String,
+        voice_name: String,
+        on_update: impl Fn() + Send + Sync + 'static,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let key = format!("win:{voice_id}");
+        let (my_gen, stop_flag) = self.begin_generation(Some(key), false);
+        self.speaking.store(true, Ordering::Release);
+        let active_gen = self.active_gen.clone();
+        let speaking = self.speaking.clone();
+        let preview_status = self.preview_status.clone();
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
+        on_update();
+        let on_update_worker = on_update.clone();
+        let sample = if voice_name.trim().is_empty() || voice_id.trim().is_empty() {
+            "Hi, this is how I'll read your Screen Assistant answers.".to_owned()
+        } else {
+            format!("Hi, I'm {voice_name}. This is how I'll read your Screen Assistant answers.")
+        };
+        if std::thread::Builder::new()
+            .name("tts-preview".into())
+            .spawn(move || {
+                let res = speak_windows_sapi(&sample, &voice_id, &stop_flag);
+                if active_gen.load(Ordering::Acquire) == my_gen {
+                    speaking.store(false, Ordering::Release);
+                    if let Ok(mut pv) = preview_status.lock() {
+                        pv.active_key = None;
+                        pv.loading = false;
+                        if let Err(err) = res {
+                            if !stop_flag.load(Ordering::Acquire) {
+                                pv.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                on_update_worker();
+            })
+            .is_err()
+        {
+            if self.active_gen.load(Ordering::Acquire) == my_gen {
+                self.speaking.store(false, Ordering::Release);
+                if let Ok(mut pv) = self.preview_status.lock() {
+                    pv.active_key = None;
+                    pv.loading = false;
+                    pv.error = Some("Could not start voice preview thread.".into());
+                }
+            }
+            on_update();
+        }
+    }
+
+    /// Preview an ElevenLabs voice using a 0-credit `preview_url` clip when available,
+    /// falling back to a short `eleven_flash_v2_5` sample and caching PCM in RAM.
+    pub fn preview_elevenlabs_voice(
+        &self,
+        voice_id: String,
+        voice_name: String,
+        preview_url: Option<String>,
+        cloud_enabled: bool,
+        on_update: impl Fn() + Send + Sync + 'static,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let resolved_id = effective_elevenlabs_voice_id(&voice_id).to_owned();
+        let key = format!("11:{resolved_id}");
+        if !cloud_enabled {
+            self.stop();
+            if let Ok(mut pv) = self.preview_status.lock() {
+                pv.error = Some("Turn on Paid cloud AI to preview ElevenLabs voices.".into());
+            }
+            on_update();
+            return;
+        }
+        let (my_gen, stop_flag) = self.begin_generation(Some(key.clone()), true);
+        self.speaking.store(true, Ordering::Release);
+        let active_gen = self.active_gen.clone();
+        let speaking = self.speaking.clone();
+        let preview_status = self.preview_status.clone();
+        let preview_cache = self.preview_cache.clone();
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
+        on_update();
+        let on_update_worker = on_update.clone();
+
+        if std::thread::Builder::new()
+            .name("tts-preview".into())
+            .spawn(move || {
+                let clear_loading = || {
+                    if active_gen.load(Ordering::Acquire) == my_gen {
+                        if let Ok(mut pv) = preview_status.lock() {
+                            pv.loading = false;
+                        }
+                    }
+                    on_update_worker();
+                };
+
+                let res: Result<(), String> = (|| {
+                    if let Some(cached) = preview_cache.lock().ok().and_then(|mut c| c.get(&key)) {
+                        clear_loading();
+                        let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+                        player.push_pcm_24k(&cached)?;
+                        player.wait_until_drained();
+                        return Ok(());
+                    }
+
+                    let mut sample_err: Option<String> = None;
+                    if let Some(url) = preview_url.as_deref().filter(|u| is_allowed_elevenlabs_preview_url(u)) {
+                        match fetch_and_decode_elevenlabs_preview(url, &stop_flag) {
+                            Ok(pcm) => {
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    if let Ok(mut c) = preview_cache.lock() {
+                                        c.insert(key.clone(), pcm.clone());
+                                    }
+                                    clear_loading();
+                                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+                                    player.push_pcm_24k(&pcm)?;
+                                    player.wait_until_drained();
+                                }
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                if stop_flag.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                sample_err = Some(e);
+                            }
+                        }
+                    }
+
+                    let Some(api_key) = elevenlabs_key() else {
+                        return Err(sample_err.unwrap_or_else(|| {
+                            format!("Set {ELEVENLABS_ENV_VAR} to preview ElevenLabs voices.")
+                        }));
+                    };
+
+                    let display = if voice_name.trim().is_empty() {
+                        DEFAULT_ELEVENLABS_VOICE_NAME
+                    } else {
+                        voice_name.trim()
+                    };
+                    let phrase = format!(
+                        "Hi, I'm {display}. This is how I'll read your Screen Assistant answers."
+                    );
+                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+                    let mut captured = Vec::new();
+                    let mut first_audio = false;
+                    let stream_res = stream_elevenlabs_into_player_with_capture(
+                        &api_key,
+                        &resolved_id,
+                        &phrase,
+                        &mut player,
+                        &stop_flag,
+                        Some(&mut captured),
+                        || {
+                            if !first_audio {
+                                first_audio = true;
+                                clear_loading();
+                            }
+                        },
+                    );
+                    match stream_res {
+                        Ok(()) => {
+                            if !stop_flag.load(Ordering::Acquire) && !captured.is_empty() {
+                                if let Ok(mut c) = preview_cache.lock() {
+                                    c.insert(key.clone(), captured);
+                                }
+                            }
+                            player.wait_until_drained();
+                            Ok(())
+                        }
+                        Err((err, _)) => {
+                            player.wait_until_drained();
+                            Err(err)
+                        }
+                    }
+                })();
+
+                if active_gen.load(Ordering::Acquire) == my_gen {
+                    speaking.store(false, Ordering::Release);
+                    if let Ok(mut pv) = preview_status.lock() {
+                        pv.active_key = None;
+                        pv.loading = false;
+                        if let Err(err) = res {
+                            if !stop_flag.load(Ordering::Acquire) {
+                                pv.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                on_update_worker();
+            })
+            .is_err()
+        {
+            if self.active_gen.load(Ordering::Acquire) == my_gen {
+                self.speaking.store(false, Ordering::Release);
+                if let Ok(mut pv) = self.preview_status.lock() {
+                    pv.active_key = None;
+                    pv.loading = false;
+                    pv.error = Some("Could not start voice preview thread.".into());
+                }
+            }
+            on_update();
+        }
+    }
+
+    /// Preview a Gemini Live voice using a short `clientContent` turn and session RAM cache.
+    pub fn preview_gemini_live_voice(
+        &self,
+        api_key: String,
+        model: String,
+        voice: String,
+        on_update: impl Fn() + Send + Sync + 'static,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let resolved_voice = crate::gemini_live::effective_live_voice(&voice).to_owned();
+        let resolved_model = crate::gemini_live::effective_live_model(&model).to_owned();
+        let key = format!("live:{resolved_voice}");
+        let cache_key = format!("live:{resolved_model}:{resolved_voice}");
+        let (my_gen, stop_flag) = self.begin_generation(Some(key), true);
+        self.speaking.store(true, Ordering::Release);
+        let active_gen = self.active_gen.clone();
+        let speaking = self.speaking.clone();
+        let preview_status = self.preview_status.clone();
+        let preview_cache = self.preview_cache.clone();
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
+        on_update();
+        let on_update_worker = on_update.clone();
+
+        if std::thread::Builder::new()
+            .name("tts-preview".into())
+            .spawn(move || {
+                let clear_loading = || {
+                    if active_gen.load(Ordering::Acquire) == my_gen {
+                        if let Ok(mut pv) = preview_status.lock() {
+                            pv.loading = false;
+                        }
+                    }
+                    on_update_worker();
+                };
+
+                let res: Result<(), String> = (|| {
+                    if let Some(cached) = preview_cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
+                        clear_loading();
+                        let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+                        player.push_pcm_24k(&cached)?;
+                        player.wait_until_drained();
+                        return Ok(());
+                    }
+
+                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+                    let mut first_audio = false;
+                    let pcm = crate::gemini_live::preview_voice_stream(
+                        crate::gemini_live::GEMINI_LIVE_WS_URL,
+                        &api_key,
+                        &resolved_model,
+                        &resolved_voice,
+                        &stop_flag,
+                        |chunk| {
+                            if !first_audio {
+                                first_audio = true;
+                                clear_loading();
+                            }
+                            player.push_pcm_24k(chunk)
+                        },
+                    );
+                    match pcm {
+                        Ok(full_pcm) => {
+                            if !stop_flag.load(Ordering::Acquire) && !full_pcm.is_empty() {
+                                if let Ok(mut c) = preview_cache.lock() {
+                                    c.insert(cache_key.clone(), full_pcm);
+                                }
+                            }
+                            player.wait_until_drained();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            player.wait_until_drained();
+                            Err(err)
+                        }
+                    }
+                })();
+
+                if active_gen.load(Ordering::Acquire) == my_gen {
+                    speaking.store(false, Ordering::Release);
+                    if let Ok(mut pv) = preview_status.lock() {
+                        pv.active_key = None;
+                        pv.loading = false;
+                        if let Err(err) = res {
+                            if !stop_flag.load(Ordering::Acquire) {
+                                pv.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                on_update_worker();
+            })
+            .is_err()
+        {
+            if self.active_gen.load(Ordering::Acquire) == my_gen {
+                self.speaking.store(false, Ordering::Release);
+                if let Ok(mut pv) = self.preview_status.lock() {
+                    pv.active_key = None;
+                    pv.loading = false;
+                    pv.error = Some("Could not start voice preview thread.".into());
+                }
+            }
+            on_update();
+        }
     }
 }
 
@@ -681,11 +1360,13 @@ impl Drop for TtsSpeaker {
 
 fn run_tts_stream_worker(
     rx: mpsc::Receiver<String>,
-    mut try_elevenlabs: bool,
-    cloud_enabled: bool,
+    opts: TtsVoiceOptions,
     stop_flag: &Arc<AtomicBool>,
     last_note: &Arc<Mutex<Option<String>>>,
 ) {
+    let mut try_elevenlabs = opts.use_elevenlabs;
+    let eleven_voice = effective_elevenlabs_voice_id(&opts.elevenlabs_voice).to_owned();
+    let windows_voice = opts.windows_voice;
     let set_note = |msg: String| {
         if let Ok(mut slot) = last_note.lock() {
             if slot.is_none() {
@@ -696,7 +1377,7 @@ fn run_tts_stream_worker(
 
     let mut eleven_key: Option<String> = None;
     if try_elevenlabs {
-        if !cloud_enabled {
+        if !opts.cloud_enabled {
             set_note("Paid cloud AI is off — spoke with Windows voice.".into());
             try_elevenlabs = false;
         } else if let Some(key) = elevenlabs_key() {
@@ -724,7 +1405,13 @@ fn run_tts_stream_worker(
                 let mut spoke = false;
                 if try_elevenlabs {
                     if let (Some(key), Some(pl)) = (eleven_key.as_deref(), player.as_mut()) {
-                        match stream_elevenlabs_into_player(key, &sentence, pl, stop_flag) {
+                        match stream_elevenlabs_into_player(
+                            key,
+                            &eleven_voice,
+                            &sentence,
+                            pl,
+                            stop_flag,
+                        ) {
                             Ok(()) => spoke = true,
                             Err((err, audio_sent)) => {
                                 try_elevenlabs = false;
@@ -747,7 +1434,7 @@ fn run_tts_stream_worker(
                     }
                 }
                 if !spoke && !stop_flag.load(Ordering::Acquire) {
-                    if let Err(err) = speak_windows_sapi(&sentence, stop_flag) {
+                    if let Err(err) = speak_windows_sapi(&sentence, &windows_voice, stop_flag) {
                         set_note(format!("Spoken playback unavailable ({err})."));
                     }
                 }
@@ -762,15 +1449,99 @@ fn run_tts_stream_worker(
     }
 }
 
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn fetch_and_decode_elevenlabs_preview(
+    url: &str,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_elevenlabs_preview_url(url) {
+        return Err("Blocked invalid ElevenLabs preview URL.".into());
+    }
+    if stop_flag.load(Ordering::Acquire) {
+        return Err("Preview canceled.".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(ELEVENLABS_META_TIMEOUT)
+        .try_proxy_from_env(true)
+        .build();
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|_| "Could not download ElevenLabs voice preview.".to_owned())?;
+    let mut reader = resp.into_reader().take(MAX_ELEVENLABS_PREVIEW_BYTES + 1);
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return Err("Preview canceled.".into());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > MAX_ELEVENLABS_PREVIEW_BYTES as usize {
+                    return Err("ElevenLabs preview sample exceeded 2 MB limit.".into());
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => return Err("Failed downloading ElevenLabs preview sample.".into()),
+        }
+    }
+    if raw.len() < 16 {
+        return Err("ElevenLabs preview sample was empty.".into());
+    }
+    let seq = PREVIEW_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "draftr-el-preview-{}-{seq}.mp3",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(tmp_path.clone());
+    std::fs::write(&tmp_path, &raw)
+        .map_err(|e| format!("Could not stage audio preview ({e})."))?;
+    crate::file_import::decode_audio_to_pcm24k_mono(&tmp_path, stop_flag)
+}
+
+static PREVIEW_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn stream_elevenlabs_into_player(
     key: &str,
+    voice_id: &str,
     text: &str,
     player: &mut StreamingPcmPlayer,
     stop_flag: &Arc<AtomicBool>,
 ) -> Result<(), (String, bool)> {
+    stream_elevenlabs_into_player_with_capture(
+        key,
+        voice_id,
+        text,
+        player,
+        stop_flag,
+        None,
+        || {},
+    )
+}
+
+fn stream_elevenlabs_into_player_with_capture(
+    key: &str,
+    voice_id: &str,
+    text: &str,
+    player: &mut StreamingPcmPlayer,
+    stop_flag: &Arc<AtomicBool>,
+    mut capture: Option<&mut Vec<u8>>,
+    mut on_first_audio: impl FnMut(),
+) -> Result<(), (String, bool)> {
     if stop_flag.load(Ordering::Acquire) {
         return Err(("Spoken reply canceled".into(), false));
     }
+    let safe_voice_id = effective_elevenlabs_voice_id(voice_id);
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(6))
@@ -778,7 +1549,7 @@ fn stream_elevenlabs_into_player(
         .try_proxy_from_env(true)
         .build();
     let url = format!(
-        "https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}?output_format=pcm_24000"
+        "https://api.elevenlabs.io/v1/text-to-speech/{safe_voice_id}?output_format=pcm_24000"
     );
     let body = json!({
         "text": text,
@@ -811,12 +1582,22 @@ fn stream_elevenlabs_into_player(
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let first = total_bytes == 0;
                 total_bytes = total_bytes.saturating_add(n as u64);
                 if total_bytes > MAX_ELEVENLABS_PCM_BYTES {
                     return Err((
                         "ElevenLabs audio exceeded the 6 MB safety limit".into(),
                         total_bytes > n as u64,
                     ));
+                }
+                if first {
+                    on_first_audio();
+                }
+                if let Some(buf) = capture.as_deref_mut() {
+                    let avail = (MAX_ELEVENLABS_PREVIEW_BYTES as usize).saturating_sub(buf.len());
+                    if avail > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(avail)]);
+                    }
                 }
                 if let Err(err) = player.push_pcm_24k(&chunk[..n]) {
                     return Err((err, total_bytes > n as u64));
@@ -839,30 +1620,143 @@ fn stream_elevenlabs_into_player(
     Ok(())
 }
 
-fn speak_windows_sapi(text: &str, stop_flag: &Arc<AtomicBool>) -> Result<(), String> {
+fn speak_windows_sapi(
+    text: &str,
+    voice_id: &str,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        imp::speak_windows_sapi(text, stop_flag)
+        imp::speak_windows_sapi(text, voice_id, stop_flag)
     }
     #[cfg(not(windows))]
     {
-        let _ = (text, stop_flag);
+        let _ = (text, voice_id, stop_flag);
         Err("Windows speech is only supported on Windows".into())
+    }
+}
+
+/// Synthesize spoken audio silently to an in-memory 16 kHz mono `f32` buffer using Windows SAPI
+/// (used to benchmark local speech recognition models offline without touching audio output).
+pub(crate) fn synthesize_sapi_wav_16k(text: &str) -> Result<Vec<f32>, String> {
+    #[cfg(windows)]
+    {
+        imp::synthesize_sapi_wav_16k(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Speech recognition benchmarking requires Windows SAPI.".into())
     }
 }
 
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::core::{GUID, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE};
+    use windows::Win32::Media::Audio::WAVEFORMATEX;
     use windows::Win32::Media::Speech::{
-        ISpVoice, SpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SPRS_DONE,
-        SPVOICESTATUS,
+        ISpObjectToken, ISpObjectTokenCategory, ISpStream, ISpVoice, SpObjectTokenCategory,
+        SpStream, SpVoice, SPCAT_VOICES, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK,
+        SPFM_CREATE_ALWAYS, SPRS_DONE, SPVOICESTATUS,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
     };
+
+    struct CoTaskPwstr(PWSTR);
+    impl Drop for CoTaskPwstr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(Some(self.0 .0.cast())) };
+            }
+        }
+    }
+
+    fn read_pwstr(pw: PWSTR) -> String {
+        let guard = CoTaskPwstr(pw);
+        if guard.0.is_null() {
+            return String::new();
+        }
+        unsafe { guard.0.to_string() }.unwrap_or_default()
+    }
+
+    fn enum_sapi_tokens() -> Result<Vec<(String, String, ISpObjectToken)>, String> {
+        let cat: ISpObjectTokenCategory =
+            unsafe { CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL) }
+                .map_err(|e| format!("Windows SAPI voice category unavailable: {e}"))?;
+        unsafe { cat.SetId(SPCAT_VOICES, BOOL(0)) }
+            .map_err(|e| format!("Windows SAPI voice category lookup failed: {e}"))?;
+        let en = unsafe { cat.EnumTokens(PCWSTR::null(), PCWSTR::null()) }
+            .map_err(|e| format!("Windows SAPI voice enumeration failed: {e}"))?;
+        let mut count = 0u32;
+        unsafe { en.GetCount(&mut count) }
+            .map_err(|e| format!("Windows SAPI voice count failed: {e}"))?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for idx in 0..count {
+            let Ok(tok) = (unsafe { en.Item(idx) }) else {
+                continue;
+            };
+            let Ok(id_raw) = (unsafe { tok.GetId() }) else {
+                continue;
+            };
+            let id = read_pwstr(id_raw).trim().to_owned();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let name = unsafe { tok.GetStringValue(PCWSTR::null()) }
+                .map(read_pwstr)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let display = if name.is_empty() {
+                id.rsplit('\\').next().unwrap_or(&id).to_owned()
+            } else {
+                name
+            };
+            out.push((id, display, tok));
+        }
+        Ok(out)
+    }
+
+    pub(super) fn list_windows_voices() -> Vec<WindowsVoiceInfo> {
+        let Ok(_com) = ComInitGuard::init_sta() else {
+            return Vec::new();
+        };
+        let Ok(tokens) = enum_sapi_tokens() else {
+            return Vec::new();
+        };
+        let mut out: Vec<WindowsVoiceInfo> = tokens
+            .into_iter()
+            .map(|(id, name, _)| WindowsVoiceInfo { id, name })
+            .collect();
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out
+    }
+
+    fn find_windows_voice_token(voice_id: &str) -> Option<ISpObjectToken> {
+        let needle = voice_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let tokens = enum_sapi_tokens().ok()?;
+        if let Some((_, _, tok)) = tokens
+            .iter()
+            .find(|(id, _, _)| id.eq_ignore_ascii_case(needle))
+        {
+            return Some(tok.clone());
+        }
+        tokens
+            .into_iter()
+            .find(|(_, name, _)| name.eq_ignore_ascii_case(needle))
+            .map(|(_, _, tok)| tok)
+    }
+
+    const SPDFID_WAVE_FORMAT_EX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+    static SYNTH_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct ComInitGuard {
         should_uninit: bool,
@@ -889,10 +1783,18 @@ mod imp {
         }
     }
 
-    pub(super) fn speak_windows_sapi(text: &str, stop_flag: &Arc<AtomicBool>) -> Result<(), String> {
+    pub(super) fn speak_windows_sapi(
+        text: &str,
+        voice_id: &str,
+        stop_flag: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
         let _com = ComInitGuard::init_sta()?;
         let voice: ISpVoice = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }
             .map_err(|e| format!("Windows SAPI voice unavailable: {e}"))?;
+
+        if let Some(tok) = find_windows_voice_token(voice_id) {
+            let _ = unsafe { voice.SetVoice(&tok) };
+        }
 
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
@@ -915,6 +1817,72 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn synthesize_sapi_wav_16k(text: &str) -> Result<Vec<f32>, String> {
+        let clean = sanitize_for_speech(text);
+        if clean.is_empty() {
+            return Err("Speech benchmark prompt text is empty.".into());
+        }
+        let _com = ComInitGuard::init_sta()?;
+        let voice: ISpVoice = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }
+            .map_err(|e| format!("Windows SAPI voice unavailable: {e}"))?;
+        let stream: ISpStream = unsafe { CoCreateInstance(&SpStream, None, CLSCTX_ALL) }
+            .map_err(|e| format!("Windows SAPI audio stream unavailable: {e}"))?;
+
+        let seq = SYNTH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir()
+            .join(format!("draftr-sbench-{}-{seq}.wav", std::process::id()));
+        let _cleanup = TempFileGuard(tmp_path.clone());
+
+        let path_wide: Vec<u16> = tmp_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wfex = WAVEFORMATEX {
+            wFormatTag: 1, // WAVE_FORMAT_PCM
+            nChannels: 1,
+            nSamplesPerSec: 16_000,
+            nAvgBytesPerSec: 32_000,
+            nBlockAlign: 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        unsafe {
+            stream.BindToFile(
+                PCWSTR(path_wide.as_ptr()),
+                SPFM_CREATE_ALWAYS,
+                Some(&SPDFID_WAVE_FORMAT_EX),
+                Some(&wfex),
+                0,
+            )
+        }
+        .map_err(|e| format!("Could not bind SAPI WAV output: {e}"))?;
+
+        unsafe { voice.SetOutput(&stream, BOOL(0)) }
+            .map_err(|e| format!("Could not route SAPI voice to WAV stream: {e}"))?;
+
+        let text_wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+        let speak_res = unsafe {
+            voice.Speak(
+                PCWSTR(text_wide.as_ptr()),
+                SPF_IS_NOT_XML.0 as u32,
+                None,
+            )
+        };
+        let _ = unsafe { stream.Close() };
+        drop(voice);
+        drop(stream);
+        speak_res.map_err(|e| format!("Windows SAPI speech synthesis failed: {e}"))?;
+
+        let samples = crate::file_import::decode_wav_to_16k_mono(&tmp_path)?;
+        if crate::speech::peak_window_rms(&samples) <= 1e-4 {
+            return Err(
+                "Windows SAPI produced silent audio; cannot benchmark speech recognition.".into(),
+            );
+        }
+        Ok(samples)
     }
 }
 
@@ -991,13 +1959,167 @@ mod tests {
     fn disabled_tts_speaker_and_stream_are_safe_and_silent() {
         let tts = TtsSpeaker::disabled();
         assert!(!tts.is_speaking());
-        tts.speak("Hello world", true, true, || {});
-        let mut stream = tts.begin_stream(true, true, || {});
+        let opts = TtsVoiceOptions {
+            use_elevenlabs: true,
+            cloud_enabled: true,
+            windows_voice: String::new(),
+            elevenlabs_voice: String::new(),
+        };
+        tts.speak("Hello world", opts.clone(), || {});
+        let mut stream = tts.begin_stream(opts, || {});
         stream.push_delta("First sentence. Second part");
         stream.finish();
+        tts.preview_windows_voice("id".into(), "David".into(), || {});
+        tts.preview_elevenlabs_voice("EXAVITQu4vr4xnSDxMaL".into(), "Sarah".into(), None, true, || {});
+        tts.preview_gemini_live_voice("key".into(), String::new(), "Aoede".into(), || {});
         assert!(!tts.is_speaking());
         assert!(tts.take_note().is_none());
+        assert!(tts.preview_status().active_key.is_none());
         tts.stop();
         assert!(!tts.is_speaking());
+    }
+
+    #[test]
+    fn voice_id_validation_and_elevenlabs_preview_url_allowlist() {
+        assert_eq!(validate_windows_voice_id("  ").unwrap(), "");
+        assert!(validate_windows_voice_id("bad\0id").is_err());
+        assert_eq!(
+            validate_windows_voice_id("TTS_MS_EN-US_ZIRA_11.0").unwrap(),
+            "TTS_MS_EN-US_ZIRA_11.0"
+        );
+
+        assert_eq!(validate_elevenlabs_voice_id("").unwrap(), "");
+        assert_eq!(
+            validate_elevenlabs_voice_id("  EXAVITQu4vr4xnSDxMaL ").unwrap(),
+            "EXAVITQu4vr4xnSDxMaL"
+        );
+        assert!(validate_elevenlabs_voice_id("../foo?x=1").is_err());
+        assert!(validate_elevenlabs_voice_id("bad voice").is_err());
+        assert_eq!(effective_elevenlabs_voice_id(""), DEFAULT_ELEVENLABS_VOICE_ID);
+        assert_eq!(effective_elevenlabs_voice_id("../bad"), DEFAULT_ELEVENLABS_VOICE_ID);
+        assert_eq!(effective_elevenlabs_voice_id("EXAVITQu4vr4xnSDxMaL"), "EXAVITQu4vr4xnSDxMaL");
+
+        assert!(is_allowed_elevenlabs_preview_url(
+            "https://storage.googleapis.com/eleven-public-prod/premade/voices/21m00Tcm4TlvDq8ikWAM/preview.mp3"
+        ));
+        assert!(is_allowed_elevenlabs_preview_url(
+            "https://api.elevenlabs.io/v1/samples/abc.mp3"
+        ));
+        assert!(!is_allowed_elevenlabs_preview_url(
+            "http://storage.googleapis.com/eleven-public-prod/x.mp3"
+        ));
+        assert!(!is_allowed_elevenlabs_preview_url(
+            "https://storage.googleapis.com/other-bucket/x.mp3"
+        ));
+        assert!(!is_allowed_elevenlabs_preview_url(
+            "https://storage.googleapis.com@evil.com/eleven-public-prod/x.mp3"
+        ));
+        assert!(!is_allowed_elevenlabs_preview_url(
+            "https://evil.example.com/preview.mp3"
+        ));
+        assert!(!is_allowed_elevenlabs_preview_url(
+            "https://storage.googleapis.com/eleven-public-prod/../secret/x.mp3"
+        ));
+        assert!(!is_allowed_elevenlabs_preview_url(
+            "https://storage.googleapis.com/eleven-public-prod\\x.mp3"
+        ));
+    }
+
+    #[test]
+    fn parse_elevenlabs_voices_json_handles_v1_v2_labels_sorting_and_unsafe_urls() {
+        let payload = r#"{
+            "voices": [
+                {
+                    "voice_id": "21m00Tcm4TlvDq8ikWAM",
+                    "name": "Rachel",
+                    "category": "premade",
+                    "labels": {"accent": "american", "gender": "female", "use_case": "narration"},
+                    "preview_url": "https://storage.googleapis.com/eleven-public-prod/premade/voices/21m00Tcm4TlvDq8ikWAM/1.mp3"
+                },
+                {
+                    "voice_id": "custom_01",
+                    "name": "My Studio Voice",
+                    "category": "cloned",
+                    "labels": {"gender": "male"},
+                    "preview_url": "https://evil.test/steal.mp3"
+                },
+                {
+                    "voice_id": "../bad_id",
+                    "name": "Bad",
+                    "category": "premade"
+                },
+                {
+                    "voice_id": "custom_01",
+                    "name": "Duplicate",
+                    "category": "cloned"
+                }
+            ]
+        }"#;
+        let voices = parse_elevenlabs_voices_json(payload).unwrap();
+        assert_eq!(voices.len(), 2);
+        assert_eq!(voices[0].voice_id, "custom_01");
+        assert_eq!(voices[0].preview_url, None);
+        assert_eq!(voices[1].voice_id, "21m00Tcm4TlvDq8ikWAM");
+        assert_eq!(voices[1].descriptor, "american · female · narration");
+        assert!(voices[1].preview_url.is_some());
+    }
+
+    #[test]
+    fn preview_audio_cache_enforces_entry_and_byte_caps() {
+        let mut cache = PreviewAudioCache::default();
+        for i in 0..20 {
+            cache.insert(format!("k{i}"), vec![1u8; 64]);
+        }
+        assert_eq!(cache.entries.len(), MAX_PREVIEW_CACHE_ENTRIES);
+        assert!(cache.get("k0").is_none());
+        assert!(cache.get("k19").is_some());
+
+        let mut byte_cache = PreviewAudioCache::default();
+        byte_cache.insert("big1".into(), vec![1u8; 5 * 1024 * 1024]);
+        byte_cache.insert("big2".into(), vec![2u8; 5 * 1024 * 1024]);
+        assert!(byte_cache.total_bytes <= MAX_PREVIEW_CACHE_BYTES);
+        assert!(byte_cache.get("big1").is_none());
+        assert!(byte_cache.get("big2").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_windows_voices_returns_valid_sorted_entries() {
+        let voices = list_windows_voices();
+        assert!(!voices.is_empty(), "expected at least one installed SAPI5 voice on Windows");
+        assert!(voices.iter().all(|v| !v.id.is_empty() && !v.name.is_empty()));
+        for pair in voices.windows(2) {
+            assert!(pair[0].name.to_ascii_lowercase() <= pair[1].name.to_ascii_lowercase());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn synthesize_sapi_wav_16k_produces_audible_mono_samples_and_cleans_up() {
+        let samples = synthesize_sapi_wav_16k("Testing speech benchmark audio.").unwrap();
+        assert!(
+            samples.len() > crate::speech::SAMPLE_RATE / 4,
+            "expected at least 0.25s of synthesized audio, got {} samples",
+            samples.len()
+        );
+        assert!(
+            crate::speech::peak_window_rms(&samples) > 1e-4,
+            "synthesized SAPI WAV should contain non-silent speech"
+        );
+        let prefix = format!("draftr-sbench-{}-", std::process::id());
+        let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp SAPI WAV files must be cleaned up on drop: {leftovers:?}"
+        );
     }
 }

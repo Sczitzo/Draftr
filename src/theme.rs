@@ -499,6 +499,26 @@ impl LayoutId {
         let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]
     }
+
+    /// Minimum inner viewport size `(width, height)` in logical points required by this layout
+    /// so its navigation chrome and primary content columns never clip or crowd.
+    pub fn min_inner_size(self) -> [f32; 2] {
+        match self {
+            LayoutId::Desk => [760.0, 560.0],
+            LayoutId::Sidebar => [820.0, 560.0],
+            LayoutId::Compact => [480.0, 560.0],
+        }
+    }
+
+    /// Default inner viewport size `(width, height)` in logical points when launching or
+    /// switching into this layout.
+    pub fn default_inner_size(self) -> [f32; 2] {
+        match self {
+            LayoutId::Desk => [920.0, 720.0],
+            LayoutId::Sidebar => [960.0, 720.0],
+            LayoutId::Compact => [480.0, 760.0],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1076,5 +1096,25 @@ mod tests {
         let saved_compact: crate::storage::Settings =
             serde_json::from_str(r#"{"layout":"Compact"}"#).unwrap();
         assert_eq!(saved_compact.layout, LayoutId::Compact);
+    }
+
+    #[test]
+    fn layout_min_and_default_inner_sizes_are_valid_and_ordered() {
+        assert_eq!(LayoutId::Desk.min_inner_size(), [760.0, 560.0]);
+        assert_eq!(LayoutId::Sidebar.min_inner_size(), [820.0, 560.0]);
+        assert_eq!(LayoutId::Compact.min_inner_size(), [480.0, 560.0]);
+
+        assert_eq!(LayoutId::Desk.default_inner_size(), [920.0, 720.0]);
+        assert_eq!(LayoutId::Sidebar.default_inner_size(), [960.0, 720.0]);
+        assert_eq!(LayoutId::Compact.default_inner_size(), [480.0, 760.0]);
+
+        for layout in LayoutId::ALL {
+            let min = layout.min_inner_size();
+            let def = layout.default_inner_size();
+            assert!(
+                def[0] >= min[0] && def[1] >= min[1],
+                "{layout:?}: default {def:?} smaller than min {min:?}"
+            );
+        }
     }
 }

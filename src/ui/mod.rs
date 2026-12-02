@@ -78,6 +78,21 @@ impl SettingsSection {
         Self::Integrations,
     ];
 
+    pub const DICTATION_ONLY: [Self; 4] = [
+        Self::General,
+        Self::VoiceAi,
+        Self::Appearance,
+        Self::System,
+    ];
+
+    pub fn visible_for(dictation_only: bool) -> &'static [Self] {
+        if dictation_only {
+            &Self::DICTATION_ONLY
+        } else {
+            &Self::ALL
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -103,8 +118,8 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages",
-            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits snippets voice triggers expansion templates",
+            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray",
+            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits snippets voice triggers expansion templates cleanup gpu memory writing mode",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
@@ -415,8 +430,25 @@ pub struct SettingsUiState {
     pub tone_error: Option<String>,
     pub claude_model_input: String,
     pub claude_model_error: Option<String>,
+    pub claude_custom_open: bool,
+    pub openai_model_input: String,
+    pub openai_model_error: Option<String>,
+    pub openai_custom_open: bool,
+    pub gemini_model_input: String,
+    pub gemini_model_error: Option<String>,
+    pub gemini_custom_open: bool,
     pub assistant_live_model_input: String,
     pub assistant_live_model_error: Option<String>,
+    pub windows_voices: Vec<crate::tts::WindowsVoiceInfo>,
+    pub windows_voices_loaded: bool,
+    pub elevenlabs_voices: Vec<crate::tts::ElevenLabsVoiceInfo>,
+    pub elevenlabs_voices_loaded: bool,
+    pub elevenlabs_voices_loading: bool,
+    pub elevenlabs_voices_error: Option<String>,
+    pub elevenlabs_voice_filter: String,
+    pub voice_preview_active: Option<String>,
+    pub voice_preview_loading: bool,
+    pub voice_preview_error: Option<String>,
     pub confirm_clear_drafts: bool,
     pub confirm_clear_logs: bool,
     pub diagnostics_summary: String,
@@ -428,9 +460,11 @@ pub struct SettingsUiState {
     pub mcp_client_tab: String,
     pub mcp_test_status: Option<Result<String, String>>,
     pub zoom_draft: Option<f32>,
-    pub idle_unload_draft: Option<u64>,
     pub lantern_preview: crate::lantern_anim::VoiceAnimState,
     pub lantern_preview_t: f64,
+    pub voice_modal: u8,
+    pub voice_style_tab: usize,
+    pub voice_ai_tab: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -445,6 +479,8 @@ pub struct ModelStatusSnapshot {
     pub install_progress: f32,
     pub install_error: Option<String>,
     pub benchmark_active: bool,
+    pub benchmark_target_kind: String,
+    pub benchmark_target_id: String,
     pub benchmark_stage: String,
     pub benchmark_progress: f32,
     pub benchmark_error: Option<String>,
@@ -858,6 +894,24 @@ pub enum UiAction {
     },
     SetAssistantLiveModel(String),
     SetAssistantLiveVoice(String),
+    SetAssistantWindowsVoice(String),
+    SetAssistantElevenLabsVoice {
+        id: String,
+        name: String,
+    },
+    RefreshWindowsVoices,
+    RefreshElevenLabsVoices,
+    PreviewGeminiLiveVoice(String),
+    PreviewWindowsVoice {
+        id: String,
+        name: String,
+    },
+    PreviewElevenLabsVoice {
+        id: String,
+        name: String,
+        preview_url: Option<String>,
+    },
+    StopVoicePreview,
     SetAssistantLocalModel(String),
     SetAssistantCaptureFullScreen(bool),
     SetAssistantSpeakReply(bool),
@@ -873,6 +927,7 @@ pub enum UiAction {
     SetAutoPauseMedia(bool),
     SetAutoResumeMedia(bool),
     SetSpeechEngine(SpeechChoice),
+    SetSpeechLanguage(String),
     SetCleanup(bool),
     SetStyle(Style),
     SetLocalModel(String),
@@ -882,9 +937,13 @@ pub enum UiAction {
     SelectSpeechModel(String),
     CancelModelInstall,
     StartBenchmark,
+    StartSpeechBenchmark(String),
+    StartBuiltInBenchmark(String),
+    StartOllamaBenchmark(String),
     CancelBenchmark,
     SetAutoAppTone(bool),
     AddAppToneRule { app: String, tone: TonePreset },
+    UpdateAppToneRule { index: usize, tone: TonePreset },
     DeleteAppToneRule(usize),
     DeleteSnippet(usize),
     SetTheme(ThemeId),
@@ -899,6 +958,8 @@ pub enum UiAction {
     SetCloudEnabled(bool),
     SetClaudeModel(String),
     FlushClaudeModel,
+    SetOpenAiModel(String),
+    SetGeminiModel(String),
     ClearDrafts,
     ClearLogs,
     CopyDiagnosticsReport,
@@ -915,6 +976,10 @@ pub enum UiAction {
     // Local AI, Privacy & Integrations Settings
     SetLocalAiBackend(LocalAiBackend),
     SetLocalAiModelId(String),
+    ActivateAiModel {
+        backend: LocalAiBackend,
+        model_id: String,
+    },
     SetLocalAiIdleUnloadSecs(u64),
     InstallLocalLlm(String),
     UnloadLocalAiNow,
@@ -931,6 +996,8 @@ pub enum UiAction {
     SetDeeplinkRegistered(bool),
     SetStackedMessages(bool),
     SetCreatorMode(bool),
+    SetDictationOnly(bool),
+    SetStartMinimizedToTray(bool),
 
     // Hotkey modal
     HotkeyModalCaptureKey(String),
@@ -998,6 +1065,17 @@ mod tests {
     #[test]
     fn settings_section_includes_integrations_and_parses_keys() {
         assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(
+            SettingsSection::DICTATION_ONLY,
+            [
+                SettingsSection::General,
+                SettingsSection::VoiceAi,
+                SettingsSection::Appearance,
+                SettingsSection::System,
+            ]
+        );
+        assert_eq!(SettingsSection::visible_for(true), &SettingsSection::DICTATION_ONLY);
+        assert_eq!(SettingsSection::visible_for(false), &SettingsSection::ALL);
         assert_eq!(SettingsSection::from_key("integrations"), Some(SettingsSection::Integrations));
         assert_eq!(SettingsSection::from_key("voice-ai"), Some(SettingsSection::VoiceAi));
         assert_eq!(SettingsSection::from_key("prompt_lab"), Some(SettingsSection::PromptLab));

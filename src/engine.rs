@@ -91,6 +91,7 @@ pub enum Cmd {
     CancelMeeting,
     Deliver { text: String, target: Option<Target> },
     ReloadEngine,
+    SetSpeechLanguage(String),
     RefreshModels,
     /// Unload the managed local AI runtime immediately to drop VRAM to 0 MB.
     UnloadLocalAi,
@@ -116,6 +117,7 @@ pub enum UiEvent {
     LocalSuggestion { id: u64, result: Result<String, String>, model: String, draft_stamp: u64 },
     Models { models: Vec<String>, available: bool },
     AssistantReply(AssistantReply),
+    ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
 }
 
 pub struct Shared {
@@ -156,6 +158,7 @@ struct CommittedPiece {
 struct LiveCache {
     gen: u64,
     vocab: String,
+    speech_language: String,
     cleanup: bool,
     style: crate::storage::Style,
     tone: crate::app_tone::TonePreset,
@@ -179,6 +182,7 @@ impl Default for LiveCache {
         Self {
             gen: 0,
             vocab: String::new(),
+            speech_language: "en".into(),
             cleanup: false,
             style: crate::storage::Style::Tighten,
             tone: crate::app_tone::TonePreset::Default,
@@ -1384,13 +1388,32 @@ const PAUSE_COMMIT_MIN: usize = 4 * speech::SAMPLE_RATE;
 const PAUSE_LOOKAHEAD: usize = 5600; // 350 ms lookahead margin from live edge
 const PAUSE_MIN_CHUNK: usize = 2 * speech::SAMPLE_RATE;
 const TRAILING_SILENCE_WIN: usize = 5; // 500 ms quiet at live edge -> commit tail
+#[cfg_attr(not(test), allow(dead_code))]
 const MAX_LIVE_CHUNK: usize = 18 * speech::SAMPLE_RATE;
+#[cfg_attr(not(test), allow(dead_code))]
 const MAX_LIVE_SEARCH_MIN: usize = 15 * speech::SAMPLE_RATE;
 
 /// Find a safe quiet boundary in an uncommitted 16 kHz audio slice where `live_preview`
 /// can commit a finalized piece without splitting a word.
+#[cfg_attr(not(test), allow(dead_code))]
 fn find_commit_cut(chunk: &[f32], silence_rms: f32) -> Option<usize> {
+    find_commit_cut_with_bounds(chunk, silence_rms, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN)
+}
+
+fn find_commit_cut_with_bounds(
+    chunk: &[f32],
+    silence_rms: f32,
+    max_chunk: usize,
+    search_min: usize,
+) -> Option<usize> {
+    let max_chunk = max_chunk.max(PAUSE_COMMIT_MIN + PAUSE_LOOKAHEAD);
+    let chunk = if chunk.len() > max_chunk {
+        &chunk[..max_chunk]
+    } else {
+        chunk
+    };
     let n = chunk.len();
+    let search_min = search_min.min(max_chunk);
     let trailing_samples = TRAILING_SILENCE_WIN * PREVIEW_WIN;
     if n >= speech::SAMPLE_RATE + trailing_samples {
         let tail_start = n - trailing_samples;
@@ -1424,9 +1447,9 @@ fn find_commit_cut(chunk: &[f32], silence_rms: f32) -> Option<usize> {
             pos -= PAUSE_STEP;
         }
     }
-    if n >= MAX_LIVE_CHUNK {
-        let lo = MAX_LIVE_SEARCH_MIN.min(n);
-        let hi = MAX_LIVE_CHUNK.min(n);
+    if n >= max_chunk {
+        let lo = search_min.min(n);
+        let hi = max_chunk.min(n);
         let (mut best, mut best_e) = (lo, f64::MAX);
         let mut at = lo;
         while at < hi {
@@ -1634,16 +1657,23 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
             Err(_) => continue,
         };
         let Some(eng) = guard.as_mut() else { return };
-        if !matches!(eng, Speech::Dll(_)) {
+        if !eng.supports_live_preview() {
             return;
         }
+        let speculative_tail = eng.supports_speculative_tail();
+        let (max_chunk, search_min) = eng.live_chunk_bounds();
         let t0 = Instant::now();
         let mut failed = false;
         let uncommitted = tap.range_16k(committed_upto, n);
         let actual_end = committed_upto + uncommitted.len();
         let mut local_off = 0usize;
         while alive(&core) {
-            let Some(rel_cut) = find_commit_cut(&uncommitted[local_off..], silence_rms) else {
+            let Some(rel_cut) = find_commit_cut_with_bounds(
+                &uncommitted[local_off..],
+                silence_rms,
+                max_chunk,
+                search_min,
+            ) else {
                 break;
             };
             let piece = &uncommitted[local_off..local_off + rel_cut];
@@ -1677,7 +1707,7 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
         }
         let mut tail_text = String::new();
         let remaining = &uncommitted[local_off..];
-        if !failed && remaining.len() > SR / 2 && alive(&core) {
+        if speculative_tail && !failed && remaining.len() > SR / 2 && alive(&core) {
             if speech::peak_window_rms(remaining) >= silence_rms {
                 match eng.transcribe(remaining, &vocab) {
                     Ok(t) => tail_text = t.trim().to_string(),
@@ -1803,7 +1833,9 @@ where
     let t0 = Instant::now();
     let result = loader(&s);
     match result {
-        Ok(e) => {
+        Ok(mut e) => {
+            // Re-sync language in case the user changed `speech_language` while loading.
+            e.set_language(&core.settings().speech_language);
             let label = e.label();
             // Always lock `engine` before `shared` to keep lock ordering consistent.
             *core.engine.lock().unwrap() = Some(e);
@@ -2164,7 +2196,7 @@ fn resolve_target_tone_with(
     app_name: Option<String>,
     read_browser_title: impl FnOnce() -> Option<String>,
 ) -> crate::app_tone::TonePreset {
-    if settings.destination == Destination::Workspace || is_ours {
+    if settings.dictation_only || settings.effective_destination() == Destination::Workspace || is_ours {
         return crate::app_tone::TonePreset::Default;
     }
     let dest_app = app_name.unwrap_or_default();
@@ -2908,7 +2940,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 cleanup::ollama_warm(&s_warm.ollama_url, &s_warm.local_model);
             }
         });
-        if s.vibe_coding_enabled && !s.vibe_coding_roots.is_empty() {
+        if s.effective_vibe_coding() && !s.vibe_coding_roots.is_empty() {
             spawn_vibe_index_refresh(&core);
         }
     }
@@ -2983,6 +3015,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
                                 vocab: s.vocab.clone(),
+                                speech_language: s.speech_language.clone(),
                                 cleanup: s.cleanup,
                                 style: s.style,
                                 tone,
@@ -3034,6 +3067,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
             }
             Cmd::StartCommand { target, selected_text, hands_free } => {
+                if core.settings.lock().unwrap().dictation_only {
+                    continue;
+                }
                 if core.phase() != Phase::Idle || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire) {
                     continue;
@@ -3108,6 +3144,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
                                 vocab: s.vocab.clone(),
+                                speech_language: s.speech_language.clone(),
                                 quiet_mode: s.quiet_mode,
                                 ..LiveCache::default()
                             };
@@ -3142,6 +3179,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
             }
             Cmd::StartAssistant { target, hands_free } => {
+                if core.settings.lock().unwrap().dictation_only {
+                    continue;
+                }
                 if core.phase() != Phase::Idle
                     || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire)
@@ -3278,6 +3318,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
                                 vocab: s.vocab.clone(),
+                                speech_language: s.speech_language.clone(),
                                 quiet_mode: s.quiet_mode,
                                 ..LiveCache::default()
                             };
@@ -4002,6 +4043,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 };
                 std::thread::spawn(move || run_claimed_engine_load(claim, || {}, speech::load));
             }
+            Cmd::SetSpeechLanguage(lang) => {
+                if let Ok(mut g) = core.engine.lock() {
+                    if let Some(eng) = g.as_mut() {
+                        eng.set_language(&lang);
+                    }
+                }
+            }
             Cmd::RefreshModels => {
                 let c = core.clone();
                 std::thread::spawn(move || {
@@ -4636,6 +4684,11 @@ fn run_dictation_pipeline(
     let mut note = String::new();
     let mut matched_transform_id: Option<String> = None;
 
+    let style_store = (!settings.dictation_only).then_some(style_store).flatten();
+    let transform_store = (!settings.dictation_only)
+        .then_some(transform_store)
+        .flatten();
+
     // 4. Auto-Apply Transform rule matching target app (when delivering to an external app).
     let auto_recipe = (!to_workspace)
         .then_some(app_name)
@@ -4763,7 +4816,7 @@ fn run_dictation_pipeline(
     fixes.dictionary = fixes.dictionary.saturating_add(dict_count);
 
     // 7. Vibe Coding postpass when enabled and target is a coding app.
-    if settings.vibe_coding_enabled
+    if settings.effective_vibe_coding()
         && !to_workspace
         && app_name.is_some_and(crate::cleanup::is_coding_app_context)
     {
@@ -5074,6 +5127,7 @@ fn resolve_incremental_transcript(
     cache: &LiveCache,
     gen: u64,
     vocab: &str,
+    speech_language: &str,
     silence_rms: f32,
     can_reuse_engine: bool,
     mut transcribe: impl FnMut(&[f32]) -> Result<String, String>,
@@ -5082,6 +5136,7 @@ fn resolve_incremental_transcript(
         && cache.gen == gen
         && !cache.failed
         && cache.vocab == vocab
+        && cache.speech_language == speech_language
         && cache.committed_upto <= samples.len();
 
     let clean_tail_boundary = cache.tail_end == cache.committed_upto
@@ -5505,8 +5560,12 @@ fn process_assistant_streaming(
     let mut tts_stream = if s.assistant_speak_reply {
         let c = core.clone();
         Some(core.tts.begin_stream(
-            s.assistant_use_elevenlabs,
-            s.cloud_enabled,
+            crate::tts::TtsVoiceOptions {
+                use_elevenlabs: s.assistant_use_elevenlabs,
+                cloud_enabled: s.cloud_enabled,
+                windows_voice: s.assistant_windows_voice.clone(),
+                elevenlabs_voice: s.assistant_elevenlabs_voice.clone(),
+            },
             move || c.repaint(),
         ))
     } else {
@@ -5659,7 +5718,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     let auto_learn_edits = !core.preview && core.settings().auto_learn_edits;
     let final_target = if matches!(job.outcome, PipelineOutcome::Discarded)
         || core.preview
-        || job.destination == Destination::Workspace
+        || (job.destination == Destination::Workspace && !core.settings().dictation_only)
     {
         job.target
     } else {
@@ -5775,6 +5834,7 @@ fn process_dictation_into_delivery(
             LiveCache {
                 gen: cache.gen,
                 vocab: cache.vocab.clone(),
+                speech_language: cache.speech_language.clone(),
                 cleanup: cache.cleanup,
                 style: cache.style,
                 tone: cache.tone,
@@ -5793,12 +5853,13 @@ fn process_dictation_into_delivery(
                 preclean_active: cache.preclean_active,
             }
         };
-        let can_reuse_engine = matches!(g.as_ref(), Some(Speech::Dll(_)));
+        let can_reuse_engine = g.as_ref().is_some_and(Speech::supports_live_preview);
         resolve_incremental_transcript(
             &samples,
             &cache_snapshot,
             gen,
             &s.vocab,
+            &s.speech_language,
             silence_rms,
             can_reuse_engine,
             |slice| match g.as_mut() {
@@ -5823,10 +5884,11 @@ fn process_dictation_into_delivery(
     }
     core.shared.lock().unwrap().live_text = raw.clone();
 
-    let to_workspace = s.destination == Destination::Workspace
+    let to_workspace = s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
     let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
     let browser_title = if !to_workspace
+        && !s.dictation_only
         && app_name
             .as_deref()
             .is_some_and(crate::app_tone::is_browser_app)
@@ -5848,12 +5910,16 @@ fn process_dictation_into_delivery(
             let _io = core.dictionary_io.lock().unwrap();
             crate::dictionary::load()
         };
-        let ss = crate::style_profile::load_style_profile();
-        let ts = crate::transforms::load_transforms();
-        (ds, Some(ss), Some(ts))
+        if s.dictation_only {
+            (ds, None, None)
+        } else {
+            let ss = crate::style_profile::load_style_profile();
+            let ts = crate::transforms::load_transforms();
+            (ds, Some(ss), Some(ts))
+        }
     };
 
-    let vibe_index = if s.vibe_coding_enabled {
+    let vibe_index = if s.effective_vibe_coding() {
         Some(core.vibe_index())
     } else {
         None
@@ -5981,7 +6047,7 @@ fn process_dictation_into_delivery(
         } else {
             s.registered_hotkey.as_deref() != Some("ctrl+v")
         },
-        destination: s.destination,
+        destination: s.effective_destination(),
         captured_draft,
     })
 }
@@ -6146,10 +6212,18 @@ fn save_and_deliver_with_store_and_fixes(
 ) -> Option<String> {
     use crate::winput::Delivery;
     let to_workspace = !is_command
-        && (core.settings.lock().unwrap().destination == Destination::Workspace
+        && (core.settings.lock().unwrap().effective_destination() == Destination::Workspace
             || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target()));
-    let (app_name, app_icon) = if to_workspace { Default::default() }
+    let (app_name, mut app_icon) = if to_workspace { Default::default() }
         else { target.and_then(Target::history_app).unwrap_or_default() };
+    if !to_workspace && !core.preview {
+        if let Some(icon) = app_icon.as_deref() {
+            if !app_name.trim().is_empty() {
+                storage::record_app_icon(&app_name, icon);
+                app_icon = None;
+            }
+        }
+    }
     let (when, unix) = storage::now_stamp();
     let mut entry = HistoryEntry {
         when,
@@ -6560,7 +6634,7 @@ mod offline_flow {
 
         // Fast Path A: trailing audio after tail_end is silent and tail_end is on silence -> 0 transcribe calls!
         let mut calls = 0usize;
-        let fast = resolve_incremental_transcript(&samples, &cache, 7, "Draftr", SILENCE_RMS, true, |_| {
+        let fast = resolve_incremental_transcript(&samples, &cache, 7, "Draftr", "en", SILENCE_RMS, true, |_| {
             calls += 1;
             panic!("Fast Path A must not re-transcribe");
         }).unwrap();
@@ -6572,7 +6646,7 @@ mod offline_flow {
         let mut extended = samples.clone();
         extended.extend(vec![0.2f32; sr]);
         let mut seen_len = 0usize;
-        let partial = resolve_incremental_transcript(&extended, &cache, 7, "Draftr", SILENCE_RMS, true, |slice| {
+        let partial = resolve_incremental_transcript(&extended, &cache, 7, "Draftr", "en", SILENCE_RMS, true, |slice| {
             seen_len = slice.len();
             Ok("Second sentence plus more.".into())
         }).unwrap();
@@ -6590,7 +6664,7 @@ mod offline_flow {
             ..LiveCache::default()
         }};
         let mut straddle_calls = 0usize;
-        let straddle = resolve_incremental_transcript(&samples, &straddle_cache, 7, "Draftr", SILENCE_RMS, true, |slice| {
+        let straddle = resolve_incremental_transcript(&samples, &straddle_cache, 7, "Draftr", "en", SILENCE_RMS, true, |slice| {
             straddle_calls += 1;
             assert_eq!(slice.len(), samples.len() - 3 * sr);
             Ok("Second sentence.".into())
@@ -6598,15 +6672,93 @@ mod offline_flow {
         assert_eq!(straddle_calls, 1);
         assert_eq!(straddle.raw, "First sentence. Second sentence.");
 
-        // Fallback Path C: failed live preview or changed vocab -> transcribes full recording.
+        // Fallback Path C: failed live preview, changed vocab, or changed language -> transcribes full recording.
         let mut full_len = 0usize;
-        let fallback = resolve_incremental_transcript(&samples, &cache, 7, "ChangedVocab", SILENCE_RMS, true, |slice| {
+        let fallback = resolve_incremental_transcript(&samples, &cache, 7, "ChangedVocab", "en", SILENCE_RMS, true, |slice| {
             full_len = slice.len();
             Ok("Full fallback.".into())
         }).unwrap();
         assert_eq!(full_len, samples.len());
         assert_eq!(fallback.committed_count, 0);
         assert!(!fallback.preclean_eligible);
+
+        let mut lang_full_len = 0usize;
+        let lang_fallback = resolve_incremental_transcript(&samples, &cache, 7, "Draftr", "es", SILENCE_RMS, true, |slice| {
+            lang_full_len = slice.len();
+            Ok("Spanish fallback.".into())
+        }).unwrap();
+        assert_eq!(lang_full_len, samples.len());
+        assert_eq!(lang_fallback.committed_count, 0);
+        assert!(!lang_fallback.preclean_eligible);
+    }
+
+    #[test]
+    fn find_commit_cut_with_bounds_caps_whisper_chunks_and_reuses_cache() {
+        let sr = speech::SAMPLE_RATE;
+        // Continuous speech up to 8.5 s with a quietest dip at 7.0 s.
+        let mut nonstop = vec![0.25f32; speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES];
+        for s in &mut nonstop[7 * sr..7 * sr + PREVIEW_WIN] {
+            *s = 0.04;
+        }
+        let cut = find_commit_cut_with_bounds(
+            &nonstop,
+            SILENCE_RMS,
+            speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES,
+            speech::WHISPER_SERVER_SEARCH_MIN_SAMPLES,
+        )
+        .expect("WhisperServer bounds must force cut by 8.5 s");
+        assert!(cut <= speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+        assert_eq!(cut, 7 * sr + PREVIEW_WIN / 2);
+
+        // Even when an oversized buffer (> 8.5 s) arrives with a trailing pause at 11 s,
+        // `find_commit_cut_with_bounds` must clamp the cut within `max_chunk`.
+        let mut oversized = vec![0.25f32; 11 * sr];
+        oversized.extend(vec![0.0f32; sr]);
+        let bounded_cut = find_commit_cut_with_bounds(
+            &oversized,
+            SILENCE_RMS,
+            speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES,
+            speech::WHISPER_SERVER_SEARCH_MIN_SAMPLES,
+        )
+        .expect("oversized buffer must cut within max_chunk");
+        assert!(bounded_cut <= speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+
+        // WhisperServer path commits chunks without speculative tail (tail_end == committed_upto),
+        // then Finish transcribes only the remaining short tail after `committed_upto`.
+        let mut samples = vec![0.2f32; 9 * sr];
+        samples.extend(vec![0.0f32; sr]);
+        let whisper_cache = LiveCache {
+            gen: 11,
+            vocab: "Draftr".into(),
+            speech_language: "en".into(),
+            committed_upto: 7 * sr,
+            committed: vec![CommittedPiece {
+                raw: "First committed piece.".into(),
+                cleaned: PieceClean::Pending,
+            }],
+            tail_end: 7 * sr,
+            tail_text: String::new(),
+            ..LiveCache::default()
+        };
+        let mut seen_tail_len = 0usize;
+        let res = resolve_incremental_transcript(
+            &samples,
+            &whisper_cache,
+            11,
+            "Draftr",
+            "en",
+            SILENCE_RMS,
+            true,
+            |slice| {
+                seen_tail_len = slice.len();
+                Ok("Trailing tail.".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_tail_len, samples.len() - 7 * sr);
+        assert_eq!(res.raw, "First committed piece. Trailing tail.");
+        assert_eq!(res.committed_count, 1);
+        assert!(res.preclean_eligible);
     }
 
     #[test]
@@ -9023,5 +9175,157 @@ mod tests {
             );
             assert!(matches!(fast_outcome, PipelineOutcome::Deliver { .. }));
         }
+    }
+
+    #[test]
+    fn dictation_only_forces_default_tone_last_app_and_bypasses_style_transforms_while_keeping_dict_and_snippets() {
+        use crate::app_tone::{AppToneRule, TonePreset};
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::snippets::Snippet;
+        use crate::style_profile::{StyleCategory, StyleLevel, StyleProfileStore};
+        use crate::transforms::TransformStore;
+
+        // 1. resolve_target_tone_with returns TonePreset::Default without reading browser title
+        //    or consulting app_tone_rules when dictation_only == true.
+        let dict_only = Settings {
+            dictation_only: true,
+            destination: Destination::LastApp,
+            auto_app_tone: true,
+            app_tone_rules: vec![AppToneRule {
+                app: "Chrome".into(),
+                tone: TonePreset::Casual,
+            }],
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_target_tone_with(&dict_only, false, Some("chrome.exe".into()), || {
+                panic!("dictation_only must never read browser window titles")
+            }),
+            TonePreset::Default
+        );
+        assert_eq!(
+            resolve_target_tone_with(&dict_only, false, Some("Code.exe".into()), || {
+                panic!("dictation_only must never read browser window titles")
+            }),
+            TonePreset::Default
+        );
+
+        // 2. Pipeline bypasses per-app style profiles, auto-apply transforms, and vibe coding,
+        //    while keeping Dictionary replacements, Voice Snippets, and cleanup active.
+        let mut style_store = StyleProfileStore::default();
+        style_store.config_for_mut(StyleCategory::WorkMessages).level = StyleLevel::Formal;
+        style_store
+            .add_sample(
+                StyleCategory::WorkMessages,
+                "Please review the deployment checklist.",
+                100,
+            )
+            .unwrap();
+        let mut transform_store = TransformStore::default();
+        transform_store
+            .get_mut("make-concise")
+            .unwrap()
+            .auto_apply_apps
+            .push("Slack".into());
+        let vibe_index = crate::vibe_code::WorkspaceCodeIndex::from_entries(
+            vec!["src/engine.rs".into()],
+            vec!["DraftrApp".into()],
+        );
+        let mut dict_store = DictionaryStore::default();
+        dict_store
+            .add_entry("draft er", "Draftr", false, DictSource::Manual)
+            .unwrap();
+        let s_dict_only = Settings {
+            dictation_only: true,
+            destination: Destination::Workspace,
+            cleanup: true,
+            vibe_coding_enabled: true,
+            snippets: vec![Snippet {
+                trigger: "sig".into(),
+                expansion: "Best, Cam".into(),
+                ..Default::default()
+            }],
+            ..Settings::default()
+        };
+        assert_eq!(s_dict_only.effective_destination(), Destination::LastApp);
+        assert!(!s_dict_only.effective_vibe_coding());
+
+        let outcome = run_dictation_pipeline(
+            &s_dict_only,
+            "um draft er engine dot rs sig",
+            TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            s_dict_only.effective_destination() == Destination::Workspace,
+            &dict_store.entries,
+            Some(&style_store),
+            Some(&transform_store),
+            Some(&vibe_index),
+            None,
+            None,
+            |input, style_block, _| {
+                assert!(
+                    style_block.is_none(),
+                    "dictation_only must bypass per-app style profile block"
+                );
+                Ok(input.replace("Um ", "").replace("um ", ""))
+            },
+            |_, _, _| panic!("dictation_only must bypass auto-apply transforms"),
+        );
+        match outcome {
+            PipelineOutcome::Deliver {
+                cleaned,
+                fixes,
+                matched_transform_id,
+                ..
+            } => {
+                assert!(cleaned.contains("Draftr"), "Dictionary must still apply: {cleaned}");
+                assert!(cleaned.contains("Best, Cam"), "Snippets must still apply: {cleaned}");
+                assert!(!cleaned.contains("src/engine.rs"), "Vibe coding must stay off: {cleaned}");
+                assert_eq!(matched_transform_id, None);
+                assert_eq!(fixes.dictionary, 1);
+                assert_eq!(fixes.snippets, 1);
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 3. Even if saved destination is Destination::Workspace, dictation_only forces delivery
+        //    to Destination::LastApp instead of emitting UiEvent::ToWorkspace.
+        let (core, ui_rx) = Core::new(
+            Settings {
+                dictation_only: true,
+                destination: Destination::Workspace,
+                sounds: false,
+                ..Settings::default()
+            },
+            true,
+        );
+        let target = Target::fixture();
+        let mut delivered_to_external = false;
+        let outcome = save_and_deliver_with_store(
+            &core,
+            "hello world".into(),
+            "Hello world.".into(),
+            1.0,
+            0.2,
+            Some(target),
+            false,
+            |text, dest| {
+                assert_eq!(text, "Hello world.");
+                assert_eq!(dest, Some(target));
+                delivered_to_external = true;
+                Ok(crate::winput::Delivery::Confirmed)
+            },
+            |_| panic!("should not fallback-copy"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("paste confirmed"));
+        assert!(delivered_to_external);
+        let events: Vec<_> = ui_rx.try_iter().collect();
+        assert!(
+            !events.iter().any(|ev| matches!(ev, UiEvent::ToWorkspace { .. })),
+            "dictation_only must force Destination::LastApp and never route to Prompt Lab"
+        );
     }
 }

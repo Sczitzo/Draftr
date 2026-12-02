@@ -103,12 +103,14 @@ impl RecoveryStack {
 pub struct RecoveryCard<'a> {
     pub generation: u64,
     pub items: &'a [RecoveryItem],
+    pub show_lab_action: bool,
 }
 
 pub struct Card<'a> {
     pub generation: u64,
     pub recording: bool,
     pub recovery: bool,
+    pub show_lab_action: bool,
     pub caption: &'a str,
     pub text: &'a str,
     pub status: &'a str,
@@ -351,8 +353,11 @@ impl State {
                 };
                 painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, footer_label, FontId::proportional(12.5), ACCENT);
                 let dismiss_rect = Rect::from_min_size(pos2(rect.right() - 36.0, footer_y - 13.0), vec2(26.0, 26.0));
-                let lab_rect = Rect::from_min_size(pos2(dismiss_rect.left() - 62.0, footer_y - 13.0), vec2(58.0, 26.0));
-                let copy_rect = Rect::from_min_size(pos2(lab_rect.left() - 58.0, footer_y - 13.0), vec2(54.0, 26.0));
+                let lab_rect = card.show_lab_action.then(|| {
+                    Rect::from_min_size(pos2(dismiss_rect.left() - 62.0, footer_y - 13.0), vec2(58.0, 26.0))
+                });
+                let copy_anchor_left = lab_rect.map_or(dismiss_rect.left(), |r| r.left());
+                let copy_rect = Rect::from_min_size(pos2(copy_anchor_left - 58.0, footer_y - 13.0), vec2(54.0, 26.0));
                 let copy_tip = if card.status == "Screen Assistant" {
                     "Copy answer to clipboard"
                 } else {
@@ -372,16 +377,17 @@ impl State {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(copy_tip);
-                let lab_btn = ui
-                    .put(
-                        lab_rect,
+                let lab_btn = lab_rect.map(|rect| {
+                    ui.put(
+                        rect,
                         egui::Button::new(egui::RichText::new("to Lab").size(12.0).color(TEXT))
                             .fill(Color32::from_rgb(64, 58, 52))
                             .stroke(Stroke::new(1.0_f32, BORDER))
                             .corner_radius(egui::CornerRadius::same(7)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open in Prompt Lab");
+                    .on_hover_text("Open in Prompt Lab")
+                });
                 let dismiss_btn = ui
                     .put(
                         dismiss_rect,
@@ -392,7 +398,7 @@ impl State {
                     .on_hover_text(dismiss_tip);
                 if copy_btn.clicked() {
                     action = Action::Copy;
-                } else if lab_btn.clicked() {
+                } else if lab_btn.as_ref().is_some_and(egui::Response::clicked) {
                     action = Action::SendToLab;
                 } else if dismiss_btn.clicked() {
                     action = Action::Dismiss;
@@ -547,12 +553,15 @@ impl State {
                 };
                 let dismiss_rect =
                     Rect::from_min_size(pos2(rect.right() - 34.0, footer_y - 12.0), vec2(24.0, 24.0));
-                let lab_rect = Rect::from_min_size(
-                    pos2(dismiss_rect.left() - 60.0, footer_y - 12.0),
-                    vec2(56.0, 24.0),
-                );
+                let lab_rect = card.show_lab_action.then(|| {
+                    Rect::from_min_size(
+                        pos2(dismiss_rect.left() - 60.0, footer_y - 12.0),
+                        vec2(56.0, 24.0),
+                    )
+                });
+                let copy_anchor_left = lab_rect.map_or(dismiss_rect.left(), |r| r.left());
                 let copy_rect = Rect::from_min_size(
-                    pos2(lab_rect.left() - 56.0, footer_y - 12.0),
+                    pos2(copy_anchor_left - 56.0, footer_y - 12.0),
                     vec2(52.0, 24.0),
                 );
                 let label_clip = Rect::from_min_max(
@@ -579,9 +588,9 @@ impl State {
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Copy recovered item to clipboard");
-                    let lab_btn = ui
-                        .put(
-                            lab_rect,
+                    let lab_btn = lab_rect.map(|rect| {
+                        ui.put(
+                            rect,
                             egui::Button::new(
                                 egui::RichText::new("to Lab").size(11.5).color(TEXT),
                             )
@@ -590,7 +599,8 @@ impl State {
                             .corner_radius(egui::CornerRadius::same(7)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Open in Prompt Lab");
+                        .on_hover_text("Open in Prompt Lab")
+                    });
                     let dismiss_resp = ui
                         .allocate_rect(dismiss_rect, egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -610,7 +620,7 @@ impl State {
                     if !demo && action == RecoveryAction::None {
                         if copy_btn.clicked() {
                             action = RecoveryAction::Copy(item.id);
-                        } else if lab_btn.clicked() {
+                        } else if lab_btn.as_ref().is_some_and(egui::Response::clicked) {
                             action = RecoveryAction::SendToLab(item.id);
                         } else if dismiss_resp.clicked() {
                             action = RecoveryAction::Dismiss(item.id);
@@ -1918,7 +1928,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let card = Card { generation, recording: true, recovery: false, caption: "", text: "", status: "" };
+                let card = Card { generation, recording: true, recovery: false, show_lab_action: true, caption: "", text: "", status: "" };
                 cancelled = state.draw(ctx, &card, 0.0, false) == Action::Cancel;
             });
             cancelled
@@ -2083,11 +2093,11 @@ mod tests {
         state.clear();
         assert_eq!(state.window_title(), first);
 
-        let card1 = Card { generation: 1, recording: true, recovery: false, caption: "", text: "", status: "" };
+        let card1 = Card { generation: 1, recording: true, recovery: false, show_lab_action: true, caption: "", text: "", status: "" };
         state.update(&card1, 0.0, 0.0, false);
         assert_eq!(state.window_title(), first);
 
-        let card2 = Card { generation: 2, recording: true, recovery: false, caption: "", text: "", status: "" };
+        let card2 = Card { generation: 2, recording: true, recovery: false, show_lab_action: true, caption: "", text: "", status: "" };
         state.update(&card2, 0.0, 0.0, false);
         assert_eq!(state.window_title(), first);
 
@@ -2467,6 +2477,7 @@ mod tests {
             generation: 5,
             recording: false,
             recovery: true,
+            show_lab_action: true,
             caption: "Ready",
             text: "Recovered dictation text",
             status: "Open Draftr to recover text",
@@ -2569,7 +2580,7 @@ mod tests {
         assert_eq!(size.x, WIDTH);
         assert!(size.y >= 180.0 && size.y <= 520.0);
 
-        let card = RecoveryCard { generation: 9, items: &items };
+        let card = RecoveryCard { generation: 9, items: &items, show_lab_action: true };
         let (w, h) = (size.x, size.y);
         let click_at = |x: f32, y: f32| {
             let mut out = RecoveryAction::None;
@@ -2724,6 +2735,7 @@ mod tests {
                 generation: 1,
                 recording: false,
                 recovery: true,
+                show_lab_action: true,
                 caption: "",
                 text: "First",
                 status: "",
@@ -2736,6 +2748,7 @@ mod tests {
                 generation: 2,
                 recording: false,
                 recovery: true,
+                show_lab_action: true,
                 caption: "",
                 text: "Second",
                 status: "",
@@ -2746,5 +2759,158 @@ mod tests {
                 assert_eq!(affinity, WDA_NONE);
             }
         }
+    }
+
+    #[test]
+    fn recovery_cards_omit_to_lab_and_shift_copy_when_show_lab_action_is_false() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
+        fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
+        ctx.set_fonts(fonts);
+
+        let mut state = State::default();
+        let (w, h) = (380.0, 160.0);
+        let recovery_card = Card {
+            generation: 11,
+            recording: false,
+            recovery: true,
+            show_lab_action: false,
+            caption: "Ready",
+            text: "Recovered dictation text",
+            status: "Open Draftr to recover text",
+        };
+
+        let mut saw_to_lab = false;
+        let click_at = |x: f32, y: f32, saw_to_lab: &mut bool| {
+            let mut out = Action::None;
+            for events in [
+                vec![egui::Event::PointerMoved(pos2(x, y))],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    events,
+                    ..Default::default()
+                };
+                let full = ctx.run(input, |ctx| {
+                    out = state.draw(ctx, &recovery_card, 0.0, false);
+                });
+                for clipped in &full.shapes {
+                    if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                        if t.galley.text().contains("to Lab") {
+                            *saw_to_lab = true;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let footer_y = h - 1.0 - 24.0;
+        let r = w - 1.0;
+        // Shifted Copy sits directly left of Dismiss (no "to Lab" gap).
+        assert_eq!(click_at(r - 36.0 - 58.0 + 27.0, footer_y, &mut saw_to_lab), Action::Copy);
+        // Where Copy used to sit when "to Lab" was present must do nothing (never SendToLab).
+        assert_eq!(click_at(r - 36.0 - 62.0 - 58.0 + 27.0, footer_y, &mut saw_to_lab), Action::None);
+        assert_eq!(click_at(r - 36.0 + 13.0, footer_y, &mut saw_to_lab), Action::Dismiss);
+        assert!(!saw_to_lab, "draw must omit 'to Lab' when show_lab_action is false");
+
+        // Stacked recovery card must also omit "to Lab" and shift Copy directly left of Dismiss.
+        let items = vec![
+            RecoveryItem { id: 10, label: "Slack".into(), text: "First missed message".into() },
+            RecoveryItem { id: 20, label: "VS Code".into(), text: "Second missed message".into() },
+        ];
+        let size = state.size_recovery_stack(&ctx, vec2(1920.0, 1040.0), &items);
+        let stack_card = RecoveryCard {
+            generation: 12,
+            items: &items,
+            show_lab_action: false,
+        };
+        let (sw, sh) = (size.x, size.y);
+        let mut saw_stack_to_lab = false;
+        let click_stack = |x: f32, y: f32, saw_stack_to_lab: &mut bool| {
+            let mut out = RecoveryAction::None;
+            for events in [
+                vec![egui::Event::PointerMoved(pos2(x, y))],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(sw, sh))),
+                    events,
+                    ..Default::default()
+                };
+                let full = ctx.run(input, |ctx| {
+                    out = state.draw_recovery_stack(ctx, &stack_card, false);
+                });
+                for clipped in &full.shapes {
+                    if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                        if t.galley.text().contains("to Lab") {
+                            *saw_stack_to_lab = true;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(sw, sh)).shrink(1.0);
+        let cursor_y = rect.top() + STACK_HEADER;
+        let remaining = (rect.bottom() - cursor_y - 4.0).max(1.0);
+        let row_h = (remaining / 2.0).max(58.0);
+        let row_footer_y = |idx: usize| {
+            let row_top = cursor_y + idx as f32 * row_h;
+            let row_bottom = if idx == 1 {
+                rect.bottom() - 4.0
+            } else {
+                (row_top + row_h).min(rect.bottom() - 4.0)
+            };
+            let controls_top = (row_bottom - STACK_ITEM_FOOTER).max(row_top + 22.0);
+            controls_top + STACK_ITEM_FOOTER * 0.5
+        };
+
+        let dismiss_x = rect.right() - 34.0 + 12.0;
+        let shifted_copy_x = rect.right() - 34.0 - 56.0 + 26.0;
+        let old_copy_x = rect.right() - 34.0 - 60.0 - 56.0 + 26.0;
+
+        assert_eq!(click_stack(shifted_copy_x, row_footer_y(0), &mut saw_stack_to_lab), RecoveryAction::Copy(10));
+        assert_eq!(click_stack(old_copy_x, row_footer_y(0), &mut saw_stack_to_lab), RecoveryAction::None);
+        assert_eq!(click_stack(dismiss_x, row_footer_y(1), &mut saw_stack_to_lab), RecoveryAction::Dismiss(20));
+        assert!(!saw_stack_to_lab, "draw_recovery_stack must omit 'to Lab' when show_lab_action is false");
     }
 }

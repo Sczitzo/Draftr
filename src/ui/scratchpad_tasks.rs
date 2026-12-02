@@ -9,9 +9,8 @@ use crate::theme::{blend, Palette};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{ScratchpadUiState, TasksUiState, UiAction, UiView, SCRATCHPAD_BODY_ID};
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame,
-    Id, Key, Label, Layout, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke,
-    StrokeKind, TextEdit, Ui,
+    self, pos2, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label,
+    Layout, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
 /// Sentinel `selected_folder_id` value representing the virtual "Pinned" Scratchpad filter.
@@ -711,10 +710,13 @@ fn render_scratchpad_editor_pane(
 
             // Run Transform dropdown
             ui.add_enabled_ui(has_body && !view.transforms.recipes.is_empty(), |ui| {
-                ComboBox::from_id_salt(("scratchpad_transform_menu", note_id))
-                    .width(142.0)
-                    .selected_text("Run Transform")
-                    .show_ui(ui, |ui| {
+                widgets::bounded_combo(
+                    ui,
+                    ("scratchpad_transform_menu", note_id),
+                    "Run Transform",
+                    None,
+                    142.0,
+                    |ui| {
                         for rec in &view.transforms.recipes {
                             if ui.selectable_label(false, &rec.name).clicked() {
                                 actions.push(UiAction::ScratchpadRunTransform {
@@ -723,7 +725,8 @@ fn render_scratchpad_editor_pane(
                                 });
                             }
                         }
-                    });
+                    },
+                );
             });
 
             if widgets::secondary_btn(ui, p, "Copy", has_body).clicked() {
@@ -758,10 +761,13 @@ fn render_editor_pin_and_folder(
         .and_then(|fid| folders.iter().find(|f| f.id == fid).map(|f| f.name.as_str()))
         .unwrap_or("No folder");
 
-    ComboBox::from_id_salt(("scratchpad_note_folder", note.id))
-        .width(126.0)
-        .selected_text(current_folder_name)
-        .show_ui(ui, |ui| {
+    widgets::bounded_combo(
+        ui,
+        ("scratchpad_note_folder", note.id),
+        current_folder_name,
+        Some(current_folder_name),
+        126.0,
+        |ui| {
             if ui
                 .selectable_label(note.folder_id.is_none(), "No folder")
                 .clicked()
@@ -781,7 +787,8 @@ fn render_editor_pin_and_folder(
                     });
                 }
             }
-        });
+        },
+    );
 
     let pin_resp = icon_toggle_btn(
         ui,
@@ -929,7 +936,12 @@ pub fn render_tasks(
 
     // Header row
     ui.horizontal(|ui| {
-        widgets::page_title(ui, p, "Tasks");
+        widgets::page_title_with_help(
+            ui,
+            p,
+            "Tasks",
+            Some("One hub for standalone todos, Meeting action items, and Scratchpad checklist items."),
+        );
         ui.add_space(6.0);
         widgets::badge(
             ui,
@@ -941,17 +953,6 @@ pub fn render_tasks(
             widgets::badge(ui, p, &format!("{} done", counts.done), Some(p.green));
         }
     });
-    ui.add_space(4.0);
-    ui.add(
-        Label::new(
-            RichText::new(
-                "One hub for standalone todos, Meeting action items, and Scratchpad checklist items.",
-            )
-            .size(13.0)
-            .color(p.muted),
-        )
-        .wrap(),
-    );
     ui.add_space(10.0);
 
     // Quick-add bar card

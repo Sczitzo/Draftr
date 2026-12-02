@@ -16,7 +16,7 @@ const MAX_VOCAB: usize = 16_000;
 const MAX_SNIPPETS: usize = crate::snippets::MAX_SNIPPETS;
 const MAX_APP_TONE_RULES: usize = 100;
 
-pub use crate::storage::validate_claude_model;
+pub use crate::storage::{validate_claude_model, validate_gemini_model, validate_openai_model};
 
 fn validate_optional_hotkey_against(
     candidate: Option<Hotkey>,
@@ -140,7 +140,7 @@ fn destination_id(destination: Destination) -> &'static str {
 }
 
 fn settings_view(settings: &Settings) -> Value {
-    json!({
+    let mut view = json!({
         "hotkey": settings.registered_hotkey.as_deref().unwrap_or_else(|| hotkey_id(settings.hotkey)),
         "command_hotkey": settings.command_hotkey.map(hotkey_id).unwrap_or(""),
         "assistant_hotkey": settings.assistant_hotkey.map(hotkey_id).unwrap_or(""),
@@ -163,6 +163,7 @@ fn settings_view(settings: &Settings) -> Value {
         "auto_pause_media": settings.auto_pause_media,
         "auto_resume_media": settings.auto_resume_media,
         "speech_model": speech_id(settings),
+        "speech_language": settings.speech_language,
         "cleanup": settings.cleanup,
         "style": if settings.style == Style::Clean { "clean" } else { "tighten" },
         "local_model": settings.local_model,
@@ -179,8 +180,30 @@ fn settings_view(settings: &Settings) -> Value {
         "engine": settings.prompt_engine.id(), "judge": settings.prompt_judge.id(),
         "engine_local_model": settings.engine_local_model, "judge_local_model": settings.judge_local_model,
         "judge_model": settings.claude_model,
+        "openai_model": settings.openai_model,
+        "gemini_model": settings.gemini_model,
         "cloud_enabled": settings.cloud_enabled,
-    })
+    });
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert(
+            "assistant_windows_voice".into(),
+            Value::String(settings.assistant_windows_voice.clone()),
+        );
+        obj.insert(
+            "assistant_elevenlabs_voice".into(),
+            Value::String(settings.assistant_elevenlabs_voice.clone()),
+        );
+        obj.insert(
+            "assistant_elevenlabs_voice_name".into(),
+            Value::String(settings.assistant_elevenlabs_voice_name.clone()),
+        );
+        obj.insert("dictation_only".into(), Value::Bool(settings.dictation_only));
+        obj.insert(
+            "start_minimized_to_tray".into(),
+            Value::Bool(settings.start_minimized_to_tray),
+        );
+    }
+    view
 }
 
 fn microphones(devices: Vec<String>) -> Value {
@@ -247,9 +270,13 @@ fn options_view(settings: &Settings, preview: bool) -> Value {
     let providers = PromptProvider::ALL.into_iter().filter(|provider| *provider != PromptProvider::Local)
         .map(|provider| (provider.id(), json!({
             "name": provider.label(), "key_env": provider.keys().join(" or "),
-            "model": provider.model("", &settings.claude_model),
+            "model": provider.model_for_settings("", settings),
             "configured": !preview && cleanup::provider_key(provider).is_some(),
         }))).collect::<std::collections::BTreeMap<_, _>>();
+    let claude_opts: std::collections::BTreeMap<&str, &str> =
+        storage::CLAUDE_MODEL_PRESETS.iter().map(|&(id, lbl)| (lbl, id)).collect();
+    let speech_lang_opts: std::collections::BTreeMap<&str, &str> =
+        storage::SPEECH_LANGUAGE_OPTIONS.iter().map(|&(code, lbl)| (lbl, code)).collect();
     json!({
         "hotkey": hotkeys,
         "destination": {
@@ -267,10 +294,12 @@ fn options_view(settings: &Settings, preview: bool) -> Value {
         },
         "engine": routes, "judge": routes,
         "prompt_providers": providers,
-        "judge_model": {"Haiku 5.5 · budget": "claude-haiku-5-5", "Sonnet 5.5 · deeper critique": "claude-sonnet-5-5", "Opus 5.5 · detailed review": "claude-opus-5-5"},
+        "judge_model": claude_opts,
         "microphone": { WINDOWS_MIC: Value::Null },
         "speech_model": speech_id(settings),
         "speech_models": speech_options(settings, preview),
+        "speech_language": settings.speech_language,
+        "speech_languages": speech_lang_opts,
         "speech_model_label": speech_label_for(&speech_id(settings)),
         "speech_model_note": "Shows the local speech models installed on this computer. Download more below.",
     })
@@ -354,6 +383,12 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 s.whisper_cli = cli.to_string_lossy().into_owned();
                 s.whisper_model = model_path.to_string_lossy().into_owned();
             }
+            ("speech_language", Some(lang), _) => {
+                let Some(valid) = storage::parse_speech_language(lang) else {
+                    return false;
+                };
+                s.speech_language = valid;
+            }
             ("local_model", Some(model), _) => s.local_model = model.into(),
             ("engine_local_model", Some(model), _) => s.engine_local_model = model.into(),
             ("judge_local_model", Some(model), _) => s.judge_local_model = model.into(),
@@ -374,6 +409,21 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("assistant_capture_full_screen", _, Some(on)) => s.assistant_capture_full_screen = on,
             ("assistant_speak_reply", _, Some(on)) => s.assistant_speak_reply = on,
             ("assistant_use_elevenlabs", _, Some(on)) => s.assistant_use_elevenlabs = on,
+            ("assistant_windows_voice", Some(voice), _) => {
+                let Ok(clean) = crate::tts::validate_windows_voice_id(voice) else {
+                    return false;
+                };
+                s.assistant_windows_voice = clean;
+            }
+            ("assistant_elevenlabs_voice", Some(voice), _) => {
+                let Ok(clean) = crate::tts::validate_elevenlabs_voice_id(voice) else {
+                    return false;
+                };
+                s.assistant_elevenlabs_voice = clean;
+            }
+            ("assistant_elevenlabs_voice_name", Some(name), _) => {
+                s.assistant_elevenlabs_voice_name = crate::tts::sanitize_elevenlabs_voice_name(name);
+            }
             ("assistant_provider", Some(id), _) => {
                 let Some(provider) = PromptProvider::ALL.into_iter().find(|route| route.id() == id) else { return false };
                 s.assistant_provider = provider;
@@ -387,6 +437,8 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("sounds", _, Some(on)) => s.sounds = on,
             ("restore_clipboard", _, Some(on)) => s.restore_clipboard = on,
             ("quiet_mode", _, Some(on)) => s.quiet_mode = on,
+            ("dictation_only", _, Some(on)) => s.dictation_only = on,
+            ("start_minimized_to_tray", _, Some(on)) => s.start_minimized_to_tray = on,
             ("auto_pause_media", _, Some(on)) => s.auto_pause_media = on,
             ("auto_resume_media", _, Some(on)) => s.auto_resume_media = on,
             ("auto_app_tone", _, Some(on)) => s.auto_app_tone = on,
@@ -440,6 +492,14 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 Ok(clean) => s.claude_model = clean,
                 Err(_) => return false,
             },
+            ("openai_model", Some(model), _) => match validate_openai_model(model) {
+                Ok(clean) => s.openai_model = clean,
+                Err(_) => return false,
+            },
+            ("gemini_model", Some(model), _) => match validate_gemini_model(model) {
+                Ok(clean) => s.gemini_model = clean,
+                Err(_) => return false,
+            },
             _ => return false,
         }
         true
@@ -447,12 +507,19 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
     if saved && key == "speech_model" && !core.preview {
         core.send(Cmd::ReloadEngine);
     }
+    if saved && key == "speech_language" && !core.preview {
+        let lang = core.settings.lock().unwrap().speech_language.clone();
+        core.send(Cmd::SetSpeechLanguage(lang));
+    }
     if saved
         && matches!(
             key,
             "assistant_live_mode"
                 | "assistant_live_model"
                 | "assistant_live_voice"
+                | "assistant_windows_voice"
+                | "assistant_elevenlabs_voice"
+                | "assistant_use_elevenlabs"
                 | "assistant_provider"
                 | "cloud_enabled"
         )
@@ -1469,5 +1536,74 @@ mod tests {
         assert_eq!(view["assistant_live_mode"], true);
         assert_eq!(view["assistant_live_model"], "gemini-2.5-flash-live-test");
         assert_eq!(view["assistant_live_voice"], "Aoede");
+
+        assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("ES")]), Some(json!(true)));
+        assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("english")]), Some(json!(false)));
+        assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("")]), Some(json!(false)));
+        assert_eq!(call(&core, "get_settings", &[]).unwrap()["speech_language"], "es");
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_elevenlabs_voice"), json!("../foo?x=1")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_elevenlabs_voice"), json!("  EXAVITQu4vr4xnSDxMaL ")]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_elevenlabs_voice_name"), json!("  Sarah\n ")]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_windows_voice"), json!("bad\0id")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_windows_voice"), json!("TTS_MS_EN-US_ZIRA_11.0")]),
+            Some(json!(true))
+        );
+        let voice_view = call(&core, "get_settings", &[]).unwrap();
+        assert_eq!(voice_view["assistant_elevenlabs_voice"], "EXAVITQu4vr4xnSDxMaL");
+        assert_eq!(voice_view["assistant_elevenlabs_voice_name"], "Sarah");
+        assert_eq!(voice_view["assistant_windows_voice"], "TTS_MS_EN-US_ZIRA_11.0");
+    }
+
+    #[test]
+    fn dictation_only_and_start_minimized_round_trip() {
+        let (core, _) = Core::new(Settings::default(), true);
+        let get = || call(&core, "get_settings", &[]).unwrap();
+        assert_eq!(get()["dictation_only"], false);
+        assert_eq!(get()["start_minimized_to_tray"], false);
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("dictation_only"), json!("yes")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("start_minimized_to_tray"), json!(1)]),
+            Some(json!(false))
+        );
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("dictation_only"), json!(true)]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("start_minimized_to_tray"), json!(true)]),
+            Some(json!(true))
+        );
+        assert_eq!(get()["dictation_only"], true);
+        assert_eq!(get()["start_minimized_to_tray"], true);
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("dictation_only"), json!(false)]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("start_minimized_to_tray"), json!(false)]),
+            Some(json!(true))
+        );
+        assert_eq!(get()["dictation_only"], false);
+        assert_eq!(get()["start_minimized_to_tray"], false);
     }
 }

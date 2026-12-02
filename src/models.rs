@@ -215,6 +215,12 @@ pub fn find_whisper_cli(settings: &Settings) -> Option<PathBuf> {
     None
 }
 
+/// Returns the sibling `whisper-server.exe` alongside a resolved `whisper-cli.exe` binary.
+pub fn find_whisper_server_for_cli(cli_exe: &Path) -> Option<PathBuf> {
+    let server = cli_exe.with_file_name("whisper-server.exe");
+    server.is_file().then_some(server)
+}
+
 pub fn managed_whisper_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> {
     if entry.filename.is_empty() {
         return None;
@@ -1180,7 +1186,8 @@ pub fn is_allowed_download_url(url: &str) -> bool {
         || host.ends_with(".hf.co")
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BenchmarkRecord {
     pub model: String,
     pub passed: u32,
@@ -1188,6 +1195,45 @@ pub struct BenchmarkRecord {
     pub median_seconds: f64,
     pub recorded: String,
     pub style: String,
+    pub task: String,
+    pub backend: String,
+    pub score_pct: Option<u32>,
+    pub rtf: Option<f64>,
+    pub load_seconds: Option<f64>,
+    pub failed_cases: u32,
+    pub summary_note: String,
+}
+
+impl BenchmarkRecord {
+    pub fn effective_task(&self) -> &str {
+        if self.task.is_empty() {
+            "writing"
+        } else {
+            &self.task
+        }
+    }
+
+    pub fn effective_score_pct(&self) -> u32 {
+        if let Some(pct) = self.score_pct {
+            pct.min(100)
+        } else if self.cases > 0 {
+            ((self.passed * 100 + self.cases / 2) / self.cases).min(100)
+        } else {
+            0
+        }
+    }
+}
+
+pub fn benchmark_key_builtin(model_id: &str) -> String {
+    format!("builtin:{model_id}")
+}
+
+pub fn benchmark_key_ollama(model_name: &str) -> String {
+    model_name.to_owned()
+}
+
+pub fn benchmark_key_speech(speech_id: &str) -> String {
+    format!("speech:{speech_id}")
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1365,6 +1411,9 @@ fn eval_benchmark_case(
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<transcript>") || lower.contains("</transcript>") {
+        return false;
+    }
     for needle in case.must_contain {
         if !lower.contains(&needle.to_ascii_lowercase()) {
             return false;
@@ -1401,6 +1450,99 @@ fn eval_benchmark_case(
         return false;
     }
     true
+}
+
+pub struct SpeechBenchCase {
+    pub text: &'static str,
+}
+
+pub const SPEECH_BENCHMARK_CASES: &[SpeechBenchCase] = &[
+    SpeechBenchCase {
+        text: "Please check the release checklist and send the summary before noon.",
+    },
+    SpeechBenchCase {
+        text: "Move the meeting to nine thirty on Tuesday morning.",
+    },
+    SpeechBenchCase {
+        text: "Run the unit tests and verify that zero warnings remain.",
+    },
+    SpeechBenchCase {
+        text: "Save the updated draft locally without changing the formatting.",
+    },
+];
+
+fn normalize_spoken_number_token(tok: &str) -> Option<&'static str> {
+    match tok {
+        "zero" => Some("0"),
+        "one" => Some("1"),
+        "two" => Some("2"),
+        "three" => Some("3"),
+        "four" => Some("4"),
+        "five" => Some("5"),
+        "six" => Some("6"),
+        "seven" => Some("7"),
+        "eight" => Some("8"),
+        "nine" => Some("9"),
+        "ten" => Some("10"),
+        "eleven" => Some("11"),
+        "twelve" => Some("12"),
+        "thirteen" => Some("13"),
+        "fourteen" => Some("14"),
+        "fifteen" => Some("15"),
+        "sixteen" => Some("16"),
+        "seventeen" => Some("17"),
+        "eighteen" => Some("18"),
+        "nineteen" => Some("19"),
+        "twenty" => Some("20"),
+        "thirty" => Some("30"),
+        "forty" => Some("40"),
+        "fifty" => Some("50"),
+        _ => None,
+    }
+}
+
+pub fn normalize_speech_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
+        let lower = raw.trim_matches('\'').to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if let Some(num) = normalize_spoken_number_token(&lower) {
+            out.push(num.to_owned());
+        } else {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+pub fn word_error_rate(reference: &str, hypothesis: &str) -> f64 {
+    let ref_tokens = normalize_speech_tokens(reference);
+    let hyp_tokens = normalize_speech_tokens(hypothesis);
+    if ref_tokens.is_empty() {
+        return if hyp_tokens.is_empty() { 0.0 } else { 1.0 };
+    }
+    let m = ref_tokens.len();
+    let n = hyp_tokens.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(ref_tokens[i - 1] != hyp_tokens[j - 1]);
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n] as f64 / m as f64
+}
+
+pub fn speech_accuracy_pct(reference: &str, hypothesis: &str) -> u32 {
+    let wer = word_error_rate(reference, hypothesis).clamp(0.0, 1.0);
+    ((1.0 - wer) * 100.0).round() as u32
 }
 
 #[allow(dead_code)]
@@ -1526,10 +1668,38 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BenchmarkTarget {
+    BuiltInWriting(String),
+    OllamaWriting(String),
+    Speech(String),
+    AllWriting,
+}
+
+impl BenchmarkTarget {
+    fn kind_str(&self) -> &'static str {
+        match self {
+            Self::BuiltInWriting(_) => "builtin",
+            Self::OllamaWriting(_) => "ollama",
+            Self::Speech(_) => "speech",
+            Self::AllWriting => "all_writing",
+        }
+    }
+
+    fn id_str(&self) -> &str {
+        match self {
+            Self::BuiltInWriting(id) | Self::OllamaWriting(id) | Self::Speech(id) => id.as_str(),
+            Self::AllWriting => "",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct BenchmarkState {
     pub run_id: u64,
     pub active: bool,
+    pub target_kind: String,
+    pub target_id: String,
     pub current_model: String,
     pub model_index: usize,
     pub model_total: usize,
@@ -1552,6 +1722,8 @@ impl BenchmarkState {
         json!({
             "run_id": self.run_id,
             "active": self.active,
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
             "current_model": self.current_model,
             "model_index": self.model_index,
             "model_total": self.model_total,
@@ -1639,10 +1811,45 @@ impl BenchmarkManager {
         target_model: &str,
         preview: bool,
     ) -> Value {
+        let trimmed = target_model.trim();
+        let target = if trimmed.is_empty() {
+            BenchmarkTarget::AllWriting
+        } else {
+            BenchmarkTarget::OllamaWriting(trimmed.to_owned())
+        };
+        self.start_target(settings, target, preview)
+    }
+
+    pub fn start_target(
+        self: &Arc<Self>,
+        settings: Settings,
+        target: BenchmarkTarget,
+        preview: bool,
+    ) -> Value {
         if preview {
             return json!({"ok": false, "message": "Benchmarks are disabled in sample mode."});
         }
-        let target = target_model.trim().to_owned();
+        let target_kind = target.kind_str().to_owned();
+        let target_id = target.id_str().to_owned();
+        if !matches!(target, BenchmarkTarget::AllWriting) && target_id.trim().is_empty() {
+            return json!({"ok": false, "message": "Select a model to benchmark."});
+        }
+        let case_total = match target {
+            BenchmarkTarget::Speech(_) => SPEECH_BENCHMARK_CASES.len(),
+            _ => BENCHMARK_CASES.len(),
+        };
+        let initial_status = match &target {
+            BenchmarkTarget::Speech(id) => {
+                let name = find_speech_entry(id).map_or(id.as_str(), |e| e.name);
+                format!("Preparing speech benchmark for {name}…")
+            }
+            BenchmarkTarget::BuiltInWriting(id) => {
+                let name = local_llm::find_catalog_entry(id).map_or(id.as_str(), |e| e.name);
+                format!("Preparing benchmark for {name}…")
+            }
+            BenchmarkTarget::OllamaWriting(id) => format!("Checking {id} in Ollama…"),
+            BenchmarkTarget::AllWriting => "Checking installed AI writing models…".to_owned(),
+        };
         let run_id = {
             let mut st = lock_unpoisoned(&self.state);
             if st.active {
@@ -1653,12 +1860,14 @@ impl BenchmarkManager {
             *st = BenchmarkState {
                 run_id: next_id,
                 active: true,
-                current_model: target.clone(),
+                target_kind,
+                target_id: target_id.clone(),
+                current_model: target_id,
                 model_index: 0,
                 model_total: 0,
                 case_index: 0,
-                case_total: BENCHMARK_CASES.len(),
-                status: "Checking installed Ollama models…".into(),
+                case_total,
+                status: initial_status,
                 done: false,
                 error: String::new(),
             };
@@ -1669,7 +1878,7 @@ impl BenchmarkManager {
         let spawned = std::thread::Builder::new()
             .name("model-benchmark".into())
             .spawn(move || {
-                let result = mgr.run(settings, target);
+                let result = mgr.run_target(settings, target);
                 let mut st = lock_unpoisoned(&mgr.state);
                 st.active = false;
                 match result {
@@ -1694,7 +1903,15 @@ impl BenchmarkManager {
         json!({"ok": true, "run_id": run_id, "message": "Benchmark started."})
     }
 
-    fn set_status(&self, model: &str, mi: usize, mt: usize, ci: usize, msg: String) {
+    fn set_status(
+        &self,
+        model: &str,
+        mi: usize,
+        mt: usize,
+        ci: usize,
+        ct: usize,
+        msg: String,
+    ) {
         if self.cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -1703,135 +1920,609 @@ impl BenchmarkManager {
         st.model_index = mi;
         st.model_total = mt;
         st.case_index = ci;
-        st.case_total = BENCHMARK_CASES.len();
+        st.case_total = ct;
         st.status = msg;
     }
 
-    fn run(&self, settings: Settings, target_model: String) -> Result<String, String> {
-        let installed = cleanup::ollama_models(&settings.ollama_url)
-            .map_err(|_| "Could not reach Ollama. Start Ollama before running benchmarks.".to_string())?;
-        if installed.is_empty() {
-            return Err("No local models are installed in Ollama.".into());
-        }
-        let models_to_test: Vec<String> = if target_model.is_empty() {
-            installed
-        } else if installed.iter().any(|m| m == &target_model) {
-            vec![target_model]
-        } else {
-            return Err(format!("{target_model} is not installed in Ollama."));
-        };
-
-        let style_label = if settings.style == Style::Clean { "clean" } else { "tighten" };
-        let recorded = storage::now_stamp().0.split_whitespace().next().unwrap_or("today").to_owned();
+    fn run_target(&self, settings: Settings, target: BenchmarkTarget) -> Result<String, String> {
+        let recorded = storage::now_stamp()
+            .0
+            .split_whitespace()
+            .next()
+            .unwrap_or("today")
+            .to_owned();
         let path = benchmarks_path();
         let mut saved = load_benchmarks_from(&path);
-        let total_models = models_to_test.len();
 
-        for (m_idx, model_name) in models_to_test.iter().enumerate() {
+        match target {
+            BenchmarkTarget::Speech(speech_id) => {
+                self.run_speech_model(&settings, &speech_id, &recorded, &path, &mut saved)
+            }
+            BenchmarkTarget::BuiltInWriting(model_id) => {
+                self.run_builtin_writing_model(
+                    &settings,
+                    &model_id,
+                    1,
+                    1,
+                    &recorded,
+                    &path,
+                    &mut saved,
+                )?;
+                let name = local_llm::find_catalog_entry(&model_id)
+                    .map_or(model_id.as_str(), |e| e.name);
+                Ok(format!("Finished benchmarking {name}."))
+            }
+            BenchmarkTarget::OllamaWriting(model_name) => {
+                let installed = cleanup::ollama_models(&settings.ollama_url).map_err(|_| {
+                    "Could not reach Ollama. Start Ollama before running benchmarks.".to_string()
+                })?;
+                if !installed.iter().any(|m| m == &model_name) {
+                    return Err(format!("{model_name} is not installed in Ollama."));
+                }
+                self.run_ollama_writing_model(
+                    &settings,
+                    &model_name,
+                    1,
+                    1,
+                    &recorded,
+                    &path,
+                    &mut saved,
+                )?;
+                Ok(format!("Finished benchmarking {model_name}."))
+            }
+            BenchmarkTarget::AllWriting => self.run_all_writing(&settings, &recorded, &path, &mut saved),
+        }
+    }
+
+    fn run_all_writing(
+        &self,
+        settings: &Settings,
+        recorded: &str,
+        path: &Path,
+        saved: &mut SavedBenchmarks,
+    ) -> Result<String, String> {
+        enum WritingCandidate {
+            BuiltIn(String),
+            Ollama(String),
+        }
+
+        let mut candidates = Vec::new();
+        for entry in local_llm::LOCAL_LLM_CATALOG {
+            if local_llm::is_installed(entry.id) {
+                candidates.push(WritingCandidate::BuiltIn(entry.id.to_owned()));
+            }
+        }
+        let ollama_res = cleanup::ollama_models(&settings.ollama_url);
+        if let Ok(installed) = &ollama_res {
+            for name in installed {
+                candidates.push(WritingCandidate::Ollama(name.clone()));
+            }
+        }
+        if candidates.is_empty() {
+            return match ollama_res {
+                Err(_) => Err(
+                    "No Built-in AI models installed and Ollama is not running. Install a Built-in model or start Ollama first."
+                        .into(),
+                ),
+                Ok(_) => Err("No local AI writing models are installed yet.".into()),
+            };
+        }
+
+        let total = candidates.len();
+        let mut succeeded = 0usize;
+        let mut failures: Vec<(String, String)> = Vec::new();
+        for (idx, cand) in candidates.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("Benchmark canceled.".into());
             }
-            let mi = m_idx + 1;
-            self.set_status(
-                model_name,
-                mi,
-                total_models,
-                0,
-                format!("Warming {model_name} ({mi}/{total_models})…"),
-            );
-            cleanup::ollama_warm(&settings.ollama_url, model_name);
+            let mi = idx + 1;
+            let (label, res) = match cand {
+                WritingCandidate::BuiltIn(id) => {
+                    let name = local_llm::find_catalog_entry(id)
+                        .map_or(id.as_str(), |e| e.name)
+                        .to_owned();
+                    let r = self.run_builtin_writing_model(
+                        settings, id, mi, total, recorded, path, saved,
+                    );
+                    (name, r)
+                }
+                WritingCandidate::Ollama(name) => {
+                    let r = self.run_ollama_writing_model(
+                        settings, name, mi, total, recorded, path, saved,
+                    );
+                    (name.clone(), r)
+                }
+            };
+            match res {
+                Ok(()) => succeeded += 1,
+                Err(err) if err == "Benchmark canceled." => return Err(err),
+                Err(err) => failures.push((label, err)),
+            }
+        }
+
+        if succeeded == 0 {
+            let detail = failures
+                .first()
+                .map(|(m, e)| format!("{m}: {e}"))
+                .unwrap_or_else(|| "All benchmarks failed.".into());
+            return Err(detail);
+        }
+        if failures.is_empty() {
+            Ok(format!("Finished benchmarking {succeeded} local writing models."))
+        } else {
+            let failed_names: Vec<&str> = failures.iter().map(|(m, _)| m.as_str()).collect();
+            Ok(format!(
+                "Benchmarked {succeeded}/{total} models (skipped failed: {}).",
+                failed_names.join(", ")
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_builtin_writing_model(
+        &self,
+        settings: &Settings,
+        model_id: &str,
+        mi: usize,
+        mt: usize,
+        recorded: &str,
+        path: &Path,
+        saved: &mut SavedBenchmarks,
+    ) -> Result<(), String> {
+        let entry = local_llm::find_catalog_entry(model_id)
+            .ok_or_else(|| format!("Unknown Built-in AI model: {model_id}"))?;
+        if !local_llm::is_installed(model_id) {
+            return Err(format!("{} is not installed yet.", entry.name));
+        }
+
+        let prev_status = local_llm::supervisor().status();
+        let was_same_running =
+            prev_status.running && prev_status.model_id.as_deref() == Some(model_id);
+        let style_label = if settings.style == Style::Clean { "clean" } else { "tighten" };
+        let total_cases = BENCHMARK_CASES.len();
+
+        self.set_status(
+            model_id,
+            mi,
+            mt,
+            0,
+            total_cases,
+            format!("Starting {} ({mi}/{mt})…", entry.name),
+        );
+
+        let t_load = Instant::now();
+        let endpoint =
+            local_llm::supervisor().ensure_ready(model_id, settings.local_ai_idle_unload_secs)?;
+        let load_seconds = (t_load.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+
+        if self.cancel.load(Ordering::Relaxed) {
+            drop(endpoint);
+            if !was_same_running {
+                local_llm::supervisor().unload_now();
+            }
+            return Err("Benchmark canceled.".into());
+        }
+
+        let system = cleanup::system_prompt_with_tone(
+            settings.style,
+            "",
+            crate::app_tone::TonePreset::Default,
+        );
+        let mut passed = 0u32;
+        let mut failed_cases = 0u32;
+        let mut times = Vec::with_capacity(total_cases);
+        let mut consecutive_errors = 0u32;
+        let mut last_err = String::new();
+
+        for (c_idx, case) in BENCHMARK_CASES.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
-                if !settings.cleanup || settings.local_model != *model_name {
+                drop(endpoint);
+                if !was_same_running {
+                    local_llm::supervisor().unload_now();
+                }
+                return Err("Benchmark canceled.".into());
+            }
+            self.set_status(
+                model_id,
+                mi,
+                mt,
+                c_idx,
+                total_cases,
+                format!(
+                    "Testing {} ({mi}/{mt}) · sample {}/{total_cases}…",
+                    entry.name,
+                    c_idx + 1
+                ),
+            );
+            let prepared = formatting::prepare_dictation(case.raw, "");
+            let prompt = cleanup::wrap_untrusted_xml("transcript", prepared.model_input());
+            let t0 = Instant::now();
+            let res = cleanup::local_openai_compat_chat(
+                &endpoint,
+                &system,
+                &prompt,
+                cleanup::CLEANUP_TIMEOUT,
+                1024,
+                None,
+                Some(&self.cancel),
+            );
+            let elapsed = t0.elapsed().as_secs_f64();
+            match res {
+                Ok(out) => {
+                    consecutive_errors = 0;
+                    times.push(elapsed);
+                    if eval_benchmark_case(case, case.raw, &prepared, &out, settings.style) {
+                        passed += 1;
+                    }
+                }
+                Err(err) => {
+                    if self.cancel.load(Ordering::Relaxed) || err == "Request canceled." {
+                        drop(endpoint);
+                        if !was_same_running {
+                            local_llm::supervisor().unload_now();
+                        }
+                        return Err("Benchmark canceled.".into());
+                    }
+                    failed_cases += 1;
+                    consecutive_errors += 1;
+                    last_err = err;
+                    if consecutive_errors >= 3 {
+                        drop(endpoint);
+                        if !was_same_running {
+                            local_llm::supervisor().unload_now();
+                        }
+                        return Err(format!(
+                            "{} stopped responding ({last_err}). Previous benchmark scores were kept.",
+                            entry.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        drop(endpoint);
+        let keep_loaded = settings.cleanup
+            && settings.local_ai_backend != storage::LocalAiBackend::Ollama
+            && settings.local_ai_model_id == model_id
+            && was_same_running;
+        if !keep_loaded {
+            local_llm::supervisor().unload_now();
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Benchmark canceled.".into());
+        }
+        if times.is_empty() {
+            return Err(format!(
+                "Could not get any responses from {} ({last_err}). Previous benchmark scores were kept.",
+                entry.name
+            ));
+        }
+
+        let cases = total_cases as u32;
+        let score_pct = ((passed * 100 + cases / 2) / cases.max(1)).min(100);
+        let summary_note = if failed_cases > 0 {
+            format!("{failed_cases} sample(s) errored: {last_err}")
+        } else {
+            String::new()
+        };
+        let key = benchmark_key_builtin(model_id);
+        let rec = BenchmarkRecord {
+            model: model_id.to_owned(),
+            passed,
+            cases,
+            median_seconds: (median(times) * 100.0).round() / 100.0,
+            recorded: recorded.to_owned(),
+            style: style_label.into(),
+            task: "writing".into(),
+            backend: "builtin".into(),
+            score_pct: Some(score_pct),
+            rtf: None,
+            load_seconds: Some(load_seconds),
+            failed_cases,
+            summary_note,
+        };
+        saved.results.insert(key, rec);
+        save_benchmarks_to(path, saved)
+            .map_err(|e| format!("Benchmark finished, but results could not be saved: {e}"))?;
+        self.set_status(
+            model_id,
+            mi,
+            mt,
+            total_cases,
+            total_cases,
+            format!("Saved results for {} ({mi}/{mt}).", entry.name),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_ollama_writing_model(
+        &self,
+        settings: &Settings,
+        model_name: &str,
+        mi: usize,
+        mt: usize,
+        recorded: &str,
+        path: &Path,
+        saved: &mut SavedBenchmarks,
+    ) -> Result<(), String> {
+        let style_label = if settings.style == Style::Clean { "clean" } else { "tighten" };
+        let total_cases = BENCHMARK_CASES.len();
+
+        self.set_status(
+            model_name,
+            mi,
+            mt,
+            0,
+            total_cases,
+            format!("Warming {model_name} ({mi}/{mt})…"),
+        );
+        let t_load = Instant::now();
+        cleanup::ollama_warm(&settings.ollama_url, model_name);
+        let load_seconds = (t_load.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        if self.cancel.load(Ordering::Relaxed) {
+            if !settings.cleanup || settings.local_model != model_name {
+                unload_ollama_model(&settings.ollama_url, model_name);
+            }
+            return Err("Benchmark canceled.".into());
+        }
+
+        let mut run_settings = settings.clone();
+        run_settings.local_model = model_name.to_owned();
+        run_settings.vocab.clear();
+
+        let mut passed = 0u32;
+        let mut failed_cases = 0u32;
+        let mut times = Vec::with_capacity(total_cases);
+        let mut consecutive_errors = 0u32;
+        let mut last_err = String::new();
+
+        for (c_idx, case) in BENCHMARK_CASES.iter().enumerate() {
+            if self.cancel.load(Ordering::Relaxed) {
+                if !settings.cleanup || settings.local_model != model_name {
                     unload_ollama_model(&settings.ollama_url, model_name);
                 }
                 return Err("Benchmark canceled.".into());
             }
-
-            let mut run_settings = settings.clone();
-            run_settings.local_model = model_name.clone();
-            run_settings.vocab.clear();
-
-            let mut passed = 0u32;
-            let mut times = Vec::with_capacity(BENCHMARK_CASES.len());
-            let mut consecutive_errors = 0u32;
-
-            for (c_idx, case) in BENCHMARK_CASES.iter().enumerate() {
-                if self.cancel.load(Ordering::Relaxed) {
-                    if !settings.cleanup || settings.local_model != *model_name {
-                        unload_ollama_model(&settings.ollama_url, model_name);
-                    }
-                    return Err("Benchmark canceled.".into());
-                }
-                self.set_status(
-                    model_name,
-                    mi,
-                    total_models,
-                    c_idx,
-                    format!(
-                        "Testing {model_name} ({mi}/{total_models}) · sample {}/{}…",
-                        c_idx + 1,
-                        BENCHMARK_CASES.len()
-                    ),
-                );
-                let prepared = formatting::prepare_dictation(case.raw, "");
-                let t0 = Instant::now();
-                let res = cleanup::clean_dictation(&run_settings, prepared.model_input());
-                let elapsed = t0.elapsed().as_secs_f64();
-                match res {
-                    Ok(out) => {
-                        consecutive_errors = 0;
-                        times.push(elapsed);
-                        if eval_benchmark_case(case, case.raw, &prepared, &out, run_settings.style) {
-                            passed += 1;
-                        }
-                    }
-                    Err(_) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= 3 {
-                            if !settings.cleanup || settings.local_model != *model_name {
-                                unload_ollama_model(&settings.ollama_url, model_name);
-                            }
-                            return Err(format!("Ollama stopped responding while testing {model_name}. Previous benchmark scores were kept."));
-                        }
-                    }
-                }
-            }
-
-            if !settings.cleanup || settings.local_model != *model_name {
-                unload_ollama_model(&settings.ollama_url, model_name);
-            }
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err("Benchmark canceled.".into());
-            }
-            if times.is_empty() {
-                return Err(format!("Could not get any responses from {model_name}. Previous benchmark scores were kept."));
-            }
-
             self.set_status(
                 model_name,
                 mi,
-                total_models,
-                BENCHMARK_CASES.len(),
-                format!("Saved results for {model_name} ({mi}/{total_models})."),
+                mt,
+                c_idx,
+                total_cases,
+                format!(
+                    "Testing {model_name} ({mi}/{mt}) · sample {}/{total_cases}…",
+                    c_idx + 1
+                ),
             );
-            let rec = BenchmarkRecord {
-                model: model_name.clone(),
-                passed,
-                cases: BENCHMARK_CASES.len() as u32,
-                median_seconds: (median(times) * 100.0).round() / 100.0,
-                recorded: recorded.clone(),
-                style: style_label.into(),
-            };
-            saved.results.insert(model_name.clone(), rec);
-            save_benchmarks_to(&path, &saved)
-                .map_err(|e| format!("Benchmark finished, but results could not be saved: {e}"))?;
+            let prepared = formatting::prepare_dictation(case.raw, "");
+            let t0 = Instant::now();
+            let res = cleanup::clean_dictation_cancelable(
+                &run_settings,
+                prepared.model_input(),
+                Some(&self.cancel),
+            );
+            let elapsed = t0.elapsed().as_secs_f64();
+            match res {
+                Ok(out) => {
+                    consecutive_errors = 0;
+                    times.push(elapsed);
+                    if eval_benchmark_case(case, case.raw, &prepared, &out, run_settings.style) {
+                        passed += 1;
+                    }
+                }
+                Err(err) => {
+                    if self.cancel.load(Ordering::Relaxed) || err == "Request canceled." {
+                        if !settings.cleanup || settings.local_model != model_name {
+                            unload_ollama_model(&settings.ollama_url, model_name);
+                        }
+                        return Err("Benchmark canceled.".into());
+                    }
+                    failed_cases += 1;
+                    consecutive_errors += 1;
+                    last_err = err;
+                    if consecutive_errors >= 3 {
+                        if !settings.cleanup || settings.local_model != model_name {
+                            unload_ollama_model(&settings.ollama_url, model_name);
+                        }
+                        return Err(format!(
+                            "Ollama error testing {model_name} ({last_err}). Previous benchmark scores were kept."
+                        ));
+                    }
+                }
+            }
         }
 
-        if total_models == 1 {
-            Ok(format!("Finished benchmarking {}.", models_to_test[0]))
-        } else {
-            Ok(format!("Finished benchmarking {total_models} local models."))
+        if !settings.cleanup || settings.local_model != model_name {
+            unload_ollama_model(&settings.ollama_url, model_name);
         }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Benchmark canceled.".into());
+        }
+        if times.is_empty() {
+            return Err(format!(
+                "Could not get any responses from {model_name} ({last_err}). Previous benchmark scores were kept."
+            ));
+        }
+
+        let cases = total_cases as u32;
+        let score_pct = ((passed * 100 + cases / 2) / cases.max(1)).min(100);
+        let summary_note = if failed_cases > 0 {
+            format!("{failed_cases} sample(s) errored: {last_err}")
+        } else {
+            String::new()
+        };
+        let rec = BenchmarkRecord {
+            model: model_name.to_owned(),
+            passed,
+            cases,
+            median_seconds: (median(times) * 100.0).round() / 100.0,
+            recorded: recorded.to_owned(),
+            style: style_label.into(),
+            task: "writing".into(),
+            backend: "ollama".into(),
+            score_pct: Some(score_pct),
+            rtf: None,
+            load_seconds: Some(load_seconds),
+            failed_cases,
+            summary_note,
+        };
+        saved.results.insert(benchmark_key_ollama(model_name), rec);
+        save_benchmarks_to(path, saved)
+            .map_err(|e| format!("Benchmark finished, but results could not be saved: {e}"))?;
+        self.set_status(
+            model_name,
+            mi,
+            mt,
+            total_cases,
+            total_cases,
+            format!("Saved results for {model_name} ({mi}/{mt})."),
+        );
+        Ok(())
+    }
+
+    fn run_speech_model(
+        &self,
+        settings: &Settings,
+        speech_id: &str,
+        recorded: &str,
+        path: &Path,
+        saved: &mut SavedBenchmarks,
+    ) -> Result<String, String> {
+        let entry = find_speech_entry(speech_id)
+            .ok_or_else(|| format!("Unknown speech recognition model: {speech_id}"))?;
+        let total_cases = SPEECH_BENCHMARK_CASES.len();
+
+        self.set_status(
+            speech_id,
+            1,
+            1,
+            0,
+            total_cases,
+            format!("Loading {}…", entry.name),
+        );
+
+        let t_load = Instant::now();
+        let mut engine = crate::speech::load_for_speech_id(settings, speech_id)?;
+        let load_seconds = (t_load.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        if self.cancel.load(Ordering::Relaxed) {
+            drop(engine);
+            return Err("Benchmark canceled.".into());
+        }
+
+        let mut passed = 0u32;
+        let mut failed_cases = 0u32;
+        let mut acc_sum = 0u32;
+        let mut acc_count = 0u32;
+        let mut times = Vec::with_capacity(total_cases);
+        let mut total_audio_secs = 0.0_f64;
+        let mut total_proc_secs = 0.0_f64;
+        let mut last_err = String::new();
+
+        for (c_idx, case) in SPEECH_BENCHMARK_CASES.iter().enumerate() {
+            if self.cancel.load(Ordering::Relaxed) {
+                drop(engine);
+                return Err("Benchmark canceled.".into());
+            }
+            self.set_status(
+                speech_id,
+                1,
+                1,
+                c_idx,
+                total_cases,
+                format!(
+                    "Testing {} · clip {}/{total_cases}…",
+                    entry.name,
+                    c_idx + 1
+                ),
+            );
+            let samples = match crate::tts::synthesize_sapi_wav_16k(case.text) {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(engine);
+                    return Err(e);
+                }
+            };
+            let audio_secs = samples.len() as f64 / crate::speech::SAMPLE_RATE as f64;
+            let t0 = Instant::now();
+            let res = engine.transcribe(&samples, "");
+            let elapsed = t0.elapsed().as_secs_f64();
+            match res {
+                Ok(hyp) => {
+                    times.push(elapsed);
+                    total_audio_secs += audio_secs;
+                    total_proc_secs += elapsed;
+                    let acc = speech_accuracy_pct(case.text, &hyp);
+                    acc_sum += acc;
+                    acc_count += 1;
+                    if acc >= 85 {
+                        passed += 1;
+                    }
+                }
+                Err(err) => {
+                    failed_cases += 1;
+                    last_err = err;
+                }
+            }
+        }
+
+        drop(engine);
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Benchmark canceled.".into());
+        }
+        if acc_count == 0 {
+            return Err(format!(
+                "Could not transcribe any benchmark clips with {} ({last_err}).",
+                entry.name
+            ));
+        }
+
+        let mean_acc = (acc_sum + acc_count / 2) / acc_count;
+        let rtf = if total_audio_secs > 0.0 {
+            ((total_proc_secs / total_audio_secs) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        let backend = if speech_id == PARAKEET_ID {
+            "parakeet"
+        } else {
+            "whisper"
+        };
+        let summary_note = if failed_cases > 0 {
+            format!("{failed_cases} clip(s) failed: {last_err}")
+        } else {
+            String::new()
+        };
+        let rec = BenchmarkRecord {
+            model: speech_id.to_owned(),
+            passed,
+            cases: total_cases as u32,
+            median_seconds: (median(times) * 100.0).round() / 100.0,
+            recorded: recorded.to_owned(),
+            style: "speech".into(),
+            task: "speech".into(),
+            backend: backend.into(),
+            score_pct: Some(mean_acc.min(100)),
+            rtf: Some(rtf),
+            load_seconds: Some(load_seconds),
+            failed_cases,
+            summary_note,
+        };
+        saved.results.insert(benchmark_key_speech(speech_id), rec);
+        save_benchmarks_to(path, saved)
+            .map_err(|e| format!("Benchmark finished, but results could not be saved: {e}"))?;
+        self.set_status(
+            speech_id,
+            1,
+            1,
+            total_cases,
+            total_cases,
+            format!("Saved speech benchmark for {}.", entry.name),
+        );
+        Ok(format!(
+            "Finished benchmarking {} ({mean_acc}% word accuracy).",
+            entry.name
+        ))
     }
 }
 
@@ -2204,6 +2895,7 @@ mod tests {
                 median_seconds: 0.41,
                 recorded: "2026-11-25".into(),
                 style: "tighten".into(),
+                ..Default::default()
             },
         );
         save_benchmarks_to(&path, &data).unwrap();
@@ -2435,5 +3127,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(target.join("version.txt")).unwrap(), "v2");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn benchmark_keys_legacy_records_speech_wer_and_target_guards() {
+        // 1. Legacy 6-field BenchmarkRecord JSON loads cleanly with accurate effective helpers.
+        let legacy: BenchmarkRecord = serde_json::from_str(
+            r#"{"model":"qwen3.5:4b","passed":10,"cases":12,"median_seconds":0.45,"recorded":"2026-11-20","style":"tighten"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.effective_task(), "writing");
+        assert_eq!(legacy.effective_score_pct(), 83);
+        assert_eq!(legacy.failed_cases, 0);
+
+        // 2. Canonical keys keep builtin, ollama, and speech records isolated.
+        assert_eq!(benchmark_key_builtin("qwen2.5-1.5b"), "builtin:qwen2.5-1.5b");
+        assert_eq!(benchmark_key_ollama("qwen3.5:4b"), "qwen3.5:4b");
+        assert_eq!(benchmark_key_speech(PARAKEET_ID), "speech:parakeet-unified-en-0.6b");
+
+        // 3. eval_benchmark_case rejects echoed <transcript> wrapper tags.
+        let prep = formatting::prepare_dictation(BENCHMARK_CASES[0].raw, "");
+        assert!(!eval_benchmark_case(
+            &BENCHMARK_CASES[0],
+            BENCHMARK_CASES[0].raw,
+            &prep,
+            "<transcript>So I want to ship the settings fix today.</transcript>",
+            Style::Tighten,
+        ));
+
+        // 4. Speech WER & normalization handles punctuation and spoken numbers vs digits.
+        assert_eq!(
+            speech_accuracy_pct(
+                "Move the meeting to nine thirty on Tuesday morning.",
+                "Move the meeting to 9:30 on Tuesday morning!"
+            ),
+            100
+        );
+        assert_eq!(
+            speech_accuracy_pct("one two three four", "one two five four"),
+            75
+        );
+        assert!(word_error_rate("hello world", "completely different words here") > 0.5);
+
+        // 5. start_target rejects preview mode and empty target IDs.
+        let bm = Arc::new(BenchmarkManager::new());
+        assert_eq!(
+            bm.start_target(
+                Settings::default(),
+                BenchmarkTarget::Speech(PARAKEET_ID.into()),
+                true
+            )["ok"],
+            false
+        );
+        assert_eq!(
+            bm.start_target(
+                Settings::default(),
+                BenchmarkTarget::BuiltInWriting("   ".into()),
+                false
+            )["ok"],
+            false
+        );
     }
 }

@@ -2430,7 +2430,7 @@ pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &st
         (settings.prompt_engine, settings.engine_local_model.as_str())
     };
     let local_model = if chosen_local.is_empty() { settings.local_model.as_str() } else { chosen_local };
-    (provider, provider.model(local_model, &settings.claude_model))
+    (provider, provider.model_for_settings(local_model, settings))
 }
 
 #[cfg(test)]
@@ -2655,6 +2655,27 @@ fn cloud_text(provider: PromptProvider, response: &Value) -> Option<String> {
 /// Cleanup for a fresh dictation (short timeout; the caller falls back to the raw text).
 pub fn clean_dictation(s: &Settings, raw: &str) -> Result<String, String> {
     clean_dictation_with_tone(s, raw, crate::app_tone::TonePreset::Default)
+}
+
+/// Cleanup for a fresh dictation with cooperative cancellation (used by benchmarks).
+pub fn clean_dictation_cancelable(
+    s: &Settings,
+    raw: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
+    ollama_chat_with_options(
+        &s.ollama_url,
+        &s.local_model,
+        &system_prompt_with_tone(s.style, &s.vocab, crate::app_tone::TonePreset::Default),
+        &wrap(raw),
+        CLEANUP_TIMEOUT,
+        true,
+        None,
+        1024,
+        false,
+        cancel,
+        None,
+    )
 }
 
 /// Cleanup for a fresh dictation with an app-aware tone preset.
@@ -3473,7 +3494,7 @@ pub fn ask_screen_assistant_streaming(
                     provider.keys().join(" or ")
                 )
             })?;
-            let model = provider.model("", &settings.claude_model);
+            let model = provider.model_for_settings("", settings);
             let deadline = Instant::now() + ASSISTANT_TIMEOUT;
 
             let raw = match provider {
