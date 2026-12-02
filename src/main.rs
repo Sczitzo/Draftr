@@ -24,6 +24,8 @@ mod insights;
 mod lantern;
 mod lantern_anim;
 mod local_llm;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mark;
 mod mcp;
 mod mechanics;

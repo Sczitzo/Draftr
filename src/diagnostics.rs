@@ -210,6 +210,7 @@ pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
         ("APPDATA", "%APPDATA%"),
         ("LOCALAPPDATA", "%LOCALAPPDATA%"),
         ("USERPROFILE", "%USERPROFILE%"),
+        ("HOME", "$HOME"),
     ] {
         if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             let val_s = val.to_string_lossy();
@@ -274,7 +275,28 @@ fn detect_os_label() -> String {
         }
         "Windows".to_owned()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let sw = |flag: &str| -> Option<String> {
+            let out = std::process::Command::new("/usr/bin/sw_vers")
+                .arg(flag)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (!s.is_empty()).then_some(s)
+        };
+        if let Some(ver) = sw("-productVersion") {
+            return match sw("-buildVersion") {
+                Some(build) => format!("macOS {ver} (Build {build})"),
+                None => format!("macOS {ver}"),
+            };
+        }
+        "macOS".to_owned()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::env::consts::OS.to_owned()
     }
@@ -792,9 +814,20 @@ pub(crate) fn open_approved_github_url(url: &str) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        Err("Browser launching is only supported on Windows.".to_owned())
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .status()
+            .map_err(|e| format!("macOS could not open your default browser: {e}"))?;
+        if !status.success() {
+            return Err("macOS could not open your default browser.".to_owned());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("Browser launching is only supported on Windows and macOS.".to_owned())
     }
 }
 

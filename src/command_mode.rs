@@ -471,7 +471,15 @@ mod win_copy {
 #[cfg(windows)]
 pub use win_copy::{copy_selection_with_ctrl_c, copy_selection_with_ctrl_c_checked};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn copy_selection_with_ctrl_c_checked(
+    expected_hwnd: Option<isize>,
+    allow_modifier_wait: bool,
+) -> Result<Option<String>, CopySelectionError> {
+    crate::macos::paste::copy_selection_with_cmd_c_checked(expected_hwnd, allow_modifier_wait)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn copy_selection_with_ctrl_c_checked(
     _expected_hwnd: Option<isize>,
     _allow_modifier_wait: bool,

@@ -254,13 +254,20 @@ fn render_setup_strip(
         view.hotkey_display
     };
     let speech_val = models::find_speech_entry(&view.model_status.active_speech_id)
-        .map_or("Parakeet 0.6B", |e| {
-            if e.id == PARAKEET_ID {
-                "Parakeet 0.6B"
+        .map_or(
+            if cfg!(target_os = "macos") {
+                "Whisper (Metal)"
             } else {
-                e.name
-            }
-        });
+                "Parakeet 0.6B"
+            },
+            |e| {
+                if e.id == PARAKEET_ID {
+                    "Parakeet 0.6B"
+                } else {
+                    e.name
+                }
+            },
+        );
     let cleanup_val = if !view.settings.cleanup {
         "Off"
     } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn)
@@ -1244,7 +1251,7 @@ fn render_secondary_hotkey_combo(
             if ui.selectable_value(&mut current, None, "Off (not set)").changed() {
                 changed = true;
             }
-            for hk in Hotkey::ALL {
+            for &hk in Hotkey::platform_all() {
                 let reason = conflict_reason(hk);
                 let text = match reason {
                     Some(r) => format!("{} ({r})", hk.label()),
@@ -2284,12 +2291,17 @@ fn render_voice_speech_card(
             ui.add_space(6.0);
         }
 
-        for (idx, entry) in SPEECH_CATALOG.iter().enumerate() {
-            if idx > 0 {
+        let mut shown = 0usize;
+        for entry in SPEECH_CATALOG.iter() {
+            if cfg!(target_os = "macos") && entry.id == PARAKEET_ID {
+                continue;
+            }
+            if shown > 0 {
                 ui.add_space(6.0);
                 widgets::hline_soft(ui, p);
                 ui.add_space(6.0);
             }
+            shown += 1;
             let installed = if entry.id == PARAKEET_ID {
                 ms.parakeet_installed
             } else {
@@ -3918,7 +3930,7 @@ pub fn render_hotkey_modal(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for hk in Hotkey::ALL {
+                for &hk in Hotkey::platform_all() {
                     let id = hotkey_preset_id(hk);
                     let selected = state.captured_value == id;
                     let fill = if selected {
@@ -4034,13 +4046,7 @@ pub fn render_hotkey_modal(
 }
 
 fn hotkey_preset_id(hotkey: Hotkey) -> &'static str {
-    match hotkey {
-        Hotkey::RightCtrl => "ctrl_r",
-        Hotkey::RightShift => "shift_r",
-        Hotkey::RightAlt => "alt_r",
-        Hotkey::Pause => "pause",
-        Hotkey::ScrollLock => "scroll_lock",
-    }
+    crate::settings_bridge::hotkey_id(hotkey)
 }
 
 fn egui_key_to_hotkey_value(key: Key, modifiers: Modifiers) -> Option<String> {
@@ -4072,8 +4078,15 @@ fn egui_key_to_hotkey_value(key: Key, modifiers: Modifiers) -> Option<String> {
         _ => None,
     };
 
-    let mut mods: Vec<&'static str> = Vec::with_capacity(3);
-    if modifiers.ctrl || modifiers.command {
+    let mut mods: Vec<&'static str> = Vec::with_capacity(4);
+    if cfg!(target_os = "macos") {
+        if modifiers.ctrl {
+            mods.push("ctrl");
+        }
+        if modifiers.mac_cmd || (modifiers.command && !modifiers.ctrl) {
+            mods.push("cmd");
+        }
+    } else if modifiers.ctrl || modifiers.command {
         mods.push("ctrl");
     }
     if modifiers.alt {

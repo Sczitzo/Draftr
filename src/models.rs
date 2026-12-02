@@ -148,8 +148,32 @@ pub fn find_cleanup_entry(id: &str) -> Option<&'static CleanupCatalogEntry> {
     CLEANUP_CATALOG.iter().find(|entry| entry.id == id)
 }
 
+pub fn find_whisper_pipe_worker() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos_dir) = exe.parent() {
+            let direct = macos_dir.join("draftr-whisper-worker");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if let Some(contents_dir) = macos_dir.parent() {
+                let helper = contents_dir.join("Helpers").join("draftr-whisper-worker");
+                if helper.is_file() {
+                    return Some(helper);
+                }
+            }
+        }
+    }
+    let managed = whisper_runtime_dir().join("draftr-whisper-worker");
+    managed.is_file().then_some(managed)
+}
+
 pub fn find_whisper_cli_in(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join("whisper-cli.exe");
+    let bin_name = if cfg!(windows) {
+        "whisper-cli.exe"
+    } else {
+        "whisper-cli"
+    };
+    let direct = dir.join(bin_name);
     if direct.is_file() {
         return Some(direct);
     }
@@ -157,13 +181,13 @@ pub fn find_whisper_cli_in(dir: &Path) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let nested = path.join("whisper-cli.exe");
+            let nested = path.join(bin_name);
             if nested.is_file() {
                 return Some(nested);
             }
             if let Ok(sub) = std::fs::read_dir(&path) {
                 for sub_entry in sub.flatten() {
-                    let candidate = sub_entry.path().join("whisper-cli.exe");
+                    let candidate = sub_entry.path().join(bin_name);
                     if candidate.is_file() {
                         return Some(candidate);
                     }
@@ -175,6 +199,10 @@ pub fn find_whisper_cli_in(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn find_whisper_cli(settings: &Settings) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(worker) = find_whisper_pipe_worker() {
+        return Some(worker);
+    }
     if let Some(managed) = find_whisper_cli_in(&whisper_runtime_dir()) {
         return Some(managed);
     }
@@ -209,7 +237,8 @@ pub fn installed_managed_whisper_models(dir: &Path) -> Vec<&'static SpeechCatalo
 }
 
 pub fn active_speech_id(settings: &Settings) -> String {
-    if settings.speech_engine == SpeechChoice::WhisperCli {
+    #[cfg(target_os = "macos")]
+    {
         let file = Path::new(&settings.whisper_model)
             .file_name()
             .and_then(|n| n.to_str())
@@ -220,9 +249,28 @@ pub fn active_speech_id(settings: &Settings) -> String {
         {
             return entry.id.to_owned();
         }
+        if let Some(first) = installed_managed_whisper_models(&speech_models_dir()).into_iter().next() {
+            return first.id.to_owned();
+        }
         return "whisper-cpp".into();
     }
-    PARAKEET_ID.into()
+    #[cfg(not(target_os = "macos"))]
+    {
+        if settings.speech_engine == SpeechChoice::WhisperCli {
+            let file = Path::new(&settings.whisper_model)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if let Some(entry) = SPEECH_CATALOG
+                .iter()
+                .find(|e| !e.filename.is_empty() && e.filename.eq_ignore_ascii_case(file))
+            {
+                return entry.id.to_owned();
+            }
+            return "whisper-cpp".into();
+        }
+        PARAKEET_ID.into()
+    }
 }
 
 pub fn parakeet_installed(settings: &Settings) -> bool {
@@ -511,12 +559,19 @@ impl InstallManager {
     }
 
     fn run_speech_install(&self, id: &str) -> Result<String, String> {
+        if cfg!(target_os = "macos") && id == PARAKEET_ID {
+            return Err("Parakeet is Windows-only. Choose a Whisper model on macOS.".into());
+        }
         let entry = find_speech_entry(id).ok_or_else(|| "Unknown speech model.".to_string())?;
         let runtime_dir = whisper_runtime_dir();
         if let Some(parent) = runtime_dir.parent() {
             sweep_stale_artifacts(parent);
         }
-        if find_whisper_cli_in(&runtime_dir).is_none() {
+        let has_mac_pipe = cfg!(target_os = "macos") && find_whisper_pipe_worker().is_some();
+        if !has_mac_pipe && find_whisper_cli_in(&runtime_dir).is_none() {
+            if cfg!(target_os = "macos") {
+                return Err("draftr-whisper-worker was not found inside Draftr.app.".into());
+            }
             self.install_whisper_runtime(&runtime_dir)?;
         }
         if self.cancel.load(Ordering::Relaxed) {
@@ -953,7 +1008,11 @@ fn system_tar_path() -> PathBuf {
         }
         PathBuf::from(r"C:\Windows\System32\tar.exe")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/usr/bin/tar")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         PathBuf::from("tar")
     }

@@ -1479,7 +1479,11 @@ pub fn animations_enabled() -> bool {
                 && enabled != 0
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return !crate::macos::reduce_motion_enabled();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 

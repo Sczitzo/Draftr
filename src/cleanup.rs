@@ -1647,7 +1647,34 @@ pub(crate) fn windows_user_env(name: &str) -> Option<String> {
     String::from_utf16(value).ok()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn windows_user_env(name: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(name).cloned() {
+        return hit;
+    }
+    let val = std::process::Command::new("/bin/launchctl")
+        .args(["getenv", name])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    cache.lock().unwrap().insert(name.to_owned(), val.clone());
+    val
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn windows_user_env(_: &str) -> Option<String> {
     None
 }

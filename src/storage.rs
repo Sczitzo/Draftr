@@ -104,7 +104,33 @@ pub fn validate_claude_model(model: &str) -> Result<String, String> {
 }
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Draftr");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(xdg).join("Draftr");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(home).join(".local").join("share").join("Draftr");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("Draftr");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -117,17 +143,49 @@ pub enum Hotkey {
     RightAlt,
     Pause,
     ScrollLock,
+    RightCommand,
+    FnKey,
+    LeftCtrl,
 }
 
 impl Hotkey {
     pub const ALL: [Hotkey; 5] = [Hotkey::RightCtrl, Hotkey::RightShift, Hotkey::RightAlt, Hotkey::Pause, Hotkey::ScrollLock];
+    #[cfg(target_os = "macos")]
+    pub const MAC_ALL: [Hotkey; 5] = [
+        Hotkey::RightAlt,
+        Hotkey::RightCommand,
+        Hotkey::RightShift,
+        Hotkey::FnKey,
+        Hotkey::LeftCtrl,
+    ];
+
+    pub fn platform_all() -> &'static [Hotkey] {
+        #[cfg(target_os = "macos")]
+        {
+            &Self::MAC_ALL
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &Self::ALL
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Hotkey::RightCtrl => "Right Ctrl",
             Hotkey::RightShift => "Right Shift",
-            Hotkey::RightAlt => "Right Alt",
+            Hotkey::RightAlt => {
+                if cfg!(target_os = "macos") {
+                    "Right Option (\u{2325})"
+                } else {
+                    "Right Alt"
+                }
+            }
             Hotkey::Pause => "Pause",
             Hotkey::ScrollLock => "Scroll Lock",
+            Hotkey::RightCommand => "Right Command (\u{2318})",
+            Hotkey::FnKey => "Fn / Globe",
+            Hotkey::LeftCtrl => "Left Control (\u{2303})",
         }
     }
 }
@@ -409,6 +467,9 @@ pub fn default_speech_model() -> String {
 }
 
 fn cached_speech_model() -> String {
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    #[cfg(not(unix))]
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
     home.join(".cache")
         .join("huggingface")
@@ -430,7 +491,11 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             schema_version: CURRENT_SCHEMA_VERSION,
-            hotkey: Hotkey::RightCtrl,
+            hotkey: if cfg!(target_os = "macos") {
+                Hotkey::RightAlt
+            } else {
+                Hotkey::RightCtrl
+            },
             registered_hotkey: None,
             command_hotkey: None,
             assistant_hotkey: None,
@@ -1602,5 +1667,23 @@ mod tests {
             overrides.lantern_style,
             crate::lantern_anim::LanternStyle::Lorenz
         );
+    }
+
+    #[test]
+    fn data_dir_and_platform_hotkeys_are_valid() {
+        let dir = data_dir();
+        assert!(dir.ends_with("Draftr"));
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("HOME").is_some_and(|v| !v.is_empty()) {
+            let s = dir.to_string_lossy();
+            assert!(
+                s.contains("Library/Application Support/Draftr"),
+                "macOS data_dir must use Application Support, got {s}"
+            );
+            assert_eq!(Settings::default().hotkey, Hotkey::RightAlt);
+        }
+        #[cfg(windows)]
+        assert_eq!(Settings::default().hotkey, Hotkey::RightCtrl);
+        assert!(!Hotkey::platform_all().is_empty());
     }
 }

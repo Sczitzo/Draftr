@@ -279,7 +279,11 @@ fn open(
 
 fn select_input<T>(name: &str, default: impl FnOnce() -> Option<T>, named: impl FnOnce(&str) -> Option<T>) -> Result<T, &'static str> {
     if name.is_empty() {
-        default().ok_or("no Windows default microphone was found")
+        default().ok_or(if cfg!(target_os = "macos") {
+            "no macOS default microphone was found"
+        } else {
+            "no Windows default microphone was found"
+        })
     } else {
         named(name).ok_or("saved microphone not connected; reconnect it or choose another in Settings")
     }
@@ -1300,6 +1304,7 @@ fn open_meeting_streams(
     ))
 }
 
+#[cfg(windows)]
 fn open_loopback_stream(
     host: &cpal::Host,
     mix: Arc<Mutex<MeetingMixBuffer>>,
@@ -1328,6 +1333,15 @@ fn open_loopback_stream(
         .play()
         .map_err(|e| format!("system audio loopback couldn't start: {e}"))?;
     Ok((stream, label))
+}
+
+#[cfg(not(windows))]
+fn open_loopback_stream(
+    _host: &cpal::Host,
+    _mix: Arc<Mutex<MeetingMixBuffer>>,
+    _levels: MeetingLevels,
+) -> Result<(cpal::Stream, String), String> {
+    Err("System audio loopback on macOS is coming in Checkpoint 3 (mic recording works now).".into())
 }
 
 fn build_meeting_stream_any(

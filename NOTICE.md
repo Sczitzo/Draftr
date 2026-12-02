@@ -19,3 +19,8 @@ Optional on-demand built-in local AI GGUF model catalog (downloaded only if requ
 - Qwen2.5-1.5B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct, Apache-2.0 License)
 - Qwen3-4B-Q4_K_M.gguf (https://huggingface.co/Qwen/Qwen3-4B-GGUF, Apache-2.0 License)
 - Qwen2.5-7B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-7B-Instruct, Apache-2.0 License)
+
+macOS platform dependencies (`aarch64-apple-darwin`, MIT / Apache-2.0):
+- libc v0.2.191 (https://github.com/rust-lang/libc, MIT OR Apache-2.0 License)
+- objc2 v0.6.5, objc2-foundation v0.3.2, objc2-app-kit v0.3.2 (https://github.com/madsmtm/objc2, MIT License)
+- whisper.cpp (https://github.com/ggml-org/whisper.cpp, release `v1.9.6`, MIT License; compiled statically with Metal support as `Draftr.app/Contents/Helpers/draftr-whisper-worker`)

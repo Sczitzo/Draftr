@@ -132,16 +132,20 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
+/// RAII guard holding the cross-process `DraftrDataWriteLock` (Win32 mutex / Unix `flock`).
 pub struct DataWriteLock {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    _in_proc: std::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(any(windows, unix)))]
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl DataWriteLock {
-    /// Acquire `Local\DraftrDataWriteLock` with a 3-second timeout.
+    /// Acquire cross-process write lock with a 3-second timeout.
     pub fn acquire() -> Result<Self, String> {
         #[cfg(windows)]
         {
@@ -174,7 +178,51 @@ impl DataWriteLock {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let in_proc = LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let lock_path = storage::data_dir().join(".write.lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| format!("Could not open Draftr cross-process data write lock: {e}"))?;
+            let fd = file.as_raw_fd();
+            let deadline = std::time::Instant::now()
+                + Duration::from_millis(u64::from(DATA_WRITE_LOCK_TIMEOUT_MS));
+            loop {
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Self {
+                        _in_proc: in_proc,
+                        _file: file,
+                    });
+                }
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw == Some(libc::EINTR) {
+                    continue;
+                }
+                if raw != Some(libc::EWOULDBLOCK) && raw != Some(libc::EAGAIN) {
+                    return Err(format!("Failed to acquire Draftr data write lock: {err}"));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "Timed out waiting 3s for Draftr data write lock (.write.lock). Please retry."
+                            .into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
             let guard = LOCK
@@ -2052,5 +2100,13 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_write_lock_acquires_and_releases_cleanly() {
+        let lock = DataWriteLock::acquire().expect("first lock acquire");
+        drop(lock);
+        let lock2 = DataWriteLock::acquire().expect("second lock acquire after drop");
+        drop(lock2);
     }
 }

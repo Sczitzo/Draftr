@@ -157,17 +157,35 @@ impl Page {
     }
 
     pub fn shortcut_hint(self) -> Option<&'static str> {
-        match self {
-            Page::Dictate => Some("Ctrl+1"),
-            Page::Lab => Some("Ctrl+2"),
-            Page::Meetings => Some("Ctrl+3"),
-            Page::Scratchpad => Some("Ctrl+4"),
-            Page::Tasks => Some("Ctrl+5"),
-            Page::Insights => Some("Ctrl+6"),
-            Page::Transforms => Some("Ctrl+7"),
-            Page::Dictionary => Some("Ctrl+8"),
-            Page::Style => Some("Ctrl+9"),
-            Page::Settings | Page::Help => None,
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Page::Dictate => Some("\u{2318}1"),
+                Page::Lab => Some("\u{2318}2"),
+                Page::Meetings => Some("\u{2318}3"),
+                Page::Scratchpad => Some("\u{2318}4"),
+                Page::Tasks => Some("\u{2318}5"),
+                Page::Insights => Some("\u{2318}6"),
+                Page::Transforms => Some("\u{2318}7"),
+                Page::Dictionary => Some("\u{2318}8"),
+                Page::Style => Some("\u{2318}9"),
+                Page::Settings | Page::Help => None,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Page::Dictate => Some("Ctrl+1"),
+                Page::Lab => Some("Ctrl+2"),
+                Page::Meetings => Some("Ctrl+3"),
+                Page::Scratchpad => Some("Ctrl+4"),
+                Page::Tasks => Some("Ctrl+5"),
+                Page::Insights => Some("Ctrl+6"),
+                Page::Transforms => Some("Ctrl+7"),
+                Page::Dictionary => Some("Ctrl+8"),
+                Page::Style => Some("Ctrl+9"),
+                Page::Settings | Page::Help => None,
+            }
         }
     }
 
@@ -548,7 +566,10 @@ impl DraftrApp {
             cc.window_handle()
                 .ok()
                 .and_then(|h| match h.as_raw() {
+                    #[cfg(windows)]
                     RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                    #[cfg(target_os = "macos")]
+                    RawWindowHandle::AppKit(a) => Some(a.ns_view.as_ptr() as isize),
                     _ => None,
                 })
                 .unwrap_or(0)
@@ -1686,7 +1707,10 @@ impl DraftrApp {
 
     fn cancel_hotkey_modal(&mut self) {
         self.hotkey_lease = None;
-        *self.core.controller_capture.lock().unwrap() = None;
+        #[cfg(windows)]
+        {
+            *self.core.controller_capture.lock().unwrap() = None;
+        }
         self.core.capture_paused.store(false, Ordering::Relaxed);
         self.hotkey_modal.open = false;
         self.hotkey_modal.controller_mode = false;
@@ -3069,6 +3093,16 @@ impl DraftrApp {
                 UiAction::InstallAppUpdate => {
                     if self.preview() {
                         self.toast("Sample mode cannot install updates.");
+                    } else if cfg!(target_os = "macos") {
+                        let url = match &self.updater.snapshot().phase {
+                            crate::updater::UpdatePhase::Available(u) if u.download_url.starts_with(crate::diagnostics::APPROVED_GITHUB_PREFIX) => {
+                                u.download_url.clone()
+                            }
+                            _ => format!("{}releases/latest", crate::diagnostics::APPROVED_GITHUB_PREFIX),
+                        };
+                        if let Err(err) = crate::diagnostics::open_approved_github_url(&url) {
+                            self.toast(err);
+                        }
                     } else if let Err(msg) = self.can_safely_restart() {
                         self.toast(msg);
                     } else if let Err(err) = self.updater.start_download() {
@@ -3095,19 +3129,29 @@ impl DraftrApp {
                     self.hotkey_modal.warning_message = msg.to_owned();
                 }
                 UiAction::HotkeyModalBeginController => {
-                    let connected = if self.preview() { [None; 4] } else { crate::controller::read() };
-                    if connected.iter().all(Option::is_none) {
+                    #[cfg(windows)]
+                    {
+                        let connected = if self.preview() { [None; 4] } else { crate::controller::read() };
+                        if connected.iter().all(Option::is_none) {
+                            self.hotkey_modal.controller_mode = false;
+                            self.hotkey_modal.listening = true;
+                            self.hotkey_modal.warning_level = "blocked".into();
+                            self.hotkey_modal.warning_message = "Connect an Xbox-compatible controller and try again.".into();
+                        } else if let Some((token, _)) = &self.hotkey_lease {
+                            *self.core.controller_capture.lock().unwrap() =
+                                Some(crate::controller::Capture::new(token.clone(), connected));
+                            self.hotkey_modal.controller_mode = true;
+                            self.hotkey_modal.listening = false;
+                            self.hotkey_modal.warning_level = "clear".into();
+                            self.hotkey_modal.warning_message = "Press any button on your controller…".into();
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
                         self.hotkey_modal.controller_mode = false;
                         self.hotkey_modal.listening = true;
                         self.hotkey_modal.warning_level = "blocked".into();
-                        self.hotkey_modal.warning_message = "Connect an Xbox-compatible controller and try again.".into();
-                    } else if let Some((token, _)) = &self.hotkey_lease {
-                        *self.core.controller_capture.lock().unwrap() =
-                            Some(crate::controller::Capture::new(token.clone(), connected));
-                        self.hotkey_modal.controller_mode = true;
-                        self.hotkey_modal.listening = false;
-                        self.hotkey_modal.warning_level = "clear".into();
-                        self.hotkey_modal.warning_message = "Press any button on your controller…".into();
+                        self.hotkey_modal.warning_message = "Controller bindings are only supported on Windows.".into();
                     }
                 }
                 UiAction::HotkeyModalApply(val) => {
@@ -4270,6 +4314,7 @@ impl DraftrApp {
             }
         }
         // Poll controller capture while hotkey modal is open
+        #[cfg(windows)]
         if self.hotkey_modal.open && self.hotkey_modal.controller_mode {
             let picked = self
                 .core
@@ -4319,7 +4364,11 @@ impl DraftrApp {
                                 self.settings.restore_clipboard,
                             );
                         let outcome = if copied {
-                            self.toast("Copied · Press Ctrl+V");
+                            self.toast(if cfg!(target_os = "macos") {
+                                "Copied · Press \u{2318}V"
+                            } else {
+                                "Copied · Press Ctrl+V"
+                            });
                             "copied to clipboard"
                         } else {
                             self.retained.push((
@@ -5507,7 +5556,11 @@ impl DraftrApp {
                                     if btn_resp.hovered() { p.fg } else { p.muted },
                                 );
                                 if btn_resp
-                                    .on_hover_text("Expand sidebar (Ctrl+B)")
+                                    .on_hover_text(if cfg!(target_os = "macos") {
+                                        "Expand sidebar (\u{2318}B)"
+                                    } else {
+                                        "Expand sidebar (Ctrl+B)"
+                                    })
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
@@ -5534,7 +5587,11 @@ impl DraftrApp {
                                         if btn_resp.hovered() { p.fg } else { p.muted },
                                     );
                                     if btn_resp
-                                        .on_hover_text("Collapse sidebar (Ctrl+B)")
+                                        .on_hover_text(if cfg!(target_os = "macos") {
+                                            "Collapse sidebar (\u{2318}B)"
+                                        } else {
+                                            "Collapse sidebar (Ctrl+B)"
+                                        })
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                     {
@@ -7950,26 +8007,31 @@ fn render_update_banner(
                     } else {
                         format!("Draftr v{} is available — {}", u.version, u.notes)
                     };
-                    if narrow {
-                        ui.add(egui::Label::new(RichText::new(summary).size(12.5).strong().color(p.fg)).wrap());
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui::widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
-                                actions.push(UiAction::InstallAppUpdate);
-                            }
-                            if ui::widgets::ghost_btn(ui, p, "Later", true).clicked() {
-                                actions.push(UiAction::DismissAppUpdate(u.version.clone()));
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let install_btn_label = if cfg!(target_os = "macos") {
+                            "Open Releases"
+                        } else {
+                            "Update & restart"
+                        };
+                        if narrow {
+                            ui.add(egui::Label::new(RichText::new(summary).size(12.5).strong().color(p.fg)).wrap());
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui::widgets::primary_btn(ui, p, install_btn_label, true).clicked() {
+                                    actions.push(UiAction::InstallAppUpdate);
+                                }
                                 if ui::widgets::ghost_btn(ui, p, "Later", true).clicked() {
                                     actions.push(UiAction::DismissAppUpdate(u.version.clone()));
                                 }
-                                if ui::widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
-                                    actions.push(UiAction::InstallAppUpdate);
-                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui::widgets::ghost_btn(ui, p, "Later", true).clicked() {
+                                        actions.push(UiAction::DismissAppUpdate(u.version.clone()));
+                                    }
+                                    if ui::widgets::primary_btn(ui, p, install_btn_label, true).clicked() {
+                                        actions.push(UiAction::InstallAppUpdate);
+                                    }
                                 let text_w = (ui.available_width() - 8.0).max(120.0);
                                 ui.allocate_ui_with_layout(
                                     vec2(text_w, 0.0),
@@ -8219,8 +8281,27 @@ fn format_hotkey_label(val: &str) -> String {
     }
     val.split('+')
         .map(|part| match part.to_ascii_lowercase().as_str() {
-            "ctrl" => "Ctrl".into(),
-            "alt" => "Alt".into(),
+            "cmd" | "command" => {
+                if cfg!(target_os = "macos") {
+                    "\u{2318}".into()
+                } else {
+                    "Cmd".into()
+                }
+            }
+            "ctrl" => {
+                if cfg!(target_os = "macos") {
+                    "\u{2303}".into()
+                } else {
+                    "Ctrl".into()
+                }
+            }
+            "alt" | "opt" | "option" => {
+                if cfg!(target_os = "macos") {
+                    "Option".into()
+                } else {
+                    "Alt".into()
+                }
+            }
             "shift" => "Shift".into(),
             "arrow_right" => "Right Arrow".into(),
             "arrow_left" => "Left Arrow".into(),
@@ -8234,34 +8315,89 @@ fn format_hotkey_label(val: &str) -> String {
 
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
-    let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(dir.join(n)).ok());
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = base.clone();
-    if let Some(b) = read(&["segoeui.ttf", "SegUIVar.ttf"]) {
-        fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(b)));
-        prop.insert(0, "ui".into());
-    }
     let mut semi = prop.clone();
-    if let Some(b) = read(&["seguisb.ttf", "segoeuib.ttf"]) {
-        fonts.font_data.insert("ui-semibold".into(), Arc::new(FontData::from_owned(b)));
-        semi.insert(0, "ui-semibold".into());
-    }
     let mut humanist = semi.clone();
-    if let Some(b) = read(&["seguisb.ttf", "Candarab.ttf", "Candara.ttf"]) {
-        fonts.font_data.insert("humanist".into(), Arc::new(FontData::from_owned(b)));
-        humanist.insert(0, "humanist".into());
-    }
     let mut serif = prop.clone();
-    if let Some(b) = read(&["georgia.ttf", "cambria.ttc", "times.ttf"]) {
-        fonts.font_data.insert("serif".into(), Arc::new(FontData::from_owned(b)));
-        serif.insert(0, "serif".into());
-    }
     let mut transcript = prop.clone();
-    if let Some(b) = read(&["segoeui.ttf", "Candara.ttf"]) {
-        fonts.font_data.insert("lantern-transcript".into(), Arc::new(FontData::from_owned(b)));
-        transcript.insert(0, "lantern-transcript".into());
+
+    #[cfg(windows)]
+    {
+        let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+        let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(dir.join(n)).ok());
+        if let Some(b) = read(&["segoeui.ttf", "SegUIVar.ttf"]) {
+            fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(b)));
+            prop.insert(0, "ui".into());
+            semi = prop.clone();
+            serif = prop.clone();
+            transcript = prop.clone();
+        }
+        if let Some(b) = read(&["seguisb.ttf", "segoeuib.ttf"]) {
+            fonts.font_data.insert("ui-semibold".into(), Arc::new(FontData::from_owned(b)));
+            semi.insert(0, "ui-semibold".into());
+            humanist = semi.clone();
+        }
+        if let Some(b) = read(&["seguisb.ttf", "Candarab.ttf", "Candara.ttf"]) {
+            fonts.font_data.insert("humanist".into(), Arc::new(FontData::from_owned(b)));
+            humanist.insert(0, "humanist".into());
+        }
+        if let Some(b) = read(&["georgia.ttf", "cambria.ttc", "times.ttf"]) {
+            fonts.font_data.insert("serif".into(), Arc::new(FontData::from_owned(b)));
+            serif.insert(0, "serif".into());
+        }
+        if let Some(b) = read(&["segoeui.ttf", "Candara.ttf"]) {
+            fonts.font_data.insert("lantern-transcript".into(), Arc::new(FontData::from_owned(b)));
+            transcript.insert(0, "lantern-transcript".into());
+        }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let read_mac = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
+        // Load static TTFs (avoiding variable-font .ttc axis ambiguities in ab_glyph).
+        if let Some(b) = read_mac(&[
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]) {
+            fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(b)));
+            prop.insert(0, "ui".into());
+            semi = prop.clone();
+            serif = prop.clone();
+            transcript = prop.clone();
+        }
+        if let Some(b) = read_mac(&[
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+        ]) {
+            fonts.font_data.insert("ui-semibold".into(), Arc::new(FontData::from_owned(b)));
+            semi.insert(0, "ui-semibold".into());
+            humanist = semi.clone();
+        }
+        if let Some(b) = read_mac(&[
+            "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ]) {
+            fonts.font_data.insert("humanist".into(), Arc::new(FontData::from_owned(b)));
+            humanist.insert(0, "humanist".into());
+        }
+        if let Some(b) = read_mac(&[
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+        ]) {
+            fonts.font_data.insert("serif".into(), Arc::new(FontData::from_owned(b)));
+            serif.insert(0, "serif".into());
+        }
+        if let Some(b) = read_mac(&[
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+        ]) {
+            fonts.font_data.insert("lantern-transcript".into(), Arc::new(FontData::from_owned(b)));
+            transcript.insert(0, "lantern-transcript".into());
+        }
+    }
+
     let mut brand = humanist.clone();
     fonts.font_data.insert(
         "sora-semibold".into(),

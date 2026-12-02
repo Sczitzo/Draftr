@@ -97,11 +97,25 @@ pub(crate) fn hotkey_id(hotkey: Hotkey) -> &'static str {
         Hotkey::RightAlt => "alt_r",
         Hotkey::Pause => "pause",
         Hotkey::ScrollLock => "scroll_lock",
+        Hotkey::RightCommand => "cmd_r",
+        Hotkey::FnKey => "fn_key",
+        Hotkey::LeftCtrl => "ctrl_l",
     }
 }
 
 pub(crate) fn parse_hotkey(id: &str) -> Option<Hotkey> {
-    Hotkey::ALL.into_iter().find(|key| hotkey_id(*key) == id)
+    [
+        Hotkey::RightCtrl,
+        Hotkey::RightShift,
+        Hotkey::RightAlt,
+        Hotkey::Pause,
+        Hotkey::ScrollLock,
+        Hotkey::RightCommand,
+        Hotkey::FnKey,
+        Hotkey::LeftCtrl,
+    ]
+    .into_iter()
+    .find(|key| hotkey_id(*key) == id)
 }
 
 fn speech_id(settings: &Settings) -> String {
@@ -221,8 +235,9 @@ fn speech_options(settings: &Settings, preview: bool) -> Map<String, Value> {
 }
 
 fn options_view(settings: &Settings, preview: bool) -> Value {
-    let hotkeys = Hotkey::ALL
-        .into_iter()
+    let hotkeys = Hotkey::platform_all()
+        .iter()
+        .copied()
         .map(|key| (key.label(), hotkey_id(key)))
         .collect::<std::collections::BTreeMap<_, _>>();
     let routes = PromptProvider::ALL.map(|provider| {
@@ -1398,7 +1413,7 @@ mod tests {
             Some(Hotkey::RightCtrl)
         );
         let default_dict = Settings::default();
-        assert!(validate_command_hotkey_choice(Some(Hotkey::RightCtrl), &default_dict).is_err());
+        assert!(validate_command_hotkey_choice(Some(default_dict.hotkey), &default_dict).is_err());
         assert_eq!(
             validate_command_hotkey_choice(Some(Hotkey::Pause), &default_dict).unwrap(),
             Some(Hotkey::Pause)
@@ -1414,7 +1429,7 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_command_hotkey_choice(Some(Hotkey::ScrollLock), &with_asst).is_err());
-        assert!(validate_assistant_hotkey_choice(Some(Hotkey::RightCtrl), &with_asst).is_err());
+        assert!(validate_assistant_hotkey_choice(Some(with_asst.hotkey), &with_asst).is_err());
         assert_eq!(
             validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_asst).unwrap(),
             Some(Hotkey::Pause)

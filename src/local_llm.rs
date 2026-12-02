@@ -103,10 +103,17 @@ pub fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntr
 
 /// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
 pub fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Draftr").join("runtimes").join("llama-cpp")
+    #[cfg(target_os = "macos")]
+    {
+        return crate::storage::data_dir().join("runtimes").join("llama-cpp");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("Draftr").join("runtimes").join("llama-cpp")
+    }
 }
 
 /// `%APPDATA%\Draftr\models\llm`

@@ -13,6 +13,8 @@ pub const SAMPLE_RATE: usize = 16_000;
 pub enum Speech {
     Dll(DllEngine),
     Cli { exe: PathBuf, model: PathBuf, threads: i32 },
+    #[cfg(target_os = "macos")]
+    PipeWorker(WhisperPipeWorker),
 }
 
 impl Speech {
@@ -23,6 +25,8 @@ impl Speech {
                 "whisper.cpp · {}",
                 model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ),
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(w) => format!("whisper.cpp · Metal · {}", w.model_label()),
         }
     }
 
@@ -42,6 +46,20 @@ impl Speech {
                 Ok(parts.join(" "))
             }
             Speech::Cli { exe, model, threads } => run_cli(exe, model, *threads, samples, vocab),
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(w) => {
+                let mut parts = Vec::new();
+                for chunk in split_chunks(samples) {
+                    if rms(chunk) < 1e-4 {
+                        continue;
+                    }
+                    let t = w.run(chunk, vocab)?;
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+                Ok(parts.join(" "))
+            }
         }
     }
 }
@@ -89,52 +107,124 @@ pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
 
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
-    let dll_ok = || -> Result<String, String> {
-        let dir = crate::storage::effective_transcribe_dir(&s.transcribe_dir);
-        if !dir.join("transcribe.dll").is_file() {
-            return Err("transcribe.dll wasn't found".into());
+    #[cfg(target_os = "macos")]
+    {
+        if s.speech_engine == SpeechChoice::Transcribe {
+            return Err("Parakeet is Windows-only. Choose a Whisper model in Settings.".into());
         }
-        if !crate::storage::effective_speech_model(&s.speech_model).is_file() {
-            return Err("the Parakeet model file wasn't found".into());
+        let has_worker = crate::models::find_whisper_pipe_worker().is_some();
+        let managed_model = resolve_macos_whisper_model(s);
+        let cli_ready = Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file();
+        if s.speech_engine == SpeechChoice::WhisperCli && cli_ready {
+            return Ok("whisper.cpp · Metal".into());
         }
-        Ok("Parakeet 0.6B · CPU".into())
-    };
-    let cli_ok = || -> Result<String, String> {
-        if Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file() {
-            Ok("whisper.cpp".into())
-        } else {
-            Err("no whisper.cpp program is set".into())
+        if has_worker && managed_model.is_some() {
+            return Ok("whisper.cpp · Metal".into());
         }
-    };
-    match s.speech_engine {
-        SpeechChoice::Transcribe => dll_ok(),
-        SpeechChoice::WhisperCli => cli_ok(),
-        SpeechChoice::Auto => dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}"))),
+        if cli_ready {
+            return Ok("whisper.cpp".into());
+        }
+        if !has_worker {
+            return Err("draftr-whisper-worker was not found in the app bundle.".into());
+        }
+        return Err("Download a Whisper speech model in Settings → Voice & AI.".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dll_ok = || -> Result<String, String> {
+            let dir = crate::storage::effective_transcribe_dir(&s.transcribe_dir);
+            if !dir.join("transcribe.dll").is_file() {
+                return Err("transcribe.dll wasn't found".into());
+            }
+            if !crate::storage::effective_speech_model(&s.speech_model).is_file() {
+                return Err("the Parakeet model file wasn't found".into());
+            }
+            Ok("Parakeet 0.6B · CPU".into())
+        };
+        let cli_ok = || -> Result<String, String> {
+            if Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file() {
+                Ok("whisper.cpp".into())
+            } else {
+                Err("no whisper.cpp program is set".into())
+            }
+        };
+        match s.speech_engine {
+            SpeechChoice::Transcribe => dll_ok(),
+            SpeechChoice::WhisperCli => cli_ok(),
+            SpeechChoice::Auto => dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}"))),
+        }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_macos_whisper_model(s: &Settings) -> Option<PathBuf> {
+    if !s.whisper_model.is_empty() {
+        let p = PathBuf::from(&s.whisper_model);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dir = crate::models::speech_models_dir();
+    for entry in crate::models::installed_managed_whisper_models(&dir) {
+        let p = dir.join(entry.filename);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub fn load(s: &Settings) -> Result<Speech, String> {
-    let dll = || {
-        DllEngine::load(
-            &crate::storage::effective_transcribe_dir(&s.transcribe_dir),
-            &crate::storage::effective_speech_model(&s.speech_model),
-            s.speech_threads.clamp(1, 32),
-        )
-            .map(Speech::Dll)
-    };
-    let cli = || {
+    #[cfg(target_os = "macos")]
+    {
+        if s.speech_engine == SpeechChoice::Transcribe {
+            return Err("Parakeet is Windows-only. Choose a Whisper model in Settings.".into());
+        }
+        let threads = s.speech_threads.clamp(1, 32);
+        if let (Some(worker_exe), Some(model)) = (
+            crate::models::find_whisper_pipe_worker(),
+            resolve_macos_whisper_model(s),
+        ) {
+            return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
+                worker_exe,
+                model,
+                threads,
+            )?));
+        }
         let exe = PathBuf::from(&s.whisper_cli);
         let model = PathBuf::from(&s.whisper_model);
         if exe.is_file() && model.is_file() {
-            Ok(Speech::Cli { exe, model, threads: s.speech_threads.clamp(1, 32) })
-        } else {
-            Err("no whisper.cpp program and model are set".to_string())
+            return Ok(Speech::Cli { exe, model, threads });
         }
-    };
-    match s.speech_engine {
-        SpeechChoice::Transcribe => dll(),
-        SpeechChoice::WhisperCli => cli(),
-        SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
+        if crate::models::find_whisper_pipe_worker().is_none() {
+            return Err("draftr-whisper-worker was not found in the app bundle.".into());
+        }
+        return Err("Download a Whisper speech model in Settings → Voice & AI.".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dll = || {
+            DllEngine::load(
+                &crate::storage::effective_transcribe_dir(&s.transcribe_dir),
+                &crate::storage::effective_speech_model(&s.speech_model),
+                s.speech_threads.clamp(1, 32),
+            )
+                .map(Speech::Dll)
+        };
+        let cli = || {
+            let exe = PathBuf::from(&s.whisper_cli);
+            let model = PathBuf::from(&s.whisper_model);
+            if exe.is_file() && model.is_file() {
+                Ok(Speech::Cli { exe, model, threads: s.speech_threads.clamp(1, 32) })
+            } else {
+                Err("no whisper.cpp program and model are set".to_string())
+            }
+        };
+        match s.speech_engine {
+            SpeechChoice::Transcribe => dll(),
+            SpeechChoice::WhisperCli => cli(),
+            SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
+        }
     }
 }
 
@@ -898,6 +988,341 @@ fn run_cli(exe: &Path, model: &Path, threads: i32, samples: &[f32], vocab: &str)
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
 }
 
+#[allow(dead_code)]
+const PIPE_FRAME_MAGIC: u32 = 0x4452_5731;
+#[allow(dead_code)]
+const PIPE_MAX_VOCAB_BYTES: usize = 4096;
+#[allow(dead_code)]
+const PIPE_IDLE_UNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[allow(dead_code)]
+pub(crate) fn should_pipe_idle_unload(
+    in_flight: usize,
+    idle_elapsed: std::time::Duration,
+    timeout: std::time::Duration,
+) -> bool {
+    in_flight == 0 && idle_elapsed >= timeout
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_pipe_whisper_req(
+    w: &mut impl Write,
+    vocab: &str,
+    samples: &[f32],
+) -> io::Result<()> {
+    if samples.len() > MAX_CHUNK_SAMPLES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio chunk exceeded max sample count",
+        ));
+    }
+    let prompt_bytes = vocab.as_bytes();
+    let bounded_len = prompt_bytes.len().min(PIPE_MAX_VOCAB_BYTES);
+    let mut end = bounded_len;
+    while end > 0 && !vocab.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &prompt_bytes[..end];
+    w.write_all(&PIPE_FRAME_MAGIC.to_le_bytes())?;
+    w.write_all(&(slice.len() as u32).to_le_bytes())?;
+    w.write_all(slice)?;
+    w.write_all(&(samples.len() as u32).to_le_bytes())?;
+    for &s in samples {
+        let clean = if s.is_finite() { s } else { 0.0 };
+        w.write_all(&clean.to_le_bytes())?;
+    }
+    w.flush()
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_pipe_whisper_shutdown(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(&PIPE_FRAME_MAGIC.to_le_bytes())?;
+    w.write_all(&0u32.to_le_bytes())?;
+    w.write_all(&0u32.to_le_bytes())?;
+    w.flush()
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_pipe_whisper_req(
+    r: &mut impl Read,
+) -> io::Result<Option<(String, Vec<f32>)>> {
+    let mut magic_b = [0u8; 4];
+    match r.read_exact(&mut magic_b) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let magic = u32::from_le_bytes(magic_b);
+    if magic != PIPE_FRAME_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid whisper pipe frame magic",
+        ));
+    }
+    let read_u32_le = |reader: &mut dyn Read| -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        reader.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let vocab_len = read_u32_le(r)? as usize;
+    if vocab_len > PIPE_MAX_VOCAB_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "whisper pipe vocab frame too large",
+        ));
+    }
+    let mut vocab_buf = vec![0u8; vocab_len];
+    r.read_exact(&mut vocab_buf)?;
+    let vocab = String::from_utf8(vocab_buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let sample_count = read_u32_le(r)? as usize;
+    if sample_count == 0 {
+        return Ok(None);
+    }
+    if sample_count > MAX_CHUNK_SAMPLES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "whisper pipe sample count exceeded limit",
+        ));
+    }
+    let mut samples = Vec::with_capacity(sample_count);
+    let mut raw = [0u8; 4];
+    for _ in 0..sample_count {
+        r.read_exact(&mut raw)?;
+        let f = f32::from_le_bytes(raw);
+        samples.push(if f.is_finite() { f } else { 0.0 });
+    }
+    Ok(Some((vocab, samples)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_pipe_whisper_reply(
+    w: &mut impl Write,
+    res: Result<&str, &str>,
+) -> io::Result<()> {
+    write_status_reply(w, res)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_pipe_whisper_reply(r: &mut impl Read) -> io::Result<Result<String, String>> {
+    read_status_reply(r)
+}
+
+#[cfg(target_os = "macos")]
+struct PipeChildHandle {
+    child: std::process::Child,
+    stdin: BufWriter<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+    last_used: std::time::Instant,
+}
+
+#[cfg(target_os = "macos")]
+struct PipeWorkerInner {
+    exe: PathBuf,
+    model: PathBuf,
+    threads: i32,
+    lang: &'static str,
+    child: std::sync::Mutex<Option<PipeChildHandle>>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    shutdown: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl PipeWorkerInner {
+    fn spawn_child(&self) -> Result<PipeChildHandle, String> {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("--model")
+            .arg(&self.model)
+            .arg("--threads")
+            .arg(self.threads.to_string())
+            .arg("--lang")
+            .arg(self.lang)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not launch draftr-whisper-worker: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "draftr-whisper-worker stdin unavailable".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "draftr-whisper-worker stdout unavailable".to_owned())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("draftr-whisper-worker failed during Metal init: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed != "READY" {
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = trimmed.strip_prefix("ERR ").unwrap_or(trimmed);
+            return Err(if detail.is_empty() {
+                "draftr-whisper-worker exited before becoming ready.".into()
+            } else {
+                format!("draftr-whisper-worker init failed: {detail}")
+            });
+        }
+        Ok(PipeChildHandle {
+            child,
+            stdin: BufWriter::new(stdin),
+            stdout: reader,
+            last_used: std::time::Instant::now(),
+        })
+    }
+
+    fn run_once(&self, samples: &[f32], prompt: &str) -> Result<String, String> {
+        let mut guard = self.child.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(self.spawn_child()?);
+        }
+        let handle = guard.as_mut().unwrap();
+        let res = (|| -> io::Result<Result<String, String>> {
+            write_pipe_whisper_req(&mut handle.stdin, prompt, samples)?;
+            read_pipe_whisper_reply(&mut handle.stdout)
+        })();
+        match res {
+            Ok(inner) => {
+                handle.last_used = std::time::Instant::now();
+                inner
+            }
+            Err(err) => {
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.child.kill();
+                    let _ = dead.child.wait();
+                }
+                Err(format!("whisper worker pipe error: {err}"))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct WhisperPipeWorker {
+    inner: std::sync::Arc<PipeWorkerInner>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl WhisperPipeWorker {
+    pub fn start(exe: PathBuf, model: PathBuf, threads: i32) -> Result<Self, String> {
+        let lang = if model
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(".en"))
+        {
+            "en"
+        } else {
+            "auto"
+        };
+        let inner = std::sync::Arc::new(PipeWorkerInner {
+            exe,
+            model,
+            threads: threads.clamp(1, 32),
+            lang,
+            child: std::sync::Mutex::new(None),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+        });
+        // Warm immediately on load so first dictation has zero model-load latency.
+        let initial = inner.spawn_child()?;
+        *inner.child.lock().unwrap() = Some(initial);
+
+        let watch_inner = std::sync::Arc::clone(&inner);
+        let watchdog = std::thread::Builder::new()
+            .name("draftr-whisper-idle".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if watch_inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let idle_handle = {
+                    let mut guard = watch_inner.child.lock().unwrap();
+                    let in_flight = watch_inner
+                        .in_flight
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let expired = guard.as_ref().is_some_and(|h| {
+                        should_pipe_idle_unload(
+                            in_flight,
+                            h.last_used.elapsed(),
+                            PIPE_IDLE_UNLOAD_TIMEOUT,
+                        )
+                    });
+                    if expired {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut handle) = idle_handle {
+                    let _ = write_pipe_whisper_shutdown(&mut handle.stdin);
+                    drop(handle.stdin);
+                    let _ = handle.child.wait();
+                }
+            })
+            .ok();
+
+        Ok(Self { inner, watchdog })
+    }
+
+    pub fn model_label(&self) -> String {
+        self.inner
+            .model
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn run(&self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        struct Flight<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Flight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.inner
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _flight = Flight(&self.inner.in_flight);
+        let prompt_words = crate::storage::vocab_words(vocab).join(", ");
+        let prompt: String = prompt_words.chars().take(500).collect();
+
+        match self.inner.run_once(samples, &prompt) {
+            Ok(text) => Ok(text),
+            Err(first_err) => {
+                // Retry once by respawning a fresh worker after an unexpected crash.
+                if first_err.starts_with("whisper worker pipe error:") {
+                    self.inner.run_once(samples, &prompt)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WhisperPipeWorker {
+    fn drop(&mut self) {
+        self.inner
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(mut handle) = self.inner.child.lock().unwrap().take() {
+            let _ = write_pipe_whisper_shutdown(&mut handle.stdin);
+            drop(handle.stdin);
+            let _ = handle.child.wait();
+        }
+        let _ = self.watchdog.take();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1377,43 @@ mod tests {
     #[test]
     fn job_guard_creates_kill_on_close_job() {
         assert!(JobGuard::create().is_some());
+    }
+
+    #[test]
+    fn pipe_whisper_framing_round_trips_and_handles_idle_unload() {
+        let mut wire = Vec::new();
+        write_pipe_whisper_req(&mut wire, "Draftr, Parakeet", &[0.125, f32::NAN, -0.25]).unwrap();
+        write_pipe_whisper_shutdown(&mut wire).unwrap();
+
+        let mut cur = Cursor::new(&wire);
+        let (vocab, samples) = read_pipe_whisper_req(&mut cur)
+            .unwrap()
+            .expect("expected request frame");
+        assert_eq!(vocab, "Draftr, Parakeet");
+        assert_eq!(samples, vec![0.125, 0.0, -0.25]);
+        assert_eq!(read_pipe_whisper_req(&mut cur).unwrap(), None);
+
+        let mut replies = Vec::new();
+        write_pipe_whisper_reply(&mut replies, Ok("Hello macOS")).unwrap();
+        write_pipe_whisper_reply(&mut replies, Err("metal error")).unwrap();
+        let mut rcur = Cursor::new(&replies);
+        assert_eq!(read_pipe_whisper_reply(&mut rcur).unwrap(), Ok("Hello macOS".into()));
+        assert_eq!(read_pipe_whisper_reply(&mut rcur).unwrap(), Err("metal error".into()));
+
+        assert!(!should_pipe_idle_unload(
+            1,
+            std::time::Duration::from_secs(300),
+            PIPE_IDLE_UNLOAD_TIMEOUT,
+        ));
+        assert!(!should_pipe_idle_unload(
+            0,
+            std::time::Duration::from_secs(179),
+            PIPE_IDLE_UNLOAD_TIMEOUT,
+        ));
+        assert!(should_pipe_idle_unload(
+            0,
+            std::time::Duration::from_secs(180),
+            PIPE_IDLE_UNLOAD_TIMEOUT,
+        ));
     }
 }

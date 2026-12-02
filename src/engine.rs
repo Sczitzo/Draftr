@@ -3932,7 +3932,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 }
                 let settings = core.settings();
-                let allow_ctrl_v = settings.registered_hotkey.as_deref() != Some("ctrl+v");
+                let allow_ctrl_v = if cfg!(target_os = "macos") {
+                    settings.registered_hotkey.as_deref() != Some("cmd+v")
+                } else {
+                    settings.registered_hotkey.as_deref() != Some("ctrl+v")
+                };
                 match crate::winput::deliver_draft(&text, target, allow_ctrl_v, settings.restore_clipboard) {
                     Ok(crate::winput::Delivery::Confirmed) => core.set_status("Draft paste confirmed."),
                     Ok(_) => core.set_status("Draft sent to the original app."),
@@ -5191,7 +5195,11 @@ fn process_command(
             && !crate::winput::clipboard_recovery_pending()
             && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
-    let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
+    let allow_ctrl_v = if cfg!(target_os = "macos") {
+        s.registered_hotkey.as_deref() != Some("cmd+v")
+    } else {
+        s.registered_hotkey.as_deref() != Some("ctrl+v")
+    };
     if let Some(outcome) = save_and_deliver_command(
         core,
         voice_command,
@@ -5838,7 +5846,11 @@ fn process_dictation_into_delivery(
         target,
         clipboard,
         restore_clipboard: s.restore_clipboard,
-        allow_ctrl_v: s.registered_hotkey.as_deref() != Some("ctrl+v"),
+        allow_ctrl_v: if cfg!(target_os = "macos") {
+            s.registered_hotkey.as_deref() != Some("cmd+v")
+        } else {
+            s.registered_hotkey.as_deref() != Some("ctrl+v")
+        },
         destination: s.destination,
         captured_draft,
     })
@@ -6078,7 +6090,14 @@ fn save_and_deliver_with_store_and_fixes(
                 "sent to Windows · paste not confirmed".to_string()
             }
             Ok(Delivery::Copied) => {
-                core.set_outcome("Copied · Press Ctrl+V", 3.0);
+                core.set_outcome(
+                    if cfg!(target_os = "macos") {
+                        "Copied · Press \u{2318}V"
+                    } else {
+                        "Copied · Press Ctrl+V"
+                    },
+                    3.0,
+                );
                 core.cue(Cue::DeliveryMissed);
                 "copied to clipboard".to_string()
             }
@@ -6200,7 +6219,11 @@ mod offline_flow {
         assert_eq!(outcome.as_deref(), Some("copied to clipboard"));
         assert_eq!(copies.get(), 1);
         assert_eq!(core.shared.lock().unwrap().outcome.as_ref().map(|(message, _)| message.as_str()),
-            Some("Copied · Press Ctrl+V"));
+            Some(if cfg!(target_os = "macos") {
+                "Copied · Press \u{2318}V"
+            } else {
+                "Copied · Press Ctrl+V"
+            }));
         let history = storage::load_history();
         assert_eq!(history.last().unwrap().outcome, "copied to clipboard");
         let unverified = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
