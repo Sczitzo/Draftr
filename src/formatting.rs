@@ -1925,7 +1925,7 @@ fn is_in_repeated_negative_phrase(
 
     // When surviving words follow the dropped gap, require either an adjacent copy of the exact
     // phrase immediately before `gap_end` in `after_non_vocal`, a sentence boundary, or a comma
-    // followed by a surviving copy of the exact phrase within the same sentence.
+    // immediately followed (ignoring dropped/filler words) by a surviving copy in the same sentence.
     let has_adjacent_copy = mapped[gap_end]
         .and_then(|ai| after_nv_map.get(ai).copied().flatten())
         .is_some_and(|nv_idx| {
@@ -1943,16 +1943,29 @@ fn is_in_repeated_negative_phrase(
     if !comma_break {
         return false;
     }
-    let sent_end = ((gap_end + 1)..before_exp.len())
-        .find(|&idx| before_breaks[idx].sentence)
-        .unwrap_or(before_exp.len());
-    let rest_in_sentence: Vec<&str> = (gap_end..sent_end)
-        .filter(|&idx| mapped[idx].is_some() && !is_vocal_filler_word(&before_exp[idx]))
-        .map(|idx| before_exp[idx].as_str())
-        .collect();
-    rest_in_sentence
-        .windows(phrase.len())
-        .any(|w| w == phrase.as_slice())
+    let mut cursor = gap_end;
+    while cursor < before_exp.len()
+        && !(cursor > gap_end && before_breaks[cursor].sentence)
+        && (mapped[cursor].is_none() || is_tighten_filler(&before_exp[cursor]))
+    {
+        cursor += 1;
+    }
+    if cursor >= before_exp.len() || (cursor > gap_end && before_breaks[cursor].sentence) {
+        return false;
+    }
+    let mut next_words: Vec<&str> = Vec::with_capacity(phrase.len());
+    for idx in cursor..before_exp.len() {
+        if idx > cursor && before_breaks[idx].sentence {
+            break;
+        }
+        if mapped[idx].is_some() && !is_vocal_filler_word(&before_exp[idx]) {
+            next_words.push(before_exp[idx].as_str());
+            if next_words.len() == phrase.len() {
+                break;
+            }
+        }
+    }
+    next_words == phrase
 }
 
 fn all_dropped_negs_safe(
@@ -5892,8 +5905,16 @@ mod tests {
                 "I don't know what happened.",
             ),
             (
-                "I don't know, I know I don't know what happened.",
+                "I don't know. I know I don't know what happened.",
                 "I know I don't know what happened.",
+            ),
+            (
+                "I don't think, I don't think we should.",
+                "I don't think we should.",
+            ),
+            (
+                "I don't know, honestly, I don't know what happened.",
+                "Honestly, I don't know what happened.",
             ),
             (
                 "I wouldn't've done that. Honestly, I wouldn't've done that.",
@@ -5950,6 +5971,15 @@ mod tests {
             ("I didn't say, he stole it. I didn't say that.", "He stole it. I didn't say that."),
             ("I didn't know, he stole it. I didn't know that.", "He stole it. I didn't know that."),
             ("I didn't delete, the database. I didn't delete the logs.", "The database. I didn't delete the logs."),
+            (
+                "I didn't say, he stole it, and I didn't say she did either.",
+                "He stole it, and I didn't say she did either.",
+            ),
+            (
+                "I didn't delete, the database, and I didn't delete the logs.",
+                "The database, and I didn't delete the logs.",
+            ),
+            ("I didn't know, he lied I didn't know why.", "He lied I didn't know why."),
             ("You can't not go.", "You can't go."),
             ("I don't not want that.", "I don't want that."),
             ("I didn't not like it.", "I didn't like it."),
