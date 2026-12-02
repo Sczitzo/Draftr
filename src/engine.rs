@@ -30,7 +30,7 @@ pub enum Phase {
     Working,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineState {
     Loading,
     Ready(String),
@@ -1533,11 +1533,8 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
             crate::local_llm::any_installed_model_id()
         };
         if let Some(target_id) = target_id {
-            if let Ok(ep) = crate::local_llm::supervisor()
-                .ensure_ready(target_id, settings.local_ai_idle_unload_secs)
-            {
-                drop(ep);
-            }
+            let _ = crate::local_llm::supervisor()
+                .ensure_ready(target_id, settings.local_ai_idle_unload_secs);
         }
     } else {
         cleanup::prepare_local_model(&settings.ollama_url, &settings.local_model);
@@ -2137,11 +2134,7 @@ fn finalize_command_replacement(
     }
 }
 
-fn record_ollama_models_probe(core: &Core, result: Result<Vec<String>, String>) -> bool {
-    record_ollama_models_probe_with_fallback(core, result, Vec::new())
-}
-
-fn record_ollama_models_probe_with_fallback(
+fn record_ollama_models_probe(
     core: &Core,
     result: Result<Vec<String>, String>,
     disk_fallback: Vec<String>,
@@ -2906,7 +2899,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
         let s_warm = s.clone();
         let c = core.clone();
         std::thread::spawn(move || {
-            let has_models = record_ollama_models_probe_with_fallback(
+            let has_models = record_ollama_models_probe(
                 &c,
                 cleanup::ollama_models(&s_warm.ollama_url),
                 cleanup::installed_ollama_models_on_disk(),
@@ -4222,58 +4215,20 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
     }
 }
 
-fn vocab_norm_compact(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '-' | '_' | '\'' | '’'))
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
-    let n = a.len();
-    let m = b.len();
-    if n == 0 {
-        return m;
-    }
-    if m == 0 {
-        return n;
-    }
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=n {
-        for j in 1..=m {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1)
-                .min(d[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(d[i - 2][j - 2] + 1);
-            }
-            d[i][j] = best;
-        }
-    }
-    d[n][m]
-}
-
 fn vocab_could_match_raw(vocab: &str, raw: &str) -> bool {
     let entries = crate::storage::vocab_words(vocab);
     if entries.is_empty() {
         return false;
     }
     let raw_lower = raw.to_lowercase();
-    let raw_norm = vocab_norm_compact(raw);
+    let raw_norm = crate::formatting::vocab_norm(raw);
     let tokens: Vec<String> = raw
         .split(|c: char| {
             c.is_whitespace() || matches!(c, '—' | '–' | '/' | ',' | ';' | ':' | '(' | ')' | '[' | ']')
         })
         .map(|t| {
             t.trim_matches(|c: char| {
-                !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '-' | '.' | '_' | '+')
+                !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '-' | '.' | '_' | '+' | '#')
             })
         })
         .filter(|t| !t.is_empty())
@@ -4283,28 +4238,28 @@ fn vocab_could_match_raw(vocab: &str, raw: &str) -> bool {
         .iter()
         .map(|t| {
             let base = t.strip_suffix("'s").or_else(|| t.strip_suffix("’s")).unwrap_or(t);
-            vocab_norm_compact(base)
+            crate::formatting::vocab_norm(base)
         })
         .collect();
 
     for entry in entries {
         let v_lower = entry.to_lowercase();
-        let v_norm = vocab_norm_compact(&entry);
-        let v_chars: Vec<char> = v_norm.chars().collect();
-        if v_chars.len() >= 4 {
+        let v_norm = crate::formatting::vocab_norm(&entry);
+        let v_len = v_norm.chars().count();
+        if v_len >= 4 {
             if raw_lower.contains(&v_lower) || raw_norm.contains(&v_norm) {
                 return true;
             }
+            let max_span = entry.split_whitespace().count().saturating_add(1).clamp(3, 6);
             for start in 0..token_norms.len() {
                 let mut joined = String::new();
-                for span in 0..3 {
+                for span in 0..max_span {
                     if start + span >= token_norms.len() {
                         break;
                     }
                     joined.push_str(&token_norms[start + span]);
-                    let j_chars: Vec<char> = joined.chars().collect();
-                    if j_chars.len().abs_diff(v_chars.len()) <= 2
-                        && damerau_levenshtein(&j_chars, &v_chars) <= 2
+                    if joined.chars().count().abs_diff(v_len) <= 2
+                        && crate::formatting::damerau_levenshtein(&joined, &v_norm) <= 2
                     {
                         return true;
                     }
@@ -4316,6 +4271,22 @@ fn vocab_could_match_raw(vocab: &str, raw: &str) -> bool {
         }) || (!v_norm.is_empty() && token_norms.iter().any(|t| t == &v_norm))
         {
             return true;
+        } else if !v_norm.is_empty() && v_len >= 2 {
+            for start in 0..token_norms.len() {
+                if token_norms[start].chars().count() != 1 {
+                    continue;
+                }
+                let mut letters = token_norms[start].clone();
+                for next in &token_norms[start + 1..] {
+                    if next.chars().count() != 1 || letters.chars().count() >= v_len {
+                        break;
+                    }
+                    letters.push_str(next);
+                    if letters == v_norm {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -6764,7 +6735,7 @@ mod offline_flow {
         assert!(!is_already_clean_short(&tighten, "Run the unit tests now."));
 
         let with_vocab = Settings {
-            vocab: "Parakeet, AI, GitHub Actions".into(),
+            vocab: "Parakeet, AI, MCP, C#, GitHub Actions, Model Context Protocol Server".into(),
             ..clean_settings
         };
         assert!(
@@ -6780,7 +6751,10 @@ mod offline_flow {
             "Run parakit now.",
             "Run para keet now.",
             "Use AI here.",
+            "Use M C P here.",
+            "Use C# here.",
             "Check git hub actions now.",
+            "Check model context protocol saver.",
         ] {
             assert!(
                 !is_already_clean_short(&with_vocab, vocab_hit),
@@ -7689,7 +7663,7 @@ mod tests {
     fn ollama_available_tracks_reachability_even_with_zero_models() {
         let (core, events) = Core::new(Settings::default(), true);
 
-        assert!(!record_ollama_models_probe(&core, Ok(Vec::new())));
+        assert!(!record_ollama_models_probe(&core, Ok(Vec::new()), Vec::new()));
         assert!(matches!(
             events.try_recv(),
             Ok(UiEvent::Models { models, available: true }) if models.is_empty()
@@ -7697,7 +7671,8 @@ mod tests {
 
         assert!(record_ollama_models_probe(
             &core,
-            Ok(vec!["qwen3.5:2b".into()])
+            Ok(vec!["qwen3.5:2b".into()]),
+            Vec::new(),
         ));
         assert!(matches!(
             events.try_recv(),
@@ -7706,7 +7681,8 @@ mod tests {
 
         assert!(!record_ollama_models_probe(
             &core,
-            Err("connection refused".into())
+            Err("connection refused".into()),
+            Vec::new(),
         ));
         assert!(matches!(
             events.try_recv(),

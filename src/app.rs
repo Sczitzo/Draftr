@@ -1489,6 +1489,7 @@ impl DraftrApp {
                                     .contains(&self.settings.local_ai_model_id)
                             {
                                 self.settings.local_ai_model_id = id.to_owned();
+                                self.persist();
                             }
                         }
                     }
@@ -4086,6 +4087,7 @@ impl DraftrApp {
                 UiAction::SetLocalAiModelId(id) => {
                     self.settings.local_ai_model_id = id;
                     self.refresh_local_llm_installed();
+                    self.cached_diagnostics_summary = None;
                 }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
                     self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
@@ -4265,6 +4267,7 @@ impl DraftrApp {
             Some((t, until)) if Instant::now() < *until => Some(t.clone()),
             _ => None,
         };
+        let engine_changed = self.snap.engine != sh.engine;
         self.snap = Snap {
             phase: sh.phase,
             started: sh.started,
@@ -4278,6 +4281,9 @@ impl DraftrApp {
             outcome,
         };
         drop(sh);
+        if engine_changed {
+            self.cached_diagnostics_summary = None;
+        }
         self.file_import = self.core.file_import_snapshot();
         if let Some(job) = &self.active_lab_job {
             if !job.json_output {
@@ -11212,6 +11218,7 @@ mod close_policy_tests {
         app.settings.cleanup = true;
         app.settings.local_model = "qwen3.5:4b".into();
         app.installed_local_llm_ids.insert("qwen2.5-1.5b".into());
+        app.installed_local_llm_ids.insert("qwen3-4b".into());
         app.settings.local_ai_model_id = "qwen2.5-1.5b".into();
 
         app.handle_actions(
@@ -11223,6 +11230,26 @@ mod close_policy_tests {
         assert!(app
             .diagnostics_summary_cached()
             .contains("qwen2.5-1.5b (Built-in AI)"));
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLocalAiModelId("qwen3-4b".into())],
+        );
+        assert!(app
+            .diagnostics_summary_cached()
+            .contains("qwen3-4b (Built-in AI)"));
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetTheme(crate::theme::ThemeId::VellumGraph)],
+        );
+        assert_eq!(app.build_diagnostic_context(false).theme_label, "Vellum graph");
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLayout(crate::theme::LayoutId::Compact)],
+        );
+        assert_eq!(app.build_diagnostic_context(false).layout_label, "Compact");
 
         app.handle_actions(
             &ctx,

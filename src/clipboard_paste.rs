@@ -1035,11 +1035,10 @@ fn reconcile_pending_for_new_paste(
     owner: HWND,
     current_owner: HWND,
     current_seq: u32,
+    active_seq: u32,
 ) -> Option<Snapshot> {
     let item = pending.take()?;
-    let still_untouched =
-        current_seq == item.delivery_seq && (!item.require_owner || current_owner == owner);
-    if still_untouched {
+    if is_pending_still_live(&item, Some(owner), current_owner, current_seq, active_seq) {
         Some(item.saved)
     } else {
         None
@@ -1053,10 +1052,20 @@ fn is_pending_still_live(
     current_seq: u32,
     active_seq: u32,
 ) -> bool {
+    let owned_by_us = owner.is_some_and(|o| current_owner == o);
     let seq_matches =
-        current_seq == item.delivery_seq || (active_seq != 0 && current_seq == active_seq);
-    let owner_matches = !item.require_owner || owner.is_some_and(|o| current_owner == o);
+        current_seq == item.delivery_seq || (active_seq != 0 && current_seq == active_seq && owned_by_us);
+    let owner_matches = !item.require_owner || owned_by_us;
     seq_matches && owner_matches
+}
+
+fn should_defer_stale_clear(
+    owner: Option<HWND>,
+    current_owner: HWND,
+    has_active: bool,
+    clipboard_open_now: bool,
+) -> bool {
+    owner.is_some_and(|o| current_owner == o) && (has_active || clipboard_open_now)
 }
 
 fn clear_stale_pending_locked(
@@ -1089,6 +1098,12 @@ fn check_and_clear_stale_pending_locked() -> bool {
         .map(|s| s.hwnd as HWND)
         .filter(|h| !h.is_null());
     let current_owner = unsafe { GetClipboardOwner() };
+    let has_active = ACTIVE.lock().unwrap().is_some();
+    let clipboard_open_now = !unsafe { GetOpenClipboardWindow() }.is_null();
+    // Avoid racing WM_RENDERFORMAT between SetClipboardData() and delivery.sequence update.
+    if should_defer_stale_clear(owner, current_owner, has_active, clipboard_open_now) {
+        return true;
+    }
     let current_seq = unsafe { GetClipboardSequenceNumber() };
     let active_seq = active_sequence();
     let live = clear_stale_pending_locked(
@@ -1198,16 +1213,12 @@ fn deliver_with_html(
                 let current_owner = unsafe { GetClipboardOwner() };
                 let current_seq = unsafe { GetClipboardSequenceNumber() };
                 let active_seq = active_sequence();
-                if let Some(item) = pending_guard.as_mut() {
-                    if active_seq != 0 && current_seq == active_seq && current_owner == owner {
-                        item.delivery_seq = active_seq;
-                    }
-                }
                 reconcile_pending_for_new_paste(
                     &mut pending_guard,
                     owner,
                     current_owner,
                     current_seq,
+                    active_seq,
                 )
             }
         };
@@ -1284,7 +1295,6 @@ fn deliver_with_html(
 
     if sent_count == 0 {
         let mut restored_clean = false;
-        let mut foreign_replaced = false;
         // Nothing was injected. Restore the user's clipboard immediately if we still own it.
         {
             if let Some(_clip) = OpenClip::acquire(owner) {
@@ -1308,7 +1318,6 @@ fn deliver_with_html(
                 } else {
                     // Another app already replaced the clipboard; never record its sequence as ours.
                     *ACTIVE.lock().unwrap() = None;
-                    foreign_replaced = true;
                 }
             } else {
                 // Clipboard busy: keep ACTIVE alive so WM_RENDERFORMAT never serves NULL, and hold saved in PENDING.
@@ -1319,9 +1328,6 @@ fn deliver_with_html(
         if restored_clean {
             *LAST_SELF_RESTORE_SEQ.lock().unwrap() = Some(unsafe { GetClipboardSequenceNumber() });
             return Err(DeliveryError::NotSent(reason));
-        }
-        if foreign_replaced {
-            return Err(DeliveryError::NotSentKeepClipboard(reason));
         }
         return Err(DeliveryError::NotSentKeepClipboard(reason));
     }
@@ -2796,7 +2802,7 @@ mod tests {
 
         // 1. None stays None.
         let mut none_pending: Option<PendingRecovery> = None;
-        assert_eq!(reconcile_pending_for_new_paste(&mut none_pending, owner, owner, 100), None);
+        assert_eq!(reconcile_pending_for_new_paste(&mut none_pending, owner, owner, 100, 0), None);
         assert!(none_pending.is_none());
 
         // 2. Stale sequence clears PENDING and returns None so new paste snapshots current clipboard.
@@ -2805,7 +2811,7 @@ mod tests {
             delivery_seq: 100,
             require_owner: true,
         });
-        assert_eq!(reconcile_pending_for_new_paste(&mut stale_seq, owner, owner, 101), None);
+        assert_eq!(reconcile_pending_for_new_paste(&mut stale_seq, owner, owner, 101, 0), None);
         assert!(stale_seq.is_none());
 
         // 3. Foreign owner with require_owner == true clears PENDING and returns None.
@@ -2814,7 +2820,7 @@ mod tests {
             delivery_seq: 100,
             require_owner: true,
         });
-        assert_eq!(reconcile_pending_for_new_paste(&mut foreign, owner, foreign_owner, 100), None);
+        assert_eq!(reconcile_pending_for_new_paste(&mut foreign, owner, foreign_owner, 100, 100), None);
         assert!(foreign.is_none());
 
         // 4. Unconfirmed still-owned dictation carries original snapshot forward and clears PENDING.
@@ -2824,22 +2830,58 @@ mod tests {
             require_owner: true,
         });
         assert_eq!(
-            reconcile_pending_for_new_paste(&mut still_ours, owner, owner, 100),
+            reconcile_pending_for_new_paste(&mut still_ours, owner, owner, 100, 0),
             Some(original_snap.clone())
         );
         assert!(still_ours.is_none());
 
-        // 5. Command-mode recovery (require_owner == false) carries forward when seq matches, even with foreign owner.
+        // 5. Still-owned dictation where WM_RENDERFORMAT bumped active_seq carries forward.
+        let mut bumped_ours = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 100,
+            require_owner: true,
+        });
+        assert_eq!(
+            reconcile_pending_for_new_paste(&mut bumped_ours, owner, owner, 101, 101),
+            Some(original_snap.clone())
+        );
+        assert!(bumped_ours.is_none());
+
+        // 6. Command-mode recovery (require_owner == false) carries forward when seq matches delivery_seq,
+        //    but does NOT match active_seq under a foreign owner.
         let mut cmd_live = Some(PendingRecovery {
             saved: original_snap.clone(),
             delivery_seq: 200,
             require_owner: false,
         });
         assert_eq!(
-            reconcile_pending_for_new_paste(&mut cmd_live, owner, foreign_owner, 200),
-            Some(original_snap)
+            reconcile_pending_for_new_paste(&mut cmd_live, owner, foreign_owner, 200, 0),
+            Some(original_snap.clone())
         );
         assert!(cmd_live.is_none());
+
+        let mut cmd_foreign_active = Some(PendingRecovery {
+            saved: original_snap,
+            delivery_seq: 200,
+            require_owner: false,
+        });
+        assert_eq!(
+            reconcile_pending_for_new_paste(&mut cmd_foreign_active, owner, foreign_owner, 201, 201),
+            None
+        );
+        assert!(cmd_foreign_active.is_none());
+    }
+
+    #[test]
+    fn should_defer_stale_clear_guards_active_and_open_owned_clipboard() {
+        let owner = 0x1234usize as HWND;
+        let foreign_owner = 0x5678usize as HWND;
+
+        assert!(should_defer_stale_clear(Some(owner), owner, true, false));
+        assert!(should_defer_stale_clear(Some(owner), owner, false, true));
+        assert!(!should_defer_stale_clear(Some(owner), owner, false, false));
+        assert!(!should_defer_stale_clear(Some(owner), foreign_owner, true, true));
+        assert!(!should_defer_stale_clear(None, owner, true, true));
     }
 
     #[test]

@@ -1292,7 +1292,7 @@ mod imp {
         let mut il_len = 0u32;
         unsafe { GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut il_len) };
         if il_len as usize >= std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
-            let mut buf = vec![0u8; il_len as usize];
+            let mut buf = vec![0u64; (il_len as usize).div_ceil(std::mem::size_of::<u64>())];
             let il_ok = unsafe {
                 GetTokenInformation(
                     token,

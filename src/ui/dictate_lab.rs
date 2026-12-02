@@ -163,18 +163,9 @@ pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
         && st.runtime_installed
         && !view.installed_local_llm_ids.is_empty()
     {
-        let model_name = if view
-            .installed_local_llm_ids
-            .contains(&view.settings.local_ai_model_id)
-        {
-            crate::local_llm::find_catalog_entry(&view.settings.local_ai_model_id)
-                .map(|e| e.name.to_owned())
-        } else {
-            crate::local_llm::LOCAL_LLM_CATALOG
-                .iter()
-                .find(|e| view.installed_local_llm_ids.contains(e.id))
-                .map(|e| e.name.to_owned())
-        };
+        let model_name =
+            crate::local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
+                .map(|e| e.name.to_owned());
         LocalAiStripState::ReadyIdle {
             label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
             model_name,
