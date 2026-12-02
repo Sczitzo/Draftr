@@ -23,6 +23,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.6.2",
+        date: "December 2026",
+        summary: "Bottom-border Settings summary cards with centered values and DPI border polish",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Bottom-border Settings summary cards",
+                detail: "Centers card titles cleanly along a notched bottom border while centering keycaps and active values inside each quick-summary chip.",
+            },
+            ReleaseHighlight {
+                title: "Crisp DPI border alignment & Compact spacing",
+                detail: "Pixel-snaps card fills to notched strokes for sharp 1px lines at 125%/150% DPI and reserves clean descender clearance in 2×2 Compact mode.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.6.1",
         date: "December 2026",
         summary: "In-app What's New highlights modal and signed pre-update release summaries",
