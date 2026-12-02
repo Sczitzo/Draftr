@@ -14,6 +14,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "../release_notes.rs"]
+mod release_notes;
+
 const MIN_EXE_BYTES: u64 = 1024;
 const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NOTES_CHARS: usize = 160;
@@ -36,6 +39,15 @@ fn sanitize_notes(raw: &str) -> String {
         }
     }
     out.trim().to_owned()
+}
+
+fn resolve_notes(version: &str, explicit_notes: Option<&str>) -> String {
+    if let Some(n) = explicit_notes.map(str::trim).filter(|s| !s.is_empty()) {
+        return n.to_owned();
+    }
+    release_notes::for_version(version)
+        .map(|entry| entry.summary.to_owned())
+        .unwrap_or_default()
 }
 
 fn canonical_payload(version: &str, asset: &str, size: u64, sha256: &str, notes: &str) -> String {
@@ -240,7 +252,7 @@ fn main() {
             let mut asset = String::from("Draftr.exe");
             let mut exe: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
-            let mut notes = String::new();
+            let mut explicit_notes: Option<String> = None;
             while let Some(a) = args.next() {
                 match a.as_str() {
                     "--key" => key = args.next(),
@@ -260,13 +272,14 @@ fn main() {
                     }
                     "--exe" => exe = args.next().map(PathBuf::from),
                     "--out" => out = args.next().map(PathBuf::from),
-                    "--notes" => notes = args.next().unwrap_or_default(),
+                    "--notes" => explicit_notes = Some(args.next().unwrap_or_default()),
                     other => {
                         eprintln!("Unknown flag: {other}");
                         std::process::exit(2);
                     }
                 }
             }
+            let notes = resolve_notes(&version, explicit_notes.as_deref());
             match (exe, out) {
                 (Some(e), Some(o)) => sign(key.as_deref(), &version, &asset, &e, &o, &notes),
                 _ => Err(
@@ -326,5 +339,17 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_notes_defaults_to_release_summary_and_respects_override() {
+        let auto = resolve_notes(env!("CARGO_PKG_VERSION"), None);
+        assert!(!auto.is_empty());
+        assert_eq!(auto, release_notes::current().summary);
+        assert_eq!(resolve_notes(env!("CARGO_PKG_VERSION"), Some("   ")), auto);
+        assert_eq!(
+            resolve_notes(env!("CARGO_PKG_VERSION"), Some("Custom note")),
+            "Custom note"
+        );
     }
 }

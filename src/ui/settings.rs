@@ -5378,12 +5378,18 @@ fn render_system_updates_card(
                     widgets::secondary_btn(ui, p, "Checking…", false);
                 }
                 UpdatePhase::Available(_) => {
-                    if widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
-                        actions.push(UiAction::InstallAppUpdate);
-                    }
-                    if widgets::ghost_btn(ui, p, "Recheck", true).clicked() {
-                        actions.push(UiAction::CheckAppUpdates);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
+                            actions.push(UiAction::InstallAppUpdate);
+                        }
+                        if widgets::ghost_btn(ui, p, "Recheck", true).clicked() {
+                            actions.push(UiAction::CheckAppUpdates);
+                        }
+                        if widgets::ghost_btn(ui, p, "What's new", true).clicked() {
+                            actions.push(UiAction::OpenWhatsNew);
+                        }
+                    });
                 }
                 UpdatePhase::Downloading { .. } => {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
@@ -5397,9 +5403,15 @@ fn render_system_updates_card(
                     }
                 }
                 UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error(_) => {
-                    if widgets::secondary_btn(ui, p, "Check for updates", true).clicked() {
-                        actions.push(UiAction::CheckAppUpdates);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::secondary_btn(ui, p, "Check for updates", true).clicked() {
+                            actions.push(UiAction::CheckAppUpdates);
+                        }
+                        if widgets::ghost_btn(ui, p, "What's new", true).clicked() {
+                            actions.push(UiAction::OpenWhatsNew);
+                        }
+                    });
                 }
             },
         );

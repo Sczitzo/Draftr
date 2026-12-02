@@ -31,6 +31,7 @@ mod media_duck;
 mod meeting;
 mod meeting_qa;
 mod models;
+mod release_notes;
 mod scratchpad;
 mod screen_capture;
 mod settings_bridge;
@@ -208,6 +209,7 @@ fn main() -> eframe::Result<()> {
         apply_cold_start_deeplink(uri, &mut opts);
     }
     opts.opened_by_deeplink = deeplink_uri.is_some();
+    opts.after_update = after_update_pid.is_some();
     let report_profile = opts.ui_check.clone()
         .or_else(|| opts.screenshot.as_ref().map(|file| file.with_extension("profile")))
         .unwrap_or_else(storage::data_dir);
@@ -252,6 +254,7 @@ fn main() -> eframe::Result<()> {
     let start_minimized = !preview
         && opts.hardware_trial.is_none()
         && !is_fresh_install
+        && after_update_pid.is_none()
         && settings.start_minimized_to_tray
         && deeplink_uri.is_none();
     if opts.hardware_trial.is_some() || start_minimized {

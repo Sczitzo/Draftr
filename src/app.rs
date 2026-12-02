@@ -238,6 +238,7 @@ pub struct LaunchOptions {
     pub is_fresh_install: bool,
     pub dictation_only: Option<bool>,
     pub opened_by_deeplink: bool,
+    pub after_update: bool,
 }
 
 #[derive(Clone)]
@@ -364,6 +365,7 @@ enum PCmd {
     ToggleMeeting,
     ReloadEngine,
     CheckUpdates,
+    OpenWhatsNew,
     ReportBug,
     ShareFeedback,
     CopyHistory(String),
@@ -572,6 +574,7 @@ pub struct DraftrApp {
     quitting: bool,
     hide_test: Option<(Instant, u32)>,
     show_mode_picker: bool,
+    show_whats_new: bool,
     pending_start_hidden: bool,
 }
 
@@ -870,9 +873,22 @@ impl DraftrApp {
             && !settings.mode_chosen
             && !preview
             && opts.hardware_trial.is_none();
+        let show_whats_new = !preview
+            && opts.hardware_trial.is_none()
+            && !show_mode_picker
+            && crate::release_notes::should_show_whats_new(
+                opts.is_fresh_install,
+                opts.after_update,
+                &settings.last_seen_version,
+                updater::CURRENT_VERSION,
+            );
+        if opts.is_fresh_install && !preview && settings.last_seen_version.is_empty() {
+            settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
+        }
         let pending_start_hidden = !preview
             && opts.hardware_trial.is_none()
             && !show_mode_picker
+            && !opts.after_update
             && settings.start_minimized_to_tray
             && tray.is_some()
             && !opts.opened_by_deeplink;
@@ -1023,6 +1039,7 @@ impl DraftrApp {
             quitting: false,
             hide_test: None,
             show_mode_picker,
+            show_whats_new,
             pending_start_hidden,
         };
         if opts
@@ -3506,6 +3523,19 @@ impl DraftrApp {
                 UiAction::SetAutoCheckUpdates(v) => {
                     self.settings.auto_check_updates = v;
                 }
+                UiAction::OpenWhatsNew => {
+                    self.show_whats_new = true;
+                }
+                UiAction::OpenReleaseNotesUrl(ver) => {
+                    if self.preview() {
+                        self.toast("Sample mode skips opening external links.");
+                    } else {
+                        let url = crate::release_notes::release_url(&ver);
+                        if let Err(err) = crate::diagnostics::open_approved_github_url(&url) {
+                            self.toast(err);
+                        }
+                    }
+                }
 
                 // Hotkey modal
                 UiAction::HotkeyModalCaptureKey(val) => {
@@ -5012,7 +5042,7 @@ impl DraftrApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.hotkey_modal.open || self.show_mode_picker {
+        if self.hotkey_modal.open || self.show_mode_picker || self.show_whats_new {
             return;
         }
         let full_ws = !self.settings.dictation_only;
@@ -6193,6 +6223,188 @@ impl DraftrApp {
         }
     }
 
+    fn dismiss_whats_new(&mut self) {
+        self.show_whats_new = false;
+        self.settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
+        if !self.preview() {
+            self.persist();
+        }
+    }
+
+    fn render_whats_new_modal(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !self.show_whats_new {
+            return;
+        }
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let screen = ctx.screen_rect();
+        let mut dismiss = esc_pressed;
+
+        egui::Area::new(egui::Id::new("draftr_whats_new_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
+                if bg_resp.clicked() {
+                    dismiss = true;
+                }
+            });
+
+        let entry = crate::release_notes::current();
+        let win_w = (screen.width() - 32.0).clamp(280.0, 520.0);
+        let scroll_max_h = (screen.height() - 190.0).clamp(150.0, 360.0);
+
+        egui::Window::new("What's new in Draftr")
+            .id(egui::Id::new("draftr_whats_new_modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_width(500.0)
+            .max_width(540.0)
+            .default_height(360.0)
+            .max_height(560.0)
+            .frame(
+                Frame::default()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.5_f32, p.accent))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (win_w - 32.0).max(240.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                // Header row (no Frame inside right_to_left)
+                ui.horizontal(|ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    ui::widgets::draw_icon(
+                        ui.painter(),
+                        ic_r,
+                        ui::widgets::Icon::Sparkle,
+                        p.accent,
+                    );
+                    ui.label(
+                        RichText::new("What's new in Draftr")
+                            .size(18.0)
+                            .strong()
+                            .color(p.fg),
+                    );
+                    ui::widgets::badge(
+                        ui,
+                        p,
+                        &format!("v{}", entry.version),
+                        Some(p.accent),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (xr, xresp) =
+                            ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        ui::widgets::draw_close_x(
+                            ui.painter(),
+                            xr,
+                            if xresp.hovered() { p.fg } else { p.muted },
+                        );
+                        if xresp
+                            .on_hover_text("Close")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} · {}", entry.date, entry.summary))
+                            .size(12.2)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        for (idx, item) in entry.highlights.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(8.0);
+                            }
+                            Frame::default()
+                                .fill(p.card_fill())
+                                .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width((inner_w - 26.0).max(180.0));
+                                    ui.horizontal(|ui| {
+                                        let (cr, _) = ui.allocate_exact_size(
+                                            vec2(14.0, 14.0),
+                                            Sense::hover(),
+                                        );
+                                        ui::widgets::draw_icon(
+                                            ui.painter(),
+                                            cr,
+                                            ui::widgets::Icon::Check,
+                                            p.accent,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(item.title)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(item.detail)
+                                                .size(12.2)
+                                                .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui::widgets::hline_soft(ui, p);
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    if ui::widgets::ghost_btn(ui, p, "Full notes on GitHub", true).clicked() {
+                        actions.push(UiAction::OpenReleaseNotesUrl(entry.version.to_owned()));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui::widgets::primary_btn(ui, p, "Got it", true).clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+
+        if dismiss {
+            self.dismiss_whats_new();
+        }
+    }
+
     fn render_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
         if self.settings.dictation_only {
             return self.render_dictation_only_shell(ctx, p);
@@ -7161,6 +7373,7 @@ impl DraftrApp {
         }
 
         self.render_mode_picker_modal(ctx, p);
+        self.render_whats_new_modal(ctx, p, actions);
 
         // Toast pill at bottom-right
         if let Some(msg) = toast_owned.as_deref() {
@@ -7404,6 +7617,7 @@ impl DraftrApp {
         }
         cmds.push(("Action", "Reload speech engine".into(), PCmd::ReloadEngine));
         cmds.push(("Action", "Check for updates".into(), PCmd::CheckUpdates));
+        cmds.push(("Action", "What's new in Draftr".into(), PCmd::OpenWhatsNew));
         cmds.push(("Action", "Report a bug".into(), PCmd::ReportBug));
         cmds.push(("Action", "Share feedback".into(), PCmd::ShareFeedback));
         if !dict_only && self.core.tts_speaking() {
@@ -7671,6 +7885,9 @@ impl DraftrApp {
                         self.settings_ui.section = SettingsSection::System;
                         self.updater.check_async(Duration::ZERO, false);
                     }
+                }
+                PCmd::OpenWhatsNew => {
+                    self.show_whats_new = true;
                 }
                 PCmd::ReportBug => {
                     self.handle_actions(ctx, vec![UiAction::OpenBugReport]);
@@ -9806,6 +10023,7 @@ mod close_policy_tests {
             quitting: false,
             hide_test: None,
             show_mode_picker: false,
+            show_whats_new: false,
             pending_start_hidden: false,
         };
         app.sync_lab_ui();
@@ -13029,6 +13247,137 @@ mod close_policy_tests {
             })
             .unwrap_or_default();
         assert_eq!(mins, vec![vec2(480.0, 560.0)]);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn whats_new_modal_renders_cleanly_at_desk_and_compact_and_dismisses_persisting_version() {
+        use crate::ui::UiAction;
+        use eframe::egui::{self, vec2, Pos2, Rect};
+
+        fn gather_texts(shape: &egui::Shape, out: &mut Vec<(Pos2, String)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.pos, t.galley.text().to_owned())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        gather_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("whats-new-modal");
+        let mut app = make_test_app(&path);
+        app.show_whats_new = true;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = app.settings.theme.palette();
+        let entry = crate::release_notes::current();
+
+        // 1. Renders cleanly at Desk (920x760) and Compact (480x760) with pinned footer CTAs above fold.
+        for size in [vec2(920.0, 760.0), vec2(480.0, 760.0)] {
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.render_shell(ctx, &p);
+                    },
+                );
+                texts.clear();
+                for c in &out.shapes {
+                    gather_texts(&c.shape, &mut texts);
+                }
+            }
+            for expected in [
+                "What's new in Draftr",
+                &format!("v{}", entry.version),
+                entry.highlights[0].title,
+                "Full notes on GitHub",
+                "Got it",
+            ] {
+                let pos = texts
+                    .iter()
+                    .find(|(_, t)| t.contains(expected))
+                    .map(|(pos, _)| *pos)
+                    .unwrap_or_else(|| panic!("modal at {size:?} missing '{expected}'"));
+                assert!(
+                    pos.x <= size.x - 12.0 && pos.y <= size.y - 12.0,
+                    "'{expected}' at {pos:?} overflowed {size:?}"
+                );
+            }
+            for (_, t) in &texts {
+                for ch in ['✓', '▾'] {
+                    assert!(!t.contains(ch), "modal rendered missing-glyph char {ch:?} in {t:?}");
+                }
+            }
+        }
+
+        // 2. Clicking "Got it" dismisses modal and persists current version to settings.last_seen_version.
+        let mut texts = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        for c in &out.shapes {
+            gather_texts(&c.shape, &mut texts);
+        }
+        let got_it = texts
+            .iter()
+            .find(|(_, t)| t == "Got it")
+            .map(|(pos, _)| egui::pos2(pos.x + 12.0, pos.y + 6.0))
+            .expect("Got it CTA position");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                events: vec![
+                    egui::Event::PointerMoved(got_it),
+                    egui::Event::PointerButton {
+                        pos: got_it,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: got_it,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        assert!(!app.show_whats_new);
+        assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+
+        // 3. Reopening via UiAction::OpenWhatsNew works anytime.
+        app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
+        assert!(app.show_whats_new);
 
         remove_test_profile(&path);
     }
