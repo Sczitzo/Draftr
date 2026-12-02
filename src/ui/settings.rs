@@ -264,6 +264,47 @@ fn render_workbench_tab(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Paints a rounded rectangle border whose bottom edge opens into a centered gap of half-width
+/// `gap_half` so an inline title can straddle the bottom stroke without obscuring the canvas grid.
+fn paint_bottom_notched_border(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    gap_half: f32,
+    stroke: Stroke,
+) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let gh = gap_half.clamp(0.0, (rect.width() * 0.5 - r - 3.0).max(0.0));
+    let cx = rect.center().x;
+    let x0 = rect.left();
+    let y0 = rect.top();
+    let x1 = rect.right();
+    let y1 = rect.bottom();
+
+    let arc_steps = 6usize;
+    let mut pts = Vec::with_capacity(4 * (arc_steps + 1) + 2);
+    pts.push(pos2(cx - gh, y1));
+
+    let push_arc = |pts: &mut Vec<egui::Pos2>, c: egui::Pos2, a0: f32, a1: f32| {
+        for i in 0..=arc_steps {
+            let t = i as f32 / arc_steps as f32;
+            let a = a0 + (a1 - a0) * t;
+            pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+        }
+    };
+
+    // Bottom-left, top-left, top-right, bottom-right corners clockwise in screen coordinates.
+    push_arc(&mut pts, pos2(x0 + r, y1 - r), FRAC_PI_2, PI);
+    push_arc(&mut pts, pos2(x0 + r, y0 + r), PI, PI + FRAC_PI_2);
+    push_arc(&mut pts, pos2(x1 - r, y0 + r), PI + FRAC_PI_2, TAU);
+    push_arc(&mut pts, pos2(x1 - r, y1 - r), 0.0, FRAC_PI_2);
+    pts.push(pos2(cx + gh, y1));
+
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
 fn render_setup_strip(
     ui: &mut Ui,
     p: &Palette,
@@ -319,8 +360,13 @@ fn render_setup_strip(
             ui.spacing_mut().item_spacing.x = gap;
             for &(k, v, target) in row {
                 let is_cur_sec = state.section == target;
-                let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, 46.0), Sense::click());
+                // Reserve 8px below the 46px card box for 11pt segoeui.ttf descenders on the bottom-border title.
+                let (slot_rect, resp) = ui.allocate_exact_size(vec2(chip_w, 54.0), Sense::click());
                 let painter = ui.painter();
+                let card_rect = egui::emath::GuiRounding::round_to_pixels(
+                    egui::Rect::from_min_size(slot_rect.min, vec2(chip_w, 46.0)),
+                    painter.pixels_per_point(),
+                );
                 let fill = if resp.hovered() {
                     p.surface2
                 } else {
@@ -333,22 +379,40 @@ fn render_setup_strip(
                 } else {
                     p.line_faint()
                 };
-                painter.rect_filled(rect, CornerRadius::same(8), fill);
-                painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                painter.rect_filled(card_rect, CornerRadius::same(8), fill);
 
-                let text_w = (chip_w - 20.0).max(40.0);
+                let title_max_w = (chip_w - 36.0).max(24.0);
                 let k_gal = widgets::layout_clipped_legend(
                     painter,
                     k,
                     FontId::proportional(11.0),
                     p.muted,
-                    text_w,
+                    title_max_w,
                 );
-                painter.galley(pos2(rect.left() + 10.0, rect.top() + 7.0), k_gal, p.muted);
+                let k_size = k_gal.size();
+                let gap_half = k_size.x * 0.5 + 6.0;
+                paint_bottom_notched_border(
+                    painter,
+                    card_rect.shrink(0.5),
+                    7.5,
+                    gap_half,
+                    Stroke::new(1.0_f32, border),
+                );
+                painter.galley(
+                    pos2(
+                        card_rect.center().x - k_size.x * 0.5,
+                        card_rect.bottom() - 0.5 - k_size.y * 0.5,
+                    ),
+                    k_gal,
+                    p.muted,
+                );
+
+                let text_w = (chip_w - 20.0).max(40.0);
+                let val_center_y = card_rect.center().y - 2.0;
                 if k == "Hotkey" {
-                    widgets::paint_shortcut_keycaps(
+                    widgets::paint_shortcut_keycaps_centered(
                         painter,
-                        pos2(rect.left() + 10.0, rect.top() + 31.0),
+                        pos2(card_rect.center().x, val_center_y),
                         p,
                         v,
                         widgets::KeycapStyle::MINI,
@@ -362,14 +426,23 @@ fn render_setup_strip(
                         p.fg,
                         text_w,
                     );
-                    painter.galley(pos2(rect.left() + 10.0, rect.top() + 23.0), v_gal, p.fg);
+                    let v_size = v_gal.size();
+                    painter.galley(
+                        pos2(
+                            card_rect.center().x - v_size.x * 0.5,
+                            val_center_y - v_size.y * 0.5,
+                        ),
+                        v_gal,
+                        p.fg,
+                    );
                 }
                 if resp.has_focus() {
-                    painter.rect_stroke(
-                        rect.expand(1.5),
-                        CornerRadius::same(9),
+                    paint_bottom_notched_border(
+                        painter,
+                        card_rect.expand(1.5),
+                        9.5,
+                        gap_half + 1.0,
                         Stroke::new(2.0_f32, p.accent),
-                        StrokeKind::Outside,
                     );
                 }
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -8703,5 +8776,360 @@ mod tests {
             tray_actions.iter().any(|a| matches!(a, UiAction::SetStartMinimizedToTray(true))),
             "Toggling Start minimized to tray must emit SetStartMinimizedToTray(true), got {tray_actions:?}"
         );
+    }
+
+    #[test]
+    fn setup_strip_titles_sit_centered_on_bottom_notched_border_without_overlap() {
+        use crate::engine::{EngineState, FileImportSnapshot, Phase};
+        use crate::models::PARAKEET_ID;
+        use crate::storage::{LocalAiBackend, Settings};
+        use crate::theme::{LayoutId, ThemeId};
+        use crate::updater::UpdateSnapshot;
+        use std::collections::VecDeque;
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::CadSlate.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            ..Default::default()
+        };
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = crate::ui::test_stores();
+
+        #[derive(Clone, Copy, Debug)]
+        struct NotchedBorder {
+            first: egui::Pos2,
+            last: egui::Pos2,
+            min_x: f32,
+            max_x: f32,
+            top_y: f32,
+        }
+
+        fn collect_strip_shapes(
+            shape: &egui::epaint::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            notched_paths: &mut Vec<NotchedBorder>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    texts.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Path(path) => {
+                    if !path.closed && path.points.len() >= 20 {
+                        if let (Some(&first), Some(&last)) = (path.points.first(), path.points.last()) {
+                            if (first.y - last.y).abs() < 0.5 && first.x < last.x {
+                                let (mut min_x, mut max_x, mut top_y) =
+                                    (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY);
+                                for pt in &path.points {
+                                    min_x = min_x.min(pt.x);
+                                    max_x = max_x.max(pt.x);
+                                    top_y = top_y.min(pt.y);
+                                }
+                                notched_paths.push(NotchedBorder {
+                                    first,
+                                    last,
+                                    min_x,
+                                    max_x,
+                                    top_y,
+                                });
+                            }
+                        }
+                    }
+                }
+                egui::epaint::Shape::Vec(items) => {
+                    for s in items {
+                        collect_strip_shapes(s, texts, notched_paths);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (label, layout, content_w, expect_two_rows) in [
+            ("Desk 860px (4-col)", LayoutId::Desk, 860.0_f32, false),
+            ("Compact 448px (2x2)", LayoutId::Compact, 448.0_f32, true),
+        ] {
+            let settings = Settings {
+                theme: ThemeId::CadSlate,
+                layout,
+                cleanup: true,
+                local_ai_backend: LocalAiBackend::BuiltIn,
+                ..Settings::default()
+            };
+            let view = UiView {
+                page: crate::app::Page::Settings,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: false,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Ctrl + Left Arrow",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &stores.unified_tasks,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &stores.tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let mut ui_state = SettingsUiState::default();
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(content_w, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::default().inner_margin(Margin::ZERO))
+                        .show(ctx, |ui| {
+                            ui.set_width(content_w);
+                            render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                },
+            );
+
+            let mut texts = Vec::new();
+            let mut notched_paths = Vec::new();
+            for clipped in &out.shapes {
+                collect_strip_shapes(&clipped.shape, &mut texts, &mut notched_paths);
+            }
+            assert_eq!(
+                notched_paths.len(),
+                4,
+                "{label}: expected 4 bottom-notched border paths, got {}",
+                notched_paths.len()
+            );
+
+            let title_names = ["Hotkey", "Speech", "Cleanup", "Theme"];
+            let mut matched_cards = Vec::new();
+            for name in title_names {
+                let (title_rect, path) = texts
+                    .iter()
+                    .find_map(|(t, tr)| {
+                        if t != name {
+                            return None;
+                        }
+                        notched_paths
+                            .iter()
+                            .copied()
+                            .find(|nb| {
+                                (tr.center().y - nb.first.y).abs() < 3.0
+                                    && nb.first.x < tr.left()
+                                    && nb.last.x > tr.right()
+                            })
+                            .map(|nb| (*tr, nb))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("{label}: missing centered bottom-border title '{name}' inside notched gap; paths={notched_paths:?}")
+                    });
+                let card_cx = (path.min_x + path.max_x) * 0.5;
+                let notch_cx = (path.first.x + path.last.x) * 0.5;
+                assert!(
+                    (notch_cx - card_cx).abs() <= 1.5,
+                    "{label}: '{name}' notch ({notch_cx:.1}) must center on card ({card_cx:.1})"
+                );
+                assert!(
+                    (title_rect.center().x - notch_cx).abs() <= 1.5,
+                    "{label}: '{name}' title ({:.1}) must center in notch ({notch_cx:.1})",
+                    title_rect.center().x
+                );
+                matched_cards.push((name, title_rect, path));
+            }
+
+            // All 4 cards must keep their values centered inside the box and strictly above the bottom-border title.
+            for (title_name, value_text, require_centered_text) in [
+                ("Hotkey", "Ctrl", false),
+                ("Speech", "Parakeet 0.6B", true),
+                ("Cleanup", "Built-in AI (not installed)", true),
+                ("Theme", "CAD slate", true),
+            ] {
+                let (_, title_r, path) = matched_cards
+                    .iter()
+                    .find(|(n, _, _)| *n == title_name)
+                    .copied()
+                    .unwrap();
+                let val_r = texts
+                    .iter()
+                    .find(|(t, vr)| {
+                        t == value_text
+                            && vr.left() >= path.min_x
+                            && vr.right() <= path.max_x
+                            && vr.center().y < title_r.center().y
+                    })
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| {
+                        panic!("{label}: missing value '{value_text}' inside '{title_name}' bounds {path:?}")
+                    });
+                assert!(
+                    val_r.bottom() < title_r.top(),
+                    "{label}: '{value_text}' ({val_r:?}) overlapped bottom-border title '{title_name}' ({title_r:?})"
+                );
+                if require_centered_text {
+                    assert!(
+                        (val_r.center().x - title_r.center().x).abs() <= 2.0,
+                        "{label}: '{value_text}' ({val_r:?}) should be horizontally centered with '{title_name}' ({title_r:?})"
+                    );
+                }
+            }
+
+            if expect_two_rows {
+                let row2_top_y = notched_paths
+                    .iter()
+                    .map(|nb| nb.top_y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                for name in ["Hotkey", "Speech"] {
+                    let tr = matched_cards
+                        .iter()
+                        .find(|(n, _, _)| *n == name)
+                        .map(|(_, r, _)| *r)
+                        .unwrap();
+                    assert!(
+                        tr.bottom() < row2_top_y,
+                        "{label}: row-1 bottom title '{name}' ({tr:?}) overlapped row-2 top ({row2_top_y:.1})"
+                    );
+                }
+            }
+
+            // Focused chip must emit a notched focus ring straddling its bottom title without crossing it.
+            if !expect_two_rows {
+                let focus_ctx = egui::Context::default();
+                let mut f_fonts = egui::FontDefinitions::default();
+                let f_prop = f_fonts
+                    .families
+                    .get(&egui::FontFamily::Proportional)
+                    .cloned()
+                    .unwrap_or_default();
+                for fam in ["semibold", "humanist"] {
+                    f_fonts
+                        .families
+                        .insert(egui::FontFamily::Name(fam.into()), f_prop.clone());
+                }
+                focus_ctx.set_fonts(f_fonts);
+                crate::theme::apply(&focus_ctx, &p, 1.0);
+                let mut focus_out = egui::FullOutput::default();
+                for frame_idx in 0..2 {
+                    let events = if frame_idx == 1 {
+                        vec![Event::Key {
+                            key: Key::Tab,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut f_state = SettingsUiState::default();
+                    focus_out = focus_ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(content_w, 120.0))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(Frame::default().inner_margin(Margin::ZERO))
+                                .show(ctx, |ui| {
+                                    render_setup_strip(ui, &p, &view, &mut f_state, content_w);
+                                });
+                        },
+                    );
+                }
+                let mut f_texts = Vec::new();
+                let mut f_paths = Vec::new();
+                for clipped in &focus_out.shapes {
+                    collect_strip_shapes(&clipped.shape, &mut f_texts, &mut f_paths);
+                }
+                assert_eq!(
+                    f_paths.len(),
+                    5,
+                    "Focused setup strip must paint 4 card borders + 1 notched focus ring, got {}",
+                    f_paths.len()
+                );
+                let hotkey_title_r = f_texts
+                    .iter()
+                    .find(|(t, _)| t == "Hotkey")
+                    .map(|(_, r)| *r)
+                    .expect("Hotkey title must render in focused strip");
+                let focus_rings = f_paths
+                    .iter()
+                    .filter(|nb| nb.first.x < hotkey_title_r.left() && nb.last.x > hotkey_title_r.right())
+                    .count();
+                assert_eq!(
+                    focus_rings, 2,
+                    "Hotkey card border + focus ring must both open cleanly around the 'Hotkey' title"
+                );
+            }
+        }
     }
 }

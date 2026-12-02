@@ -2104,17 +2104,18 @@ fn paint_keycap_plan(
     }
 }
 
-/// Paints individual rounded keycaps directly at `origin_left_center` with zero `Frame` nesting.
-pub fn paint_shortcut_keycaps(
+/// Paints individual rounded keycaps horizontally and vertically centered at `center`.
+pub fn paint_shortcut_keycaps_centered(
     painter: &egui::Painter,
-    origin_left_center: Pos2,
+    center: Pos2,
     p: &Palette,
     raw: &str,
     style: KeycapStyle,
     max_w: Option<f32>,
 ) {
     let plan = layout_shortcut_keycaps(painter, p, raw, style, max_w);
-    paint_keycap_plan(painter, origin_left_center, p, style, plan);
+    let origin = pos2(center.x - plan.size.x * 0.5, center.y);
+    paint_keycap_plan(painter, origin, p, style, plan);
 }
 
 /// Non-interactive individual keycap strip (e.g., shortcut tables and modal live preview).

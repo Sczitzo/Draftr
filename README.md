@@ -7,7 +7,7 @@
 **Talk instead of typing anywhere on Windows — a free, private, 100% offline speech-to-text and dictation app.**
 
 *Hold one key, speak naturally, and your words appear in any app in a fraction of a second. No subscription, no account, and no cloud uploads — a free Windows alternative to Wispr Flow and Superwhisper.*  
-*(Version **v1.6.1** — December 2026)*
+*(Version **v1.6.2** — December 2026)*
 
 [![Latest Release](https://img.shields.io/github/v/release/Sczitzo/draftr?color=52A5FF&label=Release)](https://github.com/Sczitzo/draftr/releases/latest)
 [![Platform: Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-1D4ED8.svg)](#install-in-60-seconds)
@@ -46,7 +46,7 @@
 
 ## Install in 60 Seconds
 
-1. Download **`Draftr-v1.6.1-windows-x64.zip`** from **[Releases](https://github.com/Sczitzo/draftr/releases/latest)**.
+1. Download **`Draftr-v1.6.2-windows-x64.zip`** from **[Releases](https://github.com/Sczitzo/draftr/releases/latest)**.
 2. Unzip it anywhere you like (for example `Documents\Draftr`).
 3. Double-click **`Draftr.exe`**.
 4. Hold **`Right Ctrl`** anywhere in Windows, speak, and let go.

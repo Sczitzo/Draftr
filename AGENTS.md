@@ -8,7 +8,7 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
 
 - **Review Scope:** Check `git diff`, `git diff --cached`, and `git ls-files --others --exclude-standard` across `src/`, `tools/`, `Cargo.toml`, `build.rs`, `package.bat`, `mechanics.json`, `.github/`, `AGENTS.md`, and `.agents/`. Exclude `target/`, `dist/`, `docs/images/`, and `tools/__pycache__/` unless directly touched.
 - **Verification Gate:**
-  - Required: `cargo test --locked` (clear `http_proxy`/`https_proxy` if a sandbox proxy breaks `cleanup::local_tests::retry_backoff_and_cancellation_and_streaming` on `127.0.0.1`). Baseline: 587 passed, 0 failed, 6 ignored (`draftr`: 487; `draftr-cli`: 95; `draftr-sign`: 5). When changing Whisper speech code, also run `cargo test --locked --bin draftr whisper_server_live_smoke -- --ignored --nocapture` and confirm 0 lingering `whisper-server` processes.
+  - Required: `cargo test --locked` (clear `http_proxy`/`https_proxy` if a sandbox proxy breaks `cleanup::local_tests::retry_backoff_and_cancellation_and_streaming` on `127.0.0.1`). Baseline: 588 passed, 0 failed, 6 ignored (`draftr`: 488; `draftr-cli`: 95; `draftr-sign`: 5). When changing Whisper speech code, also run `cargo test --locked --bin draftr whisper_server_live_smoke -- --ignored --nocapture` and confirm 0 lingering `whisper-server` processes.
   - Release/mechanics (when release binary or `mechanics.json` changes): `cargo build --release --locked` and `python tools/check_mechanics.py`.
   - Advisory (non-blocking): `cargo clippy --locked --all-targets` (65 pre-existing warnings) and `cargo fmt --check` (repo is not rustfmt-clean; avoid unrelated reformatting).
 - **Top Regression Invariants (check against `.ai-context/LESSONS.md` & `DECISIONS.md`):**
