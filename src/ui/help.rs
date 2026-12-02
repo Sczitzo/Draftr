@@ -189,11 +189,16 @@ fn render_quick_start_hero(
     widgets::machined_bezel_frame(ui, p, false, false, Margin::symmetric(16, 14), |ui| {
         ui.horizontal_wrapped(|ui| {
             let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            widgets::draw_icon(ui.painter(), ic_r, Icon::Help, p.accent);
+            widgets::draw_icon(ui.painter(), ic_r, Icon::Sparkle, p.accent);
             ui.label(
                 RichText::new("Quick-start walkthrough & calibration")
                     .font(FontId::new(16.0, FontFamily::Name("humanist".into())))
                     .color(p.fg),
+            );
+            widgets::help_tip_icon(
+                ui,
+                p,
+                "Take a live 2-minute Spotlight tour of every workspace, calibrate your microphone for quiet rooms, or restore dismissed tips and setup steps.",
             );
             widgets::badge(
                 ui,
@@ -206,17 +211,6 @@ fn render_quick_start_hero(
                 },
             );
         });
-        ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Take a live 2-minute Spotlight tour of every workspace, calibrate your microphone for quiet rooms, or restore dismissed tips and setup steps.",
-                )
-                .size(12.5)
-                .color(p.muted),
-            )
-            .wrap(),
-        );
         ui.add_space(10.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -285,25 +279,14 @@ fn render_feature_jump_directory(
         .collect();
     let count_badge = format!("{} features", matches.len());
 
-    widgets::frame_titled(
+    widgets::frame_titled_help(
         ui,
         p,
         "Interactive feature directory",
         Some(&count_badge),
+        Some("Click \"Show me\" on any feature to jump straight to that screen and spotlight the exact control."),
         false,
         |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Click \"Show me\" on any feature to jump straight to that screen and spotlight the exact control.",
-                    )
-                    .size(12.5)
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(10.0);
-
             if matches.is_empty() {
                 ui.label(
                     RichText::new("No features matched your search. Clear the filter to view all capabilities.")
@@ -524,64 +507,18 @@ fn render_shortcuts_reference(ui: &mut Ui, p: &Palette, view: &UiView<'_>, query
                 );
                 return;
             }
-            let narrow = ui.available_width() < 360.0;
             for (idx, (key_lbl, name, desc)) in filtered.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(6.0);
                     widgets::hline_soft(ui, p);
                     ui.add_space(6.0);
                 }
-                if narrow {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(*name).size(13.0).strong().color(p.fg));
-                            render_keycap_pill(ui, p, key_lbl);
-                        });
-                        ui.add(
-                            egui::Label::new(RichText::new(*desc).size(12.0).color(p.muted)).wrap(),
-                        );
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        let left_w = (ui.available_width() * 0.58).clamp(150.0, 340.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(left_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.label(RichText::new(*name).size(13.0).strong().color(p.fg));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(*desc).size(11.8).color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_keycap_pill(ui, p, key_lbl);
-                        });
-                    });
-                }
+                widgets::shortcut_row(ui, p, key_lbl, 0.54, |ui| {
+                    widgets::label_with_help(ui, p, name, 13.0, true, Some(desc));
+                });
             }
         },
     );
-}
-
-fn render_keycap_pill(ui: &mut Ui, p: &Palette, text: &str) {
-    Frame::default()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(11.5)
-                    .monospace()
-                    .strong()
-                    .color(p.fg),
-            );
-        });
 }
 
 fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
@@ -610,17 +547,16 @@ fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<
 
             for (idx, (heading, detail)) in items.iter().enumerate() {
                 if idx > 0 {
-                    ui.add_space(8.0);
+                    ui.add_space(7.0);
                     widgets::hline_soft(ui, p);
-                    ui.add_space(8.0);
+                    ui.add_space(7.0);
                 }
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let (ck_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                     widgets::draw_icon(ui.painter(), ck_r, Icon::Check, p.green);
-                    ui.label(RichText::new(*heading).size(13.0).strong().color(p.fg));
+                    widgets::label_with_help(ui, p, heading, 13.0, true, Some(detail));
                 });
-                ui.add_space(3.0);
-                ui.add(egui::Label::new(RichText::new(*detail).size(12.0).color(p.muted)).wrap());
             }
 
             ui.add_space(12.0);
@@ -641,25 +577,15 @@ fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<
 }
 
 fn render_feedback_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
-    widgets::frame_titled_badge(
+    widgets::frame_titled_badge_help(
         ui,
         p,
         "Feedback & Bug Reports",
         "Zero Telemetry",
         Some(p.accent),
+        Some("Nothing is sent automatically. Clicking Report a bug copies a redacted system summary (no transcripts, history, or API keys) and opens GitHub so you can review every line before posting."),
         false,
         |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Nothing is sent automatically. Clicking Report a bug copies a redacted system summary (no transcripts, history, or API keys) and opens GitHub so you can review every line before posting.",
-                    )
-                    .size(12.0)
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if widgets::primary_btn(ui, p, "Report a bug", true).clicked() {

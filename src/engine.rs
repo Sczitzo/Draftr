@@ -117,6 +117,7 @@ pub enum UiEvent {
     LocalSuggestion { id: u64, result: Result<String, String>, model: String, draft_stamp: u64 },
     Models { models: Vec<String>, available: bool },
     AssistantReply(AssistantReply),
+    ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
 }
 
 pub struct Shared {
@@ -2195,7 +2196,7 @@ fn resolve_target_tone_with(
     app_name: Option<String>,
     read_browser_title: impl FnOnce() -> Option<String>,
 ) -> crate::app_tone::TonePreset {
-    if settings.destination == Destination::Workspace || is_ours {
+    if settings.dictation_only || settings.effective_destination() == Destination::Workspace || is_ours {
         return crate::app_tone::TonePreset::Default;
     }
     let dest_app = app_name.unwrap_or_default();
@@ -2939,7 +2940,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 cleanup::ollama_warm(&s_warm.ollama_url, &s_warm.local_model);
             }
         });
-        if s.vibe_coding_enabled && !s.vibe_coding_roots.is_empty() {
+        if s.effective_vibe_coding() && !s.vibe_coding_roots.is_empty() {
             spawn_vibe_index_refresh(&core);
         }
     }
@@ -3066,6 +3067,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
             }
             Cmd::StartCommand { target, selected_text, hands_free } => {
+                if core.settings.lock().unwrap().dictation_only {
+                    continue;
+                }
                 if core.phase() != Phase::Idle || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire) {
                     continue;
@@ -3175,6 +3179,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
             }
             Cmd::StartAssistant { target, hands_free } => {
+                if core.settings.lock().unwrap().dictation_only {
+                    continue;
+                }
                 if core.phase() != Phase::Idle
                     || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire)
@@ -4673,6 +4680,11 @@ fn run_dictation_pipeline(
     let mut note = String::new();
     let mut matched_transform_id: Option<String> = None;
 
+    let style_store = (!settings.dictation_only).then_some(style_store).flatten();
+    let transform_store = (!settings.dictation_only)
+        .then_some(transform_store)
+        .flatten();
+
     // 4. Auto-Apply Transform rule matching target app (when delivering to an external app).
     let auto_recipe = (!to_workspace)
         .then_some(app_name)
@@ -4800,7 +4812,7 @@ fn run_dictation_pipeline(
     fixes.dictionary = fixes.dictionary.saturating_add(dict_count);
 
     // 7. Vibe Coding postpass when enabled and target is a coding app.
-    if settings.vibe_coding_enabled
+    if settings.effective_vibe_coding()
         && !to_workspace
         && app_name.is_some_and(crate::cleanup::is_coding_app_context)
     {
@@ -5540,8 +5552,12 @@ fn process_assistant_streaming(
     let mut tts_stream = if s.assistant_speak_reply {
         let c = core.clone();
         Some(core.tts.begin_stream(
-            s.assistant_use_elevenlabs,
-            s.cloud_enabled,
+            crate::tts::TtsVoiceOptions {
+                use_elevenlabs: s.assistant_use_elevenlabs,
+                cloud_enabled: s.cloud_enabled,
+                windows_voice: s.assistant_windows_voice.clone(),
+                elevenlabs_voice: s.assistant_elevenlabs_voice.clone(),
+            },
             move || c.repaint(),
         ))
     } else {
@@ -5694,7 +5710,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     let auto_learn_edits = !core.preview && core.settings().auto_learn_edits;
     let final_target = if matches!(job.outcome, PipelineOutcome::Discarded)
         || core.preview
-        || job.destination == Destination::Workspace
+        || (job.destination == Destination::Workspace && !core.settings().dictation_only)
     {
         job.target
     } else {
@@ -5860,10 +5876,11 @@ fn process_dictation_into_delivery(
     }
     core.shared.lock().unwrap().live_text = raw.clone();
 
-    let to_workspace = s.destination == Destination::Workspace
+    let to_workspace = s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
     let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
     let browser_title = if !to_workspace
+        && !s.dictation_only
         && app_name
             .as_deref()
             .is_some_and(crate::app_tone::is_browser_app)
@@ -5885,12 +5902,16 @@ fn process_dictation_into_delivery(
             let _io = core.dictionary_io.lock().unwrap();
             crate::dictionary::load()
         };
-        let ss = crate::style_profile::load_style_profile();
-        let ts = crate::transforms::load_transforms();
-        (ds, Some(ss), Some(ts))
+        if s.dictation_only {
+            (ds, None, None)
+        } else {
+            let ss = crate::style_profile::load_style_profile();
+            let ts = crate::transforms::load_transforms();
+            (ds, Some(ss), Some(ts))
+        }
     };
 
-    let vibe_index = if s.vibe_coding_enabled {
+    let vibe_index = if s.effective_vibe_coding() {
         Some(core.vibe_index())
     } else {
         None
@@ -6014,7 +6035,7 @@ fn process_dictation_into_delivery(
         clipboard,
         restore_clipboard: s.restore_clipboard,
         allow_ctrl_v: s.registered_hotkey.as_deref() != Some("ctrl+v"),
-        destination: s.destination,
+        destination: s.effective_destination(),
         captured_draft,
     })
 }
@@ -6179,7 +6200,7 @@ fn save_and_deliver_with_store_and_fixes(
 ) -> Option<String> {
     use crate::winput::Delivery;
     let to_workspace = !is_command
-        && (core.settings.lock().unwrap().destination == Destination::Workspace
+        && (core.settings.lock().unwrap().effective_destination() == Destination::Workspace
             || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target()));
     let (app_name, mut app_icon) = if to_workspace { Default::default() }
         else { target.and_then(Target::history_app).unwrap_or_default() };
@@ -9131,5 +9152,157 @@ mod tests {
             );
             assert!(matches!(fast_outcome, PipelineOutcome::Deliver { .. }));
         }
+    }
+
+    #[test]
+    fn dictation_only_forces_default_tone_last_app_and_bypasses_style_transforms_while_keeping_dict_and_snippets() {
+        use crate::app_tone::{AppToneRule, TonePreset};
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::snippets::Snippet;
+        use crate::style_profile::{StyleCategory, StyleLevel, StyleProfileStore};
+        use crate::transforms::TransformStore;
+
+        // 1. resolve_target_tone_with returns TonePreset::Default without reading browser title
+        //    or consulting app_tone_rules when dictation_only == true.
+        let dict_only = Settings {
+            dictation_only: true,
+            destination: Destination::LastApp,
+            auto_app_tone: true,
+            app_tone_rules: vec![AppToneRule {
+                app: "Chrome".into(),
+                tone: TonePreset::Casual,
+            }],
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_target_tone_with(&dict_only, false, Some("chrome.exe".into()), || {
+                panic!("dictation_only must never read browser window titles")
+            }),
+            TonePreset::Default
+        );
+        assert_eq!(
+            resolve_target_tone_with(&dict_only, false, Some("Code.exe".into()), || {
+                panic!("dictation_only must never read browser window titles")
+            }),
+            TonePreset::Default
+        );
+
+        // 2. Pipeline bypasses per-app style profiles, auto-apply transforms, and vibe coding,
+        //    while keeping Dictionary replacements, Voice Snippets, and cleanup active.
+        let mut style_store = StyleProfileStore::default();
+        style_store.config_for_mut(StyleCategory::WorkMessages).level = StyleLevel::Formal;
+        style_store
+            .add_sample(
+                StyleCategory::WorkMessages,
+                "Please review the deployment checklist.",
+                100,
+            )
+            .unwrap();
+        let mut transform_store = TransformStore::default();
+        transform_store
+            .get_mut("make-concise")
+            .unwrap()
+            .auto_apply_apps
+            .push("Slack".into());
+        let vibe_index = crate::vibe_code::WorkspaceCodeIndex::from_entries(
+            vec!["src/engine.rs".into()],
+            vec!["DraftrApp".into()],
+        );
+        let mut dict_store = DictionaryStore::default();
+        dict_store
+            .add_entry("draft er", "Draftr", false, DictSource::Manual)
+            .unwrap();
+        let s_dict_only = Settings {
+            dictation_only: true,
+            destination: Destination::Workspace,
+            cleanup: true,
+            vibe_coding_enabled: true,
+            snippets: vec![Snippet {
+                trigger: "sig".into(),
+                expansion: "Best, Cam".into(),
+                ..Default::default()
+            }],
+            ..Settings::default()
+        };
+        assert_eq!(s_dict_only.effective_destination(), Destination::LastApp);
+        assert!(!s_dict_only.effective_vibe_coding());
+
+        let outcome = run_dictation_pipeline(
+            &s_dict_only,
+            "um draft er engine dot rs sig",
+            TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            s_dict_only.effective_destination() == Destination::Workspace,
+            &dict_store.entries,
+            Some(&style_store),
+            Some(&transform_store),
+            Some(&vibe_index),
+            None,
+            None,
+            |input, style_block, _| {
+                assert!(
+                    style_block.is_none(),
+                    "dictation_only must bypass per-app style profile block"
+                );
+                Ok(input.replace("Um ", "").replace("um ", ""))
+            },
+            |_, _, _| panic!("dictation_only must bypass auto-apply transforms"),
+        );
+        match outcome {
+            PipelineOutcome::Deliver {
+                cleaned,
+                fixes,
+                matched_transform_id,
+                ..
+            } => {
+                assert!(cleaned.contains("Draftr"), "Dictionary must still apply: {cleaned}");
+                assert!(cleaned.contains("Best, Cam"), "Snippets must still apply: {cleaned}");
+                assert!(!cleaned.contains("src/engine.rs"), "Vibe coding must stay off: {cleaned}");
+                assert_eq!(matched_transform_id, None);
+                assert_eq!(fixes.dictionary, 1);
+                assert_eq!(fixes.snippets, 1);
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 3. Even if saved destination is Destination::Workspace, dictation_only forces delivery
+        //    to Destination::LastApp instead of emitting UiEvent::ToWorkspace.
+        let (core, ui_rx) = Core::new(
+            Settings {
+                dictation_only: true,
+                destination: Destination::Workspace,
+                sounds: false,
+                ..Settings::default()
+            },
+            true,
+        );
+        let target = Target::fixture();
+        let mut delivered_to_external = false;
+        let outcome = save_and_deliver_with_store(
+            &core,
+            "hello world".into(),
+            "Hello world.".into(),
+            1.0,
+            0.2,
+            Some(target),
+            false,
+            |text, dest| {
+                assert_eq!(text, "Hello world.");
+                assert_eq!(dest, Some(target));
+                delivered_to_external = true;
+                Ok(crate::winput::Delivery::Confirmed)
+            },
+            |_| panic!("should not fallback-copy"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("paste confirmed"));
+        assert!(delivered_to_external);
+        let events: Vec<_> = ui_rx.try_iter().collect();
+        assert!(
+            !events.iter().any(|ev| matches!(ev, UiEvent::ToWorkspace { .. })),
+            "dictation_only must force Destination::LastApp and never route to Prompt Lab"
+        );
     }
 }

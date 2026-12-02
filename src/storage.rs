@@ -369,6 +369,12 @@ pub struct Settings {
     pub assistant_speak_reply: bool,
     #[serde(default)]
     pub assistant_use_elevenlabs: bool,
+    #[serde(default)]
+    pub assistant_windows_voice: String,
+    #[serde(default)]
+    pub assistant_elevenlabs_voice: String,
+    #[serde(default)]
+    pub assistant_elevenlabs_voice_name: String,
     pub microphone: String,
     pub destination: Destination,
     pub sounds: bool,
@@ -458,6 +464,51 @@ pub struct Settings {
     pub sound_pack: String,
     #[serde(default)]
     pub lantern_style: crate::lantern_anim::LanternStyle,
+    #[serde(default)]
+    pub dictation_only: bool,
+    #[serde(default)]
+    pub mode_chosen: bool,
+    #[serde(default)]
+    pub start_minimized_to_tray: bool,
+}
+
+impl Settings {
+    /// Effective dictation destination, forcing `LastApp` in Dictation Only mode.
+    pub fn effective_destination(&self) -> Destination {
+        if self.dictation_only {
+            Destination::LastApp
+        } else {
+            self.destination
+        }
+    }
+
+    /// Effective call auto-detection setting, disabled in Dictation Only mode.
+    pub fn effective_call_auto_detect(&self) -> bool {
+        !self.dictation_only && self.call_auto_detect
+    }
+
+    /// Effective vibe-coding setting, disabled in Dictation Only mode.
+    pub fn effective_vibe_coding(&self) -> bool {
+        !self.dictation_only && self.vibe_coding_enabled
+    }
+
+    /// Effective Command Mode hotkey, suppressed in Dictation Only mode while keeping the saved choice.
+    pub fn effective_command_hotkey(&self) -> Option<Hotkey> {
+        if self.dictation_only {
+            None
+        } else {
+            self.command_hotkey
+        }
+    }
+
+    /// Effective Screen Assistant hotkey, suppressed in Dictation Only mode while keeping the saved choice.
+    pub fn effective_assistant_hotkey(&self) -> Option<Hotkey> {
+        if self.dictation_only {
+            None
+        } else {
+            self.assistant_hotkey
+        }
+    }
 }
 
 pub const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
@@ -553,6 +604,9 @@ impl Default for Settings {
             assistant_capture_full_screen: false,
             assistant_speak_reply: true,
             assistant_use_elevenlabs: false,
+            assistant_windows_voice: String::new(),
+            assistant_elevenlabs_voice: String::new(),
+            assistant_elevenlabs_voice_name: String::new(),
             microphone: String::new(),
             destination: Destination::LastApp,
             sounds: true,
@@ -611,6 +665,9 @@ impl Default for Settings {
             creator_mode: false,
             sound_pack: default_sound_pack(),
             lantern_style: crate::lantern_anim::LanternStyle::default(),
+            dictation_only: false,
+            mode_chosen: false,
+            start_minimized_to_tray: false,
         }
     }
 }
@@ -705,7 +762,23 @@ fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
     )
 }
 
+fn load_settings_with_freshness_from(path: &Path) -> (Settings, Option<String>, bool) {
+    let is_fresh_install =
+        std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let (settings, warning) = load_settings_from(path);
+    (settings, warning, is_fresh_install)
+}
+
 static SETTINGS_WARNING: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn load_settings_with_freshness() -> (Settings, bool) {
+    let (settings, warning, is_fresh_install) =
+        load_settings_with_freshness_from(&data_dir().join("settings.json"));
+    if let Some(msg) = warning {
+        *SETTINGS_WARNING.lock().unwrap() = Some(msg);
+    }
+    (settings, is_fresh_install)
+}
 
 pub fn load_settings_with_warning() -> (Settings, Option<String>) {
     load_settings_from(&data_dir().join("settings.json"))
@@ -1569,16 +1642,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Missing file -> defaults with no warning.
+        // Missing file -> defaults with no warning, and is_fresh_install == true.
         let settings_path = dir.join("settings.json");
-        let (missing_settings, missing_warn) = load_settings_from(&settings_path);
+        let (missing_settings, missing_warn, missing_fresh) = load_settings_with_freshness_from(&settings_path);
         assert_eq!(missing_settings.schema_version, CURRENT_SCHEMA_VERSION);
         assert!(missing_warn.is_none());
+        assert!(missing_fresh);
 
-        // Legacy JSON missing schema_version and assistant_* fields deserializes with safe defaults.
+        // Legacy JSON missing schema_version and assistant_* fields deserializes with safe defaults, and is_fresh_install == false.
         std::fs::write(&settings_path, r#"{"hotkey":"Pause","cleanup":false}"#).unwrap();
-        let (legacy, legacy_warn) = load_settings_from(&settings_path);
+        let (legacy, legacy_warn, legacy_fresh) = load_settings_with_freshness_from(&settings_path);
         assert!(legacy_warn.is_none());
+        assert!(!legacy_fresh);
+        assert!(!legacy.dictation_only);
+        assert!(!legacy.mode_chosen);
+        assert!(!legacy.start_minimized_to_tray);
         assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(legacy.hotkey, Hotkey::Pause);
         assert!(!legacy.cleanup);
@@ -1591,10 +1669,27 @@ mod tests {
         assert!(!legacy.assistant_capture_full_screen);
         assert!(legacy.assistant_speak_reply);
         assert!(!legacy.assistant_use_elevenlabs);
+        assert!(legacy.assistant_windows_voice.is_empty());
+        assert!(legacy.assistant_elevenlabs_voice.is_empty());
+        assert!(legacy.assistant_elevenlabs_voice_name.is_empty());
 
-        // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>.
+        // Assistant voice fields round-trip cleanly when saved.
+        let mut custom_voice_settings = Settings::default();
+        custom_voice_settings.assistant_windows_voice = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0".into();
+        custom_voice_settings.assistant_elevenlabs_voice = "EXAVITQu4vr4xnSDxMaL".into();
+        custom_voice_settings.assistant_elevenlabs_voice_name = "Sarah".into();
+        let serialized = serde_json::to_string(&custom_voice_settings).unwrap();
+        std::fs::write(&settings_path, serialized).unwrap();
+        let (reloaded, reloaded_warn) = load_settings_from(&settings_path);
+        assert!(reloaded_warn.is_none());
+        assert_eq!(reloaded.assistant_windows_voice, custom_voice_settings.assistant_windows_voice);
+        assert_eq!(reloaded.assistant_elevenlabs_voice, "EXAVITQu4vr4xnSDxMaL");
+        assert_eq!(reloaded.assistant_elevenlabs_voice_name, "Sarah");
+
+        // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>, and is_fresh_install == false.
         std::fs::write(&settings_path, "{broken settings json").unwrap();
-        let (recovered, warn) = load_settings_from(&settings_path);
+        let (recovered, warn, corrupt_fresh) = load_settings_with_freshness_from(&settings_path);
+        assert!(!corrupt_fresh);
         assert_eq!(recovered.schema_version, CURRENT_SCHEMA_VERSION);
         let warn = warn.expect("corrupt settings should emit a warning");
         assert!(warn.contains("settings.json.corrupt."), "got: {warn}");
@@ -1894,5 +1989,48 @@ mod tests {
             PromptProvider::Gemini.model_for_settings("", &s),
             "gemini-3.8-flash"
         );
+    }
+
+    #[test]
+    fn dictation_only_effective_helpers_and_freshness_flag() {
+        let mut s = Settings::default();
+        assert!(!s.dictation_only);
+        assert!(!s.mode_chosen);
+        assert!(!s.start_minimized_to_tray);
+
+        s.destination = Destination::Workspace;
+        s.call_auto_detect = true;
+        s.vibe_coding_enabled = true;
+        s.command_hotkey = Some(Hotkey::RightShift);
+        s.assistant_hotkey = Some(Hotkey::Pause);
+
+        assert_eq!(s.effective_destination(), Destination::Workspace);
+        assert!(s.effective_call_auto_detect());
+        assert!(s.effective_vibe_coding());
+        assert_eq!(s.effective_command_hotkey(), Some(Hotkey::RightShift));
+        assert_eq!(s.effective_assistant_hotkey(), Some(Hotkey::Pause));
+
+        s.dictation_only = true;
+        assert_eq!(s.effective_destination(), Destination::LastApp);
+        assert!(!s.effective_call_auto_detect());
+        assert!(!s.effective_vibe_coding());
+        assert_eq!(s.effective_command_hotkey(), None);
+        assert_eq!(s.effective_assistant_hotkey(), None);
+        // Saved fields stay intact for lossless switching back to Full Workspace.
+        assert_eq!(s.destination, Destination::Workspace);
+        assert_eq!(s.command_hotkey, Some(Hotkey::RightShift));
+        assert_eq!(s.assistant_hotkey, Some(Hotkey::Pause));
+
+        // Empty existing settings.json is not a fresh install.
+        let dir = std::env::temp_dir().join(format!("draftr-freshness-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert!(load_settings_with_freshness_from(&path).2);
+        std::fs::write(&path, "").unwrap();
+        let (_, empty_warn, empty_fresh) = load_settings_with_freshness_from(&path);
+        assert!(empty_warn.is_none());
+        assert!(!empty_fresh);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

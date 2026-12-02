@@ -167,6 +167,7 @@ fn main() -> eframe::Result<()> {
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
             "--page" => opts.page = args.next().and_then(|v| Page::from_key(&v)),
             "--settings-section" => opts.settings_section = args.next(),
+            "--dictation-only" => opts.dictation_only = Some(true),
             "--demo-recording" => opts.demo_recording = true,
             "--demo-score-tooltip" => opts.demo_score_tooltip = true,
             other => {
@@ -206,6 +207,7 @@ fn main() -> eframe::Result<()> {
     if let Some(ref uri) = deeplink_uri {
         apply_cold_start_deeplink(uri, &mut opts);
     }
+    opts.opened_by_deeplink = deeplink_uri.is_some();
     let report_profile = opts.ui_check.clone()
         .or_else(|| opts.screenshot.as_ref().map(|file| file.with_extension("profile")))
         .unwrap_or_else(storage::data_dir);
@@ -213,7 +215,15 @@ fn main() -> eframe::Result<()> {
     if !preview {
         opts.launch_target = winput::capture_target();
     }
-    let mut settings = if preview { storage::Settings::default() } else { storage::load_settings() };
+    let (mut settings, is_fresh_install) = if preview {
+        (storage::Settings::default(), false)
+    } else {
+        storage::load_settings_with_freshness()
+    };
+    opts.is_fresh_install = is_fresh_install;
+    if let Some(v) = opts.dictation_only {
+        settings.dictation_only = v;
+    }
     if opts.ui_check.is_some() {
         settings.microphone = "Disconnected sample microphone".into();
         settings.live_preview = true;
@@ -227,14 +237,24 @@ fn main() -> eframe::Result<()> {
     } else {
         layout.default_inner_size()
     };
+    let min_size = if settings.dictation_only {
+        [480.0, 560.0]
+    } else {
+        layout.min_inner_size()
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if opts.hardware_trial.is_some() { "Draftr Trial" } else { "Draftr" })
         .with_app_id("draftr")
         .with_inner_size(size)
-        .with_min_inner_size(layout.min_inner_size())
+        .with_min_inner_size(min_size)
         .with_icon(std::sync::Arc::new(icon(256)));
-    if opts.hardware_trial.is_some() {
+    let start_minimized = !preview
+        && opts.hardware_trial.is_none()
+        && !is_fresh_install
+        && settings.start_minimized_to_tray
+        && deeplink_uri.is_none();
+    if opts.hardware_trial.is_some() || start_minimized {
         viewport = viewport.with_active(false);
     }
     if preview {

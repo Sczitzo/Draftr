@@ -246,6 +246,7 @@ pub fn render_meetings(
                         .strong()
                         .color(p.fg),
                 );
+                widgets::help_tip_icon(ui, p, desc);
 
                 if wide_header {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -261,9 +262,6 @@ pub fn render_meetings(
                     render_capture_meta(ui);
                 });
             }
-
-            ui.add_space(6.0);
-            ui.add(Label::new(RichText::new(desc).size(13.5).color(p.muted)).wrap());
 
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {

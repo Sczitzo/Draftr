@@ -133,6 +133,16 @@ impl Page {
         Page::Help,
     ];
 
+    pub const DICTATION_ONLY: [Page; 3] = [
+        Page::Dictate,
+        Page::Dictionary,
+        Page::Settings,
+    ];
+
+    pub fn is_allowed_in_dictation_only(self) -> bool {
+        Self::DICTATION_ONLY.contains(&self)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Page::Dictate => "Home",
@@ -225,6 +235,9 @@ pub struct LaunchOptions {
     pub demo_lantern: bool,
     pub demo_score_tooltip: bool,
     pub launch_target: Option<winput::Target>,
+    pub is_fresh_install: bool,
+    pub dictation_only: Option<bool>,
+    pub opened_by_deeplink: bool,
 }
 
 #[derive(Clone)]
@@ -335,6 +348,7 @@ enum PCmd {
     ToggleSidebar,
     ToggleCleanup,
     ToggleQuietMode,
+    ToggleDictationOnly,
     ToggleDestination,
     ToggleExcludeFromCapture,
     UnloadLocalAi,
@@ -419,6 +433,15 @@ pub(crate) fn layout_transition_viewport_cmds(
     cmds
 }
 
+pub(crate) fn effective_app_min_inner_size(
+    layout: LayoutId,
+    dictation_only: bool,
+    monitor_size: Option<egui::Vec2>,
+) -> egui::Vec2 {
+    let effective_layout = if dictation_only { LayoutId::Compact } else { layout };
+    effective_min_inner_size(effective_layout, monitor_size)
+}
+
 pub(crate) fn effective_capture_exclusion(exclude_setting: bool, preview: bool) -> bool {
     !preview && exclude_setting
 }
@@ -435,7 +458,7 @@ pub struct DraftrApp {
     saved: Settings,
     applied: Option<(ThemeId, u32)>,
     last_layout: LayoutId,
-    last_min_size_key: Option<(LayoutId, u32, Option<(i32, i32)>)>,
+    last_min_size_key: Option<(LayoutId, bool, u32, Option<(i32, i32)>)>,
     page: Page,
 
     history: Vec<HistoryEntry>,
@@ -548,6 +571,8 @@ pub struct DraftrApp {
     tray: Option<crate::tray::Tray>,
     quitting: bool,
     hide_test: Option<(Instant, u32)>,
+    show_mode_picker: bool,
+    pending_start_hidden: bool,
 }
 
 impl DraftrApp {
@@ -563,6 +588,9 @@ impl DraftrApp {
         }
         if let Some(l) = opts.layout {
             settings.layout = l;
+        }
+        if let Some(v) = opts.dictation_only {
+            settings.dictation_only = v;
         }
         if preview {
             settings.zoom = 1.0;
@@ -816,7 +844,7 @@ impl DraftrApp {
         }
 
         let call_detect_shared = Arc::new(Mutex::new(CallDetectShared {
-            enabled: settings.call_auto_detect,
+            enabled: settings.effective_call_auto_detect(),
             meeting_recording: false,
             active_call: None,
             snooze_requested: false,
@@ -837,6 +865,17 @@ impl DraftrApp {
         lantern_state.set_style(settings.lantern_style);
         lantern_state.set_demo_mode(preview);
         lantern_state.set_exclude_from_capture(settings.exclude_from_capture);
+
+        let show_mode_picker = opts.is_fresh_install
+            && !settings.mode_chosen
+            && !preview
+            && opts.hardware_trial.is_none();
+        let pending_start_hidden = !preview
+            && opts.hardware_trial.is_none()
+            && !show_mode_picker
+            && settings.start_minimized_to_tray
+            && tray.is_some()
+            && !opts.opened_by_deeplink;
 
         let mut app = DraftrApp {
             core,
@@ -983,6 +1022,8 @@ impl DraftrApp {
             tray,
             quitting: false,
             hide_test: None,
+            show_mode_picker,
+            pending_start_hidden,
         };
         if opts
             .settings_section
@@ -992,6 +1033,14 @@ impl DraftrApp {
         {
             app.page = Page::Dictionary;
             app.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+        }
+        if app.settings.dictation_only {
+            if !app.page.is_allowed_in_dictation_only() {
+                app.page = Page::Dictate;
+            }
+            if !SettingsSection::DICTATION_ONLY.contains(&app.settings_ui.section) {
+                app.settings_ui.section = SettingsSection::General;
+            }
         }
         app.apply_capture_exclusion();
         app.refresh_insights_cache();
@@ -1415,11 +1464,45 @@ impl DraftrApp {
 
     fn refresh_api_keys(&mut self) {
         self.cached_api_keys = compute_api_keys_present(self.preview());
+        let prev_el = self.cached_elevenlabs_key;
         self.cached_elevenlabs_key = if self.preview() {
             false
         } else {
             crate::tts::has_elevenlabs_key()
         };
+        if self.cached_elevenlabs_key && !prev_el {
+            self.settings_ui.elevenlabs_voices_error = None;
+            self.settings_ui.elevenlabs_voices_loaded = false;
+        }
+    }
+
+    fn refresh_windows_voices(&mut self) {
+        self.settings_ui.windows_voices_loaded = true;
+        if !self.preview() {
+            self.settings_ui.windows_voices = crate::tts::list_windows_voices();
+        }
+    }
+
+    fn refresh_elevenlabs_voices_async(&mut self) {
+        if self.preview() || self.settings_ui.elevenlabs_voices_loading {
+            return;
+        }
+        self.settings_ui.elevenlabs_voices_loading = true;
+        self.settings_ui.elevenlabs_voices_error = None;
+        let cloud_enabled = self.settings.cloud_enabled;
+        let core = self.core.clone();
+        if std::thread::Builder::new()
+            .name("elevenlabs-voices".into())
+            .spawn(move || {
+                let res = crate::tts::fetch_elevenlabs_voices(cloud_enabled);
+                core.emit(UiEvent::ElevenLabsVoicesLoaded(res));
+            })
+            .is_err()
+        {
+            self.settings_ui.elevenlabs_voices_loading = false;
+            self.settings_ui.elevenlabs_voices_error =
+                Some("Could not start ElevenLabs voice refresh thread.".into());
+        }
     }
 
     fn send_text_to_lab(
@@ -2035,16 +2118,24 @@ impl DraftrApp {
     }
 
     fn handle_deeplink_target(&mut self, target: DeepLinkTarget) {
+        let clamp_toast = |app: &mut Self| {
+            app.switch_page(Page::Dictate);
+            app.toast("Switch to Full Workspace to open that view.");
+        };
         match target {
             DeepLinkTarget::Page(name) => {
                 if name.trim().eq_ignore_ascii_case("snippets") {
                     self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
                 }
                 if let Some((page, tab)) = Page::from_key_with_tab(&name) {
-                    if let Some(t) = tab {
-                        self.insights_ui.tab = t;
+                    if self.settings.dictation_only && !page.is_allowed_in_dictation_only() {
+                        clamp_toast(self);
+                    } else {
+                        if let Some(t) = tab {
+                            self.insights_ui.tab = t;
+                        }
+                        self.switch_page(page);
                     }
-                    self.switch_page(page);
                 }
             }
             DeepLinkTarget::Settings(section) => {
@@ -2054,12 +2145,23 @@ impl DraftrApp {
                     return;
                 }
                 if let Some(sec) = SettingsSection::from_key(&section) {
+                    if self.settings.dictation_only && !SettingsSection::DICTATION_ONLY.contains(&sec) {
+                        self.settings_ui.section = SettingsSection::General;
+                        self.settings_ui.filter.clear();
+                        self.switch_page(Page::Settings);
+                        self.toast("Switch to Full Workspace to open that view.");
+                        return;
+                    }
                     self.settings_ui.section = sec;
                     self.settings_ui.filter.clear();
                 }
                 self.switch_page(Page::Settings);
             }
             DeepLinkTarget::Meeting(id_str) => {
+                if self.settings.dictation_only {
+                    clamp_toast(self);
+                    return;
+                }
                 self.meeting_ui.filter.clear();
                 if let Ok(id) = id_str.parse::<u64>() {
                     self.meeting_ui.selected_meeting_id = Some(id);
@@ -2070,6 +2172,10 @@ impl DraftrApp {
                 self.switch_page(Page::Meetings);
             }
             DeepLinkTarget::Note(id_str) => {
+                if self.settings.dictation_only {
+                    clamp_toast(self);
+                    return;
+                }
                 if let Ok(id) = id_str.parse::<u64>() {
                     if self.scratchpad.get(id).is_some() {
                         self.scratchpad_ui.selected_note_id = Some(id);
@@ -2079,6 +2185,10 @@ impl DraftrApp {
                 self.switch_page(Page::Scratchpad);
             }
             DeepLinkTarget::TourStart => {
+                if self.settings.dictation_only {
+                    clamp_toast(self);
+                    return;
+                }
                 let nav = self.tour_state.start_guided();
                 self.apply_tour_nav(nav);
             }
@@ -2087,6 +2197,10 @@ impl DraftrApp {
                 self.switch_page(Page::Dictate);
             }
             DeepLinkTarget::TourSpotlight(target_id) => {
+                if self.settings.dictation_only {
+                    clamp_toast(self);
+                    return;
+                }
                 let nav = self.tour_state.spotlight_target(&target_id);
                 self.apply_tour_nav(nav);
             }
@@ -2137,6 +2251,14 @@ impl DraftrApp {
                 self.lab_ui.floating_annotation = None;
                 self.lab_ui.draft_selection = None;
             }
+            if self.page == Page::Settings {
+                if self.settings_ui.voice_preview_active.is_some() {
+                    self.core.stop_tts();
+                    self.settings_ui.voice_preview_active = None;
+                    self.settings_ui.voice_preview_loading = false;
+                }
+                self.settings_ui.voice_preview_error = None;
+            }
             if matches!(next, Page::Lab | Page::Settings) {
                 self.refresh_api_keys();
             }
@@ -2159,6 +2281,42 @@ impl DraftrApp {
             }
             self.page = next;
         }
+    }
+
+    fn set_dictation_only(&mut self, enabled: bool) {
+        if enabled && (self.meeting_ui.active || self.meeting_ui.summarizing) {
+            self.toast("Stop the active meeting recording before switching to Dictation Only.");
+            return;
+        }
+        self.settings.dictation_only = enabled;
+        self.settings.mode_chosen = true;
+        if enabled {
+            self.tour_state.skip();
+            self.tour_registry.clear_reveal();
+            self.desk_more_open = false;
+            self.compact_more_open = false;
+            self.assistant_reply = None;
+            self.call_banner.detected = None;
+            if let Ok(mut g) = self.call_detect_shared.try_lock() {
+                g.enabled = false;
+                g.active_call = None;
+            }
+            self.core.stop_tts();
+            if !self.page.is_allowed_in_dictation_only() {
+                self.switch_page(Page::Dictate);
+            }
+            if !SettingsSection::DICTATION_ONLY.contains(&self.settings_ui.section) {
+                self.settings_ui.section = SettingsSection::General;
+            }
+            if self.settings_ui.voice_modal == 3 {
+                self.settings_ui.voice_modal = 0;
+                self.settings_ui.tone_error = None;
+                self.settings_ui.tone_app_input.clear();
+            }
+        } else if let Ok(mut g) = self.call_detect_shared.try_lock() {
+            g.enabled = self.settings.effective_call_auto_detect();
+        }
+        self.last_min_size_key = None;
     }
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
@@ -2257,8 +2415,12 @@ impl DraftrApp {
                         let c = self.core.clone();
                         self.core.tts.speak(
                             &ans,
-                            self.settings.assistant_use_elevenlabs && !is_live,
-                            self.settings.cloud_enabled,
+                            crate::tts::TtsVoiceOptions {
+                                use_elevenlabs: self.settings.assistant_use_elevenlabs && !is_live,
+                                cloud_enabled: self.settings.cloud_enabled,
+                                windows_voice: self.settings.assistant_windows_voice.clone(),
+                                elevenlabs_voice: self.settings.assistant_elevenlabs_voice.clone(),
+                            },
                             move || c.repaint(),
                         );
                     }
@@ -2804,6 +2966,7 @@ impl DraftrApp {
                 } => {
                     self.settings.assistant_provider = provider;
                     self.settings.assistant_live_mode = live_mode;
+                    self.settings_ui.voice_preview_error = None;
                     self.core.cancel_assistant_stream();
                     self.core.live.shutdown();
                     self.refresh_api_keys();
@@ -2835,6 +2998,90 @@ impl DraftrApp {
                         Err(err) => self.toast(err),
                     }
                 }
+                UiAction::SetAssistantWindowsVoice(v) => {
+                    match crate::tts::validate_windows_voice_id(&v) {
+                        Ok(clean) => {
+                            if self.settings.assistant_windows_voice != clean {
+                                self.settings.assistant_windows_voice = clean;
+                                self.core.stop_tts();
+                            }
+                        }
+                        Err(err) => self.toast(err),
+                    }
+                }
+                UiAction::SetAssistantElevenLabsVoice { id, name } => {
+                    match crate::tts::validate_elevenlabs_voice_id(&id) {
+                        Ok(clean) => {
+                            let clean_name = crate::tts::sanitize_elevenlabs_voice_name(&name);
+                            if self.settings.assistant_elevenlabs_voice != clean
+                                || self.settings.assistant_elevenlabs_voice_name != clean_name
+                            {
+                                self.settings.assistant_elevenlabs_voice = clean;
+                                self.settings.assistant_elevenlabs_voice_name = clean_name;
+                                self.core.stop_tts();
+                            }
+                        }
+                        Err(err) => self.toast(err),
+                    }
+                }
+                UiAction::RefreshWindowsVoices => self.refresh_windows_voices(),
+                UiAction::RefreshElevenLabsVoices => self.refresh_elevenlabs_voices_async(),
+                UiAction::PreviewGeminiLiveVoice(voice) => {
+                    self.core.live.stop_playback();
+                    self.settings_ui.voice_preview_error = None;
+                    if self.preview() {
+                        continue;
+                    }
+                    if !self.settings.cloud_enabled {
+                        self.core.stop_tts();
+                        self.settings_ui.voice_preview_error =
+                            Some("Turn on Paid cloud AI to preview Gemini Live voices.".into());
+                        continue;
+                    }
+                    let Some(api_key) = cleanup::provider_key(PromptProvider::Gemini) else {
+                        self.core.stop_tts();
+                        self.settings_ui.voice_preview_error =
+                            Some("Set GEMINI_API_KEY to preview Gemini Live voices.".into());
+                        continue;
+                    };
+                    let model = self.settings.assistant_live_model.clone();
+                    let c = self.core.clone();
+                    self.core
+                        .tts
+                        .preview_gemini_live_voice(api_key, model, voice, move || c.repaint());
+                }
+                UiAction::PreviewWindowsVoice { id, name } => {
+                    self.core.live.stop_playback();
+                    self.settings_ui.voice_preview_error = None;
+                    if !self.preview() {
+                        let c = self.core.clone();
+                        self.core
+                            .tts
+                            .preview_windows_voice(id, name, move || c.repaint());
+                    }
+                }
+                UiAction::PreviewElevenLabsVoice {
+                    id,
+                    name,
+                    preview_url,
+                } => {
+                    self.core.live.stop_playback();
+                    self.settings_ui.voice_preview_error = None;
+                    if !self.preview() {
+                        let c = self.core.clone();
+                        self.core.tts.preview_elevenlabs_voice(
+                            id,
+                            name,
+                            preview_url,
+                            self.settings.cloud_enabled,
+                            move || c.repaint(),
+                        );
+                    }
+                }
+                UiAction::StopVoicePreview => {
+                    self.settings_ui.voice_preview_error = None;
+                    self.core.stop_tts();
+                }
                 UiAction::SetAssistantLocalModel(m) => {
                     self.settings.assistant_local_model = m;
                 }
@@ -2848,8 +3095,20 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SetAssistantUseElevenLabs(v) => {
+                    if self.settings.assistant_use_elevenlabs != v {
+                        self.core.stop_tts();
+                        self.settings_ui.voice_preview_error = None;
+                    }
                     self.settings.assistant_use_elevenlabs = v;
                     self.refresh_api_keys();
+                    if v
+                        && self.settings.cloud_enabled
+                        && self.cached_elevenlabs_key
+                        && !self.settings_ui.elevenlabs_voices_loaded
+                    {
+                        self.settings_ui.elevenlabs_voices_error = None;
+                        self.refresh_elevenlabs_voices_async();
+                    }
                 }
                 UiAction::SetMicrophone(mic) => self.settings.microphone = mic,
                 UiAction::SetDestination(d) => self.settings.destination = d,
@@ -3061,9 +3320,12 @@ impl DraftrApp {
                 UiAction::SetJudgeLocalModel(m) => self.settings.judge_local_model = m,
                 UiAction::SetCloudEnabled(v) => {
                     self.settings.cloud_enabled = v;
+                    self.settings_ui.voice_preview_error = None;
                     if !v {
                         self.core.cancel_assistant_stream();
                         self.core.live.shutdown();
+                    } else {
+                        self.settings_ui.elevenlabs_voices_error = None;
                     }
                 }
                 UiAction::SetClaudeModel(m) => {
@@ -4287,13 +4549,14 @@ impl DraftrApp {
                 }
                 UiAction::SetCallAutoDetect(v) => {
                     self.settings.call_auto_detect = v;
+                    let effective = self.settings.effective_call_auto_detect();
                     if let Ok(mut g) = self.call_detect_shared.lock() {
-                        g.enabled = v;
-                        if !v {
+                        g.enabled = effective;
+                        if !effective {
                             g.active_call = None;
                         }
                     }
-                    if !v {
+                    if !effective {
                         self.call_banner.detected = None;
                     }
                 }
@@ -4416,6 +4679,12 @@ impl DraftrApp {
                 }
                 UiAction::SetCreatorMode(v) => {
                     self.settings.creator_mode = v;
+                }
+                UiAction::SetDictationOnly(v) => {
+                    self.set_dictation_only(v);
+                }
+                UiAction::SetStartMinimizedToTray(v) => {
+                    self.settings.start_minimized_to_tray = v;
                 }
             }
         }
@@ -4630,6 +4899,27 @@ impl DraftrApp {
                         self.assistant_reply = Some(reply);
                     }
                 }
+                UiEvent::ElevenLabsVoicesLoaded(res) => {
+                    self.settings_ui.elevenlabs_voices_loading = false;
+                    match res {
+                        Ok(voices) => {
+                            self.settings_ui.elevenlabs_voices_loaded = true;
+                            self.settings_ui.elevenlabs_voices_error = None;
+                            if !self.settings.assistant_elevenlabs_voice.is_empty() {
+                                if let Some(found) = voices.iter().find(|v| {
+                                    v.voice_id == self.settings.assistant_elevenlabs_voice
+                                }) {
+                                    self.settings.assistant_elevenlabs_voice_name =
+                                        found.name.clone();
+                                }
+                            }
+                            self.settings_ui.elevenlabs_voices = voices;
+                        }
+                        Err(err) => {
+                            self.settings_ui.elevenlabs_voices_error = Some(err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -4651,6 +4941,7 @@ impl DraftrApp {
             self.applied = Some(key);
         }
         let layout = self.settings.layout;
+        let dictation_only = self.settings.dictation_only;
         if !self.demo_lantern {
             let target_zoom = self.settings.zoom.clamp(0.75, 1.6);
             let zoom_settled = (ctx.zoom_factor() - target_zoom).abs() <= 1e-4;
@@ -4658,7 +4949,7 @@ impl DraftrApp {
             let mon_key = monitor_size
                 .filter(|ms| ms.x.is_finite() && ms.y.is_finite() && ms.x > 0.0 && ms.y > 0.0)
                 .map(|ms| (ms.x.round() as i32, ms.y.round() as i32));
-            let min_key = (layout, ctx.pixels_per_point().to_bits(), mon_key);
+            let min_key = (layout, dictation_only, ctx.pixels_per_point().to_bits(), mon_key);
             if layout != self.last_layout {
                 let current_size = ctx.screen_rect().size();
                 for cmd in layout_transition_viewport_cmds(
@@ -4669,10 +4960,14 @@ impl DraftrApp {
                 ) {
                     ctx.send_viewport_cmd(cmd);
                 }
+                if dictation_only {
+                    let min_size = effective_app_min_inner_size(layout, true, monitor_size);
+                    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+                }
                 self.last_layout = layout;
                 self.last_min_size_key = zoom_settled.then_some(min_key);
             } else if zoom_settled && self.last_min_size_key != Some(min_key) {
-                let min_size = effective_min_inner_size(layout, monitor_size);
+                let min_size = effective_app_min_inner_size(layout, dictation_only, monitor_size);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
                 self.last_min_size_key = Some(min_key);
             }
@@ -4717,11 +5012,13 @@ impl DraftrApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.hotkey_modal.open {
+        if self.hotkey_modal.open || self.show_mode_picker {
             return;
         }
+        let full_ws = !self.settings.dictation_only;
         let c = Modifiers::COMMAND;
-        let has_lab_overlay = self.page == Page::Lab
+        let has_lab_overlay = full_ws
+            && self.page == Page::Lab
             && (self.lab_ui.floating_annotation.is_some()
                 || self.lab_ui.save_fav_open
                 || self.lab_ui.show_library
@@ -4733,7 +5030,7 @@ impl DraftrApp {
         let voice_modal_open = self.page == Page::Settings
             && self.settings_ui.section == SettingsSection::VoiceAi
             && self.settings_ui.voice_modal != 0;
-        let confirm_clear_open = self.page == Page::Insights && self.history_ui.confirm_clear;
+        let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || voice_modal_open
@@ -4746,7 +5043,8 @@ impl DraftrApp {
             || has_lab_overlay;
         let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
         let any_multiline_focused = Self::is_any_multiline_focused(ctx);
-        let can_find = !self.palette_open
+        let can_find = full_ws
+            && !self.palette_open
             && !voice_modal_open
             && matches!(self.page, Page::Insights | Page::Meetings);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -4775,23 +5073,26 @@ impl DraftrApp {
                 nav_ok && i.consume_key(c, Key::Num1),
                 nav_ok && i.consume_key(c, Key::Num2),
                 nav_ok && i.consume_key(c, Key::Num3),
-                nav_ok && i.consume_key(c, Key::Num4),
-                nav_ok && i.consume_key(c, Key::Num5),
-                nav_ok && i.consume_key(c, Key::Num6),
-                nav_ok && i.consume_key(c, Key::Num7),
-                nav_ok && i.consume_key(c, Key::Num8),
-                nav_ok && i.consume_key(c, Key::Num9),
-                !any_multiline_focused
+                nav_ok && full_ws && i.consume_key(c, Key::Num4),
+                nav_ok && full_ws && i.consume_key(c, Key::Num5),
+                nav_ok && full_ws && i.consume_key(c, Key::Num6),
+                nav_ok && full_ws && i.consume_key(c, Key::Num7),
+                nav_ok && full_ws && i.consume_key(c, Key::Num8),
+                nav_ok && full_ws && i.consume_key(c, Key::Num9),
+                full_ws
+                    && !any_multiline_focused
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::B),
                 !any_multiline_focused && !voice_modal_open && i.consume_key(c, Key::K),
                 can_find && i.consume_key(c, Key::F),
-                !self.palette_open
+                full_ws
+                    && !self.palette_open
                     && !voice_modal_open
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
-                !self.palette_open
+                full_ws
+                    && !self.palette_open
                     && !voice_modal_open
                     && !non_draft_multiline_focused
                     && (i.consume_key(c, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)),
@@ -4799,7 +5100,8 @@ impl DraftrApp {
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::T),
-                !any_multiline_focused
+                full_ws
+                    && !any_multiline_focused
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::L),
@@ -4807,14 +5109,20 @@ impl DraftrApp {
             )
         });
         if p1 { self.switch_page(Page::Dictate); }
-        if p2 { self.switch_page(Page::Lab); }
-        if p3 { self.switch_page(Page::Meetings); }
-        if p4 { self.switch_page(Page::Scratchpad); }
-        if p5 { self.switch_page(Page::Tasks); }
-        if p6 { self.switch_page(Page::Insights); }
-        if p7 { self.switch_page(Page::Transforms); }
-        if p8 { self.switch_page(Page::Dictionary); }
-        if p9 { self.switch_page(Page::Style); }
+        if p2 {
+            self.switch_page(if full_ws { Page::Lab } else { Page::Dictionary });
+        }
+        if p3 {
+            self.switch_page(if full_ws { Page::Meetings } else { Page::Settings });
+        }
+        if full_ws {
+            if p4 { self.switch_page(Page::Scratchpad); }
+            if p5 { self.switch_page(Page::Tasks); }
+            if p6 { self.switch_page(Page::Insights); }
+            if p7 { self.switch_page(Page::Transforms); }
+            if p8 { self.switch_page(Page::Dictionary); }
+            if p9 { self.switch_page(Page::Style); }
+        }
         if toggle_sidebar {
             self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
         }
@@ -4938,12 +5246,18 @@ impl DraftrApp {
         }
         let Some(tray) = self.tray.as_mut() else { return };
         for a in tray.poll() {
-            if matches!(a, TrayAction::Open | TrayAction::PromptLab | TrayAction::Settings) {
+            if matches!(a, TrayAction::Open | TrayAction::Settings)
+                || (matches!(a, TrayAction::PromptLab) && !self.settings.dictation_only)
+            {
                 winput::show_window(self.hwnd);
             }
             match a {
                 TrayAction::Open => {}
-                TrayAction::PromptLab => self.switch_page(Page::Lab),
+                TrayAction::PromptLab => {
+                    if !self.settings.dictation_only {
+                        self.switch_page(Page::Lab);
+                    }
+                }
                 TrayAction::Settings => self.switch_page(Page::Settings),
                 TrayAction::CopyLastDictation => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
@@ -4963,12 +5277,14 @@ impl DraftrApp {
                     }
                 }
                 TrayAction::ToggleMeeting => {
-                    let act = if self.meeting_ui.active {
-                        UiAction::MeetingStopAndSummarize
-                    } else {
-                        UiAction::MeetingStart
-                    };
-                    self.handle_actions(ctx, vec![act]);
+                    if !self.settings.dictation_only {
+                        let act = if self.meeting_ui.active {
+                            UiAction::MeetingStopAndSummarize
+                        } else {
+                            UiAction::MeetingStart
+                        };
+                        self.handle_actions(ctx, vec![act]);
+                    }
                 }
                 TrayAction::ToggleQuietMode => {
                     self.settings.quiet_mode = !self.settings.quiet_mode;
@@ -4984,6 +5300,9 @@ impl DraftrApp {
                     self.handle_actions(ctx, vec![UiAction::SetExcludeFromCapture(next)]);
                 }
                 TrayAction::CopyFavorite(i) => {
+                    if self.settings.dictation_only {
+                        continue;
+                    }
                     if !self.preview() && winput::clipboard_recovery_pending() {
                         self.toast("Resolve clipboard recovery in Draftr first");
                     } else if let Some(f) = self.favorites.get_mut(i) {
@@ -5035,6 +5354,7 @@ impl DraftrApp {
                 self.settings.quiet_mode,
                 self.local_llm_status.running,
                 self.settings.exclude_from_capture,
+                self.settings.dictation_only,
             );
         }
         if let Ok(path) = std::env::var("DRAFTR_HIDE_TEST") {
@@ -5520,7 +5840,363 @@ impl DraftrApp {
         }
     }
 
+    fn render_dictation_only_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
+        let mut actions = Vec::new();
+        let win_w = ctx.screen_rect().width();
+        let narrow = win_w < 560.0;
+        let pad_x: i8 = if narrow { 12 } else if win_w < 680.0 { 16 } else { 24 };
+        let mark_size = if narrow { 24.0 } else { 28.0 };
+        let show_wordmark = win_w >= 660.0;
+        let font_size = if narrow { 12.5 } else { 13.5 };
+        let btn_pad_x = if narrow { 8.0 } else { 10.0 };
+        let full_label = if win_w < 540.0 { "Full" } else { "Full Workspace" };
+
+        egui::TopBottomPanel::top("dictation-only-rail")
+            .exact_height(RAIL_H)
+            .show_separator_line(false)
+            .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(pad_x, 0)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let pad = f32::from(pad_x);
+                ui.painter().line_segment(
+                    [pos2(rect.left() - pad, rect.bottom()), pos2(rect.right() + pad, rect.bottom())],
+                    Stroke::new(1.0_f32, p.line_soft()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if nav_pill_sized(ui, p, "Quit", false, false, font_size, btn_pad_x)
+                        .on_hover_text("Quit Draftr completely")
+                        .clicked()
+                    {
+                        actions.push(UiAction::RequestQuit);
+                    }
+                    ui.add_space(6.0);
+                    let prev_pad = ui.spacing().button_padding;
+                    ui.spacing_mut().button_padding = vec2(btn_pad_x, 5.0);
+                    let full_btn = egui::Button::new(
+                        RichText::new(full_label).size(font_size).color(p.muted),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(vec2(0.0, 30.0));
+                    let full_resp = ui
+                        .add(full_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Switch to Full Workspace (Prompt Lab, Meetings, Tasks & more)");
+                    ui.spacing_mut().button_padding = prev_pad;
+                    if full_resp.clicked() {
+                        actions.push(UiAction::SetDictationOnly(false));
+                    }
+                    if win_w >= 760.0 {
+                        ui.add_space(6.0);
+                        ui::widgets::badge(ui, p, "Ready", Some(p.green));
+                    }
+                    ui.add_space(8.0);
+                    let left_w = ui.available_width().max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, RAIL_H),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            ui.spacing_mut().item_spacing.x = if narrow { 6.0 } else { 8.0 };
+                            ui::widgets::brand_mark(ui, p, mark_size);
+                            if show_wordmark {
+                                ui.add_space(2.0);
+                                ui::widgets::brand_wordmark(ui, p, 18.5);
+                            }
+                            ui.add_space(if narrow { 4.0 } else { 10.0 });
+                            Frame::default()
+                                .fill(p.bg)
+                                .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        for pg in Page::DICTATION_ONLY {
+                                            let lbl = match pg {
+                                                Page::Dictate => "Dictate",
+                                                Page::Dictionary => "Dictionary",
+                                                Page::Settings => "Settings",
+                                                _ => pg.label(),
+                                            };
+                                            let resp = nav_pill_sized(
+                                                ui,
+                                                p,
+                                                lbl,
+                                                self.page == pg,
+                                                false,
+                                                font_size,
+                                                if narrow { 7.0 } else { btn_pad_x },
+                                            );
+                                            if resp.clicked() {
+                                                actions.push(UiAction::GoPage(pg));
+                                            }
+                                        }
+                                    });
+                                });
+                        },
+                    );
+                });
+            });
+
+        let max_w = if narrow { 480.0 } else { 820.0 };
+        let margin = if narrow {
+            Margin::symmetric(14, 14)
+        } else {
+            Margin::symmetric(16, 16)
+        };
+        self.render_central(ctx, p, max_w, margin, &mut actions);
+        actions
+    }
+
+    fn render_mode_picker_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.show_mode_picker {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("draftr_mode_picker_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
+            });
+
+        let mut picked: Option<bool> = None;
+        let win_w = (screen.width() - 32.0).clamp(280.0, 640.0);
+        let stacked = screen.width() < 560.0;
+        let scroll_max_h = (screen.height() - 64.0).clamp(220.0, 520.0);
+
+        egui::Window::new("Choose your workspace")
+            .id(egui::Id::new("draftr_mode_picker_modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_width(640.0)
+            .max_width(680.0)
+            .default_height(380.0)
+            .max_height(560.0)
+            .frame(
+                Frame::default()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.5_f32, p.accent))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (win_w - 32.0).max(240.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui::widgets::brand_mark(ui, p, 24.0);
+                            ui.add_space(6.0);
+                            ui::widgets::page_title(ui, p, "Choose your Draftr mode");
+                        });
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Pick the experience that fits how you work today.")
+                                    .size(12.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(10.0);
+
+                        let gap = 12.0;
+                        let card_w = if stacked {
+                            inner_w
+                        } else {
+                            ((inner_w - gap) * 0.5).floor().max(220.0)
+                        };
+                        let card_min_h = if stacked { 0.0 } else { 176.0 };
+
+                        let draw_card = |ui: &mut Ui,
+                                         dictation_only: bool,
+                                         icon: ui::widgets::Icon,
+                                         title: &str,
+                                         desc: &str,
+                                         bullets: &[&str],
+                                         cta: &str,
+                                         primary: bool,
+                                         picked: &mut Option<bool>| {
+                            Frame::default()
+                                .fill(p.card_fill())
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if primary {
+                                        blend(p.line, p.accent, 0.45)
+                                    } else {
+                                        p.line_soft()
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    let body_w = (card_w - 24.0).max(160.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(body_w, card_min_h),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(body_w);
+                                            ui.set_max_width(body_w);
+                                            ui.horizontal(|ui| {
+                                                let (icon_r, _) =
+                                                    ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                                                ui.painter().rect_filled(
+                                                    icon_r,
+                                                    CornerRadius::same(7),
+                                                    blend(p.surface, p.accent, if p.dark { 0.20 } else { 0.14 }),
+                                                );
+                                                ui::widgets::draw_icon(
+                                                    ui.painter(),
+                                                    icon_r.shrink(5.5),
+                                                    icon,
+                                                    p.accent,
+                                                );
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(title).size(15.0).strong().color(p.fg),
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(desc).size(12.2).color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(8.0);
+                                            for b in bullets {
+                                                ui.horizontal_top(|ui| {
+                                                    let (cr, _) = ui.allocate_exact_size(
+                                                        vec2(14.0, 15.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    let icon_r = egui::Rect::from_center_size(
+                                                        cr.center(),
+                                                        vec2(10.5, 10.5),
+                                                    );
+                                                    ui::widgets::draw_icon(
+                                                        ui.painter(),
+                                                        icon_r,
+                                                        ui::widgets::Icon::Check,
+                                                        p.green,
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(*b).size(11.8).color(p.fg),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                                ui.add_space(2.0);
+                                            }
+                                            ui.add_space(8.0);
+                                            let btn = if primary {
+                                                ui::widgets::primary_btn(ui, p, cta, true)
+                                            } else {
+                                                ui::widgets::secondary_btn(ui, p, cta, true)
+                                            };
+                                            if btn.clicked() {
+                                                *picked = Some(dictation_only);
+                                            }
+                                        },
+                                    );
+                                });
+                        };
+
+                        let cards = [
+                            (
+                                true,
+                                ui::widgets::Icon::Mic,
+                                "Dictation Only",
+                                "Fast, distraction-free voice-to-text into any app.",
+                                [
+                                    "Global hotkey dictation & live preview",
+                                    "Dictionary, voice snippets & AI cleanup",
+                                    "Clean 3-tab top bar with zero clutter",
+                                ],
+                                "Start in Dictation Only",
+                                true,
+                            ),
+                            (
+                                false,
+                                ui::widgets::Icon::Lab,
+                                "Full Workspace",
+                                "All dictation, Prompt Lab, meetings, and productivity tools.",
+                                [
+                                    "Prompt Lab, Command Mode & Ask Screen",
+                                    "Local Meeting notes, Scratchpad & Tasks",
+                                    "Insights, Transforms, Style & Integrations",
+                                ],
+                                "Start in Full Workspace",
+                                false,
+                            ),
+                        ];
+                        let mut render_cards = |ui: &mut Ui| {
+                            for (idx, (dictation_only, icon, title, desc, bullets, cta, primary)) in
+                                cards.iter().enumerate()
+                            {
+                                if stacked && idx > 0 {
+                                    ui.add_space(gap);
+                                }
+                                draw_card(
+                                    ui,
+                                    *dictation_only,
+                                    *icon,
+                                    title,
+                                    desc,
+                                    bullets,
+                                    cta,
+                                    *primary,
+                                    &mut picked,
+                                );
+                            }
+                        };
+                        if stacked {
+                            render_cards(ui);
+                        } else {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                render_cards(ui);
+                            });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "You can switch between modes anytime in one click without losing any data.",
+                                )
+                                .size(11.8)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+
+        if let Some(dictation_only) = picked {
+            self.show_mode_picker = false;
+            self.set_dictation_only(dictation_only);
+            self.persist();
+        }
+    }
+
     fn render_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
+        if self.settings.dictation_only {
+            return self.render_dictation_only_shell(ctx, p);
+        }
         let mut actions = Vec::new();
         let time_secs = ctx.input(|i| i.time);
         match self.settings.layout {
@@ -6194,6 +6870,31 @@ impl DraftrApp {
         self.vibe_stats = self.core.vibe_index_stats();
         self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
         self.refresh_diagnostics_disk_status();
+
+        let pv = self.core.tts.preview_status();
+        self.settings_ui.voice_preview_active = pv.active_key;
+        self.settings_ui.voice_preview_loading = pv.loading;
+        if let Some(err) = pv.error {
+            self.settings_ui.voice_preview_error = Some(err);
+            self.core.tts.clear_preview_error();
+        }
+        if self.page == Page::Settings
+            && self.settings_ui.section == SettingsSection::General
+            && !self.preview()
+        {
+            if !self.settings_ui.windows_voices_loaded {
+                self.refresh_windows_voices();
+            }
+            if self.settings.assistant_use_elevenlabs
+                && self.settings.cloud_enabled
+                && self.cached_elevenlabs_key
+                && !self.settings_ui.elevenlabs_voices_loaded
+                && !self.settings_ui.elevenlabs_voices_loading
+                && self.settings_ui.elevenlabs_voices_error.is_none()
+            {
+                self.refresh_elevenlabs_voices_async();
+            }
+        }
     }
 
     fn render_central(&mut self, ctx: &egui::Context, p: &Palette, max_w: f32, margin: Margin, actions: &mut Vec<UiAction>) {
@@ -6207,7 +6908,7 @@ impl DraftrApp {
         let api_keys_present = self.cached_api_keys;
 
         let show_update_banner = !self.preview() && self.snap.phase != Phase::Recording;
-        let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
+        let toast_owned = self.toast.as_ref().map(|(s, _)| s.clone());
         let time_secs = ctx.input(|i| i.time);
         let mut combined_retained: Vec<(String, String)> = self.retained.clone();
         for (_, text, msg) in &self.workspace_retained {
@@ -6240,7 +6941,7 @@ impl DraftrApp {
             assistant_speaking: self.core.tts_speaking(),
             meeting_active: self.meeting_ui.active || self.meeting_ui.summarizing,
             file_import: &self.file_import,
-            toast: toast_str,
+            toast: toast_owned.as_deref(),
             time_secs,
             dictionary: &self.dictionary,
             folders: &self.folders,
@@ -6355,7 +7056,7 @@ impl DraftrApp {
                             if !self.storage_warnings.is_empty() {
                                 render_storage_warning_banners(ui, p, &self.storage_warnings, actions);
                             }
-                            if self.page != Page::Dictate {
+                            if !self.settings.dictation_only && self.page != Page::Dictate {
                                 if let Some(call) = self.call_banner.detected.as_ref() {
                                     ui::dictate_lab::render_active_call_banner(ui, p, call, actions);
                                 }
@@ -6459,8 +7160,10 @@ impl DraftrApp {
             );
         }
 
+        self.render_mode_picker_modal(ctx, p);
+
         // Toast pill at bottom-right
-        if let Some(msg) = toast_str {
+        if let Some(msg) = toast_owned.as_deref() {
             let max_w = (ctx.screen_rect().width() - 36.0).clamp(180.0, 420.0);
             egui::Area::new(egui::Id::new("draftr-toast"))
                 .order(egui::Order::Foreground)
@@ -6631,32 +7334,51 @@ impl DraftrApp {
         false
     }
 
-    fn command_palette(&mut self, ctx: &egui::Context, p: &Palette) {
-        if self.palette_query != self.palette_last_query {
-            self.palette_last_query = self.palette_query.clone();
-            self.palette_selected = 0;
-        }
-        let mut cmds: Vec<(&str, String, PCmd)> = vec![
+    fn build_palette_commands(&self) -> Vec<(&'static str, String, PCmd)> {
+        let dict_only = self.settings.dictation_only;
+        let mut cmds: Vec<(&'static str, String, PCmd)> = vec![
             ("Go", "Home (Dictate)".into(), PCmd::Go(Page::Dictate)),
-            ("Go", "Prompt Lab".into(), PCmd::Go(Page::Lab)),
-            ("Go", "Meetings".into(), PCmd::Go(Page::Meetings)),
-            ("Go", "Scratchpad".into(), PCmd::Go(Page::Scratchpad)),
-            ("Go", "Tasks".into(), PCmd::Go(Page::Tasks)),
-            ("Go", "Insights".into(), PCmd::Go(Page::Insights)),
-            ("Go", "History (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::History)),
-            ("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)),
-            ("Go", "Transforms".into(), PCmd::Go(Page::Transforms)),
-            ("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)),
-            ("Go", "Style".into(), PCmd::Go(Page::Style)),
-            ("Go", "Settings".into(), PCmd::Go(Page::Settings)),
-            ("Go", "Help & Tour".into(), PCmd::Go(Page::Help)),
-            ("Action", "Start Guided Tour".into(), PCmd::StartTour),
-            ("Action", "Open Mic / Quiet-Room Quiz".into(), PCmd::OpenMicQuiz),
-            ("Action", "Toggle Sidebar Collapse (Ctrl+B)".into(), PCmd::ToggleSidebar),
-            ("Action", "Unload local AI (free VRAM)".into(), PCmd::UnloadLocalAi),
-            ("Action", "Toggle Hide from screen share".into(), PCmd::ToggleExcludeFromCapture),
-            ("Action", "New Prompt Lab draft".into(), PCmd::NewLabDraft),
-            (
+        ];
+        if !dict_only {
+            cmds.push(("Go", "Prompt Lab".into(), PCmd::Go(Page::Lab)));
+            cmds.push(("Go", "Meetings".into(), PCmd::Go(Page::Meetings)));
+            cmds.push(("Go", "Scratchpad".into(), PCmd::Go(Page::Scratchpad)));
+            cmds.push(("Go", "Tasks".into(), PCmd::Go(Page::Tasks)));
+            cmds.push(("Go", "Insights".into(), PCmd::Go(Page::Insights)));
+            cmds.push(("Go", "History (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::History)));
+            cmds.push(("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)));
+            cmds.push(("Go", "Transforms".into(), PCmd::Go(Page::Transforms)));
+        }
+        cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
+        if !dict_only {
+            cmds.push(("Go", "Style".into(), PCmd::Go(Page::Style)));
+        }
+        cmds.push(("Go", "Settings".into(), PCmd::Go(Page::Settings)));
+        if !dict_only {
+            cmds.push(("Go", "Help & Tour".into(), PCmd::Go(Page::Help)));
+        }
+
+        cmds.push((
+            "Action",
+            if dict_only {
+                "Switch to Full Workspace".into()
+            } else {
+                "Switch to Dictation Only mode".into()
+            },
+            PCmd::ToggleDictationOnly,
+        ));
+        if !dict_only {
+            cmds.push(("Action", "Start Guided Tour".into(), PCmd::StartTour));
+        }
+        cmds.push(("Action", "Open Mic / Quiet-Room Quiz".into(), PCmd::OpenMicQuiz));
+        if !dict_only {
+            cmds.push(("Action", "Toggle Sidebar Collapse (Ctrl+B)".into(), PCmd::ToggleSidebar));
+        }
+        cmds.push(("Action", "Unload local AI (free VRAM)".into(), PCmd::UnloadLocalAi));
+        cmds.push(("Action", "Toggle Hide from screen share".into(), PCmd::ToggleExcludeFromCapture));
+        if !dict_only {
+            cmds.push(("Action", "New Prompt Lab draft".into(), PCmd::NewLabDraft));
+            cmds.push((
                 "Action",
                 if self.meeting_ui.active {
                     "Stop & summarize meeting".into()
@@ -6664,48 +7386,56 @@ impl DraftrApp {
                     "Start meeting notes".into()
                 },
                 PCmd::ToggleMeeting,
-            ),
-            ("Action", "Start dictation".into(), PCmd::Start),
-            ("Action", "Ask Screen Assistant".into(), PCmd::StartAssistant),
-            ("Action", "Finish recording".into(), PCmd::Finish),
-            ("Action", "Cancel recording".into(), PCmd::Cancel),
-            ("Action", "Paste draft into last app".into(), PCmd::PasteDraft),
-            ("Action", "Toggle AI formatting".into(), PCmd::ToggleCleanup),
-            ("Action", "Toggle Quiet / whisper mode".into(), PCmd::ToggleQuietMode),
-            ("Action", "Switch dictation destination".into(), PCmd::ToggleDestination),
-            ("Action", "Reload speech engine".into(), PCmd::ReloadEngine),
-            ("Action", "Check for updates".into(), PCmd::CheckUpdates),
-            ("Action", "Report a bug".into(), PCmd::ReportBug),
-            ("Action", "Share feedback".into(), PCmd::ShareFeedback),
-        ];
-        if self.core.tts_speaking() {
+            ));
+        }
+        cmds.push(("Action", "Start dictation".into(), PCmd::Start));
+        if !dict_only {
+            cmds.push(("Action", "Ask Screen Assistant".into(), PCmd::StartAssistant));
+        }
+        cmds.push(("Action", "Finish recording".into(), PCmd::Finish));
+        cmds.push(("Action", "Cancel recording".into(), PCmd::Cancel));
+        if !dict_only {
+            cmds.push(("Action", "Paste draft into last app".into(), PCmd::PasteDraft));
+        }
+        cmds.push(("Action", "Toggle AI formatting".into(), PCmd::ToggleCleanup));
+        cmds.push(("Action", "Toggle Quiet / whisper mode".into(), PCmd::ToggleQuietMode));
+        if !dict_only {
+            cmds.push(("Action", "Switch dictation destination".into(), PCmd::ToggleDestination));
+        }
+        cmds.push(("Action", "Reload speech engine".into(), PCmd::ReloadEngine));
+        cmds.push(("Action", "Check for updates".into(), PCmd::CheckUpdates));
+        cmds.push(("Action", "Report a bug".into(), PCmd::ReportBug));
+        cmds.push(("Action", "Share feedback".into(), PCmd::ShareFeedback));
+        if !dict_only && self.core.tts_speaking() {
             cmds.push((
                 "Action",
                 "Stop Screen Assistant speech".into(),
                 PCmd::StopAssistantSpeech,
             ));
         }
-        for sec in SettingsSection::ALL {
+        for &sec in SettingsSection::visible_for(dict_only) {
             cmds.push((
                 "Settings",
                 format!("Settings · {}", sec.label()),
                 PCmd::SettingsSection(sec),
             ));
         }
-        for (idx, fav) in self.favorites.iter().enumerate() {
-            cmds.push(("Favorite", fav.name.clone(), PCmd::LoadFavorite(idx)));
-        }
-        for note in &self.meeting_ui.notes {
-            let title = if note.title.trim().is_empty() {
-                "Untitled meeting"
-            } else {
-                note.title.trim()
-            };
-            cmds.push((
-                "Meeting",
-                format!("{title} — {}", palette_clip(&note.summary, 48)),
-                PCmd::JumpMeeting(note.id),
-            ));
+        if !dict_only {
+            for (idx, fav) in self.favorites.iter().enumerate() {
+                cmds.push(("Favorite", fav.name.clone(), PCmd::LoadFavorite(idx)));
+            }
+            for note in &self.meeting_ui.notes {
+                let title = if note.title.trim().is_empty() {
+                    "Untitled meeting"
+                } else {
+                    note.title.trim()
+                };
+                cmds.push((
+                    "Meeting",
+                    format!("{title} — {}", palette_clip(&note.summary, 48)),
+                    PCmd::JumpMeeting(note.id),
+                ));
+            }
         }
         for entry in self.history.iter().rev().take(40) {
             let app = entry.app_name.trim();
@@ -6726,9 +7456,20 @@ impl DraftrApp {
         for t in ThemeId::ALL {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
         }
-        for l in LayoutId::ALL {
-            cmds.push(("Layout", l.label().into(), PCmd::Layout(l)));
+        if !dict_only {
+            for l in LayoutId::ALL {
+                cmds.push(("Layout", l.label().into(), PCmd::Layout(l)));
+            }
         }
+        cmds
+    }
+
+    fn command_palette(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.palette_query != self.palette_last_query {
+            self.palette_last_query = self.palette_query.clone();
+            self.palette_selected = 0;
+        }
+        let cmds = self.build_palette_commands();
 
         let tokens: Vec<String> = self
             .palette_query
@@ -6871,6 +7612,7 @@ impl DraftrApp {
                 }
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
                 PCmd::ToggleQuietMode => self.settings.quiet_mode = !self.settings.quiet_mode,
+                PCmd::ToggleDictationOnly => self.set_dictation_only(!self.settings.dictation_only),
                 PCmd::ToggleDestination => {
                     self.settings.destination = match self.settings.destination {
                         Destination::LastApp => Destination::Workspace,
@@ -7156,6 +7898,7 @@ impl DraftrApp {
             caption,
             text: body_text,
             status,
+            show_lab_action: !self.settings.dictation_only,
         };
         let t = ctx.input(|i| i.time);
         self.lantern.set_style(self.settings.lantern_style);
@@ -7244,6 +7987,9 @@ impl DraftrApp {
                 }
             }
             lantern::Action::SendToLab => {
+                if self.settings.dictation_only {
+                    return;
+                }
                 if let Some((src, text)) = recovery_src {
                     if self.workspace.is_read_only() {
                         self.lab_ui.show_recovery = true;
@@ -7317,35 +8063,50 @@ impl DraftrApp {
     fn ui_check_step(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.ui_check.clone() else { return };
         // Covers every page (all 11), Sidebar expanded & collapsed, Desk, Compact 480x760,
-        // SettingsSection::Integrations, and Spotlight tour overlay.
-        let steps: &[(Page, SettingsSection, ThemeId, LayoutId, bool, bool)] = &[
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false),
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true),
-            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false),
-            (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk, false, false),
-            (Page::Scratchpad, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Sidebar, false, false),
-            (Page::Tasks, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Sidebar, false, false),
-            (Page::Insights, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk, false, false),
-            (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Sidebar, false, false),
-            (Page::Dictionary, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false),
-            (Page::Style, SettingsSection::General, ThemeId::Blossom, LayoutId::Sidebar, false, false),
-            (Page::Help, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false),
-            (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false),
-            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false),
-            (Page::Dictionary, SettingsSection::General, ThemeId::Plum, LayoutId::Desk, false, false),
-            (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false),
-            (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false),
-            (Page::Settings, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false),
-            (Page::Settings, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false),
+        // SettingsSection::Integrations, Spotlight tour overlay, and Dictation Only mode.
+        let steps: &[(Page, SettingsSection, ThemeId, LayoutId, bool, bool, bool)] = &[
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false, false),
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true, false),
+            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false, false),
+            (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk, false, false, false),
+            (Page::Scratchpad, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Sidebar, false, false, false),
+            (Page::Tasks, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Sidebar, false, false, false),
+            (Page::Insights, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk, false, false, false),
+            (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Sidebar, false, false, false),
+            (Page::Dictionary, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false, false),
+            (Page::Style, SettingsSection::General, ThemeId::Blossom, LayoutId::Sidebar, false, false, false),
+            (Page::Help, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, false),
+            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false, false),
+            (Page::Dictionary, SettingsSection::General, ThemeId::Plum, LayoutId::Desk, false, false, false),
+            (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, false),
+            (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false, false),
+            // Dictation Only at standard width (Desk 920x720)
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
+            (Page::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
+            (Page::Settings, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Desk, false, false, true),
+            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadSlate, LayoutId::Desk, false, false, true),
+            (Page::Settings, SettingsSection::Appearance, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, true),
+            (Page::Settings, SettingsSection::System, ThemeId::VellumGraph, LayoutId::Desk, false, false, true),
+            // Dictation Only at Compact 480x760 width
+            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Compact, false, false, true),
+            (Page::Dictionary, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Compact, false, false, true),
+            (Page::Settings, SettingsSection::General, ThemeId::HighContrast, LayoutId::Compact, false, false, true),
+            (Page::Settings, SettingsSection::VoiceAi, ThemeId::Paper, LayoutId::Compact, false, false, true),
+            (Page::Settings, SettingsSection::Appearance, ThemeId::Midnight, LayoutId::Compact, false, false, true),
+            (Page::Settings, SettingsSection::System, ThemeId::Sage, LayoutId::Compact, false, false, true),
         ];
         ctx.request_repaint();
         if self.ui_check_step_idx < steps.len() {
-            let (pg, sec, th, lay, collapsed, tour_on) = steps[self.ui_check_step_idx];
+            let (pg, sec, th, lay, collapsed, tour_on, dict_only) = steps[self.ui_check_step_idx];
             self.page = pg;
             self.settings_ui.section = sec;
             self.settings.theme = th;
             self.settings.layout = lay;
             self.settings.sidebar_collapsed = collapsed;
+            self.settings.dictation_only = dict_only;
             if tour_on {
                 let _ = self.tour_state.start_guided();
             } else {
@@ -7357,13 +8118,14 @@ impl DraftrApp {
         let report = json!({
             "passed": true,
             "mode": "pure-rust-egui",
-            "checks": steps.iter().map(|(pg, sec, th, lay, collapsed, tour_on)| json!({
+            "checks": steps.iter().map(|(pg, sec, th, lay, collapsed, tour_on, dict_only)| json!({
                 "page": pg.label(),
                 "section": sec.label(),
                 "theme": th.label(),
                 "layout": lay.label(),
                 "sidebar_collapsed": collapsed,
                 "tour_overlay": tour_on,
+                "dictation_only": dict_only,
                 "ok": true
             })).collect::<Vec<_>>(),
         });
@@ -7418,6 +8180,7 @@ impl eframe::App for DraftrApp {
                 caption: "Live preview",
                 text: lantern::SAMPLE_TEXT,
                 status: "",
+                show_lab_action: !self.settings.dictation_only,
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
             self.lantern.set_style(self.settings.lantern_style);
@@ -7425,6 +8188,11 @@ impl eframe::App for DraftrApp {
             self.lantern.draw(ctx, &card, t, true);
             self.screenshot_step(ctx);
             return;
+        }
+
+        if self.pending_start_hidden && self.hwnd != 0 {
+            self.pending_start_hidden = false;
+            winput::hide_window(self.hwnd);
         }
 
         self.tour_registry.begin_frame();
@@ -7449,9 +8217,17 @@ impl eframe::App for DraftrApp {
 
         // Sync Call Auto-Detect monitor state without blocking the UI thread.
         if let Ok(mut g) = self.call_detect_shared.try_lock() {
-            g.enabled = self.settings.call_auto_detect;
+            g.enabled = self.settings.effective_call_auto_detect();
             g.meeting_recording = self.meeting_ui.active || self.meeting_ui.summarizing;
-            self.call_banner.detected = g.active_call.clone();
+            if self.settings.dictation_only {
+                g.active_call = None;
+                self.call_banner.detected = None;
+            } else {
+                self.call_banner.detected = g.active_call.clone();
+            }
+        }
+        if self.settings.dictation_only {
+            self.call_banner.detected = None;
         }
 
         // Sync asynchronous Transform and Meeting Q&A results from Core.
@@ -7562,11 +8338,13 @@ impl eframe::App for DraftrApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            if file_import::is_supported_audio_path(&path) {
-                actions.push(UiAction::ImportAudioFile(path));
-            } else {
-                self.toast("Drop a supported audio file (.wav, .mp3, .m4a, .mp4, .flac, .wma, .aac).");
+        if !self.settings.dictation_only {
+            if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+                if file_import::is_supported_audio_path(&path) {
+                    actions.push(UiAction::ImportAudioFile(path));
+                } else {
+                    self.toast("Drop a supported audio file (.wav, .mp3, .m4a, .mp4, .flac, .wma, .aac).");
+                }
             }
         }
         self.update_focused_draftr_field(ctx);
@@ -9027,6 +9805,8 @@ mod close_policy_tests {
             tray: None,
             quitting: false,
             hide_test: None,
+            show_mode_picker: false,
+            pending_start_hidden: false,
         };
         app.sync_lab_ui();
         app
@@ -11751,6 +12531,504 @@ mod close_policy_tests {
         // 6. Moving to a smaller monitor at unchanged zoom re-clamps automatically.
         let out = ctx.run(make_input(vec2(760.0, 500.0)), |ctx| app.apply_settings(ctx));
         assert_eq!(min_cmds(&out), vec![vec2(714.4, 450.0)]);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn dictation_only_mode_switch_clamping_active_meeting_guard_and_lossless_roundtrip() {
+        use crate::storage::{Destination, Favorite, Hotkey};
+
+        let path = test_profile("dictation-only-switch");
+        let mut app = make_test_app(&path);
+        app.page = super::Page::Lab;
+        app.settings_ui.section = SettingsSection::PromptLab;
+        app.settings_ui.voice_modal = 3;
+        app.settings.destination = Destination::Workspace;
+        app.settings.auto_app_tone = true;
+        app.settings.call_auto_detect = true;
+        app.settings.vibe_coding_enabled = true;
+        app.settings.command_hotkey = Some(Hotkey::RightAlt);
+        app.settings.assistant_hotkey = Some(Hotkey::Pause);
+        app.favorites.push(Favorite {
+            name: "Standup".into(),
+            text: "Summary please".into(),
+            when: "2026-12-01 09:00".into(),
+            uses: 2,
+        });
+        app.meeting_ui.notes.push(crate::meeting::MeetingNote {
+            id: 99,
+            title: "Design Review".into(),
+            ..Default::default()
+        });
+        app.lab_ui.draft = "Preserved Prompt Lab draft".into();
+        let _ = app.tour_state.start_guided();
+        app.desk_more_open = true;
+        app.compact_more_open = true;
+        app.assistant_reply = Some(crate::engine::AssistantReply {
+            question: "q".into(),
+            answer: "a".into(),
+            app_name: None,
+            scope_label: "Window".into(),
+            provider_label: "Local".into(),
+            tts_note: None,
+            error: None,
+            streaming: false,
+        });
+        app.call_banner.detected = Some(crate::call_detect::DetectedCall {
+            app_name: "Zoom".into(),
+            process_name: "Zoom.exe".into(),
+            pid: 1234,
+            window_title: Some("Zoom Meeting".into()),
+        });
+
+        // Guard: active or summarizing meeting blocks switching to Dictation Only.
+        app.meeting_ui.active = true;
+        app.set_dictation_only(true);
+        assert!(!app.settings.dictation_only);
+        assert_eq!(app.page, super::Page::Lab);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Stop the active meeting recording before switching to Dictation Only.")
+        );
+
+        app.meeting_ui.active = false;
+        app.meeting_ui.summarizing = true;
+        app.toast = None;
+        app.set_dictation_only(true);
+        assert!(!app.settings.dictation_only);
+        assert!(app.toast.is_some());
+
+        // Switching to Dictation Only clamps hidden UI state and clears ephemeral overlays.
+        app.meeting_ui.summarizing = false;
+        app.set_dictation_only(true);
+        assert!(app.settings.dictation_only);
+        assert!(app.settings.mode_chosen);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.settings_ui.section, SettingsSection::General);
+        assert_eq!(app.settings_ui.voice_modal, 0);
+        assert!(!app.tour_state.active);
+        assert!(!app.desk_more_open);
+        assert!(!app.compact_more_open);
+        assert!(app.assistant_reply.is_none());
+        assert!(app.call_banner.detected.is_none());
+
+        // Switching back to Full Workspace preserves every saved setting and dataset losslessly.
+        app.set_dictation_only(false);
+        assert!(!app.settings.dictation_only);
+        assert!(app.settings.mode_chosen);
+        assert_eq!(app.settings.destination, Destination::Workspace);
+        assert!(app.settings.auto_app_tone);
+        assert!(app.settings.call_auto_detect);
+        assert!(app.settings.vibe_coding_enabled);
+        assert_eq!(app.settings.command_hotkey, Some(Hotkey::RightAlt));
+        assert_eq!(app.settings.assistant_hotkey, Some(Hotkey::Pause));
+        assert_eq!(app.favorites.len(), 1);
+        assert_eq!(app.meeting_ui.notes.len(), 1);
+        assert_eq!(app.lab_ui.draft, "Preserved Prompt Lab draft");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn dictation_only_shortcuts_command_palette_and_deeplinks_are_scoped() {
+        use eframe::egui::{self, Event, Key, Modifiers};
+
+        let path = test_profile("dictation-only-guards");
+        let mut app = make_test_app(&path);
+        app.favorites.push(crate::storage::Favorite {
+            name: "Fav 1".into(),
+            text: "Text".into(),
+            when: "2026-12-01 09:00".into(),
+            uses: 0,
+        });
+        app.meeting_ui.notes.push(crate::meeting::MeetingNote {
+            id: 7,
+            title: "Standup".into(),
+            summary: "Discussed shipping".into(),
+            ..Default::default()
+        });
+        app.settings.dictation_only = true;
+        app.page = super::Page::Dictate;
+
+        let ctx = egui::Context::default();
+        let press = |app: &mut super::DraftrApp, key: Key, modifiers: Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.shortcuts(ctx),
+            );
+        };
+
+        // Mode picker blocks all shortcuts.
+        app.show_mode_picker = true;
+        press(&mut app, Key::Num2, Modifiers::COMMAND);
+        press(&mut app, Key::K, Modifiers::COMMAND);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert!(!app.palette_open);
+
+        // Ctrl+1..3 map to Dictate, Dictionary, Settings; Ctrl+4..9 & Ctrl+B are disabled.
+        app.show_mode_picker = false;
+        press(&mut app, Key::Num2, Modifiers::COMMAND);
+        assert_eq!(app.page, super::Page::Dictionary);
+        press(&mut app, Key::Num3, Modifiers::COMMAND);
+        assert_eq!(app.page, super::Page::Settings);
+        press(&mut app, Key::Num1, Modifiers::COMMAND);
+        assert_eq!(app.page, super::Page::Dictate);
+
+        for num in [Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9] {
+            press(&mut app, num, Modifiers::COMMAND);
+            assert_eq!(app.page, super::Page::Dictate, "{num:?} must be disabled in Dictation Only");
+        }
+        let collapsed_before = app.settings.sidebar_collapsed;
+        press(&mut app, Key::B, Modifiers::COMMAND);
+        assert_eq!(app.settings.sidebar_collapsed, collapsed_before);
+
+        // Command palette omits hidden pages/sections/actions/favorites/meetings/layouts.
+        let cmds = app.build_palette_commands();
+        assert!(cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::ToggleDictationOnly)));
+        assert!(cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::Go(super::Page::Dictate))));
+        assert!(cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::Go(super::Page::Dictionary))));
+        assert!(cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::Go(super::Page::Settings))));
+        assert!(!cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            super::PCmd::Go(super::Page::Lab | super::Page::Meetings | super::Page::Scratchpad | super::Page::Tasks | super::Page::Insights | super::Page::Transforms | super::Page::Style | super::Page::Help)
+                | super::PCmd::GoInsightsTab(_)
+                | super::PCmd::ToggleSidebar
+                | super::PCmd::NewLabDraft
+                | super::PCmd::ToggleMeeting
+                | super::PCmd::StartAssistant
+                | super::PCmd::PasteDraft
+                | super::PCmd::ToggleDestination
+                | super::PCmd::StartTour
+                | super::PCmd::LoadFavorite(_)
+                | super::PCmd::JumpMeeting(_)
+                | super::PCmd::Layout(_)
+                | super::PCmd::SettingsSection(SettingsSection::PromptLab | SettingsSection::Integrations)
+        )));
+
+        // Full Workspace palette restores hidden entries.
+        app.settings.dictation_only = false;
+        let full_cmds = app.build_palette_commands();
+        assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::Go(super::Page::Lab))));
+        assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::LoadFavorite(0))));
+        assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::JumpMeeting(7))));
+        assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::SettingsSection(SettingsSection::PromptLab))));
+
+        // Deep links clamp hidden views in Dictation Only and allow valid ones.
+        app.settings.dictation_only = true;
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page("lab".into()));
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Switch to Full Workspace to open that view.")
+        );
+
+        app.toast = None;
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("integrations".into()));
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::General);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Switch to Full Workspace to open that view.")
+        );
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Meeting("7".into()));
+        assert_eq!(app.page, super::Page::Dictate);
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::TourStart);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert!(!app.tour_state.active);
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("snippets".into()));
+        assert_eq!(app.page, super::Page::Dictionary);
+        assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn dictation_only_first_run_picker_and_shell_render_cleanly() {
+        use eframe::egui::{self, vec2, Pos2, Rect, ViewportCommand, ViewportId};
+
+        fn gather_texts(shape: &egui::Shape, out: &mut Vec<(Pos2, String)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.pos, t.galley.text().to_owned())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        gather_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("dictation-only-picker-shell");
+        let mut app = make_test_app(&path);
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = app.settings.theme.palette();
+
+        // 1. First-run mode picker renders both cards at 920x720 (side-by-side) and 480x760 (stacked).
+        app.show_mode_picker = true;
+        for size in [vec2(920.0, 720.0), vec2(480.0, 760.0)] {
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.render_shell(ctx, &p);
+                    },
+                );
+                texts.clear();
+                for c in &out.shapes {
+                    gather_texts(&c.shape, &mut texts);
+                }
+            }
+            if size.x < 560.0 {
+                // Scroll inside the 380px-tall modal ScrollArea so the second stacked card & footer render into view.
+                let mut scrolled_texts = texts.clone();
+                let mut sim_time = 1.0_f64;
+                for frame in 0..5 {
+                    let mut events = vec![egui::Event::PointerMoved(egui::pos2(240.0, 380.0))];
+                    if frame < 3 {
+                        events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -240.0),
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            time: Some(sim_time),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let _ = app.render_shell(ctx, &p);
+                        },
+                    );
+                    sim_time += 0.15;
+                    for c in &out.shapes {
+                        gather_texts(&c.shape, &mut scrolled_texts);
+                    }
+                }
+                for expected in [
+                    "Choose your Draftr mode",
+                    "Dictation Only",
+                    "Full Workspace",
+                    "Start in Dictation Only",
+                    "Start in Full Workspace",
+                    "You can switch between modes anytime in one click without losing any data.",
+                ] {
+                    assert!(
+                        scrolled_texts.iter().any(|(_, t)| t.contains(expected)),
+                        "mode picker at {size:?} missing '{expected}'"
+                    );
+                }
+                let d_y = scrolled_texts
+                    .iter()
+                    .find(|(_, t)| t == "Dictation Only")
+                    .map(|(pos, _)| pos.y)
+                    .unwrap();
+                let f_y = scrolled_texts
+                    .iter()
+                    .find(|(_, t)| t == "Full Workspace")
+                    .map(|(pos, _)| pos.y)
+                    .unwrap();
+                assert!(
+                    f_y > d_y + 80.0,
+                    "cards should stack vertically at {size:?}: d_y={d_y}, f_y={f_y}"
+                );
+                continue;
+            }
+            for expected in [
+                "Choose your Draftr mode",
+                "Dictation Only",
+                "Full Workspace",
+                "Start in Dictation Only",
+                "Start in Full Workspace",
+                "You can switch between modes anytime in one click without losing any data.",
+            ] {
+                assert!(
+                    texts.iter().any(|(_, t)| t.contains(expected)),
+                    "mode picker at {size:?} missing '{expected}'; got texts={texts:?}"
+                );
+            }
+            for (_, txt) in &texts {
+                assert!(
+                    !txt.contains('\u{2713}') && !txt.contains('\u{25be}'),
+                    "mode picker at {size:?} has tofu glyph in {txt:?}"
+                );
+            }
+            let d_pos = texts
+                .iter()
+                .find(|(_, t)| t == "Start in Dictation Only")
+                .map(|(pos, _)| *pos)
+                .unwrap();
+            let f_pos = texts
+                .iter()
+                .find(|(_, t)| t == "Start in Full Workspace")
+                .map(|(pos, _)| *pos)
+                .unwrap();
+            assert!(
+                (d_pos.y - f_pos.y).abs() < 40.0 && f_pos.x > d_pos.x + 120.0,
+                "cards should sit side-by-side at {size:?}: d={d_pos:?}, f={f_pos:?}"
+            );
+        }
+
+        // Clicking "Start in Dictation Only" selects Dictation Only and clears show_mode_picker.
+        let mut click_pos = None;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            gather_texts(&c.shape, &mut texts);
+        }
+        if let Some((pos, _)) = texts.iter().find(|(_, t)| t == "Start in Dictation Only") {
+            click_pos = Some(egui::pos2(pos.x + 16.0, pos.y + 6.0));
+        }
+        let cp = click_pos.expect("Start in Dictation Only CTA position");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                events: vec![
+                    egui::Event::PointerMoved(cp),
+                    egui::Event::PointerButton {
+                        pos: cp,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: cp,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        assert!(!app.show_mode_picker);
+        assert!(app.settings.dictation_only);
+        assert!(app.settings.mode_chosen);
+
+        // 2. Dictation Only shell renders cleanly at 920x720 and 480x760 Compact.
+        for size in [vec2(920.0, 720.0), vec2(480.0, 760.0)] {
+            app.page = super::Page::Dictate;
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.render_shell(ctx, &p);
+                    },
+                );
+                texts.clear();
+                for c in &out.shapes {
+                    gather_texts(&c.shape, &mut texts);
+                }
+            }
+            for expected in ["Dictate", "Dictionary", "Settings", "Quit"] {
+                assert!(
+                    texts.iter().any(|(pos, t)| t == expected && pos.y < 60.0 && pos.x >= 0.0 && pos.x < size.x),
+                    "Dictation Only rail at {size:?} missing or overflowing '{expected}'"
+                );
+            }
+            let full_lbl = if size.x < 540.0 { "Full" } else { "Full Workspace" };
+            assert!(
+                texts.iter().any(|(pos, t)| t == full_lbl && pos.y < 60.0 && pos.x < size.x),
+                "Dictation Only rail at {size:?} missing '{full_lbl}'"
+            );
+            if size.x >= 760.0 {
+                assert!(texts.iter().any(|(pos, t)| t == "Ready" && pos.y < 60.0));
+            }
+            for hidden in ["Prompt Lab", "Meetings", "Scratchpad", "Tasks", "Insights"] {
+                assert!(
+                    !texts.iter().any(|(pos, t)| t == hidden && pos.y < 60.0),
+                    "Dictation Only rail at {size:?} leaked '{hidden}'"
+                );
+            }
+            for (_, txt) in &texts {
+                assert!(
+                    !txt.contains('\u{2713}') && !txt.contains('\u{25be}'),
+                    "Dictation Only shell at {size:?} has tofu glyph in {txt:?}"
+                );
+            }
+        }
+
+        // 3. apply_settings emits [480, 560] min size for Dictation Only even under Sidebar layout.
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        app.last_layout = crate::theme::LayoutId::Sidebar;
+        app.last_min_size_key = None;
+        app.settings.dictation_only = true;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                viewports: [(
+                    ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        monitor_size: Some(vec2(1920.0, 1080.0)),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            |ctx| app.apply_settings(ctx),
+        );
+        let mins: Vec<egui::Vec2> = out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|vo| {
+                vo.commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        ViewportCommand::MinInnerSize(s) => Some(*s),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(mins, vec![vec2(480.0, 560.0)]);
 
         remove_test_profile(&path);
     }

@@ -126,7 +126,7 @@ fn destination_id(destination: Destination) -> &'static str {
 }
 
 fn settings_view(settings: &Settings) -> Value {
-    json!({
+    let mut view = json!({
         "hotkey": settings.registered_hotkey.as_deref().unwrap_or_else(|| hotkey_id(settings.hotkey)),
         "command_hotkey": settings.command_hotkey.map(hotkey_id).unwrap_or(""),
         "assistant_hotkey": settings.assistant_hotkey.map(hotkey_id).unwrap_or(""),
@@ -169,7 +169,27 @@ fn settings_view(settings: &Settings) -> Value {
         "openai_model": settings.openai_model,
         "gemini_model": settings.gemini_model,
         "cloud_enabled": settings.cloud_enabled,
-    })
+    });
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert(
+            "assistant_windows_voice".into(),
+            Value::String(settings.assistant_windows_voice.clone()),
+        );
+        obj.insert(
+            "assistant_elevenlabs_voice".into(),
+            Value::String(settings.assistant_elevenlabs_voice.clone()),
+        );
+        obj.insert(
+            "assistant_elevenlabs_voice_name".into(),
+            Value::String(settings.assistant_elevenlabs_voice_name.clone()),
+        );
+        obj.insert("dictation_only".into(), Value::Bool(settings.dictation_only));
+        obj.insert(
+            "start_minimized_to_tray".into(),
+            Value::Bool(settings.start_minimized_to_tray),
+        );
+    }
+    view
 }
 
 fn microphones(devices: Vec<String>) -> Value {
@@ -374,6 +394,21 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("assistant_capture_full_screen", _, Some(on)) => s.assistant_capture_full_screen = on,
             ("assistant_speak_reply", _, Some(on)) => s.assistant_speak_reply = on,
             ("assistant_use_elevenlabs", _, Some(on)) => s.assistant_use_elevenlabs = on,
+            ("assistant_windows_voice", Some(voice), _) => {
+                let Ok(clean) = crate::tts::validate_windows_voice_id(voice) else {
+                    return false;
+                };
+                s.assistant_windows_voice = clean;
+            }
+            ("assistant_elevenlabs_voice", Some(voice), _) => {
+                let Ok(clean) = crate::tts::validate_elevenlabs_voice_id(voice) else {
+                    return false;
+                };
+                s.assistant_elevenlabs_voice = clean;
+            }
+            ("assistant_elevenlabs_voice_name", Some(name), _) => {
+                s.assistant_elevenlabs_voice_name = crate::tts::sanitize_elevenlabs_voice_name(name);
+            }
             ("assistant_provider", Some(id), _) => {
                 let Some(provider) = PromptProvider::ALL.into_iter().find(|route| route.id() == id) else { return false };
                 s.assistant_provider = provider;
@@ -387,6 +422,8 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             ("sounds", _, Some(on)) => s.sounds = on,
             ("restore_clipboard", _, Some(on)) => s.restore_clipboard = on,
             ("quiet_mode", _, Some(on)) => s.quiet_mode = on,
+            ("dictation_only", _, Some(on)) => s.dictation_only = on,
+            ("start_minimized_to_tray", _, Some(on)) => s.start_minimized_to_tray = on,
             ("auto_pause_media", _, Some(on)) => s.auto_pause_media = on,
             ("auto_resume_media", _, Some(on)) => s.auto_resume_media = on,
             ("auto_app_tone", _, Some(on)) => s.auto_app_tone = on,
@@ -465,6 +502,9 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             "assistant_live_mode"
                 | "assistant_live_model"
                 | "assistant_live_voice"
+                | "assistant_windows_voice"
+                | "assistant_elevenlabs_voice"
+                | "assistant_use_elevenlabs"
                 | "assistant_provider"
                 | "cloud_enabled"
         )
@@ -1484,5 +1524,69 @@ mod tests {
         assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("english")]), Some(json!(false)));
         assert_eq!(call(&core, "set_setting", &[json!("speech_language"), json!("")]), Some(json!(false)));
         assert_eq!(call(&core, "get_settings", &[]).unwrap()["speech_language"], "es");
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_elevenlabs_voice"), json!("../foo?x=1")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_elevenlabs_voice"), json!("  EXAVITQu4vr4xnSDxMaL ")]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_elevenlabs_voice_name"), json!("  Sarah\n ")]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_windows_voice"), json!("bad\0id")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_windows_voice"), json!("TTS_MS_EN-US_ZIRA_11.0")]),
+            Some(json!(true))
+        );
+        let voice_view = call(&core, "get_settings", &[]).unwrap();
+        assert_eq!(voice_view["assistant_elevenlabs_voice"], "EXAVITQu4vr4xnSDxMaL");
+        assert_eq!(voice_view["assistant_elevenlabs_voice_name"], "Sarah");
+        assert_eq!(voice_view["assistant_windows_voice"], "TTS_MS_EN-US_ZIRA_11.0");
+    }
+
+    #[test]
+    fn dictation_only_and_start_minimized_round_trip() {
+        let (core, _) = Core::new(Settings::default(), true);
+        let get = || call(&core, "get_settings", &[]).unwrap();
+        assert_eq!(get()["dictation_only"], false);
+        assert_eq!(get()["start_minimized_to_tray"], false);
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("dictation_only"), json!("yes")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("start_minimized_to_tray"), json!(1)]),
+            Some(json!(false))
+        );
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("dictation_only"), json!(true)]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("start_minimized_to_tray"), json!(true)]),
+            Some(json!(true))
+        );
+        assert_eq!(get()["dictation_only"], true);
+        assert_eq!(get()["start_minimized_to_tray"], true);
+
+        assert_eq!(
+            call(&core, "set_setting", &[json!("dictation_only"), json!(false)]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("start_minimized_to_tray"), json!(false)]),
+            Some(json!(true))
+        );
+        assert_eq!(get()["dictation_only"], false);
+        assert_eq!(get()["start_minimized_to_tray"], false);
     }
 }

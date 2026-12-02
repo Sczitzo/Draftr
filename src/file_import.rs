@@ -452,6 +452,42 @@ pub fn pick_audio_file() -> Option<PathBuf> {
     None
 }
 
+/// Decode an audio file (e.g. `.mp3` voice preview sample) into 24 kHz mono signed 16-bit LE PCM,
+/// capped at 6 MB so remote preview downloads stay bounded.
+pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    const MAX_PCM_BYTES: usize = 6 * 1024 * 1024;
+    const CAP_SENTINEL: &str = "__draftr_pcm_cap_reached__";
+    #[cfg(windows)]
+    {
+        let mut pcm = Vec::new();
+        let res = win_mf::decode_mf_stream_at_rate(path, 24_000, cancel, |samples, _, _| {
+            for &s in samples {
+                if pcm.len() + 2 > MAX_PCM_BYTES {
+                    return Err(CAP_SENTINEL.to_owned());
+                }
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let sample = (clamped * 32767.0).round() as i16;
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            Ok(())
+        });
+        match res {
+            Ok(_) => {}
+            Err(e) if e == CAP_SENTINEL => {}
+            Err(e) => return Err(e),
+        }
+        if pcm.len() < 2 {
+            return Err("Audio preview decoded to empty audio.".into());
+        }
+        Ok(pcm)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, cancel);
+        Err("Audio preview decoding requires Windows Media Foundation.".into())
+    }
+}
+
 #[cfg(windows)]
 mod win_mf {
     use super::{AtomicBool, Ordering, Path, PathBuf, StreamResampler, SAMPLE_RATE};
@@ -794,12 +830,22 @@ mod win_mf {
     pub(super) fn decode_mf_stream(
         path: &Path,
         cancel: &AtomicBool,
+        on_samples: impl FnMut(&[f32], f32, u64) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        decode_mf_stream_at_rate(path, SAMPLE_RATE as u32, cancel, on_samples)
+    }
+
+    pub(super) fn decode_mf_stream_at_rate(
+        path: &Path,
+        target_rate: u32,
+        cancel: &AtomicBool,
         mut on_samples: impl FnMut(&[f32], f32, u64) -> Result<(), String>,
     ) -> Result<u64, String> {
+        let target_rate = target_rate.max(1);
         let _com = ComGuard::init_mta()?;
         let mf = MfGuard::startup()?;
         let url = HSTRING::from(path.as_os_str());
-        let mut total_samples_16k = 0u64;
+        let mut total_samples_out = 0u64;
 
         {
             let reader = mf.api.create_source_reader_from_url(&url)?;
@@ -808,7 +854,7 @@ mod win_mf {
             let duration_secs_est = duration_100ns
                 .map(|d| (d.max(0) as u64) / 10_000_000)
                 .unwrap_or(0);
-            let mut resampler = StreamResampler::new(fmt.sample_rate, SAMPLE_RATE as u32);
+            let mut resampler = StreamResampler::new(fmt.sample_rate, target_rate);
             let mut mono = Vec::with_capacity(8192);
             let mut resampled = Vec::with_capacity(8192);
 
@@ -840,7 +886,7 @@ mod win_mf {
                     }
                     .map_err(format_mf_error)?;
                     fmt = read_audio_format(&actual)?;
-                    resampler = StreamResampler::new(fmt.sample_rate, SAMPLE_RATE as u32);
+                    resampler = StreamResampler::new(fmt.sample_rate, target_rate);
                 }
                 if let Some(sample) = sample {
                     let buffer =
@@ -861,9 +907,9 @@ mod win_mf {
                     if !mono.is_empty() {
                         resampled.clear();
                         resampler.push(&mono, &mut resampled);
-                        total_samples_16k += resampled.len() as u64;
+                        total_samples_out += resampled.len() as u64;
                         let dur_secs =
-                            duration_secs_est.max(total_samples_16k / SAMPLE_RATE as u64);
+                            duration_secs_est.max(total_samples_out / target_rate as u64);
                         let progress = match duration_100ns {
                             Some(total) if total > 0 && timestamp >= 0 => {
                                 (timestamp as f32 / total as f32).clamp(0.0, 1.0)
@@ -881,7 +927,7 @@ mod win_mf {
             }
         }
 
-        Ok(total_samples_16k / SAMPLE_RATE as u64)
+        Ok(total_samples_out / target_rate as u64)
     }
 
     pub(super) fn pick_audio_file_sta() -> Option<PathBuf> {

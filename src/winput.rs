@@ -926,15 +926,15 @@ mod imp {
                     let (hot, registered, required_modifiers, pad_button, mouse_button, cmd_hot, asst_hot) = {
                         let settings = core.settings.lock().unwrap();
                         let cmd_hot = resolve_command_hotkey(
-                            settings.command_hotkey,
+                            settings.effective_command_hotkey(),
                             settings.hotkey,
                             settings.registered_hotkey.as_deref(),
                         )
                         .map(vk)
                         .unwrap_or(0);
                         let asst_hot = resolve_assistant_hotkey(
-                            settings.assistant_hotkey,
-                            settings.command_hotkey,
+                            settings.effective_assistant_hotkey(),
+                            settings.effective_command_hotkey(),
                             settings.hotkey,
                             settings.registered_hotkey.as_deref(),
                         )
@@ -2191,6 +2191,56 @@ mod tests {
                 Some("ctrl+alt+a")
             ),
             Some(Hotkey::RightCtrl)
+        );
+    }
+
+    #[test]
+    fn dictation_only_suppresses_secondary_hotkeys_without_erasing_saved_fields() {
+        let mut settings = crate::storage::Settings {
+            hotkey: Hotkey::RightCtrl,
+            command_hotkey: Some(Hotkey::RightShift),
+            assistant_hotkey: Some(Hotkey::Pause),
+            dictation_only: true,
+            ..crate::storage::Settings::default()
+        };
+
+        assert_eq!(
+            resolve_command_hotkey(
+                settings.effective_command_hotkey(),
+                settings.hotkey,
+                settings.registered_hotkey.as_deref(),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_assistant_hotkey(
+                settings.effective_assistant_hotkey(),
+                settings.effective_command_hotkey(),
+                settings.hotkey,
+                settings.registered_hotkey.as_deref(),
+            ),
+            None
+        );
+        assert_eq!(settings.command_hotkey, Some(Hotkey::RightShift));
+        assert_eq!(settings.assistant_hotkey, Some(Hotkey::Pause));
+
+        settings.dictation_only = false;
+        assert_eq!(
+            resolve_command_hotkey(
+                settings.effective_command_hotkey(),
+                settings.hotkey,
+                settings.registered_hotkey.as_deref(),
+            ),
+            Some(Hotkey::RightShift)
+        );
+        assert_eq!(
+            resolve_assistant_hotkey(
+                settings.effective_assistant_hotkey(),
+                settings.effective_command_hotkey(),
+                settings.hotkey,
+                settings.registered_hotkey.as_deref(),
+            ),
+            Some(Hotkey::Pause)
         );
     }
 

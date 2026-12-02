@@ -936,7 +936,12 @@ pub fn render_tasks(
 
     // Header row
     ui.horizontal(|ui| {
-        widgets::page_title(ui, p, "Tasks");
+        widgets::page_title_with_help(
+            ui,
+            p,
+            "Tasks",
+            Some("One hub for standalone todos, Meeting action items, and Scratchpad checklist items."),
+        );
         ui.add_space(6.0);
         widgets::badge(
             ui,
@@ -948,17 +953,6 @@ pub fn render_tasks(
             widgets::badge(ui, p, &format!("{} done", counts.done), Some(p.green));
         }
     });
-    ui.add_space(4.0);
-    ui.add(
-        Label::new(
-            RichText::new(
-                "One hub for standalone todos, Meeting action items, and Scratchpad checklist items.",
-            )
-            .size(13.0)
-            .color(p.muted),
-        )
-        .wrap(),
-    );
     ui.add_space(10.0);
 
     // Quick-add bar card

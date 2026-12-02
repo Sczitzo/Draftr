@@ -56,6 +56,7 @@ pub struct Tray {
     quiet_mode: bool,
     local_ai_loaded: bool,
     exclude_from_capture: bool,
+    dictation_only: bool,
     rx: Receiver<TrayAction>,
 }
 
@@ -70,6 +71,7 @@ fn fav_label(f: &Favorite) -> String {
     format!("{name}  ({})", f.uses)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_menu(
     favs: &[Favorite],
     has_last_dictation: bool,
@@ -78,29 +80,34 @@ fn build_menu(
     quiet_mode: bool,
     local_ai_loaded: bool,
     exclude_from_capture: bool,
+    dictation_only: bool,
 ) -> Menu {
     let menu = Menu::new();
     let _ = menu.append(&MenuItem::with_id("open", "Open Draftr", true, None));
-    let _ = menu.append(&MenuItem::with_id("lab", "Prompt Lab", true, None));
+    if !dictation_only {
+        let _ = menu.append(&MenuItem::with_id("lab", "Prompt Lab", true, None));
+    }
     let _ = menu.append(&MenuItem::with_id(
         "copy_last",
         "Copy last dictation",
         has_last_dictation,
         None,
     ));
-    let (meeting_label, meeting_enabled) = if meeting_active {
-        ("Stop & summarize meeting", true)
-    } else if meeting_summarizing {
-        ("Summarizing meeting…", false)
-    } else {
-        ("Start meeting notes", true)
-    };
-    let _ = menu.append(&MenuItem::with_id(
-        "toggle_meeting",
-        meeting_label,
-        meeting_enabled,
-        None,
-    ));
+    if !dictation_only {
+        let (meeting_label, meeting_enabled) = if meeting_active {
+            ("Stop & summarize meeting", true)
+        } else if meeting_summarizing {
+            ("Summarizing meeting…", false)
+        } else {
+            ("Start meeting notes", true)
+        };
+        let _ = menu.append(&MenuItem::with_id(
+            "toggle_meeting",
+            meeting_label,
+            meeting_enabled,
+            None,
+        ));
+    }
     let quiet_label = if quiet_mode {
         "Quiet mode: On"
     } else {
@@ -119,15 +126,17 @@ fn build_menu(
         "Hide from screen share: Off"
     };
     let _ = menu.append(&MenuItem::with_id("toggle_capture_exclude", hide_label, true, None));
-    let sub = Submenu::new("Copy favourite", true);
-    if favs.is_empty() {
-        let _ = sub.append(&MenuItem::new("(none saved yet)", false, None));
-    } else {
-        for (i, f) in favs.iter().enumerate() {
-            let _ = sub.append(&MenuItem::with_id(format!("fav:{i}"), fav_label(f), true, None));
+    if !dictation_only {
+        let sub = Submenu::new("Copy favourite", true);
+        if favs.is_empty() {
+            let _ = sub.append(&MenuItem::new("(none saved yet)", false, None));
+        } else {
+            for (i, f) in favs.iter().enumerate() {
+                let _ = sub.append(&MenuItem::with_id(format!("fav:{i}"), fav_label(f), true, None));
+            }
         }
+        let _ = menu.append(&sub);
     }
-    let _ = menu.append(&sub);
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
@@ -178,7 +187,7 @@ impl Tray {
             }));
         }
         let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(build_menu(favs, false, false, false, false, false, false)))
+            .with_menu(Box::new(build_menu(favs, false, false, false, false, false, false, false)))
             .with_menu_on_left_click(false)
             .with_tooltip("Draftr: loading")
             .with_icon(make_icon(TrayState::Loading).ok_or("icon")?)
@@ -195,6 +204,7 @@ impl Tray {
             quiet_mode: false,
             local_ai_loaded: false,
             exclude_from_capture: false,
+            dictation_only: false,
             rx,
         })
     }
@@ -216,6 +226,7 @@ impl Tray {
         quiet_mode: bool,
         local_ai_loaded: bool,
         exclude_from_capture: bool,
+        dictation_only: bool,
     ) {
         if self.state != Some(state) {
             let _ = self.icon.set_icon(make_icon(state));
@@ -235,6 +246,7 @@ impl Tray {
             || quiet_mode != self.quiet_mode
             || local_ai_loaded != self.local_ai_loaded
             || exclude_from_capture != self.exclude_from_capture
+            || dictation_only != self.dictation_only
         {
             self.icon.set_menu(Some(Box::new(build_menu(
                 favs,
@@ -244,6 +256,7 @@ impl Tray {
                 quiet_mode,
                 local_ai_loaded,
                 exclude_from_capture,
+                dictation_only,
             ))));
             self.fav_key = key;
             self.has_last_dictation = has_last_dictation;
@@ -252,6 +265,71 @@ impl Tray {
             self.quiet_mode = quiet_mode;
             self.local_ai_loaded = local_ai_loaded;
             self.exclude_from_capture = exclude_from_capture;
+            self.dictation_only = dictation_only;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tray_icon::menu::MenuItemKind;
+
+    #[test]
+    fn build_menu_omits_workspace_items_in_dictation_only_mode() {
+        let favs = vec![Favorite {
+            name: "Standup".into(),
+            text: "Standup prompt".into(),
+            when: "2026-12-02".into(),
+            uses: 2,
+        }];
+
+        let full = build_menu(&favs, true, false, false, false, false, false, false);
+        let full_items = full.items();
+        let full_ids: Vec<&str> = full_items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemKind::MenuItem(m) => Some(m.id().0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            full_ids,
+            vec![
+                "open",
+                "lab",
+                "copy_last",
+                "toggle_meeting",
+                "toggle_quiet",
+                "unload_local_ai",
+                "toggle_capture_exclude",
+                "settings",
+                "quit",
+            ]
+        );
+        assert!(full_items.iter().any(|item| matches!(item, MenuItemKind::Submenu(_))));
+
+        let dict = build_menu(&favs, true, false, false, false, false, false, true);
+        let dict_items = dict.items();
+        let dict_ids: Vec<&str> = dict_items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemKind::MenuItem(m) => Some(m.id().0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dict_ids,
+            vec![
+                "open",
+                "copy_last",
+                "toggle_quiet",
+                "unload_local_ai",
+                "toggle_capture_exclude",
+                "settings",
+                "quit",
+            ]
+        );
+        assert!(!dict_items.iter().any(|item| matches!(item, MenuItemKind::Submenu(_))));
     }
 }
