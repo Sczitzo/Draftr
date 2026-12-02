@@ -317,15 +317,12 @@ enum FocusedDraftrField {
     #[default]
     None,
     DictateSandbox,
-    Vocab,
     LabDraft,
     LabAnnotationNote,
     LabFloatingAnnotation,
     ScratchpadEditor,
     HistorySearch,
     MeetingsSearch,
-    SnippetTrigger,
-    SnippetExpansion,
 }
 
 #[derive(Clone)]
@@ -397,7 +394,6 @@ pub struct DraftrApp {
     favorites: Vec<Favorite>,
     retained: Vec<(String, String)>,
     workspace_retained: Vec<(u64, String, String)>,
-    vocab_buf: String,
     dictate_ui: DictateUiState,
     focused_draftr_field: FocusedDraftrField,
     show_how: bool,
@@ -748,7 +744,6 @@ impl DraftrApp {
             scratchpad_ui.editor_body = first_note.body.clone();
         }
 
-        let vocab_buf = settings.vocab.clone();
         let layout = settings.layout;
         let lab_app_context = if preview {
             None
@@ -808,7 +803,6 @@ impl DraftrApp {
             favorites,
             retained: Vec::new(),
             workspace_retained: Vec::new(),
-            vocab_buf,
             dictate_ui: DictateUiState::default(),
             focused_draftr_field: FocusedDraftrField::None,
             show_how: false,
@@ -919,6 +913,15 @@ impl DraftrApp {
             quitting: false,
             hide_test: None,
         };
+        if opts
+            .settings_section
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("snippets"))
+            && (opts.page.is_none() || opts.page == Some(Page::Settings))
+        {
+            app.page = Page::Dictionary;
+            app.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+        }
         app.apply_capture_exclusion();
         app.refresh_insights_cache();
         app.sync_lab_ui();
@@ -1857,6 +1860,9 @@ impl DraftrApp {
     fn handle_deeplink_target(&mut self, target: DeepLinkTarget) {
         match target {
             DeepLinkTarget::Page(name) => {
+                if name.trim().eq_ignore_ascii_case("snippets") {
+                    self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+                }
                 if let Some((page, tab)) = Page::from_key_with_tab(&name) {
                     if let Some(t) = tab {
                         self.insights_ui.tab = t;
@@ -1865,6 +1871,11 @@ impl DraftrApp {
                 }
             }
             DeepLinkTarget::Settings(section) => {
+                if section.trim().eq_ignore_ascii_case("snippets") {
+                    self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+                    self.switch_page(Page::Dictionary);
+                    return;
+                }
                 if let Some(sec) = SettingsSection::from_key(&section) {
                     self.settings_ui.section = sec;
                     self.settings_ui.filter.clear();
@@ -2171,21 +2182,9 @@ impl DraftrApp {
                         }
                     }
                 }
-                UiAction::UpdateVocab(v) => match crate::settings_bridge::sanitize_vocab(&v) {
-                    Ok(clean) => {
-                        self.vocab_buf = clean.clone();
-                        self.settings.vocab = clean;
-                        self.invalidate_vocab_cache();
-                    }
-                    Err(msg) => {
-                        self.vocab_buf = self.settings.vocab.clone();
-                        self.toast(msg);
-                    }
-                },
                 UiAction::AcceptVocabSuggestion(word) => {
                     match crate::settings_bridge::add_vocab_word(&mut self.settings, &word) {
                         Ok(true) => {
-                            self.vocab_buf = self.settings.vocab.clone();
                             self.invalidate_vocab_cache();
                             self.toast(format!("Added “{}” to vocabulary", word.trim()));
                         }
@@ -2755,7 +2754,6 @@ impl DraftrApp {
                         if ok {
                             self.settings = self.core.settings.lock().unwrap().clone();
                             self.saved = self.settings.clone();
-                            self.vocab_buf = self.settings.vocab.clone();
                             self.invalidate_vocab_cache();
                             self.invalidate_model_cache();
                             self.toast("Switched active speech model");
@@ -2819,54 +2817,17 @@ impl DraftrApp {
                         self.settings.app_tone_rules.remove(idx);
                     }
                 }
-                UiAction::AddSnippet { trigger, expansion } => {
-                    match crate::settings_bridge::upsert_snippet(
-                        &mut self.settings.snippets,
-                        &trigger,
-                        &expansion,
-                    ) {
-                        Ok(()) => {
-                            self.settings_ui.snippet_trigger.clear();
-                            self.settings_ui.snippet_expansion.clear();
-                            self.settings_ui.snippet_error = None;
-                            self.settings_ui.editing_snippet_idx = None;
-                            self.toast("Saved voice snippet");
-                        }
-                        Err(e) => self.settings_ui.snippet_error = Some(e),
-                    }
-                }
-                UiAction::UpdateSnippet {
-                    index,
-                    trigger,
-                    expansion,
-                } => {
-                    match update_snippet_at(
-                        &mut self.settings.snippets,
-                        index,
-                        &trigger,
-                        &expansion,
-                    ) {
-                        Ok(()) => {
-                            self.settings_ui.snippet_trigger.clear();
-                            self.settings_ui.snippet_expansion.clear();
-                            self.settings_ui.snippet_error = None;
-                            self.settings_ui.editing_snippet_idx = None;
-                            self.toast("Updated voice snippet");
-                        }
-                        Err(e) => self.settings_ui.snippet_error = Some(e),
-                    }
-                }
                 UiAction::DeleteSnippet(idx) => {
                     if idx < self.settings.snippets.len() {
                         self.settings.snippets.remove(idx);
-                        if let Some(editing) = self.settings_ui.editing_snippet_idx {
+                        if let Some(editing) = self.dictionary_ui.editing_snippet_idx {
                             if editing == idx {
-                                self.settings_ui.editing_snippet_idx = None;
-                                self.settings_ui.snippet_trigger.clear();
-                                self.settings_ui.snippet_expansion.clear();
-                                self.settings_ui.snippet_error = None;
+                                self.dictionary_ui.editing_snippet_idx = None;
+                                self.dictionary_ui.snippet_trigger.clear();
+                                self.dictionary_ui.snippet_expansion.clear();
+                                self.dictionary_ui.snippet_error = None;
                             } else if editing > idx {
-                                self.settings_ui.editing_snippet_idx = Some(editing - 1);
+                                self.dictionary_ui.editing_snippet_idx = Some(editing - 1);
                             }
                         }
                     }
@@ -3000,7 +2961,6 @@ impl DraftrApp {
                     if saved {
                         self.settings = self.core.settings.lock().unwrap().clone();
                         self.saved = self.settings.clone();
-                        self.vocab_buf = self.settings.vocab.clone();
                         self.toast(format!("Hotkey set to {}", format_hotkey_label(&val)));
                     } else {
                         self.toast("Could not save that hotkey.");
@@ -3778,8 +3738,7 @@ impl DraftrApp {
                         }
                         let csv = self.dictionary.to_vocab_csv();
                         if !csv.is_empty() {
-                            self.settings.vocab = csv.clone();
-                            self.vocab_buf = csv;
+                            self.settings.vocab = csv;
                         }
                         self.dictionary_ui.wrong_input.clear();
                         self.dictionary_ui.right_input.clear();
@@ -4365,8 +4324,6 @@ impl DraftrApp {
             m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID))
                 || m.has_focus(egui::Id::new(crate::ui::dictate_lab::DICTATE_SANDBOX_ID))
-                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_TRIGGER_ID))
-                || m.has_focus(egui::Id::new(crate::ui::settings::SNIPPET_EXPANSION_ID))
                 || m.has_focus(egui::Id::new(crate::ui::SCRATCHPAD_BODY_ID))
                 || m.has_focus(egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::STYLE_SAMPLE_ID))
@@ -5435,14 +5392,47 @@ impl DraftrApp {
                         ui::widgets::hline_soft(ui, p);
                         ui.add_space(6.0);
 
-                        // Reserve footer height cleanly so middle nav never overlaps pinned footer
-                        let footer_h = if self.meeting_ui.active || self.meeting_ui.summarizing {
-                            if draw_collapsed { 154.0 } else { 196.0 }
-                        } else if !self.checklist.dismissed {
-                            if draw_collapsed { 150.0 } else { 184.0 }
+                        // Top utility card: Live Meeting status or Setup Checklist (kept away from bottom Quit corner)
+                        let has_top_utility =
+                            self.meeting_ui.active || self.meeting_ui.summarizing || !self.checklist.dismissed;
+                        if self.meeting_ui.active || self.meeting_ui.summarizing {
+                            if draw_collapsed {
+                                let tone = if self.meeting_ui.active { p.rec } else { p.amber };
+                                let (r, resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 28.0),
+                                    Sense::click(),
+                                );
+                                let pill = egui::Rect::from_center_size(r.center(), vec2(36.0, 24.0));
+                                ui.painter().rect_filled(
+                                    pill,
+                                    CornerRadius::same(7),
+                                    blend(p.surface, tone, 0.18),
+                                );
+                                ui.painter().circle_filled(pill.center(), 4.5, tone);
+                                if resp
+                                    .on_hover_text("Live meeting in progress — open Meetings")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::GoPage(Page::Meetings));
+                                }
+                            } else {
+                                self.render_live_meeting_sidebar_card(ui, p, &mut actions);
+                            }
                         } else {
-                            if draw_collapsed { 118.0 } else { 114.0 }
-                        };
+                            self.render_sidebar_checklist_card(
+                                ui,
+                                p,
+                                draw_collapsed,
+                                &mut actions,
+                            );
+                        }
+                        if has_top_utility {
+                            ui.add_space(8.0);
+                        }
+
+                        // Reserve footer height cleanly so middle nav never overlaps pinned footer
+                        let footer_h = if draw_collapsed { 118.0 } else { 114.0 };
                         let mid_h = (ui.available_height() - footer_h).max(110.0);
 
                         // 2. Middle scrollable navigation groups (WORKSPACE + PERSONALIZE)
@@ -5581,39 +5571,6 @@ impl DraftrApp {
                             ui.add_space(4.0);
                             ui::widgets::hline_soft(ui, p);
                             ui.add_space(4.0);
-
-                            if self.meeting_ui.active || self.meeting_ui.summarizing {
-                                if draw_collapsed {
-                                    let tone = if self.meeting_ui.active { p.rec } else { p.amber };
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 28.0),
-                                        Sense::click(),
-                                    );
-                                    let pill = egui::Rect::from_center_size(r.center(), vec2(36.0, 24.0));
-                                    ui.painter().rect_filled(
-                                        pill,
-                                        CornerRadius::same(7),
-                                        blend(p.surface, tone, 0.18),
-                                    );
-                                    ui.painter().circle_filled(pill.center(), 4.5, tone);
-                                    if resp
-                                        .on_hover_text("Live meeting in progress — open Meetings")
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        actions.push(UiAction::GoPage(Page::Meetings));
-                                    }
-                                } else {
-                                    self.render_live_meeting_sidebar_card(ui, p, &mut actions);
-                                }
-                            } else {
-                                self.render_sidebar_checklist_card(
-                                    ui,
-                                    p,
-                                    draw_collapsed,
-                                    &mut actions,
-                                );
-                            }
                         });
                     });
 
@@ -5999,7 +5956,6 @@ impl DraftrApp {
                                     p,
                                     &view,
                                     &mut self.dictate_ui,
-                                    &mut self.vocab_buf,
                                     &mut self.show_how,
                                     &mut self.recent_open,
                                     actions,
@@ -6149,8 +6105,6 @@ impl DraftrApp {
         };
         let next = if fid == egui::Id::new(ui::dictate_lab::DICTATE_SANDBOX_ID) {
             FocusedDraftrField::DictateSandbox
-        } else if fid == egui::Id::new(ui::dictate_lab::DICTATE_VOCAB_ID) {
-            FocusedDraftrField::Vocab
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_DRAFT_ID) {
             FocusedDraftrField::LabDraft
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID) {
@@ -6163,10 +6117,6 @@ impl DraftrApp {
             FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
             FocusedDraftrField::MeetingsSearch
-        } else if fid == egui::Id::new(ui::settings::SNIPPET_TRIGGER_ID) {
-            FocusedDraftrField::SnippetTrigger
-        } else if fid == egui::Id::new(ui::settings::SNIPPET_EXPANSION_ID) {
-            FocusedDraftrField::SnippetExpansion
         } else {
             FocusedDraftrField::None
         };
@@ -6230,36 +6180,12 @@ impl DraftrApp {
                 self.refresh_unified_tasks();
                 return true;
             }
-            FocusedDraftrField::Vocab => {
-                let mut candidate = self.vocab_buf.trim().to_owned();
-                if !candidate.is_empty() && !candidate.ends_with(',') {
-                    candidate.push_str(", ");
-                }
-                candidate.push_str(trimmed);
-                match crate::settings_bridge::sanitize_vocab(&candidate) {
-                    Ok(clean) => {
-                        self.vocab_buf = clean.clone();
-                        self.settings.vocab = clean;
-                        self.invalidate_vocab_cache();
-                    }
-                    Err(msg) => self.toast(msg),
-                }
-                return true;
-            }
             FocusedDraftrField::HistorySearch => {
                 append_inline_text(&mut self.history_ui.filter, trimmed);
                 return true;
             }
             FocusedDraftrField::MeetingsSearch => {
                 append_inline_text(&mut self.meeting_ui.filter, trimmed);
-                return true;
-            }
-            FocusedDraftrField::SnippetTrigger => {
-                append_inline_text(&mut self.settings_ui.snippet_trigger, trimmed);
-                return true;
-            }
-            FocusedDraftrField::SnippetExpansion => {
-                append_inline_text(&mut self.settings_ui.snippet_expansion, trimmed);
                 return true;
             }
             FocusedDraftrField::LabDraft => return false,
@@ -6987,7 +6913,7 @@ impl DraftrApp {
             (Page::Help, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false),
             (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false),
             (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false),
-            (Page::Settings, SettingsSection::Snippets, ThemeId::Plum, LayoutId::Desk, false, false),
+            (Page::Dictionary, SettingsSection::General, ThemeId::Plum, LayoutId::Desk, false, false),
             (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false),
             (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false),
             (Page::Settings, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false),
@@ -8491,7 +8417,6 @@ mod close_policy_tests {
             favorites: Vec::new(),
             retained: Vec::new(),
             workspace_retained: Vec::new(),
-            vocab_buf: String::new(),
             dictate_ui: crate::ui::DictateUiState::default(),
             focused_draftr_field: super::FocusedDraftrField::None,
             show_how: false,
@@ -9820,7 +9745,8 @@ mod close_policy_tests {
             (boxes, circles)
         };
 
-        // 1. Sidebar checklist renders top-to-bottom (Setup header above Next item).
+        // 1. Sidebar checklist renders top-to-bottom (Setup header above Next item)
+        //    and Home Hero ("Ready when you are") renders ABOVE the Tip carousel.
         let (home_boxes, _) = run_sidebar_page(&mut app, super::Page::Dictate, crate::ui::SettingsSection::General);
         let setup_y = home_boxes
             .iter()
@@ -9835,6 +9761,33 @@ mod close_policy_tests {
         assert!(
             setup_y < next_y,
             "Sidebar checklist rendered upside down: setup_y={setup_y}, next_y={next_y}"
+        );
+        let workspace_y = home_boxes
+            .iter()
+            .find(|(_, t)| t == "WORKSPACE")
+            .map(|(r, _)| r.top())
+            .expect("Sidebar WORKSPACE section header must render");
+        assert!(
+            setup_y < workspace_y,
+            "Sidebar setup card must render above WORKSPACE nav: setup_y={setup_y}, workspace_y={workspace_y}"
+        );
+        assert!(
+            home_boxes.iter().any(|(_, t)| t == "Open Dictionary"),
+            "Home Dictionary & snippets card must render Open Dictionary button"
+        );
+        let hero_y = home_boxes
+            .iter()
+            .find(|(_, t)| t == "Ready when you are")
+            .map(|(r, _)| r.top())
+            .expect("Home Hero title must render");
+        let tip_y = home_boxes
+            .iter()
+            .find(|(_, t)| t.starts_with("Tip ") && t.contains(" of "))
+            .map(|(r, _)| r.top())
+            .expect("Home tip carousel indicator must render");
+        assert!(
+            hero_y < tip_y,
+            "Home Hero must render above tip carousel: hero_y={hero_y}, tip_y={tip_y}"
         );
 
         // 2. Transforms cards wrap horizontally without 1-char-per-line collapse.
@@ -9903,7 +9856,8 @@ mod close_policy_tests {
             "Help search icon must sit to the left of hint {help_hint:?}; circles={help_circles:?}"
         );
 
-        // 5. Settings 7-tab rocker stays on 1 row at 920x720 Sidebar & filter icon sits left.
+        // 5. Settings 6-tab rocker stays on 1 row at 920x720 Sidebar & filter icon sits left.
+        assert_eq!(crate::ui::SettingsSection::ALL.len(), 6);
         let (set_boxes, set_circles) = run_sidebar_page(&mut app, super::Page::Settings, crate::ui::SettingsSection::General);
         let mut tab_ys = Vec::new();
         for sec in crate::ui::SettingsSection::ALL {
@@ -9920,7 +9874,7 @@ mod close_policy_tests {
         let max_y = tab_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(
             (max_y - min_y) <= 4.0,
-            "Settings 7-tab rocker wrapped across multiple rows at 920x720 Sidebar: tab_ys={tab_ys:?}"
+            "Settings 6-tab rocker wrapped across multiple rows at 920x720 Sidebar: tab_ys={tab_ys:?}"
         );
         let set_hint = set_boxes
             .iter()
@@ -9931,6 +9885,46 @@ mod close_policy_tests {
             set_circles.iter().any(|c| c.y >= set_hint.top() - 8.0 && c.y <= set_hint.bottom() + 8.0 && c.x < set_hint.left()),
             "Settings filter search icon must sit to the left of hint {set_hint:?}; circles={set_circles:?}"
         );
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("snippets".into()));
+        assert_eq!(app.page, super::Page::Dictionary);
+        assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+
+        // 6. Prompt Lab renders title in Sidebar, On-device/Cloud runtime tag, and hides "Saved locally" at 0 words.
+        app.lab_ui.draft.clear();
+        app.lab_ui.saved_note = "Saved locally".into();
+        let (lab_sb_boxes, _) = run_sidebar_page(&mut app, super::Page::Lab, crate::ui::SettingsSection::General);
+        assert!(
+            lab_sb_boxes.iter().any(|(r, t)| t == "Prompt Lab" && r.left() > 210.0 && r.top() < 120.0),
+            "Prompt Lab page header must render in Sidebar layout"
+        );
+        assert!(
+            lab_sb_boxes.iter().any(|(_, t)| t.starts_with("Models ·") && (t.ends_with("On-device") || t.ends_with("Cloud"))),
+            "Models dropdown must include On-device or Cloud runtime tag"
+        );
+        assert!(
+            !lab_sb_boxes.iter().any(|(_, t)| t == "Saved locally"),
+            "Empty 0-word Prompt Lab must hide 'Saved locally' indicator"
+        );
+
+        // 7. Insights hides percentile comparisons when total_dictations < 5.
+        let prev_insights = app.insights_report.clone();
+        let prev_dirty = app.insights_dirty;
+        app.insights_ui.tab = crate::ui::InsightsTab::Overview;
+        app.insights_dirty = false;
+        app.insights_report.total_dictations = 2;
+        app.insights_report.personal_wpm_percentile = Some(100);
+        app.insights_report.avg_wpm = 140.0;
+        let (ins_boxes, _) = run_sidebar_page(&mut app, super::Page::Insights, crate::ui::SettingsSection::General);
+        assert!(
+            !ins_boxes.iter().any(|(_, t)| t.contains("Faster than")),
+            "Insights must hide 'Faster than %' rank below 5 dictations"
+        );
+        assert!(
+            ins_boxes.iter().any(|(_, t)| t.contains("2 of 5 sessions")),
+            "Insights must show '2 of 5 sessions' threshold guidance"
+        );
+        app.insights_report = prev_insights;
+        app.insights_dirty = prev_dirty;
 
         // Regression: Compact Prompt Lab open drawer + floating annotation clear compact dock + footer.
         app.settings.layout = crate::theme::LayoutId::Compact;
@@ -10012,7 +10006,7 @@ mod close_policy_tests {
         }
         let pill_count = meet_texts
             .iter()
-            .filter(|(_, txt)| txt == "Mic + System audio" || txt == "Mic only")
+            .filter(|(_, txt)| txt == "Mic + system audio" || txt == "Mic only")
             .count();
         assert_eq!(pill_count, 1, "Expected 1 audio source pill at medium width, got {pill_count}");
 

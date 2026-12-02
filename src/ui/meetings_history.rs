@@ -145,19 +145,15 @@ pub fn render_meetings(
         state.selected_template_id = "general-sync".to_owned();
     }
 
-    // Meeting archive header + drafting-grid double-bezel capture deck
+    // Meeting archive header + single crisp hero capture deck
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Meeting archive")
-                .font(widgets::serif_font(ui, 24.0))
-                .color(p.fg),
-        );
+        widgets::page_title(ui, p, "Meeting archive");
         if !state.notes.is_empty() {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ask_lbl = if state.ask_drawer_open {
-                    "Hide Ask Drawer"
+                    "Hide ask drawer"
                 } else {
-                    "Ask a Meeting"
+                    "Ask a meeting"
                 };
                 if widgets::secondary_btn(ui, p, ask_lbl, true).clicked() {
                     state.ask_drawer_open = !state.ask_drawer_open;
@@ -180,12 +176,11 @@ pub fn render_meetings(
         None
     };
 
-    let deck_rect = widgets::machined_bezel_frame_motif(
+    let deck_rect = widgets::machined_bezel_frame(
         ui,
         p,
         state.active,
         true,
-        widgets::BlueprintMotif::Meetings,
         Margin::symmetric(16, 14),
         |ui| {
             let timer_text = format_timer(state.elapsed_secs);
@@ -202,7 +197,7 @@ pub fn render_meetings(
             let timer_fg = if state.active { p.rec } else { p.fg };
             let can_toggle = !state.active && !state.summarizing;
             let source_label = if state.include_system_audio {
-                "Mic + System audio"
+                "Mic + system audio"
             } else {
                 "Mic only"
             };
@@ -502,6 +497,7 @@ pub fn render_meetings(
         });
         ui.add_space(6.0);
     }
+    ui.add_space(16.0);
 }
 
 fn render_custom_template_creator(
@@ -1719,25 +1715,31 @@ fn render_meeting_skills_bar(
 
         for skill in view.meeting_skills.iter().take(visible_limit) {
             let short = match skill.id.as_str() {
-                "action-items" => "Action Items",
-                "decision-log" => "Decision Log",
-                "follow-up-email" => "Follow-Up Email",
-                "executive-readout" => "Executive Readout",
-                "draft-tickets" => "Draft Tickets",
-                "coaching-feedback" => "Coach Me",
+                "action-items" => "Action items",
+                "decision-log" => "Decision log",
+                "follow-up-email" => "Follow-up email",
+                "executive-readout" => "Executive readout",
+                "draft-tickets" => "Draft tickets",
+                "coaching-feedback" => "Coach me",
                 _ => skill.name.as_str(),
             };
-            let btn = egui::Button::new(RichText::new(short).size(11.6).color(p.fg))
-                .fill(p.surface2)
+            let enabled = !state.skill_running;
+            let (fg, fill) = if enabled {
+                (p.fg, p.surface2)
+            } else {
+                (p.disabled_btn_fg(), p.disabled_btn_fill())
+            };
+            let btn = egui::Button::new(RichText::new(short).size(11.6).color(fg))
+                .fill(fill)
                 .stroke(Stroke::new(1.0_f32, p.line_soft()))
                 .corner_radius(CornerRadius::same(99))
                 .min_size(vec2(0.0, 23.0));
-            if ui
-                .add_enabled(!state.skill_running, btn)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(&skill.description)
-                .clicked()
-            {
+            let resp = if enabled {
+                ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                widgets::add_disabled_btn(ui, btn)
+            };
+            if resp.on_hover_text(&skill.description).clicked() {
                 state.selected_meeting_id = Some(note_id);
                 actions.push(UiAction::MeetingRunSkill {
                     note_id,
@@ -2412,12 +2414,11 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
         ("Avg speed", speed_value, speed_sub, &stats.trend_latency),
     ];
 
-    widgets::machined_bezel_frame_motif(
+    widgets::machined_bezel_frame(
         ui,
         p,
         false,
         true,
-        widgets::BlueprintMotif::History,
         Margin::symmetric(16, 14),
         |ui| {
         let avail_w = ui.available_width();

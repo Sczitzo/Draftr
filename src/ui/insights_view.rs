@@ -84,15 +84,11 @@ pub fn render_insights(
     let avail_w = ui.available_width();
     let compact = avail_w < COMPACT_BREAKPOINT;
 
-    // Header: Page serif heading + 3 clean tabs + right-aligned Export PNG Card button
+    // Header: Unified editorial page title + 3 tabs + right-aligned Export PNG card button
     if !compact {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.label(
-                RichText::new("Insights")
-                    .font(widgets::serif_font(ui, 24.0))
-                    .color(p.fg),
-            );
+            widgets::page_title(ui, p, "Insights");
             ui.add_space(4.0);
             render_tab_strip(ui, p, insights_ui, actions);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -103,11 +99,7 @@ pub fn render_insights(
         });
     } else {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Insights")
-                    .font(widgets::serif_font(ui, 22.0))
-                    .color(p.fg),
-            );
+            widgets::page_title(ui, p, "Insights");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if export_png_button(ui, p).clicked() {
                     actions.push(UiAction::InsightsExportCardPng);
@@ -211,7 +203,7 @@ fn render_tab_strip(
 }
 
 fn export_png_button(ui: &mut Ui, p: &Palette) -> Response {
-    widgets::secondary_btn(ui, p, "Export PNG Card", true)
+    widgets::secondary_btn(ui, p, "Export PNG card", true)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Save a local 800x450 Classic Blueprint share card PNG")
 }
@@ -240,25 +232,25 @@ fn render_overview_tab(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_wpm_gauge_card(ui, p, rep);
+                render_wpm_gauge_card(ui, p, rep, true);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_fixes_card(ui, p, rep);
+                render_fixes_card(ui, p, rep, true);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_total_words_card(ui, p, rep);
+                render_total_words_card(ui, p, rep, true);
             });
         });
     } else {
-        render_wpm_gauge_card(ui, p, rep);
+        render_wpm_gauge_card(ui, p, rep, false);
         ui.add_space(10.0);
-        render_fixes_card(ui, p, rep);
+        render_fixes_card(ui, p, rep, false);
         ui.add_space(10.0);
-        render_total_words_card(ui, p, rep);
+        render_total_words_card(ui, p, rep, false);
     }
     let kpi_bottom = ui.cursor().min.y;
     let overview_rect = Rect::from_min_max(
@@ -299,8 +291,11 @@ fn render_overview_tab(
     render_meetings_summary_card(ui, p, rep, compact);
 }
 
-fn render_wpm_gauge_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
+fn render_wpm_gauge_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, row_mode: bool) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+        if row_mode {
+            ui.set_min_height(126.0);
+        }
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SPEAKING PACE")
@@ -311,10 +306,10 @@ fn render_wpm_gauge_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
                 widgets::badge(ui, p, rep.wpm_tier.label(), Some(p.accent));
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         let gauge_w = ui.available_width().min(190.0).max(120.0);
-        let gauge_h = (gauge_w * 0.58).clamp(76.0, 108.0);
+        let gauge_h = (gauge_w * 0.50).clamp(64.0, 86.0);
         ui.vertical_centered(|ui| {
             let (rect, resp) = ui.allocate_exact_size(vec2(gauge_w, gauge_h), Sense::hover());
             paint_wpm_arc_gauge(ui.painter(), rect, p, rep.avg_wpm);
@@ -323,9 +318,12 @@ fn render_wpm_gauge_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
 
         ui.add_space(4.0);
         let pct_line = match rep.personal_wpm_percentile {
+            _ if rep.total_dictations == 0 => "Dictate to measure speaking pace".to_owned(),
+            _ if rep.total_dictations < 5 => {
+                format!("{} of 5 sessions to unlock pace rank", rep.total_dictations)
+            }
             Some(pct) => format!("Faster than {pct}% of your sessions"),
-            None if rep.total_dictations == 0 => "Dictate to measure speaking pace".to_owned(),
-            None => "2+ sessions unlock personal pace rank".to_owned(),
+            None => "5+ sessions unlock personal pace rank".to_owned(),
         };
         ui.vertical_centered(|ui| {
             ui.add(
@@ -399,7 +397,7 @@ fn paint_wpm_arc_gauge(painter: &egui::Painter, rect: Rect, p: &Palette, wpm: f3
         pos2(center.x, center.y - radius * 0.36),
         Align2::CENTER_CENTER,
         wpm_str,
-        FontId::new(26.0, FontFamily::Name("semibold".into())),
+        FontId::new(22.0, FontFamily::Name("semibold".into())),
         p.fg,
     );
     painter.text(
@@ -411,25 +409,28 @@ fn paint_wpm_arc_gauge(painter: &egui::Painter, rect: Rect, p: &Palette, wpm: f3
     );
 }
 
-fn render_fixes_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
+fn render_fixes_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, row_mode: bool) {
     let total_fixes = rep.words_corrected.max(rep.dictionary_fixes);
     let speech_fixes = total_fixes.saturating_sub(rep.dictionary_fixes);
 
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+        if row_mode {
+            ui.set_min_height(126.0);
+        }
         ui.label(
             RichText::new("FIXES MADE BY DRAFTR")
                 .font(FontId::new(10.8, FontFamily::Name("semibold".into())))
                 .color(p.muted),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
             RichText::new(format_u64_commas(total_fixes))
-                .font(FontId::new(30.0, FontFamily::Name("semibold".into())))
+                .font(FontId::new(widgets::type_scale::DISPLAY, FontFamily::Name("semibold".into())))
                 .color(p.fg),
         );
-        ui.add_space(8.0);
+        ui.add_space(5.0);
         widgets::hline_soft(ui, p);
-        ui.add_space(7.0);
+        ui.add_space(5.0);
 
         render_metric_breakdown_row(
             ui,
@@ -439,7 +440,7 @@ fn render_fixes_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
             "Fillers & self-corrections",
             speech_fixes,
         );
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         render_metric_breakdown_row(
             ui,
             p,
@@ -475,29 +476,32 @@ fn render_metric_breakdown_row(
     });
 }
 
-fn render_total_words_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
+fn render_total_words_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, row_mode: bool) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+        if row_mode {
+            ui.set_min_height(126.0);
+        }
         ui.label(
             RichText::new("TOTAL WORDS DICTATED")
                 .font(FontId::new(10.8, FontFamily::Name("semibold".into())))
                 .color(p.muted),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
             RichText::new(format_u64_commas(rep.total_words))
-                .font(FontId::new(30.0, FontFamily::Name("semibold".into())))
+                .font(FontId::new(widgets::type_scale::DISPLAY, FontFamily::Name("semibold".into())))
                 .color(p.fg),
         );
-        ui.add_space(8.0);
+        ui.add_space(5.0);
         widgets::hline_soft(ui, p);
-        ui.add_space(7.0);
+        ui.add_space(5.0);
 
         ui.horizontal_wrapped(|ui| {
             let saved_lbl = format!("{} saved", format_minutes_human(rep.time_saved_minutes));
             widgets::badge(ui, p, &saved_lbl, Some(p.green));
             ui.label(RichText::new("vs. 40 WPM typing").size(11.8).color(p.muted));
         });
-        ui.add_space(5.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -988,12 +992,11 @@ fn render_voice_profile_tab(
     ui.add_space(12.0);
 
     // 2. Voice Archetype Hero Card
-    widgets::machined_bezel_frame_motif(
+    widgets::machined_bezel_frame(
         ui,
         p,
         false,
         true,
-        widgets::BlueprintMotif::History,
         Margin::symmetric(16, 14),
         |ui| {
             let show_side_badge = ui.available_width() >= 420.0;

@@ -125,11 +125,7 @@ pub fn render_scratchpad(
 
     // Header row
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Scratchpad")
-                .font(widgets::serif_font(ui, 24.0))
-                .color(p.fg),
-        );
+        widgets::page_title(ui, p, "Scratchpad");
         ui.add_space(6.0);
         let note_count = view.scratchpad.notes.len();
         let count_lbl = if note_count == 1 {
@@ -139,7 +135,7 @@ pub fn render_scratchpad(
         };
         widgets::badge(ui, p, &count_lbl, None);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::primary_btn(ui, p, "+ New Note", true).clicked() {
+            if widgets::primary_btn(ui, p, "+ New note", true).clicked() {
                 actions.push(UiAction::ScratchpadCreate {
                     folder_id: effective_create_folder.clone(),
                 });
@@ -396,7 +392,7 @@ fn render_notes_vertical_list(
         ui.add_space(6.0);
         ui.label(
             RichText::new(if view.scratchpad.notes.is_empty() {
-                "No notes yet. Click + New Note to start."
+                "No notes yet. Click + New note to start."
             } else {
                 "No notes match this filter."
             })
@@ -498,7 +494,7 @@ fn render_notes_compact_strip(
     if notes.is_empty() {
         ui.label(
             RichText::new(if view.scratchpad.notes.is_empty() {
-                "No notes yet — tap + New Note to begin."
+                "No notes yet — tap + New note to begin."
             } else {
                 "No notes match this filter."
             })
@@ -933,11 +929,7 @@ pub fn render_tasks(
 
     // Header row
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("My Tasks")
-                .font(widgets::serif_font(ui, 24.0))
-                .color(p.fg),
-        );
+        widgets::page_title(ui, p, "Tasks");
         ui.add_space(6.0);
         widgets::badge(
             ui,

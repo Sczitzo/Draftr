@@ -621,11 +621,29 @@ pub fn hline_soft(ui: &mut Ui, p: &Palette) {
     ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, col));
 }
 
+/// Lean typography scale shared across screens.
+pub mod type_scale {
+    pub const DISPLAY: f32 = 24.0;
+    pub const BODY: f32 = 13.0;
+    pub const CAPTION: f32 = 11.5;
+    pub const MONO: f32 = 12.5;
+}
+
 /// Editorial serif display font (`Georgia` / `Cambria`), falling back cleanly to `humanist` in headless tests.
 pub fn serif_font(ui: &Ui, size: f32) -> FontId {
     let has_serif = ui.fonts(|f| f.families().contains(&FontFamily::Name("serif".into())));
     let family = if has_serif { "serif" } else { "humanist" };
     FontId::new(size, FontFamily::Name(family.into()))
+}
+
+/// Unified editorial page title shared across screens.
+pub fn page_title(ui: &mut Ui, p: &Palette, text: &str) {
+    let size = if ui.available_width() < 520.0 {
+        22.0
+    } else {
+        type_scale::DISPLAY
+    };
+    ui.label(RichText::new(text).font(serif_font(ui, size)).color(p.fg));
 }
 
 fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
@@ -686,182 +704,8 @@ fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
     shapes
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BlueprintMotif {
-    None,
-    Dictate,
-    Meetings,
-    History,
-}
-
-fn arc_points(center: Pos2, radius: f32, start_deg: f32, end_deg: f32, steps: usize) -> Vec<Pos2> {
-    (0..=steps)
-        .map(|i| {
-            let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
-            let rad = deg.to_radians();
-            pos2(center.x + radius * rad.cos(), center.y + radius * rad.sin())
-        })
-        .collect()
-}
-
-fn push_dashed_line(shapes: &mut Vec<Shape>, a: Pos2, b: Pos2, dash: f32, gap: f32, stroke: Stroke) {
-    let delta = b - a;
-    let len = delta.length();
-    if len <= 1.0 {
-        return;
-    }
-    let dir = delta / len;
-    let mut d = 0.0_f32;
-    while d < len {
-        let end = (d + dash).min(len);
-        shapes.push(Shape::line_segment([a + dir * d, a + dir * end], stroke));
-        d += dash + gap;
-    }
-}
-
-fn blueprint_motif_shapes(rect: Rect, p: &Palette, motif: BlueprintMotif) -> Vec<Shape> {
-    if motif == BlueprintMotif::None || rect.width() < 160.0 || rect.height() < 60.0 {
-        return Vec::new();
-    }
-    let base = p.grid.map(|(c, _, _)| c).unwrap_or(p.accent);
-    let comp = p.card_composite_bg();
-    let ink = blend(comp, base, if p.dark { 0.14 } else { 0.16 });
-    let guide = blend(comp, base, if p.dark { 0.08 } else { 0.095 });
-    let ink_st = Stroke::new(0.95_f32, ink);
-    let guide_st = Stroke::new(0.75_f32, guide);
-    let mut shapes = Vec::new();
-
-    // Delicate 8px L-shaped drafting crop marks inset cleanly inside corners.
-    let m = 9.0_f32;
-    let arm = 7.0_f32;
-    for (cx, cy, sx, sy) in [
-        (rect.left() + m, rect.top() + m, 1.0_f32, 1.0_f32),
-        (rect.right() - m, rect.top() + m, -1.0, 1.0),
-        (rect.left() + m, rect.bottom() - m, 1.0, -1.0),
-        (rect.right() - m, rect.bottom() - m, -1.0, -1.0),
-    ] {
-        shapes.push(Shape::line_segment([pos2(cx, cy), pos2(cx + sx * arm, cy)], guide_st));
-        shapes.push(Shape::line_segment([pos2(cx, cy), pos2(cx, cy + sy * arm)], guide_st));
-    }
-
-    // Subtle registration crosshair in the quiet bottom-left corner.
-    let reg = pos2(rect.left() + 20.0, rect.bottom() - 20.0);
-    shapes.push(Shape::circle_stroke(reg, 4.0, guide_st));
-    shapes.push(Shape::line_segment([pos2(reg.x - 6.0, reg.y), pos2(reg.x + 6.0, reg.y)], guide_st));
-    shapes.push(Shape::line_segment([pos2(reg.x, reg.y - 6.0), pos2(reg.x, reg.y + 6.0)], guide_st));
-
-    let wide = rect.width() >= 520.0;
-
-    match motif {
-        BlueprintMotif::None => {}
-        BlueprintMotif::Dictate => {
-            if wide {
-                // Drafted condenser mic schematic in the open middle-right gap (left of "ready, local speech").
-                let cx = rect.right() - 216.0;
-                let cy = rect.center().y + 2.0;
-                push_dashed_line(&mut shapes, pos2(cx, cy - 28.0), pos2(cx, cy + 30.0), 3.0, 3.0, guide_st);
-                shapes.push(Shape::rect_stroke(
-                    Rect::from_center_size(pos2(cx, cy - 6.0), vec2(12.0, 22.0)),
-                    CornerRadius::same(6),
-                    ink_st,
-                    StrokeKind::Middle,
-                ));
-                for dy in [-10.0_f32, -6.0, -2.0] {
-                    shapes.push(Shape::line_segment([pos2(cx - 3.0, cy + dy), pos2(cx + 3.0, cy + dy)], guide_st));
-                }
-                shapes.push(Shape::line(arc_points(pos2(cx, cy - 4.0), 10.5, 18.0, 162.0, 12), ink_st));
-                shapes.push(Shape::line_segment([pos2(cx, cy + 6.5), pos2(cx, cy + 19.0)], ink_st));
-                shapes.push(Shape::line(arc_points(pos2(cx, cy + 25.0), 11.0, 220.0, 320.0, 8), ink_st));
-                // Subtle radiating acoustic wave arcs
-                shapes.push(Shape::line(arc_points(pos2(cx + 2.0, cy - 6.0), 15.0, -34.0, 34.0, 8), guide_st));
-                shapes.push(Shape::line(arc_points(pos2(cx + 2.0, cy - 6.0), 21.0, -28.0, 28.0, 8), guide_st));
-            }
-            // Artist cookie #1: crisp drafted paper airplane + dotted flight trail in top-right quiet space.
-            let nose = pos2(rect.right() - 22.0, rect.top() + 18.0);
-            let wing_top = pos2(nose.x - 16.0, nose.y + 4.5);
-            let fold = pos2(nose.x - 9.5, nose.y + 8.5);
-            let wing_bot = pos2(nose.x - 5.5, nose.y + 13.0);
-            shapes.push(Shape::line(vec![wing_top, nose, wing_bot, fold, wing_top], ink_st));
-            shapes.push(Shape::line_segment([nose, fold], guide_st));
-            for (dx, dy) in [(-18.0_f32, 14.0_f32), (-23.0, 16.5), (-28.5, 17.5)] {
-                shapes.push(Shape::circle_stroke(pos2(nose.x + dx, nose.y + dy), 0.7, guide_st));
-            }
-        }
-        BlueprintMotif::Meetings => {
-            if wide {
-                // Polar acoustic pattern blueprint in the open bottom-right area cleanly away from header/buttons.
-                let cx = rect.right() - 102.0;
-                let cy = rect.bottom() - 36.0;
-                shapes.push(Shape::circle_stroke(pos2(cx, cy), 19.0, guide_st));
-                shapes.push(Shape::circle_stroke(pos2(cx, cy), 11.0, guide_st));
-                push_dashed_line(&mut shapes, pos2(cx - 24.0, cy), pos2(cx + 24.0, cy), 2.5, 2.5, guide_st);
-                push_dashed_line(&mut shapes, pos2(cx, cy - 24.0), pos2(cx, cy + 24.0), 2.5, 2.5, guide_st);
-                let mut cardioid = Vec::with_capacity(25);
-                for i in 0..=24 {
-                    let th = (i as f32 / 24.0) * std::f32::consts::TAU;
-                    let r = 8.5 * (1.0 - 0.72 * th.sin());
-                    cardioid.push(pos2(cx + r * th.cos(), cy + r * th.sin()));
-                }
-                shapes.push(Shape::line(cardioid, ink_st));
-            }
-            // Artist cookie #2: classic architect's drafting mug top-view (ring + handle loop) in bottom-right.
-            let cup = pos2(rect.right() - 26.0, rect.bottom() - 23.0);
-            shapes.push(Shape::circle_stroke(cup, 7.5, ink_st));
-            shapes.push(Shape::circle_stroke(cup, 5.2, guide_st));
-            shapes.push(Shape::line(arc_points(pos2(cup.x + 7.2, cup.y), 3.2, -70.0, 70.0, 6), ink_st));
-        }
-        BlueprintMotif::History => {
-            // Subtle architectural scale ruler ticks along the bottom inner edge below sparklines.
-            let ry = rect.bottom() - 5.5;
-            let x0 = rect.left() + 36.0;
-            let x1 = rect.right() - 46.0;
-            if x1 > x0 + 40.0 {
-                shapes.push(Shape::line_segment([pos2(x0, ry), pos2(x1, ry)], guide_st));
-                let mut x = x0;
-                let mut idx = 0_u32;
-                while x <= x1 {
-                    let h = if idx % 4 == 0 { 4.5 } else { 2.4 };
-                    shapes.push(Shape::line_segment([pos2(x, ry), pos2(x, ry - h)], guide_st));
-                    x += 14.0;
-                    idx += 1;
-                }
-            }
-            // Top-left drafting protractor quarter arc + tick marks.
-            let pt = pos2(rect.left() + 12.0, rect.top() + 12.0);
-            shapes.push(Shape::line(arc_points(pt, 20.0, 12.0, 78.0, 10), guide_st));
-            for deg in [20.0_f32, 35.0, 55.0, 70.0] {
-                let rad = deg.to_radians();
-                shapes.push(Shape::line_segment(
-                    [pos2(pt.x + 17.0 * rad.cos(), pt.y + 17.0 * rad.sin()), pos2(pt.x + 21.0 * rad.cos(), pt.y + 21.0 * rad.sin())],
-                    guide_st,
-                ));
-            }
-            // Artist cookie #3: tiny angled drafting pen nib (bottom-right) + D-wave seal (top-right).
-            let tip = pos2(rect.right() - 20.0, rect.bottom() - 28.0);
-            let nib = vec![
-                tip,
-                pos2(tip.x - 3.5, tip.y + 8.5),
-                pos2(tip.x - 10.0, tip.y + 12.5),
-                pos2(tip.x - 13.0, tip.y + 9.5),
-                pos2(tip.x - 9.0, tip.y + 3.0),
-                tip,
-            ];
-            shapes.push(Shape::line(nib, ink_st));
-            shapes.push(Shape::line_segment([tip, pos2(tip.x - 6.0, tip.y + 6.0)], guide_st));
-            let seal = pos2(rect.right() - 26.0, rect.top() + 20.0);
-            shapes.push(Shape::line(arc_points(pos2(seal.x - 1.0, seal.y), 6.0, -90.0, 90.0, 8), guide_st));
-            shapes.push(Shape::line_segment([pos2(seal.x - 6.0, seal.y - 2.2), pos2(seal.x - 6.0, seal.y + 2.2)], guide_st));
-            shapes.push(Shape::line_segment([pos2(seal.x - 3.5, seal.y - 3.6), pos2(seal.x - 3.5, seal.y + 3.6)], ink_st));
-            shapes.push(Shape::line_segment([pos2(seal.x - 1.0, seal.y - 2.2), pos2(seal.x - 1.0, seal.y + 2.2)], guide_st));
-        }
-    }
-
-    shapes
-}
-
-/// Tactile double-bezel chassis housing inspired by machined audio hardware:
-/// outer 4px recessed collar (`16px` radius) + soft elevation shadow + matte/semi-opaque inner deck
-/// (`12px` radius) + subtle inner rim highlight + architectural blueprint motifs or grid.
+/// Tactile single-card hero frame with soft elevation shadow, subtle inner rim, and optional
+/// architectural blueprint grid when the active theme has no background grid.
 pub fn machined_bezel_frame(
     ui: &mut Ui,
     p: &Palette,
@@ -870,72 +714,28 @@ pub fn machined_bezel_frame(
     margin: Margin,
     add: impl FnOnce(&mut Ui),
 ) -> Rect {
-    let motif = if grid_bg { BlueprintMotif::Dictate } else { BlueprintMotif::None };
-    machined_bezel_frame_motif(ui, p, focused, grid_bg, motif, margin, add)
-}
-
-pub fn machined_bezel_frame_motif(
-    ui: &mut Ui,
-    p: &Palette,
-    focused: bool,
-    grid_bg: bool,
-    motif: BlueprintMotif,
-    margin: Margin,
-    add: impl FnOnce(&mut Ui),
-) -> Rect {
     let bg_idx = ui.painter().add(Shape::Noop);
-    let outer_w = ui.available_width();
-    let pad = 4_i8;
-    let total_margin = Margin {
-        left: margin.left.saturating_add(pad),
-        right: margin.right.saturating_add(pad),
-        top: margin.top.saturating_add(pad),
-        bottom: margin.bottom.saturating_add(pad),
-    };
-    let content_w = (outer_w - (total_margin.left + total_margin.right) as f32).max(80.0);
+    let content_w = (ui.available_width() - (margin.left + margin.right) as f32).max(80.0);
     let inner = Frame::default()
-        .inner_margin(total_margin)
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(content_w);
             ui.set_max_width(content_w);
             add(ui);
         });
-    let outer_rect = inner.response.rect;
-    let inner_rect = outer_rect.shrink(pad as f32);
-    let bezel_rgb = blend(p.bg, p.surface, if p.dark { 0.35 } else { 0.45 });
-    let bezel_fill = if p.grid.is_some() {
-        Color32::from_rgba_unmultiplied(
-            bezel_rgb.r(),
-            bezel_rgb.g(),
-            bezel_rgb.b(),
-            if p.dark { 182 } else { 196 },
-        )
-    } else {
-        bezel_rgb
-    };
+    let card_rect = inner.response.rect;
     let inner_stroke = if focused { p.accent } else { p.line_soft() };
-    let shadow_shape = card_shadow(p, 14, 5).as_shape(inner_rect, CornerRadius::same(12));
+    let shadow_shape = card_shadow(p, 14, 5).as_shape(card_rect, CornerRadius::same(12));
 
     let mut shapes = vec![
-        Shape::rect_filled(outer_rect, CornerRadius::same(16), bezel_fill),
-        Shape::rect_stroke(
-            outer_rect,
-            CornerRadius::same(16),
-            Stroke::new(1.0_f32, p.line_faint()),
-            StrokeKind::Inside,
-        ),
         Shape::from(shadow_shape),
-        Shape::rect_filled(inner_rect, CornerRadius::same(12), p.hero_fill()),
+        Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
     ];
-    if p.grid.is_some() {
-        // Avoid double-grid moire against the background grid showing through hero_fill();
-        // draw delicate architectural blueprint motifs / artist cookies instead.
-        shapes.extend(blueprint_motif_shapes(inner_rect, p, motif));
-    } else if grid_bg {
-        shapes.extend(drafting_grid_shapes(inner_rect, p));
+    if p.grid.is_none() && grid_bg {
+        shapes.extend(drafting_grid_shapes(card_rect, p));
     }
     shapes.push(Shape::rect_stroke(
-        inner_rect.shrink(1.0),
+        card_rect.shrink(1.0),
         CornerRadius::same(11),
         Stroke::new(
             1.0_f32,
@@ -944,13 +744,13 @@ pub fn machined_bezel_frame_motif(
         StrokeKind::Inside,
     ));
     shapes.push(Shape::rect_stroke(
-        inner_rect,
+        card_rect,
         CornerRadius::same(12),
         Stroke::new(1.0_f32, inner_stroke),
         StrokeKind::Inside,
     ));
     ui.painter().set(bg_idx, Shape::Vec(shapes));
-    outer_rect
+    card_rect
 }
 
 /// Soft-shadow elevated matte/semi-opaque card (`12px` radius) with subtle rounded inner specular highlight.
@@ -1761,24 +1561,6 @@ pub fn hotkey_card(ui: &mut Ui, p: &Palette, parts: &[String], active: bool) -> 
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Click to change dictation hotkey")
-}
-
-/// Animated 5-bar waveform instrument (idle dots -> live bars while listening).
-pub fn quiet_instrument(ui: &mut Ui, p: &Palette, recording: bool, t: f64) {
-    let (r, _) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::hover());
-    let painter = ui.painter();
-    let heights = [0.45_f32, 0.85, 1.0, 0.72, 0.4];
-    for (i, &base) in heights.iter().enumerate() {
-        let x = r.left() + 3.0 + (i as f32) * 6.0;
-        if recording {
-            let wave = ((t * 5.2 + i as f64 * 0.9).sin() as f32 * 0.35 + 0.65).clamp(0.25, 1.0);
-            let h = (20.0 * base * wave).max(4.0);
-            let rr = Rect::from_center_size(pos2(x, r.center().y), vec2(3.5, h));
-            painter.rect_filled(rr, CornerRadius::same(2), p.accent);
-        } else {
-            painter.circle_filled(pos2(x, r.center().y), 2.0, p.faint);
-        }
-    }
 }
 
 /// Live audio meter bars on the right side of the Dictate hero.

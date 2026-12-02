@@ -23,7 +23,6 @@ pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
 pub const LAB_ANNOTATION_DRAFT_ID: &str = "lab_annotation_draft";
 pub const LAB_FLOATING_ANNOTATION_ID: &str = "lab_floating_annotation_note";
 pub const DICTATE_SANDBOX_ID: &str = "dictate_sandbox_editor";
-pub const DICTATE_VOCAB_ID: &str = "dictate_vocab_editor";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HomeInfoBanner {
@@ -526,7 +525,6 @@ fn render_home_info_cards(
                 });
             });
         }
-        ui.add_space(if ui.available_width() < 540.0 { 6.0 } else { 10.0 });
     } else {
         // Subtle restore link shown only when all Home banners have been dismissed.
         let strip_resp = ui
@@ -556,7 +554,6 @@ fn render_home_info_cards(
             })
             .response;
         view.tour_registry.track("dictate.info_cards", &strip_resp);
-        ui.add_space(6.0);
     }
 }
 
@@ -622,7 +619,7 @@ fn render_local_ai_status_strip(
                     }
                     LocalAiStripState::NotInstalled { label } => {
                         ui.label(RichText::new(label).size(12.5).color(p.muted));
-                        if widgets::secondary_btn(ui, p, "Install Built-in AI", true)
+                        if widgets::secondary_btn(ui, p, "Install built-in AI", true)
                             .on_hover_text("Open Settings → Voice & AI to install zero-setup local AI")
                             .clicked()
                         {
@@ -1284,7 +1281,6 @@ pub fn render_dictate(
     p: &Palette,
     view: &UiView<'_>,
     dictate_ui: &mut DictateUiState,
-    vocab_buf: &mut String,
     show_how: &mut bool,
     recent_open: &mut bool,
     actions: &mut Vec<UiAction>,
@@ -1294,8 +1290,6 @@ pub fn render_dictate(
     if let Some(call) = view.active_call {
         render_active_call_banner(ui, p, call, actions);
     }
-
-    render_home_info_cards(ui, p, view, dictate_ui, actions);
 
     let rec_err = view.snap.recording_error.trim();
     if !rec_err.is_empty() {
@@ -1329,13 +1323,12 @@ pub fn render_dictate(
         Margin::symmetric(16, 14)
     };
 
-    // Top tactile voice instrument deck (double-bezel housing + drafting grid, no border-inline legend)
-    widgets::machined_bezel_frame_motif(
+    // Top tactile voice instrument deck (Hero first so primary dictation controls lead the viewport)
+    widgets::machined_bezel_frame(
         ui,
         p,
         recording,
         true,
-        widgets::BlueprintMotif::Dictate,
         hero_margin,
         |ui| {
         let can_start = !working && !loading && !unavailable;
@@ -1347,6 +1340,9 @@ pub fn render_dictate(
     // Compact Built-in Local AI readiness & Quiet Mode pill strip
     ui.add_space(if compact_home { 8.0 } else { 10.0 });
     render_local_ai_status_strip(ui, p, view, actions);
+
+    ui.add_space(card_gap);
+    render_home_info_cards(ui, p, view, dictate_ui, actions);
 
     // Live provisional transcript box (shown while recording or in demo mode).
     if recording {
@@ -1375,7 +1371,7 @@ pub fn render_dictate(
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
-                render_vocabulary_card(ui, p, view, dictate_ui, vocab_buf, actions);
+                render_vocabulary_card(ui, p, view, actions);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
@@ -1383,7 +1379,7 @@ pub fn render_dictate(
             });
         });
     } else {
-        render_vocabulary_card(ui, p, view, dictate_ui, vocab_buf, actions);
+        render_vocabulary_card(ui, p, view, actions);
         ui.add_space(14.0);
         render_recent_card(ui, p, view, recent_open, actions);
     }
@@ -1468,6 +1464,32 @@ fn render_recovery_banners(
                 });
             });
         ui.add_space(10.0);
+    }
+}
+
+fn render_hotkey_keycap(ui: &mut Ui, p: &Palette, hotkey_text: &str, actions: &mut Vec<UiAction>) {
+    let fill = blend(p.bg, p.surface2, 0.55);
+    let hk_btn = egui::Button::new(
+        RichText::new(hotkey_text)
+            .font(FontId::monospace(widgets::type_scale::MONO))
+            .strong()
+            .color(p.fg),
+    )
+    .fill(fill)
+    .stroke(Stroke::new(1.0_f32, p.line_faint()))
+    .corner_radius(CornerRadius::same(6))
+    .min_size(vec2(0.0, 28.0));
+    let resp = ui
+        .add(hk_btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Click to change dictation hotkey");
+    let r = resp.rect;
+    ui.painter().line_segment(
+        [pos2(r.left() + 4.0, r.bottom() - 1.5), pos2(r.right() - 4.0, r.bottom() - 1.5)],
+        Stroke::new(2.0_f32, p.line_soft()),
+    );
+    if resp.clicked() {
+        actions.push(UiAction::OpenHotkeyPicker);
     }
 }
 
@@ -1560,7 +1582,7 @@ fn render_hero_details(
                 }
             }
 
-            let right_reserve = if recording { 222.0 } else { 172.0 };
+            let right_reserve = if recording { 222.0 } else { 152.0 };
             let center_w = (ui.available_width() - right_reserve).max(180.0);
             ui.allocate_ui_with_layout(vec2(center_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(center_w);
@@ -1571,29 +1593,12 @@ fn render_hero_details(
                 );
                 ui.add_space(3.0);
                 ui.add(
-                    egui::Label::new(RichText::new(&subtitle).size(13.0).color(p.muted)).wrap(),
+                    egui::Label::new(RichText::new(&subtitle).size(widgets::type_scale::BODY).color(p.muted)).wrap(),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    let hk_btn = egui::Button::new(
-                        RichText::new(hotkey_text)
-                            .font(FontId::monospace(12.0))
-                            .strong()
-                            .color(p.fg),
-                    )
-                    .fill(p.bg)
-                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(vec2(0.0, 28.0));
-                    if ui
-                        .add(hk_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Click to change dictation hotkey")
-                        .clicked()
-                    {
-                        actions.push(UiAction::OpenHotkeyPicker);
-                    }
+                    render_hotkey_keycap(ui, p, hotkey_text, actions);
                     if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                         actions.push(UiAction::CancelDictation);
                     }
@@ -1616,13 +1621,11 @@ fn render_hero_details(
                         let secs = started.elapsed().as_secs();
                         ui.label(
                             RichText::new(format!("{}:{:02}", secs / 60, secs % 60))
-                                .font(FontId::monospace(12.5))
+                                .font(FontId::monospace(widgets::type_scale::MONO))
                                 .color(p.rec),
                         );
                     }
                     widgets::hero_bars(ui, p, view.levels, true, view.time_secs);
-                } else {
-                    widgets::quiet_instrument(ui, p, false, view.time_secs);
                 }
             });
         });
@@ -1669,23 +1672,7 @@ fn render_hero_details(
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            let hk_btn = egui::Button::new(
-                RichText::new(hotkey_text)
-                    .font(FontId::monospace(12.0))
-                    .strong()
-                    .color(p.fg),
-            )
-            .fill(p.bg)
-            .stroke(Stroke::new(1.0_f32, p.line_soft()))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(vec2(0.0, 28.0));
-            if ui
-                .add(hk_btn)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                actions.push(UiAction::OpenHotkeyPicker);
-            }
+            render_hotkey_keycap(ui, p, hotkey_text, actions);
             if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                 actions.push(UiAction::CancelDictation);
             }
@@ -1711,7 +1698,7 @@ fn render_hero_details(
                 let hk = view.hotkey_display;
                 ui.label(
                     RichText::new(format!(
-                        "Hold {hk} to dictate and release to finish, or tap {hk} once for hands-free recording and tap again when done. Press Esc at any time to cancel and discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Settings to expand spoken shortcuts."
+                        "Hold {hk} to dictate and release to finish, or tap {hk} once for hands-free recording and tap again when done. Press Esc at any time to cancel and discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
                     ))
                     .size(12.5)
                     .line_height(Some(19.0))
@@ -1993,44 +1980,31 @@ fn render_vocabulary_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
-    dictate_ui: &mut DictateUiState,
-    vocab_buf: &mut String,
     actions: &mut Vec<UiAction>,
 ) {
-    let vocab_id = egui::Id::new(DICTATE_VOCAB_ID);
-    if dictate_ui.focus_vocab_pending {
-        ui.ctx().memory_mut(|m| m.request_focus(vocab_id));
-        dictate_ui.focus_vocab_pending = false;
-    }
-    let focused = ui.ctx().memory(|m| m.has_focus(vocab_id));
+    widgets::frame_titled(ui, p, "Dictionary & snippets", None, false, |ui| {
+        let word_count = view
+            .dictionary
+            .entries
+            .len()
+            .max(crate::storage::vocab_words(&view.settings.vocab).len());
+        let snippet_count = view.settings.snippets.len();
+        let word_lbl = if word_count == 1 { "word" } else { "words" };
+        let snip_lbl = if snippet_count == 1 { "snippet" } else { "snippets" };
 
-    widgets::frame_titled(ui, p, "Vocabulary", None, focused, |ui| {
-        ui.label(
-            RichText::new("Names and terms to spell accurately, comma or line separated.")
-                .size(12.5)
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{word_count} custom {word_lbl} · {snippet_count} voice {snip_lbl}"
+                ))
+                .size(widgets::type_scale::BODY)
                 .color(p.muted),
+            )
+            .wrap(),
         );
         ui.add_space(6.0);
-        let resp = ui.add(
-            TextEdit::multiline(vocab_buf)
-                .id(vocab_id)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(10, 8))
-                .hint_text("e.g. Parakeet, Ollama, Kubernetes"),
-        );
-        if resp.changed() {
-            actions.push(UiAction::UpdateVocab(vocab_buf.clone()));
-        }
-
-        let term_count = crate::storage::vocab_words(vocab_buf).len();
-        if term_count > 0 {
-            ui.add_space(4.0);
-            let count_note = match term_count {
-                1 => "1 term · saved automatically".to_owned(),
-                n => format!("{n} terms · saved automatically"),
-            };
-            ui.label(RichText::new(count_note).size(12.0).color(p.faint));
+        if widgets::secondary_btn(ui, p, "Open Dictionary", true).clicked() {
+            actions.push(UiAction::GoPage(Page::Dictionary));
         }
 
         if !view.vocab_suggestions.is_empty() {
@@ -2715,9 +2689,14 @@ fn render_lab_header(
         engine_local,
         &view.settings.claude_model,
     );
-    let models_btn_label = format!("Models · {writing}");
+    let runtime_tag = if view.settings.prompt_engine == PromptProvider::Local {
+        "On-device"
+    } else {
+        "Cloud"
+    };
+    let models_btn_label = format!("Models · {writing} · {runtime_tag}");
 
-    ui.horizontal(|ui| {
+    let mut render_right_controls = |ui: &mut Ui, state: &mut LabUiState| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if widgets::secondary_btn(ui, p, "New draft", !busy).clicked() {
@@ -2732,7 +2711,24 @@ fn render_lab_header(
                 state.show_models_popover = !state.show_models_popover;
             }
         });
-    });
+    };
+
+    if view.settings.layout == crate::theme::LayoutId::Compact {
+        ui.horizontal(|ui| {
+            render_right_controls(ui, state);
+        });
+    } else if ui.available_width() >= 540.0 {
+        ui.horizontal(|ui| {
+            widgets::page_title(ui, p, "Prompt Lab");
+            render_right_controls(ui, state);
+        });
+    } else {
+        widgets::page_title(ui, p, "Prompt Lab");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            render_right_controls(ui, state);
+        });
+    }
 }
 
 fn models_dropdown_btn(
@@ -3379,19 +3375,21 @@ fn render_draft_deck_body(
         }
         score_resp_out = Some(hit);
 
+        let words = state.draft.split_whitespace().count();
         let saved_text = if state.saved_note.trim().is_empty() {
             "Saved locally"
         } else {
             state.saved_note.as_str()
         };
-        let saved_color = if saved_text == "Saved locally" {
-            p.green
-        } else {
-            p.muted
-        };
-        ui.label(RichText::new(saved_text).size(12.0).color(saved_color));
+        if !(words == 0 && saved_text == "Saved locally") {
+            let saved_color = if saved_text == "Saved locally" {
+                p.green
+            } else {
+                p.muted
+            };
+            ui.label(RichText::new(saved_text).size(12.0).color(saved_color));
+        }
 
-        let words = state.draft.split_whitespace().count();
         ui.label(RichText::new(format!("{words} words")).size(12.0).color(p.faint));
 
         if !narrow_header {
@@ -4345,23 +4343,22 @@ fn render_annotations_margin(
                 } else {
                     "Click Check for review annotations, or add a note below for Engineer."
                 };
-                Frame::default()
-                    .fill(p.bg)
-                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 9))
-                    .show(ui, |ui| {
-                        ui.set_width((inner_w - 20.0).max(120.0));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(empty_msg)
-                                    .size(12.0)
-                                    .line_height(Some(17.0))
-                                    .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(empty_msg)
+                            .size(widgets::type_scale::CAPTION)
+                            .line_height(Some(17.0))
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                if !has_draft && !busy {
+                    ui.add_space(6.0);
+                    if widgets::ghost_btn(ui, p, "Try a sample prompt", true).clicked() {
+                        state.draft = "Summarize the key decisions, blockers, and next owners from today's standup into 3 crisp bullets.".to_owned();
+                        actions.push(UiAction::LabDraftChanged(state.draft.clone()));
+                    }
+                }
             } else {
                 // Let annotation/optional-polish cards expand vertically with content inside the page's outer ScrollArea.
                 render_annotation_cards_list(
@@ -7407,7 +7404,6 @@ mod tests {
             deeplink_os_registered: false,
         };
         let mut dictate_ui = DictateUiState::default();
-        let mut vocab_buf = String::new();
         let mut show_how = false;
         let mut recent_open = false;
         let mut actions = Vec::new();
@@ -7424,7 +7420,6 @@ mod tests {
                             &p,
                             &view,
                             &mut dictate_ui,
-                            &mut vocab_buf,
                             &mut show_how,
                             &mut recent_open,
                             &mut actions,
@@ -7590,7 +7585,6 @@ mod tests {
                 deeplink_os_registered: false,
             };
             let mut dictate_ui = DictateUiState::default();
-            let mut vocab_buf = String::new();
             let mut show_how = false;
             let mut recent_open = false;
             let mut actions = Vec::new();
@@ -7607,7 +7601,6 @@ mod tests {
                                 &p,
                                 &view,
                                 &mut dictate_ui,
-                                &mut vocab_buf,
                                 &mut show_how,
                                 &mut recent_open,
                                 &mut actions,
@@ -7788,7 +7781,6 @@ mod tests {
         );
 
         let mut dictate_ui = DictateUiState::default();
-        let mut vocab_buf = String::new();
         let mut show_how = false;
         let mut recent_open = false;
         let mut actions = Vec::new();
@@ -7805,7 +7797,6 @@ mod tests {
                             &p,
                             &v3,
                             &mut dictate_ui,
-                            &mut vocab_buf,
                             &mut show_how,
                             &mut recent_open,
                             &mut actions,
@@ -8046,7 +8037,6 @@ mod tests {
         for width in [960.0_f32, 480.0_f32] {
             registry.begin_frame();
             let mut dictate_ui = DictateUiState::default();
-            let mut vocab_buf = String::new();
             let mut show_how = false;
             let mut recent_open = false;
             let mut actions = Vec::new();
@@ -8063,7 +8053,6 @@ mod tests {
                                 &p,
                                 &view,
                                 &mut dictate_ui,
-                                &mut vocab_buf,
                                 &mut show_how,
                                 &mut recent_open,
                                 &mut actions,

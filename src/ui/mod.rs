@@ -62,7 +62,6 @@ pub enum SettingsSection {
     #[default]
     General,
     VoiceAi,
-    Snippets,
     Appearance,
     PromptLab,
     System,
@@ -70,10 +69,9 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::VoiceAi,
-        Self::Snippets,
         Self::Appearance,
         Self::PromptLab,
         Self::System,
@@ -84,7 +82,6 @@ impl SettingsSection {
         match self {
             Self::General => "General",
             Self::VoiceAi => "Voice & AI",
-            Self::Snippets => "Snippets",
             Self::Appearance => "Appearance",
             Self::PromptLab => "Prompt Lab",
             Self::System => "System",
@@ -96,7 +93,6 @@ impl SettingsSection {
         match key.trim().to_ascii_lowercase().as_str() {
             "general" => Some(Self::General),
             "voice" | "voice-ai" | "voice_ai" | "ai" => Some(Self::VoiceAi),
-            "snippets" => Some(Self::Snippets),
             "appearance" | "themes" => Some(Self::Appearance),
             "lab" | "prompt" | "prompt-lab" | "prompt_lab" => Some(Self::PromptLab),
             "system" => Some(Self::System),
@@ -108,8 +104,7 @@ impl SettingsSection {
     pub fn keywords(self) -> &'static str {
         match self {
             Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages",
-            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits",
-            Self::Snippets => "snippets voice triggers expansion templates email signature rich html dynamic variables",
+            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits snippets voice triggers expansion templates",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto",
@@ -293,7 +288,6 @@ pub struct ArchivedDraftItem {
 #[derive(Clone, Debug, Default)]
 pub struct DictateUiState {
     pub sandbox_text: String,
-    pub focus_vocab_pending: bool,
     pub active_info_card_idx: usize,
 }
 
@@ -416,10 +410,6 @@ pub struct HotkeyModalState {
 pub struct SettingsUiState {
     pub section: SettingsSection,
     pub filter: String,
-    pub snippet_trigger: String,
-    pub snippet_expansion: String,
-    pub snippet_error: Option<String>,
-    pub editing_snippet_idx: Option<usize>,
     pub tone_app_input: String,
     pub tone_preset_input: TonePreset,
     pub tone_error: Option<String>,
@@ -652,7 +642,6 @@ pub enum UiAction {
     CopyAudioImport,
     SendAudioImportToLab,
     SaveAudioImportToMeetings,
-    UpdateVocab(String),
     AcceptVocabSuggestion(String),
     DismissVocabSuggestion(String),
     ClearDismissedVocab,
@@ -893,8 +882,6 @@ pub enum UiAction {
     SetAutoAppTone(bool),
     AddAppToneRule { app: String, tone: TonePreset },
     DeleteAppToneRule(usize),
-    AddSnippet { trigger: String, expansion: String },
-    UpdateSnippet { index: usize, trigger: String, expansion: String },
     DeleteSnippet(usize),
     SetTheme(ThemeId),
     SetLayout(LayoutId),
@@ -1000,7 +987,7 @@ mod tests {
 
     #[test]
     fn settings_section_includes_integrations_and_parses_keys() {
-        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert_eq!(SettingsSection::ALL.len(), 6);
         assert_eq!(SettingsSection::from_key("integrations"), Some(SettingsSection::Integrations));
         assert_eq!(SettingsSection::from_key("voice-ai"), Some(SettingsSection::VoiceAi));
         assert_eq!(SettingsSection::from_key("prompt_lab"), Some(SettingsSection::PromptLab));

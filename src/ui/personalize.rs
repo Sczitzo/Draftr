@@ -390,13 +390,9 @@ pub fn render_transforms(
         ui.add_space(10.0);
     }
 
-    // Header + Create Custom CTA
+    // Header + Create custom CTA
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Transforms & Polish")
-                .font(widgets::serif_font(ui, 24.0))
-                .color(p.fg),
-        );
+        widgets::page_title(ui, p, "Transforms & polish");
         ui.add_space(6.0);
         widgets::badge(
             ui,
@@ -406,9 +402,9 @@ pub fn render_transforms(
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let lbl = if state.creating_custom {
-                "Back to Sandbox"
+                "Back to sandbox"
             } else {
-                "+ Create Custom"
+                "+ Create custom"
             };
             let btn = if state.creating_custom {
                 widgets::secondary_btn(ui, p, lbl, true)
@@ -576,6 +572,14 @@ fn render_transform_card(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if hit.has_focus() {
+        ui.painter().rect_stroke(
+            card_resp.rect.expand(2.0),
+            CornerRadius::same(12),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
     if hit.clicked() && !star_clicked {
         state.creating_custom = false;
         state.selected_recipe_id = recipe.id.clone();
@@ -589,7 +593,7 @@ fn render_create_custom_transform(
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::frame_titled(ui, p, "Create Custom Transform", None, true, |ui| {
+    widgets::frame_titled(ui, p, "Create custom transform", None, true, |ui| {
         ui.label(RichText::new("Name").size(12.0).color(p.muted));
         ui.add(
             TextEdit::singleline(&mut state.custom_name)
@@ -968,11 +972,7 @@ pub fn render_dictionary_and_snippets(
 ) {
     // Header + 2-tab bar
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("Dictionary & Snippets")
-                .font(widgets::serif_font(ui, 24.0))
-                .color(p.fg),
-        );
+        widgets::page_title(ui, p, "Dictionary & snippets");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for tab in [DictionaryTab::Snippets, DictionaryTab::Dictionary] {
@@ -1644,11 +1644,7 @@ pub fn render_style(
     actions: &mut Vec<UiAction>,
 ) {
     // Header
-    ui.label(
-        RichText::new("Style & Writing Samples")
-            .font(widgets::serif_font(ui, 24.0))
-            .color(p.fg),
-    );
+    widgets::page_title(ui, p, "Style & writing samples");
     ui.add_space(4.0);
     ui.add(
         Label::new(

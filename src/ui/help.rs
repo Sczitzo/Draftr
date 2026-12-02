@@ -106,11 +106,7 @@ pub fn render_help(
     // Header + search filter
     if avail_w >= 520.0 {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Help & Tour")
-                    .font(FontId::new(20.0, FontFamily::Name("humanist".into())))
-                    .color(p.fg),
-            );
+            widgets::page_title(ui, p, "Help & Tour");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 widgets::search_box(
                     ui,
@@ -125,11 +121,7 @@ pub fn render_help(
         });
     } else {
         if view.settings.layout != crate::theme::LayoutId::Compact {
-            ui.label(
-                RichText::new("Help & Tour")
-                    .font(FontId::new(19.0, FontFamily::Name("humanist".into())))
-                    .color(p.fg),
-            );
+            widgets::page_title(ui, p, "Help & Tour");
             ui.add_space(6.0);
         }
         widgets::search_box(
@@ -195,7 +187,7 @@ fn render_quick_start_hero(
             let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             widgets::draw_icon(ui.painter(), ic_r, Icon::Help, p.accent);
             ui.label(
-                RichText::new("Quick-Start Walkthrough & Calibration")
+                RichText::new("Quick-start walkthrough & calibration")
                     .font(FontId::new(16.0, FontFamily::Name("humanist".into())))
                     .color(p.fg),
             );
@@ -225,16 +217,16 @@ fn render_quick_start_hero(
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            if widgets::primary_btn(ui, p, "Start 2-Minute Spotlight Tour", true).clicked() {
+            if widgets::primary_btn(ui, p, "Start 2-minute spotlight tour", true).clicked() {
                 actions.push(UiAction::TourStart);
             }
-            if widgets::secondary_btn(ui, p, "Run Mic & Quiet-Room Quiz", true).clicked() {
+            if widgets::secondary_btn(ui, p, "Run mic & quiet-room quiz", true).clicked() {
                 actions.push(UiAction::MicQuizOpen);
             }
-            if widgets::secondary_btn(ui, p, "Restore Info Cards", true).clicked() {
+            if widgets::secondary_btn(ui, p, "Restore info cards", true).clicked() {
                 actions.push(UiAction::RestoreAllInfoBanners);
             }
-            if widgets::secondary_btn(ui, p, "Reset Setup Checklist", true)
+            if widgets::secondary_btn(ui, p, "Reset setup checklist", true)
                 .on_hover_text("Re-open the 5-step onboarding checklist from scratch")
                 .clicked()
             {
@@ -292,7 +284,7 @@ fn render_feature_jump_directory(
     widgets::frame_titled(
         ui,
         p,
-        "Interactive Feature Jump Directory",
+        "Interactive feature directory",
         Some(&count_badge),
         false,
         |ui| {
@@ -815,9 +807,9 @@ mod tests {
                 collect_texts(&c.shape, &mut texts);
             }
             let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
-            assert!(joined.contains("Start 2-Minute Spotlight Tour"));
-            assert!(joined.contains("Run Mic & Quiet-Room Quiz"));
-            assert!(joined.contains("Interactive Feature Jump Directory"));
+            assert!(joined.contains("Start 2-minute spotlight tour"));
+            assert!(joined.contains("Run mic & quiet-room quiz"));
+            assert!(joined.contains("Interactive feature directory"));
             assert!(joined.contains("Keyboard & Mouse Shortcuts"));
             assert!(joined.contains("Privacy & Local Architecture"));
             assert!(joined.contains("0 MB VRAM"));

@@ -38,8 +38,6 @@ const CLI_EXAMPLE_COMMANDS: &[(&str, &str)] = &[
     ("List unified open tasks (JSON)", "draftr-cli tasks list --json"),
     ("Export Insights & Voice Profile", "draftr-cli insights --profile --json"),
 ];
-pub const SNIPPET_TRIGGER_ID: &str = "settings_snippet_trigger";
-pub const SNIPPET_EXPANSION_ID: &str = "settings_snippet_expansion";
 
 /// Render the Power Workbench Settings screen with border-inline titled cards.
 pub fn render_settings(
@@ -64,11 +62,7 @@ pub fn render_settings(
     // Row 1: Settings title + search filter (skip duplicate heading in Compact top bar)
     if avail_w >= 520.0 {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Settings")
-                    .font(FontId::new(20.0, FontFamily::Name("humanist".into())))
-                    .color(p.fg),
-            );
+            widgets::page_title(ui, p, "Settings");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 widgets::search_box(
                     ui,
@@ -83,11 +77,7 @@ pub fn render_settings(
         });
     } else {
         if view.settings.layout != crate::theme::LayoutId::Compact {
-            ui.label(
-                RichText::new("Settings")
-                    .font(FontId::new(19.0, FontFamily::Name("humanist".into())))
-                    .color(p.fg),
-            );
+            widgets::page_title(ui, p, "Settings");
             ui.add_space(6.0);
         }
         widgets::search_box(
@@ -386,7 +376,6 @@ fn render_section_content(
     match state.section {
         SettingsSection::General => render_general(ui, p, view, state, actions),
         SettingsSection::VoiceAi => render_voice_ai(ui, p, view, state, actions),
-        SettingsSection::Snippets => render_snippets(ui, p, view, state, actions),
         SettingsSection::Appearance => render_appearance(ui, p, view, state, actions),
         SettingsSection::PromptLab => render_prompt_lab(ui, p, view, state, actions),
         SettingsSection::System => render_system(ui, p, view, state, actions),
@@ -2743,236 +2732,32 @@ fn render_voice_tone_card(
             }
         }
     });
-}
 
-// ---------------------------------------------------------------------------
-// Section 3: Snippets
-// ---------------------------------------------------------------------------
-
-fn render_snippets(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut SettingsUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    if state.editing_snippet_idx.is_some_and(|i| i >= view.settings.snippets.len()) {
-        state.editing_snippet_idx = None;
-    }
-
-    // Prominent 1-click studio CTA linking to full Dictionary & Snippets workspace
-    widgets::frame_titled(ui, p, "Dictionary & Snippets Studio", None, false, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let (ic_r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            widgets::draw_icon(ui.painter(), ic_r, widgets::Icon::Dictionary, p.accent);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Manage custom spellings, auto-learned edits, snippet categories, rich HTML/Markdown formats, and dynamic variables.",
-                    )
-                    .size(12.5)
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
-        });
-        ui.add_space(8.0);
-        if widgets::primary_btn(ui, p, "Open full Dictionary & Snippets studio ->", true).clicked() {
-            actions.push(UiAction::GoPage(Page::Dictionary));
-        }
-    });
     ui.add_space(12.0);
-
-    let avail_w = ui.available_width();
-    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_snippets_form_card(ui, p, state, actions);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_snippets_list_card(ui, p, view, state, actions);
-            });
-        });
-    } else {
-        render_snippets_form_card(ui, p, state, actions);
-        ui.add_space(12.0);
-        render_snippets_list_card(ui, p, view, state, actions);
-    }
-}
-
-fn render_snippets_form_card(
-    ui: &mut Ui,
-    p: &Palette,
-    state: &mut SettingsUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let card_title = if state.editing_snippet_idx.is_some() {
-        "Edit voice snippet"
-    } else {
-        "Add voice snippet"
-    };
-    widgets::frame_titled(ui, p, card_title, None, false, |ui| {
-        let trigger_id = Id::new(SNIPPET_TRIGGER_ID);
-        let expansion_id = Id::new(SNIPPET_EXPANSION_ID);
-        let ctrl_enter = ui.memory(|m| m.has_focus(trigger_id) || m.has_focus(expansion_id))
-            && ui.input_mut(|i| {
-                i.consume_key(Modifiers::COMMAND, Key::Enter)
-                    || i.consume_key(Modifiers::CTRL, Key::Enter)
-            });
-
+    widgets::frame_titled(ui, p, "Dictionary & voice snippets", None, false, |ui| {
+        let word_count = view.dictionary.entries.len();
+        let snip_count = view.settings.snippets.len();
+        let word_lbl = if word_count == 1 { "word" } else { "words" };
+        let snip_lbl = if snip_count == 1 { "snippet" } else { "snippets" };
         ui.add(
             egui::Label::new(
-                RichText::new("Spoken triggers expand with whole-word safety so short phrases never fire inside longer words.")
-                    .size(12.0)
-                    .color(p.muted),
+                RichText::new(format!(
+                    "{word_count} custom {word_lbl} · {snip_count} voice {snip_lbl} managed in Dictionary & snippets."
+                ))
+                .size(widgets::type_scale::BODY)
+                .color(p.muted),
             )
             .wrap(),
         );
-        ui.add_space(8.0);
-
-        ui.label(RichText::new("Spoken trigger").size(12.5).color(p.muted));
-        ui.add_space(3.0);
-        ui.add(
-            TextEdit::singleline(&mut state.snippet_trigger)
-                .id(trigger_id)
-                .margin(Margin::symmetric(10, 7))
-                .hint_text("e.g. my email")
-                .desired_width(ui.available_width()),
-        );
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Expansion text").size(12.5).color(p.muted));
-        ui.add_space(3.0);
-        ui.add(
-            TextEdit::multiline(&mut state.snippet_expansion)
-                .id(expansion_id)
-                .desired_rows(3)
-                .margin(Margin::symmetric(10, 7))
-                .hint_text("e.g. alex@example.com")
-                .desired_width(ui.available_width()),
-        );
-
-        if let Some(err) = state.snippet_error.as_deref().filter(|s| !s.is_empty()) {
-            ui.add_space(6.0);
-            ui.label(RichText::new(err).size(12.5).color(p.rec));
+        ui.add_space(6.0);
+        if widgets::secondary_btn(ui, p, "Open Dictionary & snippets", true).clicked() {
+            actions.push(UiAction::GoPage(Page::Dictionary));
         }
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let submit_lbl = if state.editing_snippet_idx.is_some() {
-                "Save snippet"
-            } else {
-                "Add snippet"
-            };
-            if widgets::primary_btn(ui, p, submit_lbl, true).clicked() || ctrl_enter {
-                if let Some(idx) = state.editing_snippet_idx {
-                    actions.push(UiAction::UpdateSnippet {
-                        index: idx,
-                        trigger: state.snippet_trigger.clone(),
-                        expansion: state.snippet_expansion.clone(),
-                    });
-                } else {
-                    actions.push(UiAction::AddSnippet {
-                        trigger: state.snippet_trigger.clone(),
-                        expansion: state.snippet_expansion.clone(),
-                    });
-                }
-            }
-            if state.editing_snippet_idx.is_some() && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                state.editing_snippet_idx = None;
-                state.snippet_trigger.clear();
-                state.snippet_expansion.clear();
-                state.snippet_error = None;
-            }
-        });
     });
 }
 
-fn render_snippets_list_card(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut SettingsUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let n = view.settings.snippets.len();
-    let suffix = if n == 1 { "snippet" } else { "snippets" };
-    let count_badge = format!("{n} {suffix}");
-
-    if view.settings.snippets.is_empty() {
-        widgets::frame_titled(ui, p, "Saved snippets", Some(&count_badge), false, |ui| {
-            ui.label(
-                RichText::new(
-                    "No snippets saved yet. Add a trigger phrase for email addresses, links, or standard sign-offs.",
-                )
-                .size(13.0)
-                .color(p.muted),
-            );
-        });
-    } else {
-        widgets::frame_titled(ui, p, "Saved snippets", Some(&count_badge), false, |ui| {
-            for (idx, snippet) in view.settings.snippets.iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(6.0);
-                    widgets::hline_soft(ui, p);
-                    ui.add_space(6.0);
-                }
-                ui.horizontal(|ui| {
-                    let preview_w = (ui.available_width() - 125.0).max(120.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(preview_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.label(
-                                RichText::new(&snippet.trigger).size(13.5).strong().color(p.fg),
-                            );
-                            let preview = truncate_preview(&snippet.expansion, 140);
-                            ui.label(RichText::new(preview).size(12.5).color(p.muted));
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if widgets::ghost_btn(ui, p, "Delete", true).clicked() {
-                            actions.push(UiAction::DeleteSnippet(idx));
-                        }
-                        if widgets::ghost_btn(ui, p, "Edit", true).clicked() {
-                            state.editing_snippet_idx = Some(idx);
-                            state.snippet_trigger = snippet.trigger.clone();
-                            state.snippet_expansion = snippet.expansion.clone();
-                            state.snippet_error = None;
-                            ui.ctx().memory_mut(|m| m.request_focus(Id::new(SNIPPET_TRIGGER_ID)));
-                        }
-                    });
-                });
-            }
-        });
-    }
-}
-
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let single_line: String = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ↵ ");
-    let count = single_line.chars().count();
-    if count <= max_chars {
-        single_line
-    } else {
-        let mut out: String = single_line.chars().take(max_chars).collect();
-        out.push('…');
-        out
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Section 4: Appearance
+// Section 3: Appearance
 // ---------------------------------------------------------------------------
 
 fn render_appearance(
