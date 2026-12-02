@@ -7,7 +7,7 @@
 //! - `llama-server.exe` runs strictly as an isolated headless child process (`CREATE_NO_WINDOW`)
 //!   bound to `127.0.0.1:<ephemeral_port>` with a 32-byte CSPRNG `--api-key` (`ring::rand::SystemRandom`)
 //!   and attached to a Win32 `JobGuard` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
-//! - Automatic `--ngl 0` CPU fallback if Vulkan startup fails.
+//! - Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
 //! - Idle watchdog wakes every 15 s and terminates the child to **0 MB VRAM** whenever
 //!   `in_flight == 0` and either `idle >= idle_unload_secs` or a fullscreen 3D app/game is active
 //!   (`SHQueryUserNotificationState` returning `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_BUSY`).
@@ -29,6 +29,7 @@ pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
 pub const LOCAL_LLM_CTX_SIZE: u32 = 8192;
 pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(45);
+const STARTUP_SETTLE_DELAY: Duration = Duration::from_millis(150);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
 const MIN_GGUF_FILE_BYTES: u64 = 1_000_000;
@@ -99,6 +100,26 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
 
 pub fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
     LOCAL_LLM_CATALOG.iter().find(|entry| entry.id == model_id)
+}
+
+/// Resolves the active Built-in Local AI catalog entry consistently with `engine::uses_builtin_local_ai`.
+pub fn active_builtin_model_entry(
+    settings: &crate::storage::Settings,
+    installed_ids: &std::collections::HashSet<String>,
+) -> Option<&'static LocalLlmCatalogEntry> {
+    if matches!(
+        settings.local_ai_backend,
+        crate::storage::LocalAiBackend::Ollama
+    ) {
+        return None;
+    }
+    find_catalog_entry(&settings.local_ai_model_id)
+        .filter(|e| installed_ids.contains(e.id))
+        .or_else(|| {
+            LOCAL_LLM_CATALOG
+                .iter()
+                .find(|e| installed_ids.contains(e.id))
+        })
 }
 
 /// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
@@ -244,7 +265,7 @@ fn build_llama_server_args(
         api_key.to_owned(),
         "--ctx-size".into(),
         LOCAL_LLM_CTX_SIZE.to_string(),
-        "--ngl".into(),
+        "--n-gpu-layers".into(),
         ngl.into(),
         "--flash-attn".into(),
         flash_attn.into(),
@@ -611,11 +632,11 @@ impl LocalLlmSupervisor {
             old.terminate();
         }
 
-        // Attempt 1: Vulkan GPU offload (`--ngl 99 --flash-attn on`).
+        // Attempt 1: Vulkan GPU offload (`--n-gpu-layers 99 --flash-attn on`).
         let spawned = match spawn_and_wait_ready(&exe, &gguf, entry, false) {
             Ok(child) => Ok(child),
             Err(vulkan_err) => {
-                // Attempt 2: Automatic `--ngl 0` CPU fallback if Vulkan startup fails.
+                // Attempt 2: Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
                 spawn_and_wait_ready(&exe, &gguf, entry, true).map_err(|cpu_err| {
                     crate::diagnostics::record_event(
                         "local-ai",
@@ -785,7 +806,7 @@ fn spawn_and_wait_ready(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("could not launch llama-server: {e}"))?;
 
@@ -798,6 +819,30 @@ fn spawn_and_wait_ready(
         j
     };
 
+    wait_for_child_ready(
+        child,
+        #[cfg(windows)]
+        job,
+        port,
+        api_key,
+        entry.id,
+        entry.disable_thinking,
+        cpu_fallback,
+        STARTUP_READY_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_for_child_ready(
+    mut child: Child,
+    #[cfg(windows)] job: Option<JobGuard>,
+    port: u16,
+    api_key: String,
+    model_id: &str,
+    disable_thinking: bool,
+    cpu_fallback: bool,
+    ready_timeout: Duration,
+) -> Result<RunningChild, String> {
     let stderr_ring = child.stderr.take().map(spawn_stderr_ring);
 
     let health_url = format!("http://127.0.0.1:{port}/health");
@@ -807,7 +852,11 @@ fn spawn_and_wait_ready(
         .timeout_connect(Duration::from_secs(1))
         .timeout_read(Duration::from_secs(2))
         .build();
-    let deadline = Instant::now() + STARTUP_READY_TIMEOUT;
+    let deadline = Instant::now() + ready_timeout;
+
+    // Brief pre-poll settle so a fast-exiting child (e.g. bad flag or missing DLL) surfaces on
+    // the first try_wait() instead of burning ~1 s in Windows loopback TCP SYN retries.
+    std::thread::sleep(STARTUP_SETTLE_DELAY);
 
     while Instant::now() < deadline {
         match child.try_wait() {
@@ -839,10 +888,10 @@ fn spawn_and_wait_ready(
                     child,
                     #[cfg(windows)]
                     _job: job,
-                    model_id: entry.id.to_owned(),
+                    model_id: model_id.to_owned(),
                     port,
                     api_key,
-                    disable_thinking: entry.disable_thinking,
+                    disable_thinking,
                     cpu_fallback,
                 });
             }
@@ -929,13 +978,15 @@ mod tests {
         assert!(gpu_args.windows(2).any(|w| w == ["--port", "51234"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--api-key", "deadbeef"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--ctx-size", "8192"]));
-        assert!(gpu_args.windows(2).any(|w| w == ["--ngl", "99"]));
+        assert!(gpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "99"]));
+        assert!(!gpu_args.iter().any(|a| a == "--ngl"));
         assert!(gpu_args.windows(2).any(|w| w == ["--flash-attn", "on"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--parallel", "1"]));
         assert!(gpu_args.iter().any(|a| a == "--no-webui"));
 
         let cpu_args = build_llama_server_args(model, 51235, "deadbeef", true);
-        assert!(cpu_args.windows(2).any(|w| w == ["--ngl", "0"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
+        assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
     }
 
@@ -1020,5 +1071,45 @@ mod tests {
     #[test]
     fn job_guard_creates_successfully_for_local_llm() {
         assert!(JobGuard::create().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_child_ready_fast_fails_without_loopback_syn_burn() {
+        use std::os::windows::process::CommandExt;
+
+        let port = allocate_loopback_port().expect("ephemeral port");
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000);
+        let child = cmd.spawn().expect("spawn cmd");
+
+        let started = Instant::now();
+        let Err(err) = wait_for_child_ready(
+            child,
+            None,
+            port,
+            "testkey".into(),
+            "qwen2.5-1.5b",
+            false,
+            false,
+            Duration::from_secs(5),
+        ) else {
+            panic!("fast-exiting child must fail readiness");
+        };
+        let elapsed = started.elapsed();
+
+        assert!(err.contains("exited with"), "unexpected error: {err}");
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "expected >= 40 ms settle before poll, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "fast-exiting child should not burn ~1s+ in loopback TCP SYN retries, elapsed={elapsed:?}"
+        );
     }
 }

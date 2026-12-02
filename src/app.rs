@@ -920,7 +920,11 @@ impl DraftrApp {
             palette_selected: 0,
             palette_last_query: String::new(),
             levels: VecDeque::from(vec![0.0; METER_LEN]),
-            models: if preview { vec!["qwen3.5:2b".into(), "qwen2.5:7b".into()] } else { Vec::new() },
+            models: if preview {
+                vec!["qwen3.5:2b".into(), "qwen2.5:7b".into()]
+            } else {
+                cleanup::installed_ollama_models_on_disk()
+            },
             ollama_available: preview,
             mics: if preview { vec!["Default Microphone (Simulated)".into()] } else { audio::input_devices() },
             ui_check: opts.ui_check,
@@ -1483,14 +1487,35 @@ impl DraftrApp {
         if !install_active {
             let inst = self.installer.status();
             let run_id = inst["run_id"].as_u64().unwrap_or(0);
-            if inst["kind"].as_str() == Some("cleanup")
-                && inst["done"].as_bool() == Some(true)
+            if inst["done"].as_bool() == Some(true)
                 && run_id != 0
                 && run_id != self.last_cleanup_install_run_id
             {
                 self.last_cleanup_install_run_id = run_id;
-                self.refresh_local_models_async();
                 self.cached_model_status = None;
+                match inst["kind"].as_str() {
+                    Some("cleanup") => {
+                        self.refresh_local_models_async();
+                    }
+                    Some("local_llm") => {
+                        self.refresh_local_llm_installed();
+                        self.cached_diagnostics_summary = None;
+                        if let Some(id) = inst["id"].as_str() {
+                            if self.preview() && local_llm::find_catalog_entry(id).is_some() {
+                                self.installed_local_llm_ids.insert(id.to_owned());
+                            }
+                            if self.installed_local_llm_ids.contains(id)
+                                && !self
+                                    .installed_local_llm_ids
+                                    .contains(&self.settings.local_ai_model_id)
+                            {
+                                self.settings.local_ai_model_id = id.to_owned();
+                                self.persist();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let benchmark_active = self.benchmarker.is_active();
@@ -1542,13 +1567,15 @@ impl DraftrApp {
         let engine_lbl = self.core.shared.lock().unwrap().engine_label();
         let formatting_lbl = if !self.settings.cleanup {
             "Off".into()
-        } else if matches!(self.settings.local_ai_backend, storage::LocalAiBackend::BuiltIn)
-            || (matches!(self.settings.local_ai_backend, storage::LocalAiBackend::Auto)
-                && self
-                    .installed_local_llm_ids
-                    .contains(&self.settings.local_ai_model_id))
+        } else if let Some(entry) =
+            local_llm::active_builtin_model_entry(&self.settings, &self.installed_local_llm_ids)
         {
-            format!("{} (Built-in AI)", self.settings.local_ai_model_id)
+            format!("{} (Built-in AI)", entry.id)
+        } else if matches!(
+            self.settings.local_ai_backend,
+            storage::LocalAiBackend::BuiltIn
+        ) {
+            "Built-in AI (not installed)".into()
         } else {
             format!("{} (Ollama)", self.settings.local_model)
         };
@@ -1590,8 +1617,8 @@ impl DraftrApp {
     }
 
     fn diagnostics_summary_cached(&mut self) -> &str {
-        let summary = crate::diagnostics::format_compact_summary(&self.build_diagnostic_context(false));
-        if self.cached_diagnostics_summary.as_deref() != Some(summary.as_str()) {
+        if self.cached_diagnostics_summary.is_none() {
+            let summary = crate::diagnostics::format_compact_summary(&self.build_diagnostic_context(false));
             self.cached_diagnostics_summary = Some(summary);
         }
         self.cached_diagnostics_summary.as_deref().unwrap_or("")
@@ -2058,6 +2085,9 @@ impl DraftrApp {
             if next == Page::Settings {
                 self.invalidate_model_cache();
                 self.refresh_local_llm_installed();
+                if !self.preview() {
+                    self.refresh_local_models_async();
+                }
                 self.diagnostics_disk_dirty = true;
             }
             if next == Page::Help {
@@ -2804,7 +2834,9 @@ impl DraftrApp {
                     self.cached_diagnostics_summary = None;
                 }
                 UiAction::RefreshModels => {
-                    self.refresh_local_models_async();
+                    if !self.preview() {
+                        self.refresh_local_models_async();
+                    }
                     self.invalidate_model_cache();
                     self.toast("Refreshing Ollama models…");
                 }
@@ -4090,10 +4122,16 @@ impl DraftrApp {
                 // Local AI, Privacy & Integrations Settings
                 UiAction::SetLocalAiBackend(b) => {
                     self.settings.local_ai_backend = b;
+                    self.refresh_local_llm_installed();
+                    self.cached_diagnostics_summary = None;
+                    if !self.preview() && b != storage::LocalAiBackend::BuiltIn {
+                        self.refresh_local_models_async();
+                    }
                 }
                 UiAction::SetLocalAiModelId(id) => {
                     self.settings.local_ai_model_id = id;
                     self.refresh_local_llm_installed();
+                    self.cached_diagnostics_summary = None;
                 }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
                     self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
@@ -4273,6 +4311,7 @@ impl DraftrApp {
             Some((t, until)) if Instant::now() < *until => Some(t.clone()),
             _ => None,
         };
+        let engine_changed = self.snap.engine != sh.engine;
         self.snap = Snap {
             phase: sh.phase,
             started: sh.started,
@@ -4286,6 +4325,9 @@ impl DraftrApp {
             outcome,
         };
         drop(sh);
+        if engine_changed {
+            self.cached_diagnostics_summary = None;
+        }
         self.file_import = self.core.file_import_snapshot();
         if let Some(job) = &self.active_lab_job {
             if !job.json_output {
@@ -11301,5 +11343,60 @@ mod close_policy_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn switching_local_ai_backend_and_installed_ids_updates_diagnostics_summary() {
+        let path = test_profile("local-ai-backend-refresh");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        app.settings.cleanup = true;
+        app.settings.local_model = "qwen3.5:4b".into();
+        app.installed_local_llm_ids.insert("qwen2.5-1.5b".into());
+        app.installed_local_llm_ids.insert("qwen3-4b".into());
+        app.settings.local_ai_model_id = "qwen2.5-1.5b".into();
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLocalAiBackend(
+                crate::storage::LocalAiBackend::BuiltIn,
+            )],
+        );
+        assert!(app
+            .diagnostics_summary_cached()
+            .contains("qwen2.5-1.5b (Built-in AI)"));
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLocalAiModelId("qwen3-4b".into())],
+        );
+        assert!(app
+            .diagnostics_summary_cached()
+            .contains("qwen3-4b (Built-in AI)"));
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetTheme(crate::theme::ThemeId::VellumGraph)],
+        );
+        assert_eq!(app.build_diagnostic_context(false).theme_label, "Vellum graph");
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLayout(crate::theme::LayoutId::Compact)],
+        );
+        assert_eq!(app.build_diagnostic_context(false).layout_label, "Compact");
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLocalAiBackend(
+                crate::storage::LocalAiBackend::Ollama,
+            )],
+        );
+        assert!(app
+            .diagnostics_summary_cached()
+            .contains("qwen3.5:4b (Ollama)"));
+
+        remove_test_profile(&path);
     }
 }

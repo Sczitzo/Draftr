@@ -659,14 +659,14 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
     (out, count)
 }
 
-fn vocab_norm(s: &str) -> String {
+pub(crate) fn vocab_norm(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '-' | '_' | '\'' | '’'))
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-fn damerau_levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn damerau_levenshtein(a: &str, b: &str) -> usize {
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
     let n = ac.len();
@@ -1220,65 +1220,79 @@ pub fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
     is_safe_strict(&reconciled, formatted, vocabulary)
 }
 
-fn expand_contractions(input: &[String]) -> Vec<String> {
+fn expand_contractions_with_origin(input: &[String]) -> (Vec<String>, Vec<bool>) {
     let mut out = Vec::with_capacity(input.len() + 4);
+    let mut from_contraction = Vec::with_capacity(input.len() + 4);
     for w in input {
-        match w.as_str() {
-            "don't" => out.extend(["do".into(), "not".into()]),
-            "doesn't" => out.extend(["does".into(), "not".into()]),
-            "didn't" => out.extend(["did".into(), "not".into()]),
-            "can't" | "cannot" => out.extend(["can".into(), "not".into()]),
-            "won't" => out.extend(["will".into(), "not".into()]),
-            "wouldn't" => out.extend(["would".into(), "not".into()]),
-            "couldn't" => out.extend(["could".into(), "not".into()]),
-            "shouldn't" => out.extend(["should".into(), "not".into()]),
-            "isn't" => out.extend(["is".into(), "not".into()]),
-            "aren't" => out.extend(["are".into(), "not".into()]),
-            "wasn't" => out.extend(["was".into(), "not".into()]),
-            "weren't" => out.extend(["were".into(), "not".into()]),
-            "hasn't" => out.extend(["has".into(), "not".into()]),
-            "haven't" => out.extend(["have".into(), "not".into()]),
-            "hadn't" => out.extend(["had".into(), "not".into()]),
-            "mustn't" => out.extend(["must".into(), "not".into()]),
-            "needn't" => out.extend(["need".into(), "not".into()]),
-            "shan't" => out.extend(["shall".into(), "not".into()]),
-            "i'm" => out.extend(["i".into(), "am".into()]),
-            "i'll" => out.extend(["i".into(), "will".into()]),
-            "i've" => out.extend(["i".into(), "have".into()]),
-            "you're" => out.extend(["you".into(), "are".into()]),
-            "you'll" => out.extend(["you".into(), "will".into()]),
-            "you've" => out.extend(["you".into(), "have".into()]),
-            "we're" => out.extend(["we".into(), "are".into()]),
-            "we'll" => out.extend(["we".into(), "will".into()]),
-            "we've" => out.extend(["we".into(), "have".into()]),
-            "they're" => out.extend(["they".into(), "are".into()]),
-            "they'll" => out.extend(["they".into(), "will".into()]),
-            "they've" => out.extend(["they".into(), "have".into()]),
-            "let's" => out.extend(["let".into(), "us".into()]),
-            "it's" => out.extend(["it".into(), "is".into()]),
-            "that's" => out.extend(["that".into(), "is".into()]),
-            "there's" => out.extend(["there".into(), "is".into()]),
-            "here's" => out.extend(["here".into(), "is".into()]),
-            "what's" => out.extend(["what".into(), "is".into()]),
-            "who's" => out.extend(["who".into(), "is".into()]),
-            "where's" => out.extend(["where".into(), "is".into()]),
-            "how's" => out.extend(["how".into(), "is".into()]),
-            "he's" => out.extend(["he".into(), "is".into()]),
-            "she's" => out.extend(["she".into(), "is".into()]),
-            "it'd" => out.extend(["it".into(), "would".into()]),
-            "it'll" => out.extend(["it".into(), "will".into()]),
-            "that'll" => out.extend(["that".into(), "will".into()]),
-            "he'll" => out.extend(["he".into(), "will".into()]),
-            "she'll" => out.extend(["she".into(), "will".into()]),
-            "gonna" => out.extend(["going".into(), "to".into()]),
-            "wanna" => out.extend(["want".into(), "to".into()]),
-            "gotta" => out.extend(["got".into(), "to".into()]),
-            "kinda" => out.extend(["kind".into(), "of".into()]),
-            "sorta" => out.extend(["sort".into(), "of".into()]),
-            _ => out.push(w.clone()),
+        let pair = match w.as_str() {
+            "don't" => Some(("do", "not")),
+            "doesn't" => Some(("does", "not")),
+            "didn't" => Some(("did", "not")),
+            "can't" | "cannot" => Some(("can", "not")),
+            "won't" => Some(("will", "not")),
+            "wouldn't" => Some(("would", "not")),
+            "couldn't" => Some(("could", "not")),
+            "shouldn't" => Some(("should", "not")),
+            "isn't" => Some(("is", "not")),
+            "aren't" => Some(("are", "not")),
+            "wasn't" => Some(("was", "not")),
+            "weren't" => Some(("were", "not")),
+            "hasn't" => Some(("has", "not")),
+            "haven't" => Some(("have", "not")),
+            "hadn't" => Some(("had", "not")),
+            "mustn't" => Some(("must", "not")),
+            "needn't" => Some(("need", "not")),
+            "shan't" => Some(("shall", "not")),
+            "i'm" => Some(("i", "am")),
+            "i'll" => Some(("i", "will")),
+            "i've" => Some(("i", "have")),
+            "you're" => Some(("you", "are")),
+            "you'll" => Some(("you", "will")),
+            "you've" => Some(("you", "have")),
+            "we're" => Some(("we", "are")),
+            "we'll" => Some(("we", "will")),
+            "we've" => Some(("we", "have")),
+            "they're" => Some(("they", "are")),
+            "they'll" => Some(("they", "will")),
+            "they've" => Some(("they", "have")),
+            "let's" => Some(("let", "us")),
+            "it's" => Some(("it", "is")),
+            "that's" => Some(("that", "is")),
+            "there's" => Some(("there", "is")),
+            "here's" => Some(("here", "is")),
+            "what's" => Some(("what", "is")),
+            "who's" => Some(("who", "is")),
+            "where's" => Some(("where", "is")),
+            "how's" => Some(("how", "is")),
+            "he's" => Some(("he", "is")),
+            "she's" => Some(("she", "is")),
+            "it'd" => Some(("it", "would")),
+            "it'll" => Some(("it", "will")),
+            "that'll" => Some(("that", "will")),
+            "he'll" => Some(("he", "will")),
+            "she'll" => Some(("she", "will")),
+            "gonna" => Some(("going", "to")),
+            "wanna" => Some(("want", "to")),
+            "gotta" => Some(("got", "to")),
+            "kinda" => Some(("kind", "of")),
+            "sorta" => Some(("sort", "of")),
+            _ => None,
+        };
+        if let Some((aux, neg)) = pair {
+            out.push(aux.into());
+            from_contraction.push(false);
+            out.push(neg.into());
+            from_contraction.push(neg == "not");
+        } else {
+            out.push(w.clone());
+            from_contraction.push(false);
         }
     }
-    out
+    (out, from_contraction)
+}
+
+fn expand_contractions(input: &[String]) -> Vec<String> {
+    expand_contractions_with_origin(input).0
 }
 
 fn words_for_tighten(text: &str) -> Vec<String> {
@@ -1565,6 +1579,465 @@ fn is_tighten_content_word(w: &str) -> bool {
     !is_tighten_filler(w) && !is_non_content_word(w)
 }
 
+fn is_negation_scaffold_word(w: &str) -> bool {
+    matches!(
+        w,
+        "i" | "me"
+            | "my"
+            | "mine"
+            | "myself"
+            | "you"
+            | "your"
+            | "yours"
+            | "yourself"
+            | "he"
+            | "him"
+            | "his"
+            | "himself"
+            | "she"
+            | "her"
+            | "hers"
+            | "herself"
+            | "it"
+            | "its"
+            | "itself"
+            | "we"
+            | "us"
+            | "our"
+            | "ours"
+            | "ourselves"
+            | "they"
+            | "them"
+            | "their"
+            | "theirs"
+            | "themselves"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "the"
+            | "a"
+            | "an"
+            | "who"
+            | "whom"
+            | "whose"
+            | "what"
+            | "which"
+            | "where"
+            | "when"
+            | "why"
+            | "how"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "then"
+            | "than"
+            | "as"
+            | "while"
+            | "although"
+            | "though"
+            | "because"
+            | "since"
+            | "until"
+            | "unless"
+            | "whether"
+            | "for"
+            | "of"
+            | "to"
+            | "even"
+            | "still"
+            | "also"
+            | "too"
+            | "please"
+            | "ever"
+            | "ve"
+            | "re"
+            | "ll"
+            | "d"
+            | "m"
+            | "s"
+            | "do"
+            | "does"
+            | "did"
+            | "am"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "can"
+            | "could"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "need"
+    )
+}
+
+fn align_subsequence_with_positions(
+    needle: &[String],
+    haystack: &[String],
+    reverse: bool,
+) -> Option<Vec<Option<usize>>> {
+    let mut mapped = vec![None; haystack.len()];
+    if !reverse {
+        let (mut ai, mut bi) = (0usize, 0usize);
+        while ai < needle.len() && bi < haystack.len() {
+            if needle[ai] == haystack[bi] {
+                mapped[bi] = Some(ai);
+                ai += 1;
+                bi += 1;
+            } else if bi + 1 < haystack.len()
+                && matches_compound_pair(&needle[ai], &haystack[bi], &haystack[bi + 1])
+            {
+                mapped[bi] = Some(ai);
+                mapped[bi + 1] = Some(ai);
+                ai += 1;
+                bi += 2;
+            } else if ai + 1 < needle.len()
+                && matches_compound_pair(&haystack[bi], &needle[ai], &needle[ai + 1])
+            {
+                mapped[bi] = Some(ai);
+                ai += 2;
+                bi += 1;
+            } else {
+                bi += 1;
+            }
+        }
+        return (ai == needle.len()).then_some(mapped);
+    }
+
+    let (mut ai, mut bi) = (needle.len(), haystack.len());
+    while ai > 0 && bi > 0 {
+        if needle[ai - 1] == haystack[bi - 1] {
+            mapped[bi - 1] = Some(ai - 1);
+            ai -= 1;
+            bi -= 1;
+        } else if bi >= 2
+            && matches_compound_pair(&needle[ai - 1], &haystack[bi - 2], &haystack[bi - 1])
+        {
+            mapped[bi - 2] = Some(ai - 1);
+            mapped[bi - 1] = Some(ai - 1);
+            ai -= 1;
+            bi -= 2;
+        } else if ai >= 2
+            && matches_compound_pair(&haystack[bi - 1], &needle[ai - 2], &needle[ai - 1])
+        {
+            mapped[bi - 1] = Some(ai - 2);
+            ai -= 2;
+            bi -= 1;
+        } else {
+            bi -= 1;
+        }
+    }
+    (ai == 0).then_some(mapped)
+}
+
+fn is_adjacent_negative_stutter(
+    before_exp: &[String],
+    mapped: &[Option<usize>],
+    from_contraction: &[bool],
+    neg_idx: usize,
+) -> bool {
+    let n = before_exp.len();
+    for unit_len in 1..=3usize {
+        let min_s = neg_idx.saturating_sub(unit_len - 1);
+        let max_s = neg_idx.min(n.saturating_sub(unit_len));
+        for s in min_s..=max_s {
+            let e = s + unit_len;
+            if (s..e).any(|i| mapped[i].is_some()) {
+                continue;
+            }
+            let unit = &before_exp[s..e];
+            if !unit
+                .iter()
+                .all(|w| is_negative_word(w) || is_negation_scaffold_word(w))
+            {
+                continue;
+            }
+            // Reject dropping a standalone "not" next to a contraction-expanded "not"
+            // (e.g. "You can't not go." -> "You can't go.").
+            let origin_mismatch = |neighbor_start: usize| {
+                unit_len == 1 && unit[0] == "not" && from_contraction[s] != from_contraction[neighbor_start]
+            };
+
+            let mut pos = s;
+            while pos > 0 {
+                while pos > 0 && mapped[pos - 1].is_none() && is_vocal_filler_word(&before_exp[pos - 1]) {
+                    pos -= 1;
+                }
+                if pos < unit_len || &before_exp[pos - unit_len..pos] != unit {
+                    break;
+                }
+                if (pos - unit_len..pos).all(|i| mapped[i].is_some()) {
+                    if !origin_mismatch(pos - unit_len) {
+                        return true;
+                    }
+                    break;
+                }
+                if (pos - unit_len..pos).any(|i| mapped[i].is_some()) {
+                    break;
+                }
+                pos -= unit_len;
+            }
+
+            let mut pos = e;
+            while pos < n {
+                while pos < n && mapped[pos].is_none() && is_vocal_filler_word(&before_exp[pos]) {
+                    pos += 1;
+                }
+                if pos + unit_len > n || &before_exp[pos..pos + unit_len] != unit {
+                    break;
+                }
+                if (pos..pos + unit_len).all(|i| mapped[i].is_some()) {
+                    if !origin_mismatch(pos) {
+                        return true;
+                    }
+                    break;
+                }
+                if (pos..pos + unit_len).any(|i| mapped[i].is_some()) {
+                    break;
+                }
+                pos += unit_len;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WordBoundaryBreak {
+    sentence: bool,
+    comma: bool,
+}
+
+fn tighten_word_breaks(src: &str, expected_len: usize) -> Vec<WordBoundaryBreak> {
+    let normalized;
+    let text = if !src.contains('\'') && !src.contains('’') {
+        src
+    } else {
+        normalized = LEADING_CAUSE.replace_all(src, "${1}because${2}");
+        normalized.as_ref()
+    };
+    let mut out = Vec::with_capacity(expected_len);
+    let mut prev_end = 0usize;
+    for m in WORD.find_iter(text) {
+        let token = m.as_str().to_lowercase().replace('’', "'");
+        let between = &text[prev_end..m.start()];
+        prev_end = m.end();
+        let brk = WordBoundaryBreak {
+            sentence: between.contains(['.', '!', '?', ';', ':', '\n']),
+            comma: between.contains(','),
+        };
+        let single = [token];
+        let expanded = expand_contractions(&single);
+        for idx in 0..expanded.len() {
+            out.push(if idx == 0 { brk } else { WordBoundaryBreak::default() });
+        }
+    }
+    if out.len() != expected_len {
+        return vec![WordBoundaryBreak::default(); expected_len];
+    }
+    out
+}
+
+fn is_in_repeated_negative_phrase(
+    before_exp: &[String],
+    before_breaks: &[WordBoundaryBreak],
+    after_non_vocal: &[&str],
+    after_nv_map: &[Option<usize>],
+    mapped: &[Option<usize>],
+    neg_idx: usize,
+) -> bool {
+    let mut gap_start = neg_idx;
+    while gap_start > 0 && mapped[gap_start - 1].is_none() {
+        gap_start -= 1;
+    }
+    let mut gap_end = neg_idx + 1;
+    while gap_end < before_exp.len() && mapped[gap_end].is_none() {
+        gap_end += 1;
+    }
+
+    // Trim only leading/trailing fillers (never skip interior non-filler words like "if").
+    let mut s = gap_start;
+    while s < neg_idx && is_tighten_filler(&before_exp[s]) {
+        s += 1;
+    }
+    let mut e = gap_end;
+    while e > neg_idx + 1 && is_tighten_filler(&before_exp[e - 1]) {
+        e -= 1;
+    }
+
+    let mut phrase = Vec::with_capacity(e - s);
+    let mut neg_pos = 0usize;
+    for (idx, w) in before_exp[s..e].iter().enumerate() {
+        if s + idx == neg_idx {
+            neg_pos = phrase.len();
+            phrase.push(w.as_str());
+        } else if !is_vocal_filler_word(w) {
+            phrase.push(w.as_str());
+        }
+    }
+    if phrase.len() < 2 {
+        return false;
+    }
+    if gap_end < before_exp.len()
+        && phrase
+            .last()
+            .is_some_and(|w| matches!(*w, "to" | "a" | "an" | "the" | "of"))
+    {
+        return false;
+    }
+
+    let has_predicate_after_neg = phrase[neg_pos + 1..]
+        .iter()
+        .enumerate()
+        .any(|(offset, &w)| {
+            if !is_negative_word(w) && !is_tighten_filler(w) && !is_negation_scaffold_word(w) {
+                return true;
+            }
+            let j = neg_pos + 1 + offset;
+            matches!(w, "do" | "does" | "did" | "have" | "has" | "had")
+                && j + 1 < phrase.len()
+                && !matches!(phrase[j + 1], "to" | "a" | "an" | "the" | "not")
+        });
+    if !has_predicate_after_neg {
+        return false;
+    }
+
+    if !after_non_vocal.windows(phrase.len()).any(|w| w == phrase.as_slice()) {
+        return false;
+    }
+
+    if gap_end == before_exp.len() {
+        return true;
+    }
+
+    // When surviving words follow the dropped gap, require either an adjacent copy of the exact
+    // phrase immediately before `gap_end` in `after_non_vocal`, a sentence boundary, or a comma
+    // followed by a surviving copy of the exact phrase within the same sentence.
+    let has_adjacent_copy = mapped[gap_end]
+        .and_then(|ai| after_nv_map.get(ai).copied().flatten())
+        .is_some_and(|nv_idx| {
+            nv_idx >= phrase.len()
+                && &after_non_vocal[nv_idx - phrase.len()..nv_idx] == phrase.as_slice()
+        });
+    if has_adjacent_copy {
+        return true;
+    }
+
+    if (e..=gap_end).any(|idx| before_breaks[idx].sentence) {
+        return true;
+    }
+    let comma_break = (e..=gap_end).any(|idx| before_breaks[idx].comma);
+    if !comma_break {
+        return false;
+    }
+    let sent_end = ((gap_end + 1)..before_exp.len())
+        .find(|&idx| before_breaks[idx].sentence)
+        .unwrap_or(before_exp.len());
+    let rest_in_sentence: Vec<&str> = (gap_end..sent_end)
+        .filter(|&idx| mapped[idx].is_some() && !is_vocal_filler_word(&before_exp[idx]))
+        .map(|idx| before_exp[idx].as_str())
+        .collect();
+    rest_in_sentence
+        .windows(phrase.len())
+        .any(|w| w == phrase.as_slice())
+}
+
+fn all_dropped_negs_safe(
+    before_exp: &[String],
+    before_breaks: &[WordBoundaryBreak],
+    after_non_vocal: &[&str],
+    after_nv_map: &[Option<usize>],
+    mapped: &[Option<usize>],
+    from_contraction: &[bool],
+) -> bool {
+    (0..before_exp.len())
+        .filter(|&i| mapped[i].is_none() && is_negative_word(&before_exp[i]))
+        .all(|neg_idx| {
+            is_adjacent_negative_stutter(before_exp, mapped, from_contraction, neg_idx)
+                || is_in_repeated_negative_phrase(
+                    before_exp,
+                    before_breaks,
+                    after_non_vocal,
+                    after_nv_map,
+                    mapped,
+                    neg_idx,
+                )
+        })
+}
+
+/// Returns true when Tighten keeps all negations intact or only drops duplicate
+/// negative stutters / whole repeated negative phrases while preserving polarity.
+fn tighten_preserves_negations(
+    src: &str,
+    before_exp: &[String],
+    after_exp: &[String],
+    from_contraction: &[bool],
+) -> bool {
+    let before_negs: Vec<&str> = before_exp
+        .iter()
+        .map(String::as_str)
+        .filter(|w| is_negative_word(w))
+        .collect();
+    let after_negs: Vec<&str> = after_exp
+        .iter()
+        .map(String::as_str)
+        .filter(|w| is_negative_word(w))
+        .collect();
+    if before_negs == after_negs {
+        return true;
+    }
+    if after_negs.is_empty() || after_negs.len() > before_negs.len() {
+        return false;
+    }
+    let mut ai = 0usize;
+    for &b in &before_negs {
+        if ai < after_negs.len() && after_negs[ai] == b {
+            ai += 1;
+        }
+    }
+    if ai != after_negs.len() {
+        return false;
+    }
+
+    let before_breaks = tighten_word_breaks(src, before_exp.len());
+    let mut after_non_vocal: Vec<&str> = Vec::with_capacity(after_exp.len());
+    let mut after_nv_map: Vec<Option<usize>> = Vec::with_capacity(after_exp.len());
+    for w in after_exp {
+        if is_vocal_filler_word(w) {
+            after_nv_map.push(None);
+        } else {
+            after_nv_map.push(Some(after_non_vocal.len()));
+            after_non_vocal.push(w.as_str());
+        }
+    }
+
+    [false, true].into_iter().any(|rev| {
+        align_subsequence_with_positions(after_exp, before_exp, rev).is_some_and(|mapped| {
+            all_dropped_negs_safe(
+                before_exp,
+                &before_breaks,
+                &after_non_vocal,
+                &after_nv_map,
+                &mapped,
+                from_contraction,
+            )
+        })
+    })
+}
+
 fn is_safe_tighten(
     raw: &str,
     formatted: &str,
@@ -1659,18 +2132,10 @@ fn is_safe_tighten(
         return false;
     }
 
-    let before_exp = expand_contractions(&before);
+    let (before_exp, from_contraction) = expand_contractions_with_origin(&before);
     let after_exp = expand_contractions(&after);
 
-    if !before_exp
-        .iter()
-        .map(String::as_str)
-        .filter(|w| is_negative_word(w))
-        .eq(after_exp
-            .iter()
-            .map(String::as_str)
-            .filter(|w| is_negative_word(w)))
-    {
+    if !tighten_preserves_negations(src, &before_exp, &after_exp, &from_contraction) {
         return false;
     }
 
@@ -5369,5 +5834,130 @@ mod tests {
         );
         assert!(prep.locally_edited);
         assert!(prep.fixes.corrections >= 1);
+    }
+
+    #[test]
+    fn tighten_allows_duplicate_negation_drops_but_rejects_polarity_flips() {
+        // 1. Repeated clause dropped: accepted.
+        assert!(is_safe_for_style(
+            "I don't know what's going on. Troubleshoot maybe my system was overloaded. I don't know.",
+            "I don't know what's going on. Troubleshoot, maybe my system was overloaded.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+        assert!(is_safe_for_style(
+            "I don't know what's going on Troubleshoot maybe my system was overloaded. I don't know.",
+            "I don't know what's going on. Troubleshoot, maybe my system was overloaded.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // 2. Repeated negative stutter dropped: accepted.
+        assert!(is_safe_for_style(
+            "No, no, don't do that.",
+            "No, don't do that.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // 3. Partial drop leaving negated verb behind: strictly rejected.
+        assert!(!is_safe_for_style(
+            "I don't know, don't worry.",
+            "I don't know, worry.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // 4. Single negation drop: strictly rejected.
+        assert!(!is_safe_for_style(
+            "I don't want that.",
+            "I want that.",
+            "",
+            Style::Tighten,
+            &[]
+        ));
+
+        // Edge cases: contraction stutters, case-insensitivity, curly apostrophes,
+        // filler-wrapped repeated phrases, and RTL alignment.
+        for (raw, ok) in [
+            ("Don't, don't do that.", "Don't do that."),
+            ("Not, not now.", "Not now."),
+            ("I can't, cannot do this.", "I can't do this."),
+            (
+                "I DON'T KNOW what happened. I don’t know.",
+                "I don't know what happened.",
+            ),
+            (
+                "I don't know, I know I don't know what happened.",
+                "I know I don't know what happened.",
+            ),
+            (
+                "I wouldn't've done that. Honestly, I wouldn't've done that.",
+                "I wouldn't've done that.",
+            ),
+            (
+                "I didn't do it. My system crashed. I didn't do it.",
+                "I didn't do it. My system crashed.",
+            ),
+        ] {
+            assert!(
+                is_safe_for_style(raw, ok, "", Style::Tighten, &[]),
+                "expected Tighten to accept safe duplicate negation drop: {raw} -> {ok}"
+            );
+        }
+
+        // Unsafe polarity flips with repeated negations/contractions stay rejected.
+        for (raw, bad) in [
+            ("I don't know, I don't worry.", "I don't know, worry."),
+            (
+                "I don't really know, don't really care.",
+                "I don't really know, care.",
+            ),
+            (
+                "I want no trouble, I want no problem.",
+                "I want no trouble, problem.",
+            ),
+            (
+                "I wouldn't've done that, I wouldn't've stayed.",
+                "I wouldn't've done that, stayed.",
+            ),
+            (
+                "I don't want to go, I don't want to stay.",
+                "I don't want to go, stay.",
+            ),
+            ("I don't know, I don't worry.", "I don't know, I worry."),
+            ("I don't, I don't worry.", "I don't, I worry."),
+            (
+                "I didn't say that. I didn't say he stole it.",
+                "I didn't say that. He stole it.",
+            ),
+            (
+                "I don't think it's broken. I don't think we should ship.",
+                "I don't think it's broken. We should ship.",
+            ),
+            (
+                "I didn't hit Bob. I didn't hit Alice.",
+                "I didn't hit Bob. Alice.",
+            ),
+            (
+                "I don't know what happened. I don't know if I passed or failed.",
+                "I don't know what happened. I passed or failed.",
+            ),
+            ("I didn't say, he stole it. I didn't say that.", "He stole it. I didn't say that."),
+            ("I didn't know, he stole it. I didn't know that.", "He stole it. I didn't know that."),
+            ("I didn't delete, the database. I didn't delete the logs.", "The database. I didn't delete the logs."),
+            ("You can't not go.", "You can't go."),
+            ("I don't not want that.", "I don't want that."),
+            ("I didn't not like it.", "I didn't like it."),
+        ] {
+            assert!(
+                !is_safe_for_style(raw, bad, "", Style::Tighten, &[]),
+                "expected Tighten to reject polarity flip: {raw} -> {bad}"
+            );
+        }
     }
 }

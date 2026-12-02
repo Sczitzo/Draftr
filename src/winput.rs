@@ -1275,6 +1275,194 @@ mod imp {
         }
     }
 
+    const ELEVATED_TARGET_ERROR: &str =
+        "Target window runs as administrator — paste manually from Draftr.";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ProcessElevation {
+        NonElevated,
+        Elevated,
+        Unreadable,
+    }
+
+    fn is_taskmgr_exe_path(path: &std::path::Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("taskmgr.exe"))
+    }
+
+    fn is_uipi_blocked_target_with(
+        self_elevated: Option<bool>,
+        target: Target,
+        own_pid: u32,
+        inspect: impl Fn(u32) -> (bool, ProcessElevation),
+    ) -> bool {
+        if self_elevated != Some(false) {
+            return false;
+        }
+        let check_pid = |pid: u32| -> bool {
+            if pid == 0 || pid == own_pid {
+                return false;
+            }
+            let (is_taskmgr, elev) = inspect(pid);
+            is_taskmgr || elev == ProcessElevation::Elevated
+        };
+        check_pid(target.pid)
+            || (target.focus_pid != 0 && target.focus_pid != target.pid && check_pid(target.focus_pid))
+    }
+
+    fn token_elevation_status(token: windows_sys::Win32::Foundation::HANDLE) -> ProcessElevation {
+        use windows_sys::Win32::Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenElevation,
+            TokenIntegrityLevel, TokenUIAccess, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
+        };
+        const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let elev_ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        };
+        if elev_ok != 0 && elevation.TokenIsElevated != 0 {
+            return ProcessElevation::Elevated;
+        }
+
+        let mut ui_access: u32 = 0;
+        let mut ui_len = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUIAccess,
+                (&mut ui_access as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ui_len,
+            )
+        } != 0
+            && ui_access != 0
+        {
+            return ProcessElevation::Elevated;
+        }
+
+        let mut il_len = 0u32;
+        unsafe { GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut il_len) };
+        if il_len as usize >= std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
+            let mut buf = vec![0u64; (il_len as usize).div_ceil(std::mem::size_of::<u64>())];
+            let il_ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenIntegrityLevel,
+                    buf.as_mut_ptr().cast(),
+                    il_len,
+                    &mut il_len,
+                )
+            };
+            if il_ok != 0 {
+                let label = unsafe { &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+                if !label.Label.Sid.is_null() {
+                    let count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+                    if !count_ptr.is_null() {
+                        let count = unsafe { *count_ptr };
+                        if count > 0 {
+                            let rid_ptr = unsafe {
+                                GetSidSubAuthority(label.Label.Sid, u32::from(count - 1))
+                            };
+                            if !rid_ptr.is_null() {
+                                let rid = unsafe { *rid_ptr };
+                                if rid >= SECURITY_MANDATORY_HIGH_RID {
+                                    return ProcessElevation::Elevated;
+                                }
+                                return ProcessElevation::NonElevated;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if elev_ok != 0 {
+            ProcessElevation::NonElevated
+        } else {
+            ProcessElevation::Unreadable
+        }
+    }
+
+    fn is_current_process_elevated() -> Option<bool> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Security::TOKEN_QUERY;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token: HANDLE = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return None;
+        }
+        let status = token_elevation_status(token);
+        unsafe { CloseHandle(token) };
+        match status {
+            ProcessElevation::Elevated => Some(true),
+            ProcessElevation::NonElevated => Some(false),
+            ProcessElevation::Unreadable => None,
+        }
+    }
+
+    fn inspect_process_uipi(pid: u32) -> (bool, ProcessElevation) {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, HANDLE};
+        use windows_sys::Win32::Security::TOKEN_QUERY;
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+        let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc.is_null() {
+            let err = unsafe { GetLastError() };
+            let elev = if err == ERROR_ACCESS_DENIED {
+                ProcessElevation::Elevated
+            } else {
+                ProcessElevation::Unreadable
+            };
+            return (false, elev);
+        }
+        let mut path = vec![0u16; 4096];
+        let mut length = path.len() as u32;
+        let is_taskmgr = unsafe {
+            QueryFullProcessImageNameW(proc, 0, path.as_mut_ptr(), &mut length) != 0
+        } && String::from_utf16(&path[..length as usize])
+            .ok()
+            .is_some_and(|s| is_taskmgr_exe_path(std::path::Path::new(&s)));
+
+        let mut token: HANDLE = null_mut();
+        let elev = if unsafe { OpenProcessToken(proc, TOKEN_QUERY, &mut token) } != 0
+            && !token.is_null()
+        {
+            let status = token_elevation_status(token);
+            unsafe { CloseHandle(token) };
+            status
+        } else if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            ProcessElevation::Elevated
+        } else {
+            ProcessElevation::Unreadable
+        };
+        unsafe { CloseHandle(proc) };
+        (is_taskmgr, elev)
+    }
+
+    fn check_target_uipi(target: Target) -> Result<(), DeliveryError> {
+        if is_uipi_blocked_target_with(
+            is_current_process_elevated(),
+            target,
+            std::process::id(),
+            inspect_process_uipi,
+        ) {
+            return Err(DeliveryError::NotSent(ELEVATED_TARGET_ERROR.into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn deliver_draft(
         text: &str,
         target: Option<Target>,
@@ -1306,17 +1494,20 @@ mod imp {
             allow_ctrl_v,
             restore_clipboard,
             &focus,
+            check_target_uipi,
             |text, target, ready| send_unicode_real(text, target, ready),
             |text, target, restore, ready| super::clipboard_paste::deliver(text, target, restore, ready),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn deliver_with_transport(
         text: &str,
         target: Option<Target>,
         allow_ctrl_v: bool,
         restore_clipboard: bool,
         focus: &dyn Fn() -> (Option<Target>, bool),
+        check_uipi: impl FnOnce(Target) -> Result<(), DeliveryError>,
         send_unicode: impl FnOnce(&str, Target, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
         send_clipboard: impl FnOnce(&str, Target, bool, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
     ) -> Result<Delivery, DeliveryError> {
@@ -1344,6 +1535,7 @@ mod imp {
             admit_delivery(target, foreground, modifiers).map_err(DeliveryError::from)
         };
         ready()?;
+        check_uipi(target)?;
 
         // Tier 1: Direct verified edit in classic Win32 Edit or plain-text Unicode RichEdit.
         match super::multiline::try_deliver(text, target, ready) {
@@ -1415,6 +1607,7 @@ mod imp {
             admit_delivery(target, foreground, modifiers).map_err(DeliveryError::from)
         };
         ready()?;
+        check_target_uipi(target)?;
         super::clipboard_paste::paste_rich_html_and_restore(
             plain_text,
             html_fragment,
@@ -1514,6 +1707,7 @@ mod imp {
             true,
             true,
             &focus,
+            |_| Ok(()),
             |_, _, _| panic!("Modern apps should use instant clipboard paste when Ctrl+V is allowed"),
             |text, target, restore, ready| {
                 ready()?;
@@ -1533,6 +1727,7 @@ mod imp {
             false,
             true,
             &focus,
+            |_| Ok(()),
             |text, target, ready| {
                 ready()?;
                 assert_eq!(target, external);
@@ -1552,6 +1747,7 @@ mod imp {
             true,
             true,
             &focus,
+            |_| Ok(()),
             |text, target, ready| {
                 ready()?;
                 assert_eq!(target, external);
@@ -1601,6 +1797,7 @@ mod imp {
                 true,
                 true,
                 &focus,
+                |_| Ok(()),
                 |_, _, _| panic!("Multiline or emoji text must use clipboard paste, not Unicode keystrokes"),
                 |text, target, restore, ready| {
                     ready()?;
@@ -1622,6 +1819,7 @@ mod imp {
             true,
             true,
             &lost_focus,
+            |_| Ok(()),
             |_, _, _| panic!("Must never send after focus changed"),
             |_, _, _, _| panic!("Must never paste after focus changed"),
         );
@@ -1634,10 +1832,86 @@ mod imp {
             false,
             true,
             &focus,
+            |_| Ok(()),
             |_, _, _| panic!("Multiline text cannot use Unicode typing"),
             |_, _, _, _| panic!("Ctrl+V must stay paused when Ctrl+V is the hotkey"),
         );
         assert!(matches!(paused, Err(DeliveryError::NotSent(_))));
+    }
+
+    #[test]
+    fn uipi_elevated_target_detection_avoids_false_positives_and_fails_fast_before_delivery() {
+        let target = Target {
+            window: 100,
+            pid: 4000,
+            focus_pid: 4000,
+            thread: 10,
+            focus: 100,
+        };
+        let own_pid = 2000;
+
+        // 1. Non-elevated target or unreadable/synthetic PID is never flagged as elevated.
+        assert!(!is_uipi_blocked_target_with(Some(false), target, own_pid, |_| {
+            (false, ProcessElevation::NonElevated)
+        }));
+        assert!(!is_uipi_blocked_target_with(Some(false), target, own_pid, |_| {
+            (false, ProcessElevation::Unreadable)
+        }));
+
+        // 2. Elevated target or Taskmgr.exe is flagged ONLY when Draftr itself is non-elevated.
+        assert!(is_uipi_blocked_target_with(Some(false), target, own_pid, |_| {
+            (false, ProcessElevation::Elevated)
+        }));
+        assert!(is_uipi_blocked_target_with(Some(false), target, own_pid, |_| {
+            (true, ProcessElevation::Unreadable)
+        }));
+        assert!(!is_uipi_blocked_target_with(Some(true), target, own_pid, |_| {
+            (true, ProcessElevation::Elevated)
+        }));
+        assert!(!is_uipi_blocked_target_with(None, target, own_pid, |_| {
+            (true, ProcessElevation::Elevated)
+        }));
+
+        // 3. Distinct child focus_pid (e.g., sandboxed WebView2 vs elevated child) is handled accurately.
+        let split_target = Target { focus_pid: 4004, ..target };
+        assert!(!is_uipi_blocked_target_with(
+            Some(false),
+            split_target,
+            own_pid,
+            |_| (false, ProcessElevation::NonElevated),
+        ));
+        assert!(is_uipi_blocked_target_with(
+            Some(false),
+            split_target,
+            own_pid,
+            |pid| (false, if pid == 4004 { ProcessElevation::Elevated } else { ProcessElevation::NonElevated }),
+        ));
+
+        // 4. Task Manager image name check is case-insensitive on the basename only.
+        assert!(is_taskmgr_exe_path(std::path::Path::new(r"C:\Windows\System32\Taskmgr.exe")));
+        assert!(is_taskmgr_exe_path(std::path::Path::new("taskmgr.exe")));
+        assert!(!is_taskmgr_exe_path(std::path::Path::new(r"C:\Windows\System32\notepad.exe")));
+
+        // 5. Real Win32 target fixtures are never falsely flagged as elevated.
+        assert_eq!(check_target_uipi(Target::fixture()), Ok(()));
+        assert_eq!(check_target_uipi(Target::our_fixture()), Ok(()));
+
+        // 6. When UIPI-blocked, deliver_with_transport fails fast with NotSent before clipboard/SendInput.
+        let focus = || (Some(target), false);
+        let uipi_err = deliver_with_transport(
+            "Do not touch clipboard",
+            Some(target),
+            true,
+            true,
+            &focus,
+            |_| Err(DeliveryError::NotSent(ELEVATED_TARGET_ERROR.into())),
+            |_, _, _| panic!("Must not call send_unicode when target is UIPI-blocked"),
+            |_, _, _, _| panic!("Must not call send_clipboard when target is UIPI-blocked"),
+        );
+        assert_eq!(
+            uipi_err,
+            Err(DeliveryError::NotSent(ELEVATED_TARGET_ERROR.into()))
+        );
     }
 
     /// Auto-reset event signaled when a second Draftr.exe launch asks the running instance to show its window.
