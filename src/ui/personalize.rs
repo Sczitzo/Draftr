@@ -483,17 +483,37 @@ fn render_transform_card(
     };
 
     let mut star_clicked = false;
-    let card_resp = Frame::default()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width((width - 24.0).max(120.0));
-            ui.set_max_width((width - 24.0).max(120.0));
+    let inner_w = (width - 24.0).max(120.0);
+    let card_resp = widgets::vframe(
+        ui,
+        Frame::default()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(Margin::symmetric(12, 10)),
+        |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.set_min_height(88.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let title_w = (inner_w - 30.0).max(60.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(title_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(title_w);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&recipe.name)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(p.fg),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     if icon_toggle_btn(
                         ui,
                         p,
@@ -511,23 +531,6 @@ fn render_transform_card(
                         star_clicked = true;
                         actions.push(UiAction::TransformToggleFavorite(recipe.id.clone()));
                     }
-                    let title_w = (ui.available_width() - 4.0).max(60.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(title_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(title_w);
-                            ui.add(
-                                Label::new(
-                                    RichText::new(&recipe.name)
-                                        .size(13.5)
-                                        .strong()
-                                        .color(p.fg),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
                 });
             });
 
@@ -562,8 +565,9 @@ fn render_transform_card(
                 };
                 ui.label(RichText::new(uses).size(11.0).color(p.faint));
             });
-        })
-        .response;
+        },
+    )
+    .response;
 
     let hit = ui
         .interact(
@@ -1182,29 +1186,15 @@ fn render_dictionary_tab(
         .ctx()
         .data(|d| d.get_temp::<DictionarySort>(sort_id).unwrap_or_default());
 
-    Frame::default()
-        .fill(p.card_fill())
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), ir, Icon::Search, p.faint);
-                let clear_reserve = if state.search.is_empty() { 4.0 } else { 24.0 };
-                let input_w = (ui.available_width() - clear_reserve).max(80.0);
-                ui.add(
-                    TextEdit::singleline(&mut state.search)
-                        .hint_text("Search dictionary words or rules…")
-                        .frame(false)
-                        .desired_width(input_w),
-                );
-                if !state.search.is_empty() && close_icon_btn(ui, p, "Clear search").clicked() {
-                    state.search.clear();
-                }
-            });
-        });
+    widgets::search_box(
+        ui,
+        p,
+        &mut state.search,
+        "Search dictionary words or rules…",
+        None,
+        "Clear search",
+        None,
+    );
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
@@ -1518,29 +1508,15 @@ fn render_snippets_tab(
     ui.add_space(10.0);
 
     // Searchable snippets list
-    Frame::default()
-        .fill(p.card_fill())
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), ir, Icon::Search, p.faint);
-                let clear_reserve = if state.search.is_empty() { 4.0 } else { 24.0 };
-                let input_w = (ui.available_width() - clear_reserve).max(80.0);
-                ui.add(
-                    TextEdit::singleline(&mut state.search)
-                        .hint_text("Search snippets by trigger, category, or text…")
-                        .frame(false)
-                        .desired_width(input_w),
-                );
-                if !state.search.is_empty() && close_icon_btn(ui, p, "Clear search").clicked() {
-                    state.search.clear();
-                }
-            });
-        });
+    widgets::search_box(
+        ui,
+        p,
+        &mut state.search,
+        "Search snippets by trigger, category, or text…",
+        None,
+        "Clear search",
+        None,
+    );
     ui.add_space(8.0);
 
     let filtered = filter_snippets(&view.settings.snippets, &state.search);
@@ -2050,12 +2026,14 @@ fn render_style_level_card(
     let title = style_level_card_title(level);
     let inner_w = (width - 20.0).max(96.0);
 
-    let frame_resp = Frame::default()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 10))
-        .show(ui, |ui| {
+    let frame_resp = widgets::vframe(
+        ui,
+        Frame::default()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 10)),
+        |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.set_min_height(96.0);
@@ -2082,8 +2060,9 @@ fn render_style_level_card(
                 )
                 .wrap(),
             );
-        })
-        .response;
+        },
+    )
+    .response;
 
     let hit = ui
         .interact(
@@ -2124,12 +2103,14 @@ fn render_selectable_blueprint_card(
     };
     let inner_w = (width - 22.0).max(100.0);
 
-    let frame_resp = Frame::default()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(11, 9))
-        .show(ui, |ui| {
+    let frame_resp = widgets::vframe(
+        ui,
+        Frame::default()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(11, 9)),
+        |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.set_min_height(66.0);
@@ -2149,8 +2130,9 @@ fn render_selectable_blueprint_card(
             });
             ui.add_space(4.0);
             ui.add(Label::new(RichText::new(desc).size(11.8).color(p.muted)).wrap());
-        })
-        .response;
+        },
+    )
+    .response;
 
     let hit = ui
         .interact(

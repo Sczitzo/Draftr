@@ -623,6 +623,27 @@ impl Palette {
         self.surface
     }
 
+    /// Opaque muted fill for disabled buttons (avoids `egui`'s hardcoded alpha dimming).
+    pub fn disabled_btn_fill(&self) -> Color32 {
+        blend(self.surface, self.surface2, 0.45)
+    }
+
+    /// Foreground color for disabled buttons, guaranteed `>= 4.5:1` contrast against
+    /// `disabled_btn_fill()`, `surface`, and `card_composite_bg()` across all 18 themes.
+    pub fn disabled_btn_fg(&self) -> Color32 {
+        let fill = self.disabled_btn_fill();
+        let comp = self.card_composite_bg();
+        for cand in [self.faint, self.muted, self.fg] {
+            if contrast_ratio(cand, fill) >= 4.5
+                && contrast_ratio(cand, self.surface) >= 4.5
+                && contrast_ratio(cand, comp) >= 4.5
+            {
+                return cand;
+            }
+        }
+        self.fg
+    }
+
     /// Theme-aware `(label_fg, ts_fg, dot, fill, stroke)` colors for Asymmetric Dialogue Thread
     /// turns (`You` on Microphone vs up to 4 distinct remote speaker colors), guaranteed `>= 4.5:1`
     /// WCAG AA contrast across all themes.
@@ -958,6 +979,16 @@ mod tests {
             assert!(callout_fg_cr >= 4.5, "{name}: tour callout fg vs fill = {callout_fg_cr:.2} (< 4.5)");
             assert!(callout_muted_cr >= 4.5, "{name}: tour callout muted vs fill = {callout_muted_cr:.2} (< 4.5)");
             assert!(callout_border_cr >= 3.0, "{name}: tour callout border vs fill = {callout_border_cr:.2} (< 3.0)");
+
+            // Disabled button contrast (must never drop below WCAG AA 4.5:1).
+            let dis_fill = p.disabled_btn_fill();
+            let dis_fg = p.disabled_btn_fg();
+            let dis_fill_cr = contrast_ratio(dis_fg, dis_fill);
+            let dis_sf_cr = contrast_ratio(dis_fg, p.surface);
+            let dis_comp_cr = contrast_ratio(dis_fg, p.card_composite_bg());
+            assert!(dis_fill_cr >= 4.5, "{name}: disabled_btn_fg vs disabled_btn_fill = {dis_fill_cr:.2} (< 4.5)");
+            assert!(dis_sf_cr >= 4.5, "{name}: disabled_btn_fg vs surface = {dis_sf_cr:.2} (< 4.5)");
+            assert!(dis_comp_cr >= 4.5, "{name}: disabled_btn_fg vs card_composite_bg = {dis_comp_cr:.2} (< 4.5)");
 
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);

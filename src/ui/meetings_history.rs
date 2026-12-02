@@ -651,7 +651,7 @@ fn render_meetings_folders_bar(
                     // 5 WCAG-AA folder color dot pickers
                     for slot in 0u8..5 {
                         let (dr, dresp) =
-                            ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
                         let col = p.folder_dot(slot);
                         ui.painter().circle_filled(dr.center(), 5.5, col);
                         if color_slot == slot {
@@ -1300,7 +1300,7 @@ fn render_meeting_tasks_list(
         let done = note.is_action_item_completed(item_idx);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (cb_rect, cb_resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            let (cb_rect, cb_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
             let box_r = Rect::from_center_size(cb_rect.center(), vec2(15.0, 15.0));
             let fill = if done {
                 p.accent
@@ -1593,7 +1593,7 @@ fn render_meeting_transcript_panel(
                                                 });
                                                 let tag_w =
                                                     10.0 + 4.0 + who_galley.size().x + 4.0;
-                                                let tag_h = who_galley.size().y.max(18.0);
+                                                let tag_h = who_galley.size().y.max(22.0);
                                                 let (tag_rect, tag_resp) = ui.allocate_exact_size(
                                                     vec2(tag_w, tag_h),
                                                     Sense::click(),
@@ -2483,49 +2483,6 @@ fn render_kpi_card(
 
 fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState) {
     let avail_w = ui.available_width().max(260.0);
-    let mut render_search = |ui: &mut Ui, width: f32, hint: &str| {
-        Frame::default()
-            .fill(p.card_fill())
-            .stroke(Stroke::new(1.0_f32, p.line_soft()))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                let inner_w = (width - 20.0).max(100.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    widgets::draw_icon(ui.painter(), icon_rect, Icon::Search, p.faint);
-
-                    let clear_reserve = if state.filter.is_empty() { 4.0 } else { 26.0 };
-                    let input_w = (ui.available_width() - clear_reserve).max(60.0);
-                    ui.add(
-                        TextEdit::singleline(&mut state.filter)
-                            .id(Id::new(HISTORY_SEARCH_ID))
-                            .hint_text(hint)
-                            .frame(false)
-                            .desired_width(input_w),
-                    );
-
-                    if !state.filter.is_empty() {
-                        let clear_btn = egui::Button::new(
-                            RichText::new("×").size(15.0).strong().color(p.muted),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .min_size(vec2(20.0, 20.0));
-                        if ui
-                            .add(clear_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Clear search")
-                            .clicked()
-                        {
-                            state.filter.clear();
-                        }
-                    }
-                });
-            });
-    };
     let mut render_group_by = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -2550,7 +2507,15 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
     };
 
     if avail_w < 520.0 {
-        render_search(ui, avail_w, "Search history… (Ctrl+F)");
+        widgets::search_box(
+            ui,
+            p,
+            &mut state.filter,
+            "Search history… (Ctrl+F)",
+            Some(HISTORY_SEARCH_ID),
+            "Clear search",
+            Some(avail_w),
+        );
         ui.add_space(6.0);
         render_group_by(ui);
     } else {
@@ -2559,7 +2524,15 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
         let search_w = (avail_w - group_controls_w - gap).max(160.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            render_search(ui, search_w, "Find words or an app… (Ctrl+F)");
+            widgets::search_box(
+                ui,
+                p,
+                &mut state.filter,
+                "Find words or an app… (Ctrl+F)",
+                Some(HISTORY_SEARCH_ID),
+                "Clear search",
+                Some(search_w),
+            );
             render_group_by(ui);
         });
     }
@@ -2847,16 +2820,18 @@ fn disclosure_btn(ui: &mut Ui, p: &Palette, label: &str) -> Response {
 }
 
 fn danger_ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
+    if !enabled {
+        let b = egui::Button::new(RichText::new(text).size(13.0).color(p.disabled_btn_fg()))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(0.0, 32.0));
+        return widgets::add_disabled_btn(ui, b);
+    }
     let id = ui.make_persistent_id(Id::new(("danger_ghost", text)));
     let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let fg = if !enabled {
-        p.faint.gamma_multiply(0.6)
-    } else if was_hovered {
-        p.rec
-    } else {
-        p.muted
-    };
-    let fill = if enabled && was_hovered {
+    let fg = if was_hovered { p.rec } else { p.muted };
+    let fill = if was_hovered {
         blend(p.surface, p.rec, 0.14)
     } else {
         Color32::TRANSPARENT
@@ -2866,13 +2841,9 @@ fn danger_ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Resp
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
         .min_size(vec2(0.0, 32.0));
-    let resp = ui.add_enabled(enabled, b);
+    let resp = ui.add(b);
     ui.ctx().data_mut(|d| d.insert_temp(id, resp.hovered()));
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn segment_btn(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Response {

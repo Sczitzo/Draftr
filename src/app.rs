@@ -2874,7 +2874,7 @@ impl DraftrApp {
                 UiAction::SetTheme(t) => self.settings.theme = t,
                 UiAction::SetLayout(l) => self.settings.layout = l,
                 UiAction::SetZoom(z) => {
-                    let snapped = ((z.clamp(0.85, 1.35) * 20.0).round() / 20.0).clamp(0.85, 1.35);
+                    let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
                     self.settings.zoom = snapped;
                     self.settings_ui.zoom_draft = None;
                 }
@@ -5070,12 +5070,14 @@ impl DraftrApp {
         } else {
             let mut open_clicked = false;
             let mut dismiss_clicked = false;
-            let frame_resp = Frame::default()
-                .fill(p.info_banner_fill())
-                .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.45)))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
+            let frame_resp = ui::widgets::vframe(
+                ui,
+                Frame::default()
+                    .fill(p.info_banner_fill())
+                    .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.45)))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 8)),
+                |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let title = if self.checklist.is_celebration() {
@@ -5095,10 +5097,10 @@ impl DraftrApp {
                             open_clicked = true;
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (xr, xresp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            let (xr, xresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
                             ui::widgets::draw_close_x(
                                 ui.painter(),
-                                xr,
+                                xr.shrink(2.0),
                                 if xresp.hovered() { p.fg } else { p.muted },
                             );
                             if xresp
@@ -5139,8 +5141,9 @@ impl DraftrApp {
                         ui.painter()
                             .rect_filled(fill_r, CornerRadius::same(2), p.accent);
                     }
-                })
-                .response;
+                },
+            )
+            .response;
             self.tour_registry.track("sidebar.checklist", &frame_resp);
             if dismiss_clicked {
                 actions.push(UiAction::ChecklistDismiss);
@@ -6669,7 +6672,7 @@ impl DraftrApp {
                 actions.push(UiAction::GoPage(Page::Meetings));
             }
 
-            let (dot_rect, dot_resp) = ui.allocate_exact_size(vec2(10.0, 26.0), Sense::click());
+            let (dot_rect, dot_resp) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::click());
             let t = ui.ctx().input(|i| i.time);
             let alpha = 0.55 + 0.45 * ((t * 3.6).sin() as f32 * 0.5 + 0.5);
             ui.painter()
@@ -6694,12 +6697,14 @@ impl DraftrApp {
         let tone = if summarizing { p.amber } else { p.rec };
         let secs = self.meeting_ui.elapsed_secs.max(0.0).floor() as u64;
         let timer = format!("{}:{:02}", secs / 60, secs % 60);
-        Frame::default()
-            .fill(blend(p.surface, tone, 0.12))
-            .stroke(Stroke::new(1.0_f32, tone.gamma_multiply(0.50)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
+        ui::widgets::vframe(
+            ui,
+            Frame::default()
+                .fill(blend(p.surface, tone, 0.12))
+                .stroke(Stroke::new(1.0_f32, tone.gamma_multiply(0.50)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 8)),
+            |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
@@ -6728,7 +6733,8 @@ impl DraftrApp {
                         actions.push(UiAction::MeetingStopAndSummarize);
                     }
                 }
-            });
+            },
+        );
     }
 
     fn latest_retained_source(&self) -> Option<(RetainedSource, String)> {
@@ -9638,6 +9644,27 @@ mod close_policy_tests {
                 _ => {}
             }
         }
+        fn collect_text_boxes_and_circles(
+            shape: &eframe::egui::Shape,
+            texts: &mut Vec<(eframe::egui::Rect, String)>,
+            circles: &mut Vec<eframe::egui::Pos2>,
+        ) {
+            match shape {
+                eframe::egui::Shape::Text(t) => {
+                    texts.push((
+                        eframe::egui::Rect::from_min_size(t.pos, t.galley.size()),
+                        t.galley.text().to_owned(),
+                    ));
+                }
+                eframe::egui::Shape::Circle(c) => circles.push(c.center),
+                eframe::egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect_text_boxes_and_circles(item, texts, circles);
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let path = test_profile("tactile-atelier-shell");
         let mut app = make_test_app(&path);
@@ -9756,6 +9783,154 @@ mod close_policy_tests {
                 }
             }
         }
+
+        // Option 1 layout & orientation regressions at default Sidebar 920x720.
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        app.settings.sidebar_collapsed = false;
+        app.settings.theme = crate::theme::ThemeId::ClassicBlueprint;
+        app.checklist.dismissed = false;
+        let p_bp = app.settings.theme.palette();
+        let run_sidebar_page = |app: &mut super::DraftrApp,
+                                pg: super::Page,
+                                sec: crate::ui::SettingsSection| {
+            app.page = pg;
+            app.settings_ui.section = sec;
+            // Run two frames so ScrollArea/Grid layout rects settle cleanly.
+            let mut out = eframe::egui::FullOutput::default();
+            for _ in 0..2 {
+                app.tour_registry.begin_frame();
+                out = ctx.run(
+                    eframe::egui::RawInput {
+                        screen_rect: Some(eframe::egui::Rect::from_min_size(
+                            eframe::egui::Pos2::ZERO,
+                            eframe::egui::vec2(920.0, 720.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.render_shell(ctx, &p_bp);
+                    },
+                );
+            }
+            let mut boxes = Vec::new();
+            let mut circles = Vec::new();
+            for c in &out.shapes {
+                collect_text_boxes_and_circles(&c.shape, &mut boxes, &mut circles);
+            }
+            (boxes, circles)
+        };
+
+        // 1. Sidebar checklist renders top-to-bottom (Setup header above Next item).
+        let (home_boxes, _) = run_sidebar_page(&mut app, super::Page::Dictate, crate::ui::SettingsSection::General);
+        let setup_y = home_boxes
+            .iter()
+            .find(|(_, t)| t.starts_with("Setup"))
+            .map(|(r, _)| r.top())
+            .expect("Sidebar setup title must render");
+        let next_y = home_boxes
+            .iter()
+            .find(|(_, t)| t.starts_with("Next:"))
+            .map(|(r, _)| r.top())
+            .expect("Sidebar setup next item must render");
+        assert!(
+            setup_y < next_y,
+            "Sidebar checklist rendered upside down: setup_y={setup_y}, next_y={next_y}"
+        );
+
+        // 2. Transforms cards wrap horizontally without 1-char-per-line collapse.
+        let (tf_boxes, _) = run_sidebar_page(&mut app, super::Page::Transforms, crate::ui::SettingsSection::General);
+        let tf_grid = app
+            .tour_registry
+            .rect_of("transforms.grid")
+            .expect("transforms.grid anchor must exist");
+        assert!(
+            tf_grid.height() < 620.0,
+            "Transforms grid collapsed vertically: height={}",
+            tf_grid.height()
+        );
+        let tf_desc = tf_boxes
+            .iter()
+            .find(|(_, t)| t.contains("Smooth grammar"))
+            .map(|(r, _)| *r)
+            .expect("Polish & Clarify description must render");
+        assert!(
+            tf_desc.width() > 60.0,
+            "Transforms description collapsed to narrow column: width={}",
+            tf_desc.width()
+        );
+
+        // 3. Style cards wrap horizontally (including selected Neutral card).
+        let (style_boxes, _) = run_sidebar_page(&mut app, super::Page::Style, crate::ui::SettingsSection::General);
+        let style_cards = app
+            .tour_registry
+            .rect_of("style.cards")
+            .expect("style.cards anchor must exist");
+        assert!(
+            style_cards.height() < 420.0,
+            "Style cards collapsed vertically: height={}",
+            style_cards.height()
+        );
+        let neutral_quote = style_boxes
+            .iter()
+            .filter(|(r, t)| t.contains("follow up after lunch") && r.left() > 500.0)
+            .map(|(r, _)| *r)
+            .next()
+            .expect("Selected Neutral style preview must render");
+        assert!(
+            neutral_quote.width() > 60.0,
+            "Neutral style preview collapsed to 1-char column: width={}",
+            neutral_quote.width()
+        );
+
+        // 4. Help feature cards wrap horizontally & search icon leads on the left.
+        let (help_boxes, help_circles) = run_sidebar_page(&mut app, super::Page::Help, crate::ui::SettingsSection::General);
+        let help_desc = help_boxes
+            .iter()
+            .find(|(_, t)| t.contains("Hold your hotkey"))
+            .map(|(r, _)| *r)
+            .expect("Help feature description must render");
+        assert!(
+            help_desc.width() > 80.0 && help_desc.height() < 120.0,
+            "Help feature description collapsed: {help_desc:?}"
+        );
+        let help_hint = help_boxes
+            .iter()
+            .find(|(_, t)| t.contains("Search features"))
+            .map(|(r, _)| *r)
+            .expect("Help search hint must render");
+        assert!(
+            help_circles.iter().any(|c| c.y >= help_hint.top() - 8.0 && c.y <= help_hint.bottom() + 8.0 && c.x < help_hint.left()),
+            "Help search icon must sit to the left of hint {help_hint:?}; circles={help_circles:?}"
+        );
+
+        // 5. Settings 7-tab rocker stays on 1 row at 920x720 Sidebar & filter icon sits left.
+        let (set_boxes, set_circles) = run_sidebar_page(&mut app, super::Page::Settings, crate::ui::SettingsSection::General);
+        let mut tab_ys = Vec::new();
+        for sec in crate::ui::SettingsSection::ALL {
+            let lbl = sec.label();
+            let y = set_boxes
+                .iter()
+                .filter(|(r, t)| t == lbl && r.left() > 210.0 && r.top() < 180.0)
+                .map(|(r, _)| r.center().y)
+                .next()
+                .unwrap_or_else(|| panic!("Settings tab '{lbl}' missing in rocker"));
+            tab_ys.push(y);
+        }
+        let min_y = tab_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_y = tab_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_y - min_y) <= 4.0,
+            "Settings 7-tab rocker wrapped across multiple rows at 920x720 Sidebar: tab_ys={tab_ys:?}"
+        );
+        let set_hint = set_boxes
+            .iter()
+            .find(|(_, t)| t.contains("Filter settings"))
+            .map(|(r, _)| *r)
+            .expect("Settings filter hint must render");
+        assert!(
+            set_circles.iter().any(|c| c.y >= set_hint.top() - 8.0 && c.y <= set_hint.bottom() + 8.0 && c.x < set_hint.left()),
+            "Settings filter search icon must sit to the left of hint {set_hint:?}; circles={set_circles:?}"
+        );
 
         // Regression: Compact Prompt Lab open drawer + floating annotation clear compact dock + footer.
         app.settings.layout = crate::theme::LayoutId::Compact;

@@ -70,7 +70,15 @@ pub fn render_settings(
                     .color(p.fg),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                render_filter_box(ui, p, &mut state.filter, 236.0);
+                widgets::search_box(
+                    ui,
+                    p,
+                    &mut state.filter,
+                    "Filter settings…",
+                    None,
+                    "Clear filter",
+                    Some(236.0),
+                );
             });
         });
     } else {
@@ -82,33 +90,52 @@ pub fn render_settings(
             );
             ui.add_space(6.0);
         }
-        render_filter_box(ui, p, &mut state.filter, avail_w);
+        widgets::search_box(
+            ui,
+            p,
+            &mut state.filter,
+            "Filter settings…",
+            None,
+            "Clear filter",
+            Some(avail_w),
+        );
     }
 
     ui.add_space(10.0);
 
-    // Row 2: 7-tab switcher (horizontal hardware rocker on Desk, balanced 4x2 / 3x3 grid on Compact)
-    if avail_w >= 640.0 {
-        Frame::default()
-            .fill(p.bg)
-            .stroke(Stroke::new(1.0_f32, p.line_soft()))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(4))
-            .show(ui, |ui| {
-                ui.set_width((avail_w - 10.0).max(200.0));
-                let gap = 4.0_f32;
-                let n = SettingsSection::ALL.len() as f32;
-                let tab_w = ((ui.available_width() - gap * (n - 1.0)) / n).floor().max(64.0);
+    // Row 2: 7-tab switcher (horizontal hardware rocker on >= 620px, framed grid on narrower/Compact)
+    Frame::default()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            let inner_w = (avail_w - 10.0).max(200.0);
+            ui.set_width(inner_w);
+            let gap = 4.0_f32;
+            let cols = if avail_w >= 620.0 {
+                SettingsSection::ALL.len()
+            } else if inner_w >= 360.0 {
+                4
+            } else {
+                3
+            };
+            for (r_idx, row) in SettingsSection::ALL.chunks(cols).enumerate() {
+                if r_idx > 0 {
+                    ui.add_space(gap);
+                }
+                let row_cols = row.len().max(1) as f32;
+                let col_w = ((inner_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for sec in SettingsSection::ALL {
+                    for &sec in row {
                         let is_match = query.is_empty() || matching.contains(&sec);
                         let is_active = state.section == sec && !matching.is_empty();
                         if render_workbench_tab(
                             ui,
                             p,
                             sec,
-                            tab_w,
+                            col_w,
                             is_active,
                             is_match,
                             !query.is_empty(),
@@ -117,37 +144,8 @@ pub fn render_settings(
                         }
                     }
                 });
-            });
-    } else {
-        let gap = 6.0_f32;
-        let cols = if avail_w >= 380.0 { 4 } else { 3 };
-        let rows: Vec<&[SettingsSection]> = SettingsSection::ALL.chunks(cols).collect();
-        for (r_idx, row) in rows.iter().enumerate() {
-            if r_idx > 0 {
-                ui.add_space(gap);
             }
-            let row_cols = row.len().max(1) as f32;
-            let col_w = ((avail_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &sec in *row {
-                    let is_match = query.is_empty() || matching.contains(&sec);
-                    let is_active = state.section == sec && !matching.is_empty();
-                    if render_workbench_tab(
-                        ui,
-                        p,
-                        sec,
-                        col_w,
-                        is_active,
-                        is_match,
-                        !query.is_empty(),
-                    ) {
-                        state.section = sec;
-                    }
-                }
-            });
-        }
-    }
+        });
 
     ui.add_space(10.0);
 
@@ -168,43 +166,6 @@ fn section_matches(section: SettingsSection, query_lower: &str) -> bool {
     query_lower
         .split_whitespace()
         .all(|tok| label.contains(tok) || keywords.contains(tok))
-}
-
-fn render_filter_box(ui: &mut Ui, p: &Palette, filter: &mut String, width: f32) {
-    let has_text = !filter.is_empty();
-    Frame::default()
-        .fill(p.card_fill())
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width((width - 22.0).max(100.0));
-            ui.horizontal(|ui| {
-                let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), icon_r, widgets::Icon::Search, p.muted);
-                let input_w = (ui.available_width() - if has_text { 22.0 } else { 2.0 }).max(60.0);
-                ui.add(
-                    TextEdit::singleline(filter)
-                        .frame(false)
-                        .hint_text(RichText::new("Filter settings…").color(p.faint))
-                        .desired_width(input_w),
-                );
-                if has_text {
-                    let clear = egui::Button::new(RichText::new("×").size(14.0).color(p.muted))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .min_size(vec2(18.0, 18.0));
-                    if ui
-                        .add(clear)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Clear filter")
-                        .clicked()
-                    {
-                        filter.clear();
-                    }
-                }
-            });
-        });
 }
 
 fn render_workbench_tab(
@@ -259,8 +220,8 @@ fn render_workbench_tab(
         p.muted
     };
 
-    let font_size = if width < 88.0 { 12.2 } else { 13.0 };
-    let max_text_w = (width - 14.0).max(32.0);
+    let font_size = if width < 94.0 { 11.6 } else { 13.0 };
+    let max_text_w = (width - 10.0).max(32.0);
     let gal = widgets::layout_clipped_legend(
         painter,
         section.label(),
@@ -570,10 +531,15 @@ fn render_integrations_mcp_card(
                     .ctx()
                     .data(|d| d.get_temp::<bool>(preview_id).unwrap_or(false));
                 ui.horizontal(|ui| {
-                    let (chev_r, chev_resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                    let (chev_r, chev_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     let chev_col = if chev_resp.hovered() { p.accent } else { p.muted };
                     if preview_open {
-                        widgets::draw_icon(ui.painter(), chev_r, widgets::Icon::ChevronDown, chev_col);
+                        widgets::draw_icon(
+                            ui.painter(),
+                            chev_r.shrink(4.0),
+                            widgets::Icon::ChevronDown,
+                            chev_col,
+                        );
                     } else {
                         let c = chev_r.center();
                         let st = Stroke::new(1.5_f32, chev_col);
@@ -1167,17 +1133,20 @@ fn compact_readout_pill(ui: &mut Ui, p: &Palette, text: &str, previewing: bool) 
 }
 
 fn compact_reset_btn(ui: &mut Ui, p: &Palette, enabled: bool) -> egui::Response {
-    let fg = if enabled { p.fg } else { p.faint };
+    let (fg, fill, stroke) = if enabled {
+        (p.fg, p.surface, p.line)
+    } else {
+        (p.disabled_btn_fg(), p.disabled_btn_fill(), p.line_soft())
+    };
     let b = egui::Button::new(RichText::new("Reset").size(11.5).color(fg))
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, if enabled { p.line } else { p.line_soft() }))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke))
         .corner_radius(CornerRadius::same(7))
         .min_size(vec2(0.0, 22.0));
-    let resp = ui.add_enabled(enabled, b);
     if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        resp
+        widgets::add_disabled_btn(ui, b)
     }
 }
 
@@ -3129,14 +3098,14 @@ fn render_appearance(
 
     // Text size / Zoom + Screen-share privacy, Creator Mode & Sidebar default
     widgets::frame_titled(ui, p, "Display & Privacy", None, false, |ui| {
-        let applied_zoom = view.settings.zoom.clamp(0.85, 1.35);
+        let applied_zoom = view.settings.zoom.clamp(0.85, 1.60);
         setting_row(
             ui,
             p,
             "Text size / Zoom",
             Some("Scale interface text and controls across Draftr."),
             |ui| {
-                let mut zoom = state.zoom_draft.unwrap_or(applied_zoom).clamp(0.85, 1.35);
+                let mut zoom = state.zoom_draft.unwrap_or(applied_zoom).clamp(0.85, 1.60);
                 let previewing = state.zoom_draft.is_some();
                 let can_reset = (zoom - 1.0).abs() > 0.005 || (applied_zoom - 1.0).abs() > 0.005;
                 let pct = format!("{}%", (zoom * 100.0).round() as i32);
@@ -3145,7 +3114,7 @@ fn render_appearance(
                         state.zoom_draft = None;
                         actions.push(UiAction::SetZoom(1.0));
                     }
-                    let slider = Slider::new(&mut zoom, 0.85..=1.35)
+                    let slider = Slider::new(&mut zoom, 0.85..=1.60)
                         .step_by(0.05)
                         .show_value(false)
                         .trailing_fill(true);
@@ -4939,7 +4908,7 @@ mod tests {
                         let mut zoom = ui_state.zoom_draft.unwrap_or(applied_zoom);
                         compact_slider_scope(ui, &p, |ui| {
                             reset_btn_rect = compact_reset_btn(ui, &p, true).rect;
-                            let slider = Slider::new(&mut zoom, 0.85..=1.35)
+                            let slider = Slider::new(&mut zoom, 0.85..=1.60)
                                 .step_by(0.05)
                                 .show_value(false)
                                 .trailing_fill(true);

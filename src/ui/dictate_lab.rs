@@ -468,7 +468,7 @@ fn render_home_info_cards(
                 for dot_i in 0..total {
                     let active = dot_i == idx;
                     let (dot_r, dot_resp) =
-                        ui.allocate_exact_size(vec2(if active { 14.0 } else { 8.0 }, 12.0), Sense::click());
+                        ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
                     let pill = Rect::from_center_size(
                         dot_r.center(),
                         vec2(if active { 12.0 } else { 5.0 }, 5.0),
@@ -488,7 +488,7 @@ fn render_home_info_cards(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let (next_r, next_resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                    let (next_r, next_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     if next_resp.hovered() {
                         ui.painter().rect_filled(next_r, CornerRadius::same(5), p.surface2);
                     }
@@ -506,7 +506,7 @@ fn render_home_info_cards(
                         dictate_ui.active_info_card_idx = (idx + 1) % total;
                     }
 
-                    let (prev_r, prev_resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                    let (prev_r, prev_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     if prev_resp.hovered() {
                         ui.painter().rect_filled(prev_r, CornerRadius::same(5), p.surface2);
                     }
@@ -2078,7 +2078,7 @@ fn render_vocab_chips(
         .iter()
         .map(|w| {
             let tw = ui.fonts(|f| f.layout_no_wrap(w.clone(), font.clone(), p.fg).size().x);
-            let chip_w = (tw + 52.0).min(avail_w);
+            let chip_w = (tw + 56.0).min(avail_w);
             (w, tw, chip_w)
         })
         .collect();
@@ -2108,12 +2108,12 @@ fn render_vocab_chips(
             for (word, tw, chip_w) in row {
                 let (rect, _) = ui.allocate_exact_size(vec2(chip_w, chip_h), Sense::hover());
                 let add_rect = Rect::from_min_size(
-                    egui::pos2(rect.right() - 40.0, rect.top()),
-                    vec2(19.0, chip_h),
+                    egui::pos2(rect.right() - 44.0, rect.top()),
+                    vec2(20.0, chip_h),
                 );
                 let dismiss_rect = Rect::from_min_size(
-                    egui::pos2(rect.right() - 21.0, rect.top()),
-                    vec2(19.0, chip_h),
+                    egui::pos2(rect.right() - 24.0, rect.top()),
+                    vec2(20.0, chip_h),
                 );
                 let add_resp = ui
                     .interact(add_rect, ui.make_persistent_id(("vocab_add", word)), Sense::click())

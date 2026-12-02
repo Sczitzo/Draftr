@@ -509,9 +509,13 @@ fn render_total_words_card(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot) {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{} active days (30d)", rep.active_days_last_30))
-                        .size(11.6)
-                        .color(p.faint),
+                    RichText::new(format!(
+                        "{} active {} (30d)",
+                        rep.active_days_last_30,
+                        if rep.active_days_last_30 == 1 { "day" } else { "days" }
+                    ))
+                    .size(11.6)
+                    .color(p.faint),
                 );
             });
         });
@@ -616,7 +620,11 @@ fn render_streak_heatmap_card(
         } else {
             format!("{} day streak", rep.current_streak_days)
         };
-        let longest_lbl = format!("LONGEST STREAK: {} DAYS", rep.longest_streak_days);
+        let longest_lbl = format!(
+            "LONGEST STREAK: {} {}",
+            rep.longest_streak_days,
+            if rep.longest_streak_days == 1 { "DAY" } else { "DAYS" }
+        );
 
         if ui.available_width() >= 340.0 {
             ui.horizontal(|ui| {
@@ -678,7 +686,7 @@ fn render_streak_heatmap_card(
                     pos2(grid_rect.left(), cy),
                     Align2::LEFT_CENTER,
                     *lbl,
-                    FontId::proportional(9.5),
+                    FontId::proportional(10.5),
                     p.faint,
                 );
             }
@@ -705,7 +713,7 @@ fn render_streak_heatmap_card(
                                     pos2(x, grid_rect.top() + 6.0),
                                     Align2::LEFT_CENTER,
                                     mon,
-                                    FontId::proportional(9.5),
+                                    FontId::proportional(10.5),
                                     p.faint,
                                 );
                                 last_label_x = x;
@@ -1538,7 +1546,7 @@ fn paint_24h_histogram(
             pos2(tx, baseline_y + 4.0),
             align,
             lbl,
-            FontId::proportional(9.8),
+            FontId::proportional(10.5),
             p.faint,
         );
     }
@@ -1579,7 +1587,7 @@ fn render_weekday_mini_bars(
             pos2(x + col_w * 0.5, bar_base_y + 9.0),
             Align2::CENTER_CENTER,
             name,
-            FontId::proportional(9.8),
+            FontId::proportional(10.5),
             if is_peak { p.fg } else { p.faint },
         );
     }

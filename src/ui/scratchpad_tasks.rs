@@ -567,7 +567,7 @@ fn render_scratchpad_editor_pane(
                 ui.add(
                     Label::new(
                         RichText::new(
-                            "Organize thoughts into folders, add Markdown `- [ ]` checklists that sync to My Tasks, and run Transforms anytime.",
+                            "Organize thoughts into folders, add checklist items that sync to My Tasks, and run Transforms anytime.",
                         )
                         .size(13.0)
                         .color(p.muted),
@@ -673,7 +673,7 @@ fn render_scratchpad_editor_pane(
                 .id(Id::new(SCRATCHPAD_BODY_ID))
                 .desired_width(f32::INFINITY)
                 .desired_rows(11)
-                .hint_text("Type or press Dictate here to capture notes… Use `- [ ] task` to add items to My Tasks."),
+                .hint_text("Type or press Dictate here to capture notes… Add checklist items to sync with My Tasks."),
         );
         view.tour_registry.track("scratchpad.editor", &body_resp);
 
@@ -953,7 +953,7 @@ pub fn render_tasks(
     ui.add(
         Label::new(
             RichText::new(
-                "One hub for standalone todos, Meeting action items, and Scratchpad `- [ ]` checklists.",
+                "One hub for standalone todos, Meeting action items, and Scratchpad checklist items.",
             )
             .size(13.0)
             .color(p.muted),
@@ -1078,7 +1078,7 @@ pub fn render_tasks(
                 widgets::draw_icon(ui.painter(), ir, Icon::Tasks, p.faint);
                 ui.add_space(6.0);
                 let empty_msg = if view.unified_tasks.is_empty() {
-                    "No tasks yet. Add one above, record a Meeting, or write `- [ ]` in Scratchpad."
+                    "No tasks yet. Add one above, record a Meeting, or add checklist items in Scratchpad."
                 } else {
                     "No tasks match the current filter or search."
                 };
@@ -1136,7 +1136,7 @@ fn render_task_row(
 
             // Priority dot (clickable cycler for Manual tasks)
             let prio_col = priority_color(p, task.priority);
-            let (dot_r, dot_resp) = ui.allocate_exact_size(vec2(14.0, 22.0), Sense::click());
+            let (dot_r, dot_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
             ui.painter().circle_filled(dot_r.center(), 4.0, prio_col);
             let prio_tip = if task.standalone_id.is_some() {
                 format!("Priority: {} (click to cycle)", task.priority.label())
@@ -1194,8 +1194,8 @@ fn render_task_row(
                         }
                     });
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if let Some(jump_act) = jump {
                                 if widgets::secondary_btn(ui, p, "Open source", true)
@@ -1220,6 +1220,7 @@ fn render_task_row(
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(text_w);
+                                    ui.add_space(2.0);
                                     ui.add(Label::new(rt).wrap());
                                 },
                             );

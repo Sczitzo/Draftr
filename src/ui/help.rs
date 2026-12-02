@@ -10,7 +10,7 @@ use crate::ui::widgets::{self, Icon};
 use crate::ui::{HelpUiState, SettingsSection, UiAction, UiView};
 use eframe::egui::{
     self, vec2, Align, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense,
-    Stroke, TextEdit, Ui,
+    Stroke, Ui,
 };
 
 const HELP_TWO_COL_MIN_W: f32 = 620.0;
@@ -112,7 +112,15 @@ pub fn render_help(
                     .color(p.fg),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                render_search_box(ui, p, &mut state.search, 240.0);
+                widgets::search_box(
+                    ui,
+                    p,
+                    &mut state.search,
+                    "Search features or shortcuts…",
+                    None,
+                    "Clear search",
+                    Some(240.0),
+                );
             });
         });
     } else {
@@ -124,7 +132,15 @@ pub fn render_help(
             );
             ui.add_space(6.0);
         }
-        render_search_box(ui, p, &mut state.search, avail_w);
+        widgets::search_box(
+            ui,
+            p,
+            &mut state.search,
+            "Search features or shortcuts…",
+            None,
+            "Clear search",
+            Some(avail_w),
+        );
     }
 
     ui.add_space(10.0);
@@ -161,45 +177,6 @@ pub fn render_help(
     }
 
     ui.add_space(16.0);
-}
-
-fn render_search_box(ui: &mut Ui, p: &Palette, query: &mut String, width: f32) {
-    let has_text = !query.is_empty();
-    Frame::default()
-        .fill(p.card_fill())
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width((width - 22.0).max(100.0));
-            ui.horizontal(|ui| {
-                let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), icon_r, Icon::Search, p.muted);
-                let input_w =
-                    (ui.available_width() - if has_text { 24.0 } else { 2.0 }).max(60.0);
-                ui.add(
-                    TextEdit::singleline(query)
-                        .frame(false)
-                        .hint_text(RichText::new("Search features or shortcuts…").color(p.faint))
-                        .desired_width(input_w),
-                );
-                if has_text {
-                    let (x_r, x_resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                    widgets::draw_close_x(
-                        ui.painter(),
-                        x_r,
-                        if x_resp.hovered() { p.fg } else { p.muted },
-                    );
-                    if x_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Clear search")
-                        .clicked()
-                    {
-                        query.clear();
-                    }
-                }
-            });
-        });
 }
 
 fn render_quick_start_hero(
@@ -403,14 +380,18 @@ fn render_feature_card(
 ) {
     let is_active = state.active_topic == item.anchor_id;
     let border = if is_active { p.accent } else { p.line_soft() };
-    Frame::default()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width((width - 26.0).max(160.0));
-            ui.horizontal(|ui| {
+    widgets::vframe(
+        ui,
+        Frame::default()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10)),
+        |ui| {
+            let inner_w = (width - 26.0).max(160.0);
+            ui.set_width(inner_w);
+            let title_w = (inner_w - 114.0).max(80.0);
+            ui.horizontal_top(|ui| {
                 let (icon_r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                 ui.painter().rect_filled(
                     icon_r,
@@ -419,8 +400,19 @@ fn render_feature_card(
                 );
                 widgets::draw_icon(ui.painter(), icon_r.shrink(4.0), item.icon, p.accent);
                 ui.add_space(4.0);
-                ui.label(RichText::new(item.title).size(13.5).strong().color(p.fg));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(title_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(title_w);
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(item.title).size(13.5).strong().color(p.fg))
+                                .wrap(),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     if widgets::secondary_btn(ui, p, "Show me", true)
                         .on_hover_text(format!("Navigate and spotlight {}", item.title))
                         .clicked()
@@ -432,7 +424,8 @@ fn render_feature_card(
             });
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(item.body).size(12.0).color(p.muted)).wrap());
-        });
+        },
+    );
 }
 
 fn render_shortcuts_reference(ui: &mut Ui, p: &Palette, view: &UiView<'_>, query_lower: &str) {

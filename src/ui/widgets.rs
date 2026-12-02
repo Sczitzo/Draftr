@@ -360,6 +360,77 @@ pub fn draw_close_x(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], st);
 }
 
+/// Render a `Frame` whose inner layout is explicitly `top_down` so cards placed inside
+/// `horizontal`, `right_to_left`, or `bottom_up` containers never inherit the parent's flow axis.
+pub fn vframe(
+    ui: &mut Ui,
+    frame: Frame,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::InnerResponse<()> {
+    frame.show(ui, |ui| {
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), add_contents);
+    })
+}
+
+/// Shared bounded-height singleline search/filter input with leading search icon and `24x24` clear button.
+pub fn search_box(
+    ui: &mut Ui,
+    p: &Palette,
+    query: &mut String,
+    hint: &str,
+    id: Option<&str>,
+    clear_tip: &str,
+    width: Option<f32>,
+) {
+    let has_text = !query.is_empty();
+    Frame::default()
+        .fill(p.card_fill())
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            let inner_w = match width {
+                Some(w) => (w - 22.0).max(100.0),
+                None => ui.available_width().max(120.0),
+            };
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    draw_icon(ui.painter(), icon_r, Icon::Search, p.faint);
+                    let input_w =
+                        (ui.available_width() - if has_text { 34.0 } else { 4.0 }).max(60.0);
+                    let mut edit = egui::TextEdit::singleline(query)
+                        .hint_text(RichText::new(hint).color(p.faint))
+                        .frame(false)
+                        .desired_width(input_w);
+                    if let Some(id_str) = id {
+                        edit = edit.id(Id::new(id_str));
+                    }
+                    ui.add(edit);
+                    if has_text {
+                        let (x_r, x_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        draw_close_x(
+                            ui.painter(),
+                            x_r.shrink(3.0),
+                            if x_resp.hovered() { p.fg } else { p.muted },
+                        );
+                        if x_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(clear_tip)
+                            .clicked()
+                        {
+                            query.clear();
+                        }
+                    }
+                },
+            );
+        });
+}
+
 /// Shared Blueprint-styled dismissible info / tutorial banner card.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn info_banner_card(
@@ -384,7 +455,7 @@ pub fn info_banner_card(
         .show(ui, |ui| {
             ui.push_id(id, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     // Left accent icon tile
                     let (icon_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
                     ui.painter().rect_filled(
@@ -395,8 +466,8 @@ pub fn info_banner_card(
                     draw_icon(ui.painter(), icon_r.shrink(5.0), Icon::Sparkle, p.accent);
                     ui.add_space(6.0);
 
-                    // Claim right-side actions first so body wraps cleanly at all widths
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Claim right-side actions first at Align::Min so title/body stay top-aligned with the icon
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         let (x_rect, x_resp) =
                             ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                         let x_col = if x_resp.hovered() { p.fg } else { p.muted };
@@ -979,47 +1050,73 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     resp
 }
 
-pub fn primary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
-    let fill = if enabled { p.accent } else { p.surface2 };
-    let fg = if enabled { p.accent_fg } else { p.faint };
-    let stroke = if enabled { Stroke::NONE } else { Stroke::new(1.0_f32, p.line) };
-    let b = egui::Button::new(RichText::new(text).size(13.5).strong().color(fg))
+/// Render a disabled `egui::Button` without `egui`'s hardcoded fade-out tint so explicit
+/// WCAG-verified disabled tokens preserve >= 4.5:1 contrast while keeping `resp.enabled() == false`
+/// (ensuring `.on_disabled_hover_text(...)` works and hover highlights/clicks stay suppressed).
+pub fn add_disabled_btn(ui: &mut Ui, btn: egui::Button<'_>) -> Response {
+    let mut resp = ui
+        .scope(|ui| {
+            let noninteractive = ui.visuals().widgets.noninteractive;
+            ui.visuals_mut().widgets.hovered = noninteractive;
+            ui.visuals_mut().widgets.active = noninteractive;
+            ui.add(btn.sense(Sense::hover()))
+        })
+        .inner;
+    resp.flags
+        .remove(egui::response::Flags::ENABLED | egui::response::Flags::HOVERED);
+    resp
+}
+
+fn themed_btn(
+    ui: &mut Ui,
+    text: RichText,
+    fill: Color32,
+    stroke: Stroke,
+    min_h: f32,
+    enabled: bool,
+) -> Response {
+    let b = egui::Button::new(text)
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(0.0, 34.0));
-    ui.add_enabled(enabled, b)
+        .min_size(vec2(0.0, min_h));
+    if enabled {
+        ui.add(b)
+    } else {
+        add_disabled_btn(ui, b)
+    }
+}
+
+pub fn primary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
+    let (fg, fill, stroke) = if enabled {
+        (p.accent_fg, p.accent, Stroke::NONE)
+    } else {
+        (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
+    };
+    themed_btn(ui, RichText::new(text).size(13.5).strong().color(fg), fill, stroke, 34.0, enabled)
 }
 
 pub fn secondary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
-    let fg = if enabled { p.fg } else { p.faint };
-    let b = egui::Button::new(RichText::new(text).size(13.0).color(fg))
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(0.0, 32.0));
-    ui.add_enabled(enabled, b)
+    let (fg, fill, stroke) = if enabled {
+        (p.fg, p.surface, Stroke::new(1.0_f32, p.line))
+    } else {
+        (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
+    };
+    themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
 }
 
 pub fn ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
-    let fg = if enabled { p.muted } else { p.faint.gamma_multiply(0.6) };
-    let b = egui::Button::new(RichText::new(text).size(13.0).color(fg))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(0.0, 32.0));
-    ui.add_enabled(enabled, b)
+    let fg = if enabled { p.muted } else { p.disabled_btn_fg() };
+    themed_btn(ui, RichText::new(text).size(13.0).color(fg), Color32::TRANSPARENT, Stroke::NONE, 32.0, enabled)
 }
 
 pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
-    let fill = if enabled { blend(p.surface, p.rec, 0.16) } else { p.surface2 };
-    let fg = if enabled { p.rec } else { p.faint };
-    let b = egui::Button::new(RichText::new(text).size(13.0).color(fg))
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, if enabled { p.rec.gamma_multiply(0.6) } else { p.line }))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(0.0, 32.0));
-    ui.add_enabled(enabled, b)
+    let (fg, fill, stroke) = if enabled {
+        (p.rec, blend(p.surface, p.rec, 0.16), Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6)))
+    } else {
+        (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
+    };
+    themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
 }
 
 fn badge_colors(p: &Palette, tint: Option<Color32>, hovered: bool) -> (Color32, Color32, Stroke) {
@@ -2378,5 +2475,170 @@ mod tests {
         assert!(!out.shapes.is_empty());
         assert_eq!(cta_hits, 0);
         assert_eq!(dismiss_hits, 0);
+    }
+
+    #[test]
+    fn disabled_buttons_never_trigger_click_and_info_banner_top_aligns() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+
+        let draw_row = |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                [
+                    primary_btn(ui, &p, "Primary", false)
+                        .on_hover_text("Enabled tip")
+                        .on_disabled_hover_text("Disabled tip"),
+                    secondary_btn(ui, &p, "Secondary", false)
+                        .on_hover_text("Enabled tip")
+                        .on_disabled_hover_text("Disabled tip"),
+                    ghost_btn(ui, &p, "Ghost", false)
+                        .on_hover_text("Enabled tip")
+                        .on_disabled_hover_text("Disabled tip"),
+                    danger_btn(ui, &p, "Danger", false)
+                        .on_hover_text("Enabled tip")
+                        .on_disabled_hover_text("Disabled tip"),
+                ]
+            })
+            .inner
+        };
+
+        // 1. Disabled primary/secondary/ghost/danger buttons must not click when pressed & released.
+        let mut rects = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rects.extend(draw_row(ui).into_iter().map(|r| r.rect));
+                });
+            },
+        );
+        assert_eq!(rects.len(), 4);
+
+        fn collect_tips(s: &Shape, out: &mut Vec<String>) {
+            match s {
+                Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                Shape::Vec(v) => v.iter().for_each(|x| collect_tips(x, out)),
+                _ => {}
+            }
+        }
+        // Run a two-frame stationary hover pass per button in an isolated Context (no open
+        // tooltip carryover or post-click suppression) so egui's still-pointer check triggers
+        // `on_disabled_hover_text`.
+        for (idx, rect) in rects.iter().enumerate() {
+            let hover_ctx = egui::Context::default();
+            hover_ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+            let center = rect.center();
+            let render_btns = |t: f64, events: Vec<egui::Event>| {
+                hover_ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520.0, 200.0))),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = draw_row(ui);
+                        });
+                    },
+                )
+            };
+            let _ = render_btns(2.0, vec![egui::Event::PointerMoved(center)]);
+            let hover_out = render_btns(2.6, vec![]);
+            let mut tips = Vec::new();
+            hover_out.shapes.iter().for_each(|c| collect_tips(&c.shape, &mut tips));
+            let joined = tips.join("\n");
+            assert!(
+                joined.contains("Disabled tip"),
+                "Hovering disabled button {idx} must show on_disabled_hover_text, got:\n{joined}"
+            );
+            assert!(
+                !joined.contains("Enabled tip"),
+                "Hovering disabled button {idx} must NOT show enabled on_hover_text, got:\n{joined}"
+            );
+        }
+
+        for rect in rects {
+            let center = rect.center();
+            for pressed in [true, false] {
+                let mut clicked = false;
+                let mut any_enabled = false;
+                let mut any_hovered = false;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520.0, 200.0))),
+                        events: vec![
+                            egui::Event::PointerMoved(center),
+                            egui::Event::PointerButton {
+                                pos: center,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            for r in draw_row(ui) {
+                                clicked |= r.clicked();
+                                any_enabled |= r.enabled();
+                                any_hovered |= r.hovered();
+                            }
+                        });
+                    },
+                );
+                assert!(!clicked, "Disabled button must never emit clicked() at {center:?}");
+                assert!(!any_enabled, "Disabled button must report enabled() == false");
+                assert!(!any_hovered, "Disabled button must report hovered() == false");
+            }
+        }
+
+        // 2. info_banner_card title top y must align within <= 4 px of the leading icon top y.
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620.0, 180.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    info_banner_card(
+                        ui,
+                        &p,
+                        "align_check",
+                        "Working around other people?",
+                        "Calibrate Quiet Mode and your mic in 30 seconds.",
+                        "Show me how",
+                        || {},
+                        || {},
+                    );
+                });
+            },
+        );
+
+        let mut icon_tops = Vec::new();
+        let mut title_top: Option<f32> = None;
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                Shape::Rect(r)
+                    if (r.rect.width() - 26.0).abs() < 0.5 && (r.rect.height() - 26.0).abs() < 0.5 =>
+                {
+                    icon_tops.push(r.rect.top());
+                }
+                Shape::Text(t) if t.galley.text().contains("Working around other people?") => {
+                    title_top = Some(t.pos.y);
+                }
+                _ => {}
+            }
+        }
+        let icon_top = icon_tops.first().copied().expect("leading 26x26 sparkle tile");
+        let title_y = title_top.expect("banner title text shape");
+        assert!(
+            (title_y - icon_top).abs() <= 4.0,
+            "info_banner_card title y ({title_y}) drifted from icon top ({icon_top})"
+        );
     }
 }
