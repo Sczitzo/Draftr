@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const PARAKEET_ID: &str = "parakeet-unified-en-0.6b";
+pub const APPLE_SPEECH_ID: &str = "apple-speech-analyzer";
+pub const MOONSHINE_ID: &str = "moonshine-v2-medium";
+pub const QWEN3_ASR_ID: &str = "qwen3-asr-0.6b";
 const WHISPER_FALLBACK_TAG: &str = "b5907";
 const WHISPER_ASSET_NAME: &str = "whisper-bin-x64.zip";
 const MAX_RUNTIME_ZIP_BYTES: u64 = 64 * 1024 * 1024;
@@ -59,6 +62,36 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         size_mb: 640,
         ram_note: "~0.7 GB RAM · 0 GB VRAM (CPU)",
         note: "English only. Fast and leaves your GPU completely free.",
+    },
+    #[cfg(target_os = "macos")]
+    SpeechCatalogEntry {
+        id: APPLE_SPEECH_ID,
+        filename: "",
+        name: "Apple SpeechAnalyzer",
+        tag: "Built-in macOS · Neural Engine",
+        size_mb: 0,
+        ram_note: "System-managed · Apple Silicon",
+        note: "macOS 26+ on-device SpeechAnalyzer with low latency and speculative live preview.",
+    },
+    #[cfg(target_os = "macos")]
+    SpeechCatalogEntry {
+        id: MOONSHINE_ID,
+        filename: "",
+        name: "Moonshine v2 Medium",
+        tag: "Fast · English",
+        size_mb: 293,
+        ram_note: "~0.6 GB RAM · CPU",
+        note: "English-only streaming-medium ASR (245M) with custom vocabulary keyterms.",
+    },
+    #[cfg(target_os = "macos")]
+    SpeechCatalogEntry {
+        id: QWEN3_ASR_ID,
+        filename: "",
+        name: "Qwen3-ASR 0.6B",
+        tag: "Accurate · Multilingual",
+        size_mb: 1794,
+        ram_note: "~1.2 GB RAM · Accelerate BLAS",
+        note: "Multilingual 0.6B ASR with Apple Accelerate BLAS and vocabulary preservation.",
     },
     SpeechCatalogEntry {
         id: "whisper:ggml-large-v3-turbo-q5_0.bin",
@@ -236,25 +269,133 @@ pub fn installed_managed_whisper_models(dir: &Path) -> Vec<&'static SpeechCatalo
         .collect()
 }
 
-pub fn active_speech_id(settings: &Settings) -> String {
-    let uses_whisper = settings.speech_engine == SpeechChoice::WhisperCli
-        || (settings.speech_engine == SpeechChoice::Auto
-            && !parakeet_installed(settings)
-            && !settings.whisper_model.is_empty());
-    if uses_whisper {
-        let file = Path::new(&settings.whisper_model)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if let Some(entry) = SPEECH_CATALOG
-            .iter()
-            .find(|e| !e.filename.is_empty() && e.filename.eq_ignore_ascii_case(file))
-        {
-            return entry.id.to_owned();
-        }
-        return "whisper-cpp".into();
+fn resolve_whisper_catalog_id(whisper_model: &str) -> String {
+    let file = Path::new(whisper_model)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if let Some(entry) = SPEECH_CATALOG
+        .iter()
+        .find(|e| !e.filename.is_empty() && e.filename.eq_ignore_ascii_case(file))
+    {
+        return entry.id.to_owned();
     }
-    PARAKEET_ID.into()
+    "whisper-cpp".into()
+}
+
+fn resolve_active_speech_id(
+    settings: &Settings,
+    is_macos: bool,
+    parakeet_ok: bool,
+    apple_ok: bool,
+    installed_whisper_id: Option<&str>,
+    moonshine_ok: bool,
+    qwen3_ok: bool,
+) -> String {
+    match settings.speech_engine {
+        SpeechChoice::Transcribe => PARAKEET_ID.into(),
+        SpeechChoice::WhisperCli => resolve_whisper_catalog_id(&settings.whisper_model),
+        SpeechChoice::AppleSpeech => APPLE_SPEECH_ID.into(),
+        SpeechChoice::Moonshine => MOONSHINE_ID.into(),
+        SpeechChoice::Qwen3Asr => QWEN3_ASR_ID.into(),
+        SpeechChoice::Auto => {
+            if is_macos {
+                if !settings.whisper_model.is_empty() {
+                    return resolve_whisper_catalog_id(&settings.whisper_model);
+                }
+                if apple_ok {
+                    return APPLE_SPEECH_ID.into();
+                }
+                if let Some(wid) = installed_whisper_id {
+                    return wid.to_owned();
+                }
+                if moonshine_ok {
+                    return MOONSHINE_ID.into();
+                }
+                if qwen3_ok {
+                    return QWEN3_ASR_ID.into();
+                }
+                PARAKEET_ID.into()
+            } else if !parakeet_ok && !settings.whisper_model.is_empty() {
+                resolve_whisper_catalog_id(&settings.whisper_model)
+            } else {
+                PARAKEET_ID.into()
+            }
+        }
+    }
+}
+
+pub fn active_speech_id(settings: &Settings) -> String {
+    let parakeet_ok = parakeet_installed(settings);
+    #[cfg(target_os = "macos")]
+    let (is_macos, apple_ok, whisper_id, moonshine_ok, qwen3_ok) = {
+        let whisper_id = if find_whisper_cli(settings).is_some() {
+            installed_managed_whisper_models(&speech_models_dir())
+                .into_iter()
+                .next()
+                .map(|e| e.id)
+        } else {
+            None
+        };
+        (
+            true,
+            apple_speech_installed(),
+            whisper_id,
+            moonshine_installed(),
+            qwen3_asr_installed(),
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (is_macos, apple_ok, whisper_id, moonshine_ok, qwen3_ok): (
+        bool,
+        bool,
+        Option<&str>,
+        bool,
+        bool,
+    ) = (false, false, None, false, false);
+
+    resolve_active_speech_id(
+        settings,
+        is_macos,
+        parakeet_ok,
+        apple_ok,
+        whisper_id,
+        moonshine_ok,
+        qwen3_ok,
+    )
+}
+
+pub fn apple_speech_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_speech::helper_exe_path().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn moonshine_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::moonshine_speech::MoonshineEngine::probe().is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn qwen3_asr_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::qwen3_asr::Qwen3AsrEngine::probe().is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 pub fn parakeet_installed(settings: &Settings) -> bool {
@@ -2476,10 +2617,12 @@ impl BenchmarkManager {
         } else {
             0.0
         };
-        let backend = if speech_id == PARAKEET_ID {
-            "parakeet"
-        } else {
-            "whisper"
+        let backend = match speech_id {
+            PARAKEET_ID => "parakeet",
+            APPLE_SPEECH_ID => "apple-speech",
+            MOONSHINE_ID => "moonshine",
+            QWEN3_ASR_ID => "qwen3-asr",
+            _ => "whisper",
         };
         let summary_note = if failed_cases > 0 {
             format!("{failed_cases} clip(s) failed: {last_err}")
@@ -2532,15 +2675,20 @@ pub fn catalog_snapshot(
 ) -> Value {
     let active_speech = active_speech_id(settings);
     let parakeet_ok = parakeet_installed(settings);
+    let apple_ok = apple_speech_installed();
+    let moonshine_ok = moonshine_installed();
+    let qwen3_ok = qwen3_asr_installed();
     let has_whisper_cli = find_whisper_cli(settings).is_some();
     let models_dir = speech_models_dir();
     let mut speech_items: Vec<Value> = SPEECH_CATALOG
         .iter()
         .map(|entry| {
-            let installed = if entry.id == PARAKEET_ID {
-                parakeet_ok
-            } else {
-                has_whisper_cli && is_installed_whisper_file(&models_dir.join(entry.filename))
+            let installed = match entry.id {
+                PARAKEET_ID => parakeet_ok,
+                APPLE_SPEECH_ID => apple_ok,
+                MOONSHINE_ID => moonshine_ok,
+                QWEN3_ASR_ID => qwen3_ok,
+                _ => has_whisper_cli && is_installed_whisper_file(&models_dir.join(entry.filename)),
             };
             json!({
                 "id": entry.id,
@@ -3205,10 +3353,64 @@ mod tests {
         let mut s = Settings::default();
         s.transcribe_dir = "/nonexistent/draftr/transcribe".into();
         s.speech_model = "/nonexistent/draftr/parakeet.gguf".into();
+        assert_eq!(
+            resolve_active_speech_id(&s, false, false, false, None, false, false),
+            PARAKEET_ID
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let expected = if apple_speech_installed() {
+                APPLE_SPEECH_ID.to_owned()
+            } else if let Some(wid) = find_whisper_cli(&s).and_then(|_| {
+                installed_managed_whisper_models(&speech_models_dir())
+                    .into_iter()
+                    .next()
+                    .map(|e| e.id.to_owned())
+            }) {
+                wid
+            } else if moonshine_installed() {
+                MOONSHINE_ID.to_owned()
+            } else if qwen3_asr_installed() {
+                QWEN3_ASR_ID.to_owned()
+            } else {
+                PARAKEET_ID.to_owned()
+            };
+            assert_eq!(active_speech_id(&s), expected);
+        }
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(active_speech_id(&s), PARAKEET_ID);
 
         s.speech_engine = SpeechChoice::Auto;
         s.whisper_model = "/Users/test/Library/Application Support/Draftr/models/speech/ggml-large-v3-turbo-q5_0.bin".into();
         assert_eq!(active_speech_id(&s), "whisper:ggml-large-v3-turbo-q5_0.bin");
+    }
+
+    #[test]
+    fn resolve_active_speech_id_respects_explicit_and_macos_auto_priority() {
+        let mut s = Settings::default();
+        assert_eq!(
+            resolve_active_speech_id(&s, true, false, true, Some("whisper:ggml-small.en-q5_1.bin"), true, true),
+            APPLE_SPEECH_ID
+        );
+        assert_eq!(
+            resolve_active_speech_id(&s, true, false, false, Some("whisper:ggml-small.en-q5_1.bin"), true, true),
+            "whisper:ggml-small.en-q5_1.bin"
+        );
+        assert_eq!(
+            resolve_active_speech_id(&s, true, false, false, None, true, true),
+            MOONSHINE_ID
+        );
+        assert_eq!(
+            resolve_active_speech_id(&s, true, false, false, None, false, true),
+            QWEN3_ASR_ID
+        );
+
+        s.speech_engine = SpeechChoice::AppleSpeech;
+        assert_eq!(resolve_active_speech_id(&s, true, false, false, None, false, false), APPLE_SPEECH_ID);
+        s.speech_engine = SpeechChoice::Moonshine;
+        assert_eq!(resolve_active_speech_id(&s, true, false, false, None, false, false), MOONSHINE_ID);
+        s.speech_engine = SpeechChoice::Qwen3Asr;
+        assert_eq!(resolve_active_speech_id(&s, true, false, false, None, false, false), QWEN3_ASR_ID);
     }
 }

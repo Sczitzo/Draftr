@@ -6,7 +6,10 @@ use crate::app_tone::TonePreset;
 use crate::automation;
 use crate::lantern_anim::{LanternStyle, VoicePalette};
 use crate::local_llm::{self, LOCAL_LLM_CATALOG};
-use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
+use crate::models::{
+    self, APPLE_SPEECH_ID, CLEANUP_CATALOG, MOONSHINE_ID, PARAKEET_ID, QWEN3_ASR_ID,
+    SPEECH_CATALOG,
+};
 use crate::storage::{
     Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice, Style,
     CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
@@ -2470,17 +2473,19 @@ fn paint_bench_bar(ui: &mut Ui, p: &Palette, ratio: f32, fill_color: Color32) {
     painter.rect_filled(fill_rect, CornerRadius::same(3), fill_color);
 }
 
+fn is_speech_model_installed(ms: &crate::ui::ModelStatusSnapshot, id: &str) -> bool {
+    if id == PARAKEET_ID {
+        ms.parakeet_installed
+    } else {
+        ms.installed_whisper_ids.contains(id) || ms.installed_speech_ids.contains(id)
+    }
+}
+
 fn best_benchmarked_speech<'a>(view: &'a UiView<'_>) -> Option<&'a str> {
     let ms = view.model_status;
     SPEECH_CATALOG
         .iter()
-        .filter(|entry| {
-            if entry.id == PARAKEET_ID {
-                ms.parakeet_installed
-            } else {
-                ms.installed_whisper_ids.contains(entry.id)
-            }
-        })
+        .filter(|entry| is_speech_model_installed(ms, entry.id))
         .filter_map(|entry| {
             let key = models::benchmark_key_speech(entry.id);
             ms.saved_benchmarks
@@ -2895,7 +2900,7 @@ fn render_voice_ai(
                 let speech_name = active_speech_short_label(view);
                 let speech_rec = if matches!(
                     ms.active_speech_id.as_str(),
-                    PARAKEET_ID | "whisper:ggml-large-v3-turbo-q5_0.bin"
+                    PARAKEET_ID | APPLE_SPEECH_ID | "whisper:ggml-large-v3-turbo-q5_0.bin"
                 ) {
                     " (Recommended)"
                 } else {
@@ -3601,11 +3606,10 @@ fn render_voice_modals(
                             let top_speech = best_benchmarked_speech(view);
 
                             for entry in SPEECH_CATALOG {
-                                let installed = if entry.id == PARAKEET_ID {
-                                    ms.parakeet_installed
-                                } else {
-                                    ms.installed_whisper_ids.contains(entry.id)
-                                };
+                                let installed = is_speech_model_installed(ms, entry.id);
+                                if cfg!(target_os = "macos") && entry.id == PARAKEET_ID && !installed {
+                                    continue;
+                                }
                                 let active = ms.active_speech_id == entry.id;
                                 let installing_this = ms.install_active
                                     && !is_ai_install_kind(&ms.install_kind)
@@ -3614,12 +3618,13 @@ fn render_voice_modals(
                                     && ms.benchmark_target_kind == "speech"
                                     && ms.benchmark_target_id == entry.id;
                                 let is_top = top_speech == Some(entry.id);
-                                let rec = if entry.id == PARAKEET_ID {
-                                    Some("Recommended for English")
-                                } else if entry.id == "whisper:ggml-large-v3-turbo-q5_0.bin" {
-                                    Some("Recommended for other languages")
-                                } else {
-                                    None
+                                let rec = match entry.id {
+                                    PARAKEET_ID => Some("Recommended for English"),
+                                    APPLE_SPEECH_ID => Some("Recommended on macOS"),
+                                    "whisper:ggml-large-v3-turbo-q5_0.bin" => {
+                                        Some("Recommended for other languages")
+                                    }
+                                    _ => None,
                                 };
                                 let bench_key = models::benchmark_key_speech(entry.id);
                                 let saved_rec = ms.saved_benchmarks.results.get(&bench_key);
@@ -3637,21 +3642,14 @@ fn render_voice_modals(
                                                     .strong()
                                                     .color(p.fg),
                                             );
-                                            if entry.id == PARAKEET_ID {
-                                                widgets::badge(
-                                                    ui,
-                                                    p,
-                                                    "Built-in CPU",
-                                                    Some(p.green),
-                                                );
-                                            } else {
-                                                widgets::badge(
-                                                    ui,
-                                                    p,
-                                                    "whisper.cpp",
-                                                    Some(p.accent),
-                                                );
-                                            }
+                                            let (badge_lbl, badge_tint) = match entry.id {
+                                                PARAKEET_ID => ("Built-in CPU", p.green),
+                                                APPLE_SPEECH_ID => ("Apple Neural Engine", p.green),
+                                                MOONSHINE_ID => ("Moonshine CPU", p.accent),
+                                                QWEN3_ASR_ID => ("Qwen3 Accelerate", p.accent),
+                                                _ => ("whisper.cpp", p.accent),
+                                            };
+                                            widgets::badge(ui, p, badge_lbl, Some(badge_tint));
                                             if is_top {
                                                 ui.label(
                                                     RichText::new("Top benchmarked")
@@ -3668,14 +3666,19 @@ fn render_voice_modals(
                                                 );
                                             }
                                         });
+                                        let detail_text = if entry.size_mb > 0 {
+                                            format!(
+                                                "{} ({} MB, {})",
+                                                entry.note, entry.size_mb, entry.ram_note
+                                            )
+                                        } else {
+                                            format!("{} ({})", entry.note, entry.ram_note)
+                                        };
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "{} ({} MB, {})",
-                                                    entry.note, entry.size_mb, entry.ram_note
-                                                ))
-                                                .size(12.0)
-                                                .color(p.muted),
+                                                RichText::new(detail_text)
+                                                    .size(12.0)
+                                                    .color(p.muted),
                                             )
                                             .wrap(),
                                         );
@@ -3738,17 +3741,21 @@ fn render_voice_modals(
                                                     ));
                                                 }
                                             }
-                                        } else if widgets::secondary_btn(
-                                            ui,
-                                            p,
-                                            "Install",
-                                            !action_busy,
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.push(UiAction::InstallSpeechModel(
-                                                entry.id.to_owned(),
-                                            ));
+                                        } else if !entry.filename.is_empty() {
+                                            if widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Install",
+                                                !action_busy,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::InstallSpeechModel(
+                                                    entry.id.to_owned(),
+                                                ));
+                                            }
+                                        } else {
+                                            widgets::badge(ui, p, "Not installed", None);
                                         }
                                     },
                                 );
@@ -3795,17 +3802,28 @@ fn render_voice_modals(
                                 |ui| {
                                     let mut choice = view.settings.speech_engine;
                                     let choice_label = choice.label();
+                                    #[cfg(target_os = "macos")]
+                                    let opts = [
+                                        (SpeechChoice::Auto, SpeechChoice::Auto.label()),
+                                        (SpeechChoice::AppleSpeech, SpeechChoice::AppleSpeech.label()),
+                                        (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
+                                        (SpeechChoice::Moonshine, SpeechChoice::Moonshine.label()),
+                                        (SpeechChoice::Qwen3Asr, SpeechChoice::Qwen3Asr.label()),
+                                        (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
+                                    ];
+                                    #[cfg(not(target_os = "macos"))]
                                     let opts = [
                                         (SpeechChoice::Auto, SpeechChoice::Auto.label()),
                                         (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
                                         (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
                                     ];
+                                    let w = 180.0_f32.min(ui.available_width().max(80.0));
                                     if widgets::styled_combo(
                                         ui,
                                         "settings_speech_engine",
                                         &mut choice,
                                         choice_label,
-                                        160.0,
+                                        w,
                                         &opts,
                                     ) {
                                         actions.push(UiAction::SetSpeechEngine(choice));
@@ -6222,11 +6240,24 @@ mod tests {
         };
         let mut actions = Vec::new();
         let mut out = egui::FullOutput::default();
-        for _ in 0..2 {
+        for frame in 0..3 {
             actions.clear();
+            let events = if frame == 1 {
+                vec![
+                    Event::PointerMoved(pos2(380.0, 700.0)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -550.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
             out = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1400.0))),
+                    events,
                     ..Default::default()
                 },
                 |ctx| {
@@ -6295,7 +6326,7 @@ mod tests {
             actions.clear();
             let _ = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1400.0))),
                     events,
                     ..Default::default()
                 },
@@ -9120,5 +9151,201 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_speech_modal_renders_backends_and_emits_use_action_in_compact_and_desk() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::WarmCharcoal.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let settings = Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Apple SpeechAnalyzer · en_US".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let mut installed_speech = std::collections::HashSet::new();
+        installed_speech.insert(APPLE_SPEECH_ID.into());
+        installed_speech.insert(MOONSHINE_ID.into());
+        installed_speech.insert(QWEN3_ASR_ID.into());
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: APPLE_SPEECH_ID.into(),
+            parakeet_installed: false,
+            installed_speech_ids: installed_speech,
+            ..Default::default()
+        };
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let models = Vec::new();
+        let view = UiView {
+            page: crate::app::Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &models,
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Option",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &crate::ui::test_stores().dictionary,
+            folders: &crate::ui::test_stores().folders,
+            scratchpad: &crate::ui::test_stores().scratchpad,
+            tasks_store: &crate::ui::test_stores().tasks_store,
+            unified_tasks: &crate::ui::test_stores().unified_tasks,
+            transforms: &crate::ui::test_stores().transforms,
+            transform_run: &crate::ui::test_stores().transform_run,
+            style_profile: &crate::ui::test_stores().style_profile,
+            insights_report: &crate::ui::test_stores().insights_report,
+            voice_profile: &crate::ui::test_stores().voice_profile,
+            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+            meeting_templates: &crate::ui::test_stores().meeting_templates,
+            meeting_skills: &crate::ui::test_stores().meeting_skills,
+            meeting_qa: &crate::ui::test_stores().meeting_qa,
+            local_llm_status: &crate::ui::test_stores().local_llm_status,
+            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+            vibe_stats: &crate::ui::test_stores().vibe_stats,
+            active_call: None,
+            tour_registry: &crate::ui::test_stores().tour_registry,
+            checklist: &crate::ui::test_stores().checklist,
+            mic_quiz: &crate::ui::test_stores().mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_t(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Verify Compact 480x760 renders cleanly without panic or overflow and Desk renders all 3 macOS backends + Use action.
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 1,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut compact_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            compact_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut compact_texts = Vec::new();
+        compact_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut compact_texts));
+        assert!(compact_texts.iter().any(|(t, _)| t == "Apple SpeechAnalyzer"));
+        assert!(compact_texts.iter().any(|(t, _)| t == "Done"));
+
+        let mut desk_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            desk_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut desk_texts = Vec::new();
+        desk_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut desk_texts));
+        assert!(desk_texts.iter().any(|(t, _)| t == "Apple SpeechAnalyzer"));
+        assert!(desk_texts.iter().any(|(t, _)| t == "Moonshine v2 Medium"));
+        assert!(desk_texts.iter().any(|(t, _)| t == "Qwen3-ASR 0.6B"));
+        assert!(!desk_texts.iter().any(|(t, _)| t == "Parakeet Unified English 0.6B"));
+
+        let use_rect = desk_texts
+            .iter()
+            .find(|(t, _)| t == "Use")
+            .map(|(_, r)| *r)
+            .expect("Non-active installed macOS speech model must show Use button");
+        let click_pos = use_rect.center();
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(click_pos),
+                        Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::SelectSpeechModel(id) if id == MOONSHINE_ID)),
+            "Clicking Use on Moonshine must emit SelectSpeechModel({MOONSHINE_ID}), got {actions:?}"
+        );
     }
 }

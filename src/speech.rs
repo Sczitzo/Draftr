@@ -29,6 +29,12 @@ pub enum Speech {
     Dll(DllEngine),
     WhisperServer(WhisperServerEngine),
     Cli { exe: PathBuf, model: PathBuf, threads: i32, language: String },
+    #[cfg(target_os = "macos")]
+    AppleSpeech(crate::macos_speech::AppleSpeechEngine),
+    #[cfg(target_os = "macos")]
+    Moonshine(crate::moonshine_speech::MoonshineEngine),
+    #[cfg(target_os = "macos")]
+    Qwen3Asr(crate::qwen3_asr::Qwen3AsrEngine),
 }
 
 impl Speech {
@@ -43,19 +49,42 @@ impl Speech {
                 "whisper.cpp · {}",
                 model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ),
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.label(),
+            #[cfg(target_os = "macos")]
+            Speech::Moonshine(_) => "Moonshine v2 Medium · CPU".into(),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.label(),
         }
     }
 
     /// Whether `live_preview` can commit incremental finalized pieces while speaking.
     pub fn supports_live_preview(&self) -> bool {
-        matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                self,
+                Speech::Dll(_)
+                    | Speech::WhisperServer(_)
+                    | Speech::AppleSpeech(_)
+                    | Speech::Moonshine(_)
+                    | Speech::Qwen3Asr(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        }
     }
 
     /// Whether `live_preview` should also run speculative mid-sentence tail transcription.
     pub fn supports_speculative_tail(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+            matches!(
+                self,
+                Speech::Dll(_) | Speech::WhisperServer(_) | Speech::AppleSpeech(_)
+            )
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -70,6 +99,10 @@ impl Speech {
             Speech::WhisperServer(_) | Speech::Cli { .. } => {
                 (WHISPER_SERVER_MAX_CHUNK_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
             }
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(_) | Speech::Moonshine(_) | Speech::Qwen3Asr(_) => {
+                (15 * SAMPLE_RATE, 12 * SAMPLE_RATE)
+            }
         }
     }
 
@@ -80,6 +113,12 @@ impl Speech {
             Speech::Dll(_) => {}
             Speech::WhisperServer(srv) => srv.language = normalized,
             Speech::Cli { language: lang, .. } => *lang = normalized,
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.set_language(language),
+            #[cfg(target_os = "macos")]
+            Speech::Moonshine(_) => {}
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.set_language(language),
         }
     }
 
@@ -102,6 +141,12 @@ impl Speech {
             Speech::Cli { exe, model, threads, language } => {
                 run_cli(exe, model, *threads, language, samples, vocab)
             }
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.transcribe(samples, vocab),
+            #[cfg(target_os = "macos")]
+            Speech::Moonshine(e) => e.transcribe(samples, vocab),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.transcribe(samples, vocab),
         }
     }
 }
@@ -187,6 +232,45 @@ fn resolve_whisper_paths(s: &Settings) -> Option<(PathBuf, PathBuf)> {
     Some((exe, model))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn try_auto_macos<T>(
+    explicit_whisper: bool,
+    cli: impl FnOnce() -> Result<T, String>,
+    apple: impl FnOnce() -> Result<T, String>,
+    moonshine: impl FnOnce() -> Result<T, String>,
+    qwen: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut errs = Vec::new();
+    if explicit_whisper {
+        match cli() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+        match apple() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+    } else {
+        match apple() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+        match cli() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+    }
+    match moonshine() {
+        Ok(v) => return Ok(v),
+        Err(e) => errs.push(e),
+    }
+    match qwen() {
+        Ok(v) => return Ok(v),
+        Err(e) => errs.push(e),
+    }
+    Err(errs.join("; "))
+}
+
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
     let dll_ok = || -> Result<String, String> {
@@ -209,7 +293,54 @@ pub fn probe(s: &Settings) -> Result<String, String> {
     match s.speech_engine {
         SpeechChoice::Transcribe => dll_ok(),
         SpeechChoice::WhisperCli => cli_ok(),
-        SpeechChoice::Auto => dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}"))),
+        SpeechChoice::AppleSpeech => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::macos_speech::AppleSpeechEngine::probe(&s.speech_language)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Apple SpeechAnalyzer is only available on macOS.".into())
+            }
+        }
+        SpeechChoice::Moonshine => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::moonshine_speech::MoonshineEngine::probe()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Moonshine v2 Medium is only available on macOS.".into())
+            }
+        }
+        SpeechChoice::Qwen3Asr => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::qwen3_asr::Qwen3AsrEngine::probe()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Qwen3-ASR 0.6B is only available on macOS.".into())
+            }
+        }
+        SpeechChoice::Auto => {
+            #[cfg(target_os = "macos")]
+            {
+                let explicit_whisper =
+                    !s.whisper_model.is_empty() && Path::new(&s.whisper_model).is_file();
+                try_auto_macos(
+                    explicit_whisper,
+                    cli_ok,
+                    || crate::macos_speech::AppleSpeechEngine::probe(&s.speech_language),
+                    crate::moonshine_speech::MoonshineEngine::probe,
+                    crate::qwen3_asr::Qwen3AsrEngine::probe,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}")))
+            }
+        }
     }
 }
 
@@ -252,11 +383,65 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
     match s.speech_engine {
         SpeechChoice::Transcribe => dll(),
         SpeechChoice::WhisperCli => cli(),
-        SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
+        SpeechChoice::AppleSpeech => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::macos_speech::AppleSpeechEngine::spawn(&s.speech_language)
+                    .map(Speech::AppleSpeech)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Apple SpeechAnalyzer is only available on macOS.".into())
+            }
+        }
+        SpeechChoice::Moonshine => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::moonshine_speech::MoonshineEngine::spawn().map(Speech::Moonshine)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Moonshine v2 Medium is only available on macOS.".into())
+            }
+        }
+        SpeechChoice::Qwen3Asr => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language).map(Speech::Qwen3Asr)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Qwen3-ASR 0.6B is only available on macOS.".into())
+            }
+        }
+        SpeechChoice::Auto => {
+            #[cfg(target_os = "macos")]
+            {
+                let explicit_whisper =
+                    !s.whisper_model.is_empty() && Path::new(&s.whisper_model).is_file();
+                try_auto_macos(
+                    explicit_whisper,
+                    cli,
+                    || {
+                        crate::macos_speech::AppleSpeechEngine::spawn(&s.speech_language)
+                            .map(Speech::AppleSpeech)
+                    },
+                    || crate::moonshine_speech::MoonshineEngine::spawn().map(Speech::Moonshine),
+                    || {
+                        crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language)
+                            .map(Speech::Qwen3Asr)
+                    },
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}")))
+            }
+        }
     }
 }
 
-/// Loads a specific catalog speech model (`PARAKEET_ID` or `whisper:*`) without mutating settings.
+/// Loads a specific catalog speech model (`PARAKEET_ID`, macOS backends, or `whisper:*`) without mutating settings.
 pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech, String> {
     if speech_id == crate::models::PARAKEET_ID {
         return DllEngine::load(
@@ -265,6 +450,38 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
             settings.speech_threads.clamp(1, 32),
         )
         .map(Speech::Dll);
+    }
+    if speech_id == crate::models::APPLE_SPEECH_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::macos_speech::AppleSpeechEngine::spawn(&settings.speech_language)
+                .map(Speech::AppleSpeech);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Apple SpeechAnalyzer is only available on macOS.".into());
+        }
+    }
+    if speech_id == crate::models::MOONSHINE_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::moonshine_speech::MoonshineEngine::spawn().map(Speech::Moonshine);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Moonshine v2 Medium is only available on macOS.".into());
+        }
+    }
+    if speech_id == crate::models::QWEN3_ASR_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::qwen3_asr::Qwen3AsrEngine::spawn(&settings.speech_language)
+                .map(Speech::Qwen3Asr);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Qwen3-ASR 0.6B is only available on macOS.".into());
+        }
     }
     let Some(entry) = crate::models::find_speech_entry(speech_id) else {
         return Err(format!("Unknown speech model: {speech_id}"));
@@ -1594,6 +1811,81 @@ mod tests {
         assert_eq!(total, audio.len());
         for c in chunks {
             assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+        }
+    }
+
+    #[test]
+    fn try_auto_macos_prefers_explicit_whisper_otherwise_apple_then_whisper_then_moonshine_then_qwen() {
+        let pick = try_auto_macos(
+            true,
+            || Ok("whisper"),
+            || Ok("apple"),
+            || Ok("moonshine"),
+            || Ok("qwen"),
+        );
+        assert_eq!(pick.unwrap(), "whisper");
+
+        let pick = try_auto_macos(
+            false,
+            || Ok("whisper"),
+            || Ok("apple"),
+            || Ok("moonshine"),
+            || Ok("qwen"),
+        );
+        assert_eq!(pick.unwrap(), "apple");
+
+        let pick = try_auto_macos(
+            false,
+            || Ok("whisper"),
+            || Err("no apple".into()),
+            || Ok("moonshine"),
+            || Ok("qwen"),
+        );
+        assert_eq!(pick.unwrap(), "whisper");
+
+        let pick = try_auto_macos(
+            false,
+            || Err("no whisper".into()),
+            || Err("no apple".into()),
+            || Ok("moonshine"),
+            || Ok("qwen"),
+        );
+        assert_eq!(pick.unwrap(), "moonshine");
+
+        let pick = try_auto_macos(
+            false,
+            || Err("no whisper".into()),
+            || Err("no apple".into()),
+            || Err("no moonshine".into()),
+            || Ok("qwen"),
+        );
+        assert_eq!(pick.unwrap(), "qwen");
+
+        let err = try_auto_macos::<&str>(
+            false,
+            || Err("no whisper".into()),
+            || Err("no apple".into()),
+            || Err("no moonshine".into()),
+            || Err("no qwen".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "no apple; no whisper; no moonshine; no qwen");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn macos_only_speech_choices_return_clear_errors_on_other_platforms() {
+        for choice in [
+            SpeechChoice::AppleSpeech,
+            SpeechChoice::Moonshine,
+            SpeechChoice::Qwen3Asr,
+        ] {
+            let s = Settings {
+                speech_engine: choice,
+                ..Settings::default()
+            };
+            assert!(probe(&s).unwrap_err().contains("macOS"));
+            assert!(load(&s).err().unwrap().contains("macOS"));
         }
     }
 

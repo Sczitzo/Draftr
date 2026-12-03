@@ -24,6 +24,8 @@ mod insights;
 mod lantern;
 mod lantern_anim;
 mod local_llm;
+#[cfg(target_os = "macos")]
+mod macos_speech;
 mod mark;
 mod mcp;
 mod mechanics;
@@ -31,6 +33,12 @@ mod media_duck;
 mod meeting;
 mod meeting_qa;
 mod models;
+#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+mod moonshine_speech;
+#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+mod qwen3_asr;
 mod release_notes;
 mod scratchpad;
 mod screen_capture;

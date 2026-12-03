@@ -310,6 +310,9 @@ pub enum SpeechChoice {
     Auto,
     Transcribe,
     WhisperCli,
+    AppleSpeech,
+    Moonshine,
+    Qwen3Asr,
 }
 
 impl SpeechChoice {
@@ -318,6 +321,9 @@ impl SpeechChoice {
             SpeechChoice::Auto => "Automatic",
             SpeechChoice::Transcribe => "Parakeet (transcribe runtime)",
             SpeechChoice::WhisperCli => "whisper.cpp program",
+            SpeechChoice::AppleSpeech => "Apple SpeechAnalyzer",
+            SpeechChoice::Moonshine => "Moonshine v2 Medium",
+            SpeechChoice::Qwen3Asr => "Qwen3-ASR 0.6B",
         }
     }
 }

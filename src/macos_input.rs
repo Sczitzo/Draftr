@@ -1359,7 +1359,15 @@ fn is_managed_helper_path(path: &str) -> bool {
     Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name == "whisper-server" || name == "llama-server")
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "whisper-server"
+                    | "llama-server"
+                    | "draftr-apple-speech"
+                    | "draftr-qwen3-asr-server"
+            )
+        })
 }
 
 pub(crate) fn register_child_pid(pid: u32) {
@@ -1494,11 +1502,18 @@ mod macos_tests {
     }
 
     #[test]
-    fn managed_helper_path_check_only_matches_whisper_and_llama_servers() {
+    fn managed_helper_path_check_matches_draftr_managed_helpers_only() {
         assert!(is_managed_helper_path(
             "/opt/homebrew/Cellar/llama.cpp/1.1.0/bin/llama-server"
         ));
         assert!(is_managed_helper_path("/opt/homebrew/bin/whisper-server"));
+        assert!(is_managed_helper_path(
+            "/Users/test/Library/Application Support/Draftr/runtimes/apple-speech/draftr-apple-speech"
+        ));
+        assert!(is_managed_helper_path(
+            "/Users/test/Library/Application Support/Draftr/runtimes/qwen3-asr/draftr-qwen3-asr-server"
+        ));
+        assert!(!is_managed_helper_path("/usr/bin/draftr-apple-speech-other"));
         assert!(!is_managed_helper_path("/usr/bin/ssh"));
         assert!(!is_managed_helper_path(
             "/Applications/Notes.app/Contents/MacOS/Notes"
