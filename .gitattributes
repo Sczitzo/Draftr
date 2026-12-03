@@ -10,3 +10,6 @@
 *.exe binary
 *.dll binary
 *.gguf binary
+
+# Dev-only helper scripts (not shipped); exclude from GitHub language stats
+tools/** linguist-vendored
