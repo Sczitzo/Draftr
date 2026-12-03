@@ -412,7 +412,6 @@ pub struct Core {
     transform_state: Mutex<TransformRunState>,
     meeting_qa_state: Mutex<MeetingQaState>,
     stacked_queue: Arc<OrderedDeliveryQueue<QueuedDelivery>>,
-    #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
     ui_tx: Sender<UiEvent>,
@@ -507,7 +506,6 @@ impl Core {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
-            #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
@@ -8021,7 +8019,6 @@ mod tests {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
-            #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
@@ -8315,7 +8312,6 @@ mod tests {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
-            #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
@@ -8435,7 +8431,6 @@ mod tests {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
-            #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,

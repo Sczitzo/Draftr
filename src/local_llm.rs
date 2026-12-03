@@ -122,12 +122,12 @@ pub fn active_builtin_model_entry(
         })
 }
 
-/// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
+/// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp` (or `~/Library/Application Support/Draftr/runtimes/llama-cpp` on macOS)
 pub fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Draftr").join("runtimes").join("llama-cpp")
+    crate::storage::local_data_base_dir()
+        .join("Draftr")
+        .join("runtimes")
+        .join("llama-cpp")
 }
 
 /// `%APPDATA%\Draftr\models\llm`

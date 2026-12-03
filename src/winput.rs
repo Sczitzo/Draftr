@@ -1982,11 +1982,17 @@ pub use imp::*;
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{Delivery, DeliveryError, Hotkey, Target};
+    use super::{Assessment, Delivery, DeliveryError, Hotkey, Target};
     use crate::engine::Core;
     use std::sync::Arc;
     pub fn vk(_h: Hotkey) -> i32 {
         0
+    }
+    pub fn check_hotkey(_core: &Core, _choice: &str) -> Assessment {
+        ("blocked", "Global hotkeys are not yet supported on this platform.")
+    }
+    pub fn save_hotkey(_core: &Core, _choice: &str, _warning_acknowledged: bool) -> bool {
+        false
     }
     pub fn capture_target() -> Option<Target> {
         None

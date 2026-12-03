@@ -199,8 +199,49 @@ pub fn validate_gemini_model(model: &str) -> Result<String, String> {
     validate_cloud_model_id(model, "Gemini", Some("gemini-"), "gemini-3.5-flash-lite")
 }
 
+fn resolve_app_data_base(
+    override_env: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    xdg_data_home: Option<std::ffi::OsString>,
+    target_macos: bool,
+    target_windows: bool,
+) -> PathBuf {
+    if let Some(dir) = override_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if target_macos {
+        if let Some(h) = home.filter(|v| !v.is_empty()) {
+            return PathBuf::from(h).join("Library").join("Application Support");
+        }
+    } else if !target_windows {
+        if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg);
+        }
+        if let Some(h) = home.filter(|v| !v.is_empty()) {
+            return PathBuf::from(h).join(".local").join("share");
+        }
+    }
+    std::env::temp_dir()
+}
+
+pub fn local_data_base_dir() -> PathBuf {
+    resolve_app_data_base(
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("XDG_DATA_HOME"),
+        cfg!(target_os = "macos"),
+        cfg!(windows),
+    )
+}
+
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = resolve_app_data_base(
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("XDG_DATA_HOME"),
+        cfg!(target_os = "macos"),
+        cfg!(windows),
+    );
     let dir = base.join("Draftr");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -564,7 +605,11 @@ pub fn default_transcribe_dir() -> String {
 }
 
 fn installed_transcribe_dir() -> String {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default()
+    } else {
+        local_data_base_dir()
+    };
     base.join("Draftr").join("runtimes").join("transcribe-0.4.2-cpu-vulkan").to_string_lossy().into_owned()
 }
 
@@ -573,7 +618,10 @@ pub fn default_speech_model() -> String {
 }
 
 fn cached_speech_model() -> String {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join(".cache")
         .join("huggingface")
         .join("hub")
@@ -2035,5 +2083,36 @@ mod tests {
         assert!(empty_warn.is_none());
         assert!(!empty_fresh);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_app_data_base_supports_macos_linux_and_env_overrides() {
+        use std::ffi::OsString;
+        let home = Some(OsString::from("/Users/alice"));
+        let xdg = Some(OsString::from("/custom/xdg"));
+        let env_override = Some(OsString::from("/custom/override"));
+
+        assert_eq!(
+            resolve_app_data_base(env_override.clone(), home.clone(), xdg.clone(), true, false),
+            PathBuf::from("/custom/override")
+        );
+        assert_eq!(
+            resolve_app_data_base(env_override, home.clone(), xdg.clone(), false, true),
+            PathBuf::from("/custom/override")
+        );
+        assert_eq!(
+            resolve_app_data_base(None, home.clone(), xdg.clone(), true, false),
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+        );
+        assert_eq!(
+            resolve_app_data_base(None, home.clone(), xdg, false, false),
+            PathBuf::from("/custom/xdg")
+        );
+        assert_eq!(
+            resolve_app_data_base(None, home, None, false, false),
+            PathBuf::from("/Users/alice").join(".local").join("share")
+        );
     }
 }

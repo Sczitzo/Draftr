@@ -24,6 +24,11 @@ pub fn read() -> [Option<u16>; 4] {
     })
 }
 
+#[cfg(not(windows))]
+pub fn read() -> [Option<u16>; 4] {
+    [None; 4]
+}
+
 pub struct Capture {
     pub token: String,
     pub picked: Option<&'static str>,

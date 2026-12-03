@@ -71,6 +71,108 @@ fn fav_label(f: &Favorite) -> String {
     format!("{name}  ({})", f.uses)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayMenuItemSpec {
+    id: Option<String>,
+    label: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayMenuEntry {
+    Item(TrayMenuItemSpec),
+    Submenu {
+        label: String,
+        items: Vec<TrayMenuItemSpec>,
+    },
+    Separator,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_menu_spec(
+    favs: &[Favorite],
+    has_last_dictation: bool,
+    meeting_active: bool,
+    meeting_summarizing: bool,
+    quiet_mode: bool,
+    local_ai_loaded: bool,
+    exclude_from_capture: bool,
+    dictation_only: bool,
+) -> Vec<TrayMenuEntry> {
+    let item = |id: &str, label: &str, enabled: bool| {
+        TrayMenuEntry::Item(TrayMenuItemSpec {
+            id: Some(id.to_owned()),
+            label: label.to_owned(),
+            enabled,
+        })
+    };
+    let mut entries = vec![item("open", "Open Draftr", true)];
+    if !dictation_only {
+        entries.push(item("lab", "Prompt Lab", true));
+    }
+    entries.push(item("copy_last", "Copy last dictation", has_last_dictation));
+    if !dictation_only {
+        let (meeting_label, meeting_enabled) = if meeting_active {
+            ("Stop & summarize meeting", true)
+        } else if meeting_summarizing {
+            ("Summarizing meeting…", false)
+        } else {
+            ("Start meeting notes", true)
+        };
+        entries.push(item("toggle_meeting", meeting_label, meeting_enabled));
+    }
+    let quiet_label = if quiet_mode {
+        "Quiet mode: On"
+    } else {
+        "Quiet mode: Off"
+    };
+    entries.push(item("toggle_quiet", quiet_label, true));
+    entries.push(item(
+        "unload_local_ai",
+        "Unload local AI (free VRAM)",
+        local_ai_loaded,
+    ));
+    let hide_label = if exclude_from_capture {
+        "Hide from screen share: On"
+    } else {
+        "Hide from screen share: Off"
+    };
+    entries.push(item("toggle_capture_exclude", hide_label, true));
+    if !dictation_only {
+        let items = if favs.is_empty() {
+            vec![TrayMenuItemSpec {
+                id: None,
+                label: "(none saved yet)".to_owned(),
+                enabled: false,
+            }]
+        } else {
+            favs.iter()
+                .enumerate()
+                .map(|(i, f)| TrayMenuItemSpec {
+                    id: Some(format!("fav:{i}")),
+                    label: fav_label(f),
+                    enabled: true,
+                })
+                .collect()
+        };
+        entries.push(TrayMenuEntry::Submenu {
+            label: "Copy favourite".to_owned(),
+            items,
+        });
+    }
+    entries.push(item("settings", "Settings", true));
+    entries.push(TrayMenuEntry::Separator);
+    entries.push(item("quit", "Quit", true));
+    entries
+}
+
+fn make_muda_item(spec: TrayMenuItemSpec) -> MenuItem {
+    match spec.id {
+        Some(id) => MenuItem::with_id(id, spec.label, spec.enabled, None),
+        None => MenuItem::new(spec.label, spec.enabled, None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_menu(
     favs: &[Favorite],
@@ -83,63 +185,32 @@ fn build_menu(
     dictation_only: bool,
 ) -> Menu {
     let menu = Menu::new();
-    let _ = menu.append(&MenuItem::with_id("open", "Open Draftr", true, None));
-    if !dictation_only {
-        let _ = menu.append(&MenuItem::with_id("lab", "Prompt Lab", true, None));
-    }
-    let _ = menu.append(&MenuItem::with_id(
-        "copy_last",
-        "Copy last dictation",
+    for entry in build_menu_spec(
+        favs,
         has_last_dictation,
-        None,
-    ));
-    if !dictation_only {
-        let (meeting_label, meeting_enabled) = if meeting_active {
-            ("Stop & summarize meeting", true)
-        } else if meeting_summarizing {
-            ("Summarizing meeting…", false)
-        } else {
-            ("Start meeting notes", true)
-        };
-        let _ = menu.append(&MenuItem::with_id(
-            "toggle_meeting",
-            meeting_label,
-            meeting_enabled,
-            None,
-        ));
-    }
-    let quiet_label = if quiet_mode {
-        "Quiet mode: On"
-    } else {
-        "Quiet mode: Off"
-    };
-    let _ = menu.append(&MenuItem::with_id("toggle_quiet", quiet_label, true, None));
-    let _ = menu.append(&MenuItem::with_id(
-        "unload_local_ai",
-        "Unload local AI (free VRAM)",
+        meeting_active,
+        meeting_summarizing,
+        quiet_mode,
         local_ai_loaded,
-        None,
-    ));
-    let hide_label = if exclude_from_capture {
-        "Hide from screen share: On"
-    } else {
-        "Hide from screen share: Off"
-    };
-    let _ = menu.append(&MenuItem::with_id("toggle_capture_exclude", hide_label, true, None));
-    if !dictation_only {
-        let sub = Submenu::new("Copy favourite", true);
-        if favs.is_empty() {
-            let _ = sub.append(&MenuItem::new("(none saved yet)", false, None));
-        } else {
-            for (i, f) in favs.iter().enumerate() {
-                let _ = sub.append(&MenuItem::with_id(format!("fav:{i}"), fav_label(f), true, None));
+        exclude_from_capture,
+        dictation_only,
+    ) {
+        match entry {
+            TrayMenuEntry::Item(spec) => {
+                let _ = menu.append(&make_muda_item(spec));
+            }
+            TrayMenuEntry::Submenu { label, items } => {
+                let sub = Submenu::new(label, true);
+                for spec in items {
+                    let _ = sub.append(&make_muda_item(spec));
+                }
+                let _ = menu.append(&sub);
+            }
+            TrayMenuEntry::Separator => {
+                let _ = menu.append(&PredefinedMenuItem::separator());
             }
         }
-        let _ = menu.append(&sub);
     }
-    let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
     menu
 }
 
@@ -273,7 +344,6 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tray_icon::menu::MenuItemKind;
 
     #[test]
     fn build_menu_omits_workspace_items_in_dictation_only_mode() {
@@ -284,12 +354,11 @@ mod tests {
             uses: 2,
         }];
 
-        let full = build_menu(&favs, true, false, false, false, false, false, false);
-        let full_items = full.items();
-        let full_ids: Vec<&str> = full_items
+        let full = build_menu_spec(&favs, true, false, false, false, false, false, false);
+        let full_ids: Vec<&str> = full
             .iter()
-            .filter_map(|item| match item {
-                MenuItemKind::MenuItem(m) => Some(m.id().0.as_str()),
+            .filter_map(|entry| match entry {
+                TrayMenuEntry::Item(spec) => spec.id.as_deref(),
                 _ => None,
             })
             .collect();
@@ -307,14 +376,13 @@ mod tests {
                 "quit",
             ]
         );
-        assert!(full_items.iter().any(|item| matches!(item, MenuItemKind::Submenu(_))));
+        assert!(full.iter().any(|entry| matches!(entry, TrayMenuEntry::Submenu { .. })));
 
-        let dict = build_menu(&favs, true, false, false, false, false, false, true);
-        let dict_items = dict.items();
-        let dict_ids: Vec<&str> = dict_items
+        let dict = build_menu_spec(&favs, true, false, false, false, false, false, true);
+        let dict_ids: Vec<&str> = dict
             .iter()
-            .filter_map(|item| match item {
-                MenuItemKind::MenuItem(m) => Some(m.id().0.as_str()),
+            .filter_map(|entry| match entry {
+                TrayMenuEntry::Item(spec) => spec.id.as_deref(),
                 _ => None,
             })
             .collect();
@@ -330,6 +398,6 @@ mod tests {
                 "quit",
             ]
         );
-        assert!(!dict_items.iter().any(|item| matches!(item, MenuItemKind::Submenu(_))));
+        assert!(!dict.iter().any(|entry| matches!(entry, TrayMenuEntry::Submenu { .. })));
     }
 }
