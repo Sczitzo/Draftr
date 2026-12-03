@@ -255,7 +255,7 @@ fn build_llama_server_args(
 ) -> Vec<String> {
     let ngl = if cpu_fallback { "0" } else { "99" };
     let flash_attn = if cpu_fallback { "off" } else { "on" };
-    vec![
+    let mut args = vec![
         "--model".into(),
         model_path.to_string_lossy().into_owned(),
         "--host".into(),
@@ -273,7 +273,17 @@ fn build_llama_server_args(
         "--parallel".into(),
         "1".into(),
         "--no-webui".into(),
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    if !cpu_fallback {
+        args.extend([
+            "--cache-type-k".into(),
+            "q8_0".into(),
+            "--cache-type-v".into(),
+            "q8_0".into(),
+        ]);
+    }
+    args
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -468,8 +478,11 @@ impl RunningChild {
     }
 
     fn terminate(mut self) {
+        let pid = self.child.id();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        #[cfg(target_os = "macos")]
+        crate::winput::unregister_child_pid(pid);
         // Dropping `_job` closes the Win32 Job handle (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
     }
 }
@@ -810,6 +823,8 @@ fn spawn_and_wait_ready(
     let child = cmd
         .spawn()
         .map_err(|e| format!("could not launch llama-server: {e}"))?;
+    #[cfg(target_os = "macos")]
+    crate::winput::register_child_pid(child.id());
 
     #[cfg(windows)]
     let job = {
@@ -862,6 +877,8 @@ fn wait_for_child_ready(
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) => {
+                #[cfg(target_os = "macos")]
+                crate::winput::unregister_child_pid(child.id());
                 let tail = stderr_ring
                     .as_ref()
                     .map(|ring| read_stderr_tail(ring, &api_key))
@@ -873,8 +890,11 @@ fn wait_for_child_ready(
             }
             Ok(None) => {}
             Err(e) => {
+                let pid = child.id();
                 let _ = child.kill();
                 let _ = child.wait();
+                #[cfg(target_os = "macos")]
+                crate::winput::unregister_child_pid(pid);
                 return Err(format!("could not monitor llama-server: {e}"));
             }
         }
@@ -905,8 +925,11 @@ fn wait_for_child_ready(
         std::thread::sleep(STARTUP_POLL_INTERVAL);
     }
 
+    let pid = child.id();
     let _ = child.kill();
     let _ = child.wait();
+    #[cfg(target_os = "macos")]
+    crate::winput::unregister_child_pid(pid);
     Err("timed out waiting for llama-server /health readiness".into())
 }
 
@@ -989,6 +1012,11 @@ mod tests {
         assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
+        assert!(!cpu_args.iter().any(|a| a == "--cache-type-k"));
+        if cfg!(target_os = "macos") {
+            assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+            assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
+        }
     }
 
     #[test]

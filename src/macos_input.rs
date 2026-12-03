@@ -109,6 +109,7 @@ extern "C" {
 
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
 }
 
@@ -372,7 +373,7 @@ fn post_cmd_key(cg_key: u16) -> Result<(), String> {
         CGEventSetFlags(up, CG_EVENT_FLAG_MASK_COMMAND);
         CGEventPost(CG_HID_EVENT_TAP, down);
     }
-    std::thread::sleep(Duration::from_millis(12));
+    std::thread::sleep(Duration::from_millis(4));
     unsafe {
         CGEventPost(CG_HID_EVENT_TAP, up);
     }
@@ -684,12 +685,14 @@ fn deliver_internal(
         return Err("Your shortcut blocks Cmd+V paste. Your text was kept in Draftr.".into());
     }
     let started = Instant::now();
-    loop {
-        admit_delivery(target, capture_target(), false).map_err(DeliveryError::from)?;
-        if !modifiers_down() || started.elapsed() >= Duration::from_millis(1500) {
-            break;
-        }
+    let mut last_focus_check = Instant::now();
+    admit_delivery(target, capture_target(), false).map_err(DeliveryError::from)?;
+    while modifiers_down() && started.elapsed() < Duration::from_millis(1500) {
         std::thread::sleep(Duration::from_millis(4));
+        if last_focus_check.elapsed() >= Duration::from_millis(40) {
+            admit_delivery(target, capture_target(), false).map_err(DeliveryError::from)?;
+            last_focus_check = Instant::now();
+        }
     }
     admit_delivery(target, capture_target(), modifiers_down()).map_err(DeliveryError::from)?;
 
@@ -1030,7 +1033,7 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
             let mut last_trust_check = Instant::now();
 
             loop {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(8));
 
                 if last_trust_check.elapsed() >= Duration::from_secs(1) {
                     last_trust_check = Instant::now();
@@ -1332,6 +1335,78 @@ pub fn single_instance() -> bool {
     }
 }
 
+static CHILD_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn child_pids_file() -> std::path::PathBuf {
+    crate::storage::data_dir().join("child-pids.txt")
+}
+
+fn persist_child_pids(pids: &[u32]) {
+    let path = child_pids_file();
+    if pids.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let body = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(path, body);
+}
+
+fn is_managed_helper_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "whisper-server" || name == "llama-server")
+}
+
+pub(crate) fn register_child_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut g = CHILD_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.contains(&pid) {
+        g.push(pid);
+        persist_child_pids(&g);
+    }
+}
+
+pub(crate) fn unregister_child_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut g = CHILD_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = g.len();
+    g.retain(|&p| p != pid);
+    if g.len() != before {
+        persist_child_pids(&g);
+    }
+}
+
+pub(crate) fn sweep_orphaned_children() {
+    const SIGTERM: i32 = 15;
+    let path = child_pids_file();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for line in raw.lines() {
+        let Ok(pid) = line.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        if process_path_for_pid(pid).is_some_and(|exe| is_managed_helper_path(&exe)) {
+            unsafe {
+                kill(pid as i32, SIGTERM);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 pub fn take_show_request() -> bool {
     false
 }
@@ -1416,5 +1491,18 @@ mod macos_tests {
     #[test]
     fn pasteboard_change_count_is_readable_on_macos() {
         assert!(clipboard_sequence().is_some());
+    }
+
+    #[test]
+    fn managed_helper_path_check_only_matches_whisper_and_llama_servers() {
+        assert!(is_managed_helper_path(
+            "/opt/homebrew/Cellar/llama.cpp/1.1.0/bin/llama-server"
+        ));
+        assert!(is_managed_helper_path("/opt/homebrew/bin/whisper-server"));
+        assert!(!is_managed_helper_path("/usr/bin/ssh"));
+        assert!(!is_managed_helper_path(
+            "/Applications/Notes.app/Contents/MacOS/Notes"
+        ));
+        assert!(!is_managed_helper_path(""));
     }
 }

@@ -204,6 +204,8 @@ fn main() -> eframe::Result<()> {
         }
         // Only remove leftover .old / stale .new files AFTER confirming sole instance ownership.
         updater::cleanup_update_files();
+        #[cfg(target_os = "macos")]
+        winput::sweep_orphaned_children();
     }
     if let Some(ref uri) = deeplink_uri {
         apply_cold_start_deeplink(uri, &mut opts);

@@ -53,7 +53,14 @@ impl Speech {
 
     /// Whether `live_preview` should also run speculative mid-sentence tail transcription.
     pub fn supports_speculative_tail(&self) -> bool {
-        matches!(self, Speech::Dll(_))
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Speech::Dll(_))
+        }
     }
 
     /// `(max_chunk_samples, search_min_samples)` used by `live_preview` commit cuts.
@@ -1224,6 +1231,9 @@ impl WhisperServerEngine {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("couldn't start whisper-server: {e}"))?;
+        let child_pid = child.id();
+        #[cfg(target_os = "macos")]
+        crate::winput::register_child_pid(child_pid);
 
         #[cfg(windows)]
         let job = {
@@ -1248,6 +1258,8 @@ impl WhisperServerEngine {
         while Instant::now() < deadline {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    #[cfg(target_os = "macos")]
+                    crate::winput::unregister_child_pid(child_pid);
                     let tail = stderr_ring
                         .as_ref()
                         .map(read_whisper_stderr_tail)
@@ -1261,12 +1273,14 @@ impl WhisperServerEngine {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    #[cfg(target_os = "macos")]
+                    crate::winput::unregister_child_pid(child_pid);
                     return Err(format!("couldn't monitor whisper-server: {e}"));
                 }
             }
             if let Ok(resp) = agent.get(&health_url).timeout(Duration::from_secs(1)).call() {
                 if resp.status() == 200 {
-                    return Ok(Self {
+                    let mut srv = Self {
                         server_exe: server_exe.to_path_buf(),
                         model: model.to_path_buf(),
                         threads: threads.clamp(1, 32),
@@ -1276,7 +1290,14 @@ impl WhisperServerEngine {
                         #[cfg(windows)]
                         _job: job,
                         agent,
-                    });
+                    };
+                    // Pre-compile Metal inference kernels once at startup so the first
+                    // user dictation does not pay cold shader/graph compilation latency.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = srv.infer_chunk(&[0.0f32; SAMPLE_RATE / 4], "");
+                    }
+                    return Ok(srv);
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1284,6 +1305,8 @@ impl WhisperServerEngine {
 
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(target_os = "macos")]
+        crate::winput::unregister_child_pid(child_pid);
         let tail = stderr_ring
             .as_ref()
             .map(read_whisper_stderr_tail)
@@ -1375,17 +1398,20 @@ impl WhisperServerEngine {
     }
 
     fn shutdown_child(&mut self) {
+        let pid = self.child.id();
         let _ = self.child.kill();
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                _ => return,
+                _ => break,
             }
         }
+        #[cfg(target_os = "macos")]
+        crate::winput::unregister_child_pid(pid);
     }
 }
 

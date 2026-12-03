@@ -2936,6 +2936,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             );
             if s_warm.cleanup && has_models && !uses_builtin_local_ai(&s_warm) {
                 cleanup::ollama_warm(&s_warm.ollama_url, &s_warm.local_model);
+            } else if s_warm.cleanup && uses_builtin_local_ai(&s_warm) {
+                let target_id = if crate::local_llm::is_installed(&s_warm.local_ai_model_id) {
+                    Some(s_warm.local_ai_model_id.as_str())
+                } else {
+                    crate::local_llm::any_installed_model_id()
+                };
+                if let Some(target_id) = target_id {
+                    let _ = crate::local_llm::supervisor()
+                        .ensure_ready(target_id, s_warm.local_ai_idle_unload_secs);
+                }
             }
         });
         if s.effective_vibe_coding() && !s.vibe_coding_roots.is_empty() {

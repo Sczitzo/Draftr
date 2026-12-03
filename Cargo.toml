@@ -2,6 +2,7 @@
 name = "draftr"
 version = "1.6.2"
 edition = "2021"
+default-run = "draftr"
 authors = ["Sczitzo"]
 description = "Draftr — fast, private, 100% pure-Rust local voice dictation, Command Mode, Prompt Lab, Screen Assistant, and meeting notetaker for Windows."
 license = "MIT"
