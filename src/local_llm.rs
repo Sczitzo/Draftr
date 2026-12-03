@@ -96,6 +96,42 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         disable_thinking: false,
         note: "Higher-capacity 7B model for complex rewrites and long meeting transcripts.",
     },
+    LocalLlmCatalogEntry {
+        id: "granite-4.0-h-1b",
+        name: "IBM Granite 4.0 H-1B (Q4_K_M)",
+        filename: "granite-4.0-h-1b-Q4_K_M.gguf",
+        tier: "Ultra-fast · ~1.4 GB VRAM",
+        disk_mb: 901,
+        est_vram_mb: 1350,
+        download_url: "https://huggingface.co/ibm-granite/granite-4.0-h-1b-GGUF/resolve/main/granite-4.0-h-1b-Q4_K_M.gguf",
+        license: "Apache-2.0",
+        disable_thinking: false,
+        note: "1.5B hybrid Mamba-2 + Transformer model for ultra-fast, low-memory dictation cleanup.",
+    },
+    LocalLlmCatalogEntry {
+        id: "qwen3.5-2b",
+        name: "Qwen 3.5 2B (Q4_K_M)",
+        filename: "Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        tier: "Fast · ~1.9 GB VRAM",
+        disk_mb: 1396,
+        est_vram_mb: 1900,
+        download_url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        license: "Apache-2.0",
+        disable_thinking: true,
+        note: "Compact Qwen 3.5 2B model with thinking disabled for crisp dictation cleanup and transforms.",
+    },
+    LocalLlmCatalogEntry {
+        id: "granite-4.0-h-micro",
+        name: "IBM Granite 4.0 H-Micro (Q4_K_M)",
+        filename: "granite-4.0-h-micro-Q4_K_M.gguf",
+        tier: "Balanced · ~2.5 GB VRAM",
+        disk_mb: 1943,
+        est_vram_mb: 2450,
+        download_url: "https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF/resolve/main/granite-4.0-h-micro-Q4_K_M.gguf",
+        license: "Apache-2.0",
+        disable_thinking: false,
+        note: "3B hybrid Mamba-2 + Transformer model for fast cleanup, Prompt Lab, and rewrites on 8 GB GPUs.",
+    },
 ];
 
 pub fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
@@ -939,9 +975,19 @@ mod tests {
 
     #[test]
     fn catalog_strictly_apache2_and_excludes_qwen25_3b() {
-        assert_eq!(LOCAL_LLM_CATALOG.len(), 3);
+        assert_eq!(LOCAL_LLM_CATALOG.len(), 6);
         let ids: Vec<&str> = LOCAL_LLM_CATALOG.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec!["qwen2.5-1.5b", "qwen3-4b", "qwen2.5-7b"]);
+        assert_eq!(
+            ids,
+            vec![
+                "qwen2.5-1.5b",
+                "qwen3-4b",
+                "qwen2.5-7b",
+                "granite-4.0-h-1b",
+                "qwen3.5-2b",
+                "granite-4.0-h-micro",
+            ]
+        );
 
         for entry in LOCAL_LLM_CATALOG {
             assert_eq!(
@@ -950,8 +996,8 @@ mod tests {
                 entry.id
             );
             assert!(
-                !entry.id.to_ascii_lowercase().contains("3b")
-                    && !entry.filename.to_ascii_lowercase().contains("3b"),
+                !entry.id.to_ascii_lowercase().contains("qwen2.5-3b")
+                    && !entry.filename.to_ascii_lowercase().contains("qwen2.5-3b"),
                 "Qwen2.5-3B must never appear in catalog"
             );
             assert!(entry.download_url.starts_with("https://huggingface.co/"));
@@ -962,6 +1008,9 @@ mod tests {
         assert!(find_catalog_entry("qwen2.5-1.5b").is_some_and(|e| !e.disable_thinking));
         assert!(find_catalog_entry("qwen3-4b").is_some_and(|e| e.disable_thinking));
         assert!(find_catalog_entry("qwen2.5-7b").is_some_and(|e| !e.disable_thinking));
+        assert!(find_catalog_entry("granite-4.0-h-1b").is_some_and(|e| !e.disable_thinking));
+        assert!(find_catalog_entry("qwen3.5-2b").is_some_and(|e| e.disable_thinking));
+        assert!(find_catalog_entry("granite-4.0-h-micro").is_some_and(|e| !e.disable_thinking));
         assert!(find_catalog_entry("qwen2.5-3b").is_none());
         assert_eq!(LLAMA_CPP_LICENSE, "MIT");
         assert_eq!(LLAMA_CPP_WIN_VULKAN_SHA256.len(), 64);
