@@ -936,6 +936,8 @@ mod tests {
 
             let accent_pair = contrast_ratio(p.accent_fg, p.accent);
             assert!(accent_pair >= 4.5, "{name}: accent_fg vs accent = {accent_pair:.2} (< 4.5)");
+            let seg_active_bg = contrast_ratio(p.accent, p.bg);
+            assert!(seg_active_bg >= 3.0, "{name}: accent vs bg (active segment) = {seg_active_bg:.2} (< 3.0)");
 
             for (tag_label, is_you, slot) in [
                 ("thread_you", true, 0u8),

@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.6.4",
+        date: "December 2026",
+        summary: "Prompt Lab Active models panel fix, accessible Target segmented control, and responsive header/banner polish",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Fixed Prompt Lab Active models overlap",
+                detail: "Replaced overlapping header pills and Configure in Settings button with a clean two-band layout, inline role warnings, and More settings… navigation.",
+            },
+            ReleaseHighlight {
+                title: "Accessible Target segmented control across all 18 themes",
+                detail: "Added a framed Auto / Coding / General segmented control with crisp inside focus rings and WCAG-AA active contrast on every light, dark, and high-contrast theme.",
+            },
+            ReleaseHighlight {
+                title: "Responsive Prompt Lab header and banner hardening",
+                detail: "Clamps long model names in the Prompt Lab header and keeps Library undo and recovery banners free of overlap down to Compact 480 px and zoomed widths.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.6.3",
         date: "December 2026",
         summary: "Gemini Prompt Lab output-limit fix, OpenAI gpt-4.1 compatibility, and leaner Prompt Lab backend",

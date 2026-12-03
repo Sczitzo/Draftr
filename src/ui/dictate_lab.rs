@@ -2824,7 +2824,12 @@ fn render_lab_header(
                 actions.push(UiAction::LabNewDraft);
             }
             let toggle = models_dropdown_btn(ui, p, &models_btn_label, state.show_models_popover);
-            if toggle.on_hover_text("View active Prompt Lab target and models").clicked() {
+            if toggle
+                .on_hover_text(format!(
+                    "{models_btn_label}\nClick to change Prompt Lab target and models"
+                ))
+                .clicked()
+            {
                 state.show_models_popover = !state.show_models_popover;
             }
         });
@@ -2855,13 +2860,16 @@ fn models_dropdown_btn(
     expanded: bool,
 ) -> egui::Response {
     let font_id = FontId::proportional(13.0);
-    let text_col = if expanded { p.fg } else { p.muted };
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id, text_col));
+    let base_col = if expanded { p.fg } else { p.muted };
     let pad_l = 12.0_f32;
     let gap_chev = 7.0_f32;
     let chev_w = 8.0_f32;
     let pad_r = 10.0_f32;
-    let btn_w = pad_l + galley.size().x + gap_chev + chev_w + pad_r;
+    let max_btn_w = (ui.available_width() - 4.0).max(120.0);
+    let max_text_w = (max_btn_w - pad_l - gap_chev - chev_w - pad_r).max(40.0);
+    let probe_galley =
+        widgets::layout_clipped_legend(ui.painter(), label, font_id.clone(), base_col, max_text_w);
+    let btn_w = (pad_l + probe_galley.size().x + gap_chev + chev_w + pad_r).min(max_btn_w);
     let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let hovered = resp.hovered();
@@ -2882,6 +2890,12 @@ fn models_dropdown_btn(
     ui.painter()
         .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
     let draw_col = if expanded || hovered { p.fg } else { p.muted };
+    let galley = if draw_col == base_col {
+        probe_galley
+    } else {
+        ui.painter()
+            .layout_no_wrap(probe_galley.text().to_owned(), font_id, draw_col)
+    };
     let text_pos = pos2(
         rect.left() + pad_l,
         rect.center().y - galley.size().y * 0.5,
@@ -2898,6 +2912,247 @@ fn models_dropdown_btn(
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_target_segmented_control(
+    ui: &mut Ui,
+    p: &Palette,
+    current: PromptTarget,
+    enabled: bool,
+) -> Option<PromptTarget> {
+    let mut picked = None;
+    let avail_w = ui.available_width().max(132.0);
+    let seg_w = ((avail_w - 10.0) / 3.0).clamp(44.0, 70.0);
+    Frame::default()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (tgt, lbl) in [
+                    (PromptTarget::Auto, "Auto"),
+                    (PromptTarget::ClaudeCode, "Coding"),
+                    (PromptTarget::General, "General"),
+                ] {
+                    let selected = current == tgt;
+                    let (rect, mut resp) = ui.allocate_exact_size(vec2(seg_w, 28.0), Sense::click());
+                    if !enabled {
+                        resp.flags
+                            .remove(egui::response::Flags::ENABLED | egui::response::Flags::HOVERED);
+                    }
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::RadioButton,
+                            enabled,
+                            selected,
+                            lbl,
+                        )
+                    });
+                    let hovered = enabled && resp.hovered();
+                    let (fill, stroke, text_col) = if !enabled {
+                        if selected {
+                            (
+                                p.disabled_btn_fill(),
+                                Stroke::new(1.0_f32, p.line_soft()),
+                                p.disabled_btn_fg(),
+                            )
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.disabled_btn_fg())
+                        }
+                    } else if selected {
+                        (p.accent, Stroke::NONE, p.accent_fg)
+                    } else if hovered {
+                        (p.surface2, Stroke::NONE, p.fg)
+                    } else {
+                        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(6), fill);
+                    if stroke != Stroke::NONE {
+                        painter.rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
+                    }
+                    let font = if selected {
+                        FontId::new(12.5, FontFamily::Name("semibold".into()))
+                    } else {
+                        FontId::proportional(12.5)
+                    };
+                    let gal = widgets::layout_clipped_legend(
+                        painter,
+                        lbl,
+                        font,
+                        text_col,
+                        (seg_w - 10.0).max(24.0),
+                    );
+                    painter.galley(
+                        pos2(rect.center().x - gal.size().x * 0.5, rect.center().y - gal.size().y * 0.5),
+                        gal,
+                        text_col,
+                    );
+                    if resp.has_focus() {
+                        let focus_col = if selected { p.fg } else { p.accent };
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(2.0_f32, focus_col),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if enabled {
+                        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    let resp = resp.on_hover_text(tgt.label());
+                    if enabled && resp.clicked() && !selected {
+                        picked = Some(tgt);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+fn target_caption(target: PromptTarget) -> &'static str {
+    match target {
+        PromptTarget::Auto => "Detects coding vs. general from your draft",
+        PromptTarget::ClaudeCode => "Tailored for coding agents and technical specs",
+        PromptTarget::General => "Structured for general writing and analysis",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_role_block(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    role_title: &str,
+    provider: PromptProvider,
+    local_model: &str,
+    col_w: f32,
+    is_writing: bool,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let warn = crate::ui::provider_warning(
+        provider,
+        view.settings.cloud_enabled,
+        view.api_keys_present,
+    );
+    let ollama_offline = !view.ollama_available && provider == PromptProvider::Local;
+    ui.horizontal_wrapped(|ui| {
+        ui.set_min_height(20.0);
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        let heading_col = if busy { p.muted } else { p.fg };
+        ui.label(RichText::new(role_title).size(12.0).strong().color(heading_col));
+        if let Some((warn_txt, is_missing_key)) = warn {
+            widgets::badge(
+                ui,
+                p,
+                warn_txt,
+                Some(if is_missing_key { p.rec } else { p.amber }),
+            );
+        }
+        if ollama_offline {
+            widgets::badge(ui, p, "Ollama offline", Some(p.amber));
+        }
+    });
+
+    ui.add_space(4.0);
+    let prov_w = 112.0_f32.min((col_w * 0.42).max(96.0));
+    let model_w = (col_w - prov_w - 8.0).clamp(110.0, 240.0);
+    let prov_id = if is_writing {
+        "lab_pop_writing_provider"
+    } else {
+        "lab_pop_checking_provider"
+    };
+    let local_id = if is_writing {
+        "lab_pop_writing_model"
+    } else {
+        "lab_pop_checking_model"
+    };
+    let cloud_id = if is_writing {
+        "lab_pop_writing_cloud_model"
+    } else {
+        "lab_pop_checking_cloud_model"
+    };
+
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let prov_lbl = provider.label();
+            widgets::bounded_combo(
+                ui,
+                prov_id,
+                prov_lbl,
+                Some(prov_lbl),
+                prov_w,
+                |ui| {
+                    for prov in PromptProvider::ALL {
+                        if ui
+                            .selectable_label(provider == prov, prov.label())
+                            .clicked()
+                            && provider != prov
+                        {
+                            actions.push(if is_writing {
+                                UiAction::SetPromptEngine(prov)
+                            } else {
+                                UiAction::SetPromptJudge(prov)
+                            });
+                        }
+                    }
+                },
+            );
+
+            if provider == PromptProvider::Local {
+                if !view.models.is_empty() {
+                    widgets::bounded_combo(
+                        ui,
+                        local_id,
+                        local_model,
+                        Some(local_model),
+                        model_w,
+                        |ui| {
+                            for m in view.models {
+                                if ui.selectable_label(local_model == m, m).clicked()
+                                    && local_model != m
+                                {
+                                    actions.push(if is_writing {
+                                        UiAction::SetEngineLocalModel(m.clone())
+                                    } else {
+                                        UiAction::SetJudgeLocalModel(m.clone())
+                                    });
+                                }
+                            }
+                        },
+                    );
+                } else if !local_model.trim().is_empty() {
+                    ui.allocate_ui_with_layout(
+                        vec2(model_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(model_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(local_model).size(12.0).color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(local_model);
+                        },
+                    );
+                }
+            } else {
+                render_lab_cloud_model_combo(
+                    ui,
+                    cloud_id,
+                    provider,
+                    view.settings,
+                    model_w,
+                    actions,
+                );
+            }
+        });
+    });
 }
 
 fn render_models_popover(
@@ -2918,177 +3173,165 @@ fn render_models_popover(
     } else {
         view.settings.judge_local_model.as_str()
     };
-    let writing = provider_model_summary(view.settings.prompt_engine, engine_local, view.settings);
-    let checking = provider_model_summary(view.settings.prompt_judge, judge_local, view.settings);
+
     widgets::frame_titled(ui, p, "Active models", None, false, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            widgets::badge(ui, p, view.settings.prompt_target.label(), Some(p.accent));
-            widgets::badge(ui, p, &format!("Writing: {writing}"), None);
-            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
-                view.settings.prompt_engine,
-                view.settings.cloud_enabled,
-                view.api_keys_present,
-            ) {
-                widgets::badge(
-                    ui,
-                    p,
-                    &format!("Writing: {warn}"),
-                    Some(if is_missing_key { p.rec } else { p.amber }),
-                );
-            }
-            widgets::badge(ui, p, &format!("Checking: {checking}"), None);
-            if let Some((warn, is_missing_key)) = crate::ui::provider_warning(
-                view.settings.prompt_judge,
-                view.settings.cloud_enabled,
-                view.api_keys_present,
-            ) {
-                widgets::badge(
-                    ui,
-                    p,
-                    &format!("Checking: {warn}"),
-                    Some(if is_missing_key { p.rec } else { p.amber }),
-                );
-            }
-            if !view.ollama_available
-                && (view.settings.prompt_engine == PromptProvider::Local
-                    || view.settings.prompt_judge == PromptProvider::Local)
+        let avail_w = ui.available_width().max(220.0);
+        let wide_header = avail_w >= 510.0;
+        let two_col_models = avail_w >= 580.0;
+
+        let click_more = |ui: &mut Ui, state: &mut LabUiState, actions: &mut Vec<UiAction>| {
+            if widgets::secondary_btn(ui, p, "More settings…", true)
+                .on_hover_text("Open API keys and advanced Prompt Lab settings")
+                .clicked()
             {
-                widgets::badge(ui, p, "Ollama offline", Some(p.amber));
+                state.show_models_popover = false;
+                actions.push(UiAction::OpenSettingsSection(SettingsSection::PromptLab));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        };
+        let click_close = |ui: &mut Ui, state: &mut LabUiState| {
+            if widgets::ghost_btn(ui, p, "Close", true)
+                .on_hover_text("Close (Esc)")
+                .clicked()
+            {
+                state.show_models_popover = false;
+            }
+        };
+
+        let target_label_col = if busy { p.muted } else { p.fg };
+        let render_target_group = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
+            ui.label(RichText::new("Target").size(12.5).strong().color(target_label_col));
+            if let Some(next_tgt) =
+                render_target_segmented_control(ui, p, view.settings.prompt_target, !busy)
+            {
+                actions.push(UiAction::SetPromptTarget(next_tgt));
+            }
+        };
+
+        // Band 1: Target segmented control (+ header actions on wide layouts)
+        if avail_w >= 300.0 {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if widgets::ghost_btn(ui, p, "Close", true).clicked() {
-                    state.show_models_popover = false;
-                }
-                if widgets::secondary_btn(ui, p, "Configure in Settings →", true).clicked() {
-                    state.show_models_popover = false;
-                    actions.push(UiAction::OpenSettingsSection(SettingsSection::PromptLab));
+                render_target_group(ui, actions);
+                if wide_header {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        click_close(ui, state);
+                        click_more(ui, state, actions);
+                    });
                 }
             });
-        });
+        } else {
+            ui.label(RichText::new("Target").size(12.5).strong().color(target_label_col));
+            ui.add_space(4.0);
+            if let Some(next_tgt) =
+                render_target_segmented_control(ui, p, view.settings.prompt_target, !busy)
+            {
+                actions.push(UiAction::SetPromptTarget(next_tgt));
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(target_caption(view.settings.prompt_target))
+                    .size(11.5)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
 
         ui.add_space(8.0);
-        widgets::hline(ui, p);
+        widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.label(RichText::new("Target:").size(12.0).color(p.muted));
-                for (tgt, lbl) in [
-                    (PromptTarget::Auto, "Auto"),
-                    (PromptTarget::ClaudeCode, "Coding"),
-                    (PromptTarget::General, "General"),
-                ] {
-                    let selected = view.settings.prompt_target == tgt;
-                    let resp = ui
-                        .selectable_label(
-                            selected,
-                            RichText::new(lbl).size(12.0).color(if selected { p.fg } else { p.muted }),
-                        )
-                        .on_hover_text(tgt.label());
-                    if resp.clicked() && !selected {
-                        actions.push(UiAction::SetPromptTarget(tgt));
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                ui.label(RichText::new("Writing:").size(12.0).color(p.muted));
-                let w_prov_lbl = view.settings.prompt_engine.label();
-                widgets::bounded_combo(
-                    ui,
-                    "lab_pop_writing_provider",
-                    w_prov_lbl,
-                    Some(w_prov_lbl),
-                    120.0,
+        // Band 2: Writing & Checking selectors
+        if two_col_models {
+            let gap = 16.0_f32;
+            let col_w = ((avail_w - gap) * 0.5).max(240.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    vec2(col_w, 0.0),
+                    Layout::top_down(Align::Min),
                     |ui| {
-                        for prov in PromptProvider::ALL {
-                            if ui
-                                .selectable_label(view.settings.prompt_engine == prov, prov.label())
-                                .clicked()
-                                && view.settings.prompt_engine != prov
-                            {
-                                actions.push(UiAction::SetPromptEngine(prov));
-                            }
-                        }
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
+                        render_model_role_block(
+                            ui,
+                            p,
+                            view,
+                            "Writing",
+                            view.settings.prompt_engine,
+                            engine_local,
+                            col_w,
+                            true,
+                            busy,
+                            actions,
+                        );
                     },
                 );
-                if view.settings.prompt_engine == PromptProvider::Local && !view.models.is_empty() {
-                    widgets::bounded_combo(
-                        ui,
-                        "lab_pop_writing_model",
-                        engine_local,
-                        Some(engine_local),
-                        145.0,
-                        |ui| {
-                            for m in view.models {
-                                if ui.selectable_label(engine_local == m, m).clicked() && engine_local != m {
-                                    actions.push(UiAction::SetEngineLocalModel(m.clone()));
-                                }
-                            }
-                        },
-                    );
-                } else if view.settings.prompt_engine != PromptProvider::Local {
-                    render_lab_cloud_model_combo(
-                        ui,
-                        "lab_pop_writing_cloud_model",
-                        view.settings.prompt_engine,
-                        view.settings,
-                        actions,
-                    );
-                }
-
-                ui.add_space(6.0);
-                ui.label(RichText::new("Checking:").size(12.0).color(p.muted));
-                let c_prov_lbl = view.settings.prompt_judge.label();
-                widgets::bounded_combo(
-                    ui,
-                    "lab_pop_checking_provider",
-                    c_prov_lbl,
-                    Some(c_prov_lbl),
-                    120.0,
+                ui.allocate_ui_with_layout(
+                    vec2(col_w, 0.0),
+                    Layout::top_down(Align::Min),
                     |ui| {
-                        for prov in PromptProvider::ALL {
-                            if ui
-                                .selectable_label(view.settings.prompt_judge == prov, prov.label())
-                                .clicked()
-                                && view.settings.prompt_judge != prov
-                            {
-                                actions.push(UiAction::SetPromptJudge(prov));
-                            }
-                        }
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
+                        render_model_role_block(
+                            ui,
+                            p,
+                            view,
+                            "Checking",
+                            view.settings.prompt_judge,
+                            judge_local,
+                            col_w,
+                            false,
+                            busy,
+                            actions,
+                        );
                     },
                 );
-                if view.settings.prompt_judge == PromptProvider::Local && !view.models.is_empty() {
-                    widgets::bounded_combo(
-                        ui,
-                        "lab_pop_checking_model",
-                        judge_local,
-                        Some(judge_local),
-                        145.0,
-                        |ui| {
-                            for m in view.models {
-                                if ui.selectable_label(judge_local == m, m).clicked() && judge_local != m {
-                                    actions.push(UiAction::SetJudgeLocalModel(m.clone()));
-                                }
-                            }
-                        },
-                    );
-                } else if view.settings.prompt_judge != PromptProvider::Local {
-                    render_lab_cloud_model_combo(
-                        ui,
-                        "lab_pop_checking_cloud_model",
-                        view.settings.prompt_judge,
-                        view.settings,
-                        actions,
-                    );
-                }
             });
-        });
+        } else {
+            render_model_role_block(
+                ui,
+                p,
+                view,
+                "Writing",
+                view.settings.prompt_engine,
+                engine_local,
+                avail_w,
+                true,
+                busy,
+                actions,
+            );
+            ui.add_space(10.0);
+            render_model_role_block(
+                ui,
+                p,
+                view,
+                "Checking",
+                view.settings.prompt_judge,
+                judge_local,
+                avail_w,
+                false,
+                busy,
+                actions,
+            );
+        }
+
+        // Band 3: Compact footer actions when header is narrow
+        if !wide_header {
+            ui.add_space(10.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                click_more(ui, state, actions);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    click_close(ui, state);
+                });
+            });
+        }
     });
 }
 
@@ -3165,30 +3408,35 @@ fn render_favorites_panel(
     widgets::frame_titled(ui, p, "Library", Some(&count_badge), false, |ui| {
         let mut clear_undo = false;
         if let Some((_, ref removed)) = state.last_removed_favorite {
-            Frame::default()
-                .fill(blend(p.surface, p.amber, if p.dark { 0.12 } else { 0.08 }))
-                .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(
-                            RichText::new(format!("Removed “{}”", removed.name))
-                                .size(12.5)
-                                .color(p.amber),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
-                                clear_undo = true;
-                            }
-                            if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
-                                actions.push(UiAction::LabUndoDeleteFavorite);
-                            }
-                        });
-                    });
-                });
+            let msg = format!("Removed “{}”", removed.name);
+            render_tinted_action_banner(
+                ui,
+                p,
+                p.amber,
+                CornerRadius::same(8),
+                Margin::symmetric(10, 7),
+                &msg,
+                false,
+                true,
+                |ui, rtl| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if rtl {
+                        if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                            clear_undo = true;
+                        }
+                        if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                            actions.push(UiAction::LabUndoDeleteFavorite);
+                        }
+                    } else {
+                        if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                            actions.push(UiAction::LabUndoDeleteFavorite);
+                        }
+                        if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                            clear_undo = true;
+                        }
+                    }
+                },
+            );
             ui.add_space(8.0);
         }
         if clear_undo {
@@ -3239,7 +3487,7 @@ fn render_favorites_panel(
                         widgets::hline(ui, p);
                         ui.add_space(6.0);
                     }
-                    ui.horizontal(|ui| {
+                    let render_fav_meta = |ui: &mut Ui| {
                         ui.label(RichText::new(&fav.name).size(14.0).strong().color(p.fg));
                         if fav.uses > 0 {
                             widgets::badge(ui, p, &format!("{} uses", fav.uses), None);
@@ -3247,22 +3495,59 @@ fn render_favorites_panel(
                         if !fav.when.is_empty() {
                             ui.label(RichText::new(&fav.when).size(11.5).color(p.faint));
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::danger_btn(ui, p, "Delete", true).clicked() {
-                                actions.push(UiAction::LabDeleteFavorite(idx));
+                    };
+                    let mut render_fav_actions = |ui: &mut Ui, rtl: bool| {
+                        let buttons = |ui: &mut Ui,
+                                       state: &mut LabUiState,
+                                       actions: &mut Vec<UiAction>,
+                                       do_delete: bool| {
+                            if do_delete {
+                                if widgets::danger_btn(ui, p, "Delete", true).clicked() {
+                                    actions.push(UiAction::LabDeleteFavorite(idx));
+                                }
+                            } else if widgets::secondary_btn(ui, p, "Load", true).clicked() {
+                                actions.push(UiAction::LabLoadFavorite(idx));
+                                state.show_library = false;
                             }
+                        };
+                        if rtl {
+                            buttons(ui, state, actions, true);
                             if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
                                 actions.push(UiAction::CopyText(
                                     fav.text.clone(),
                                     "Copied favorite",
                                 ));
                             }
-                            if widgets::secondary_btn(ui, p, "Load", true).clicked() {
-                                actions.push(UiAction::LabLoadFavorite(idx));
-                                state.show_library = false;
+                            buttons(ui, state, actions, false);
+                        } else {
+                            buttons(ui, state, actions, false);
+                            if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
+                                actions.push(UiAction::CopyText(
+                                    fav.text.clone(),
+                                    "Copied favorite",
+                                ));
                             }
+                            buttons(ui, state, actions, true);
+                        }
+                    };
+                    if ui.available_width() >= 420.0 {
+                        ui.horizontal(|ui| {
+                            render_fav_meta(ui);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                render_fav_actions(ui, true);
+                            });
                         });
-                    });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            render_fav_meta(ui);
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            render_fav_actions(ui, false);
+                        });
+                    }
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(clip_text(&fav.text, 160))
@@ -4310,35 +4595,18 @@ fn render_lab_status_bars(
         if top_space {
             ui.add_space(8.0);
         }
-        Frame::default()
-            .fill(blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 }))
-            .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    ui.label(
-                        RichText::new(&state.status_note)
-                            .size(12.5)
-                            .strong()
-                            .color(tone),
-                    );
-                    if show_view_recovery {
-                        let toggle_lbl = if state.show_recovery {
-                            "Hide recovery"
-                        } else {
-                            "View recovery"
-                        };
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::secondary_btn(ui, p, toggle_lbl, true).clicked() {
-                                state.show_recovery = !state.show_recovery;
-                            }
-                        });
-                    }
-                });
-            });
+        let action_label = if show_view_recovery {
+            Some(if state.show_recovery {
+                "Hide recovery"
+            } else {
+                "View recovery"
+            })
+        } else {
+            None
+        };
+        if render_status_action_banner(ui, p, tone, &state.status_note, action_label) {
+            state.show_recovery = !state.show_recovery;
+        }
         return;
     }
 
@@ -4357,34 +4625,96 @@ fn render_lab_status_bars(
         if top_space {
             ui.add_space(8.0);
         }
-        Frame::default()
-            .fill(blend(p.surface, p.amber, if p.dark { 0.12 } else { 0.08 }))
-            .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    ui.label(
-                        RichText::new(rec_msg)
-                            .size(12.5)
-                            .strong()
-                            .color(p.amber),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::secondary_btn(ui, p, toggle_lbl, true).clicked() {
-                            state.show_recovery = !state.show_recovery;
-                        }
-                    });
-                });
-            });
+        if render_status_action_banner(ui, p, p.amber, &rec_msg, Some(toggle_lbl)) {
+            state.show_recovery = !state.show_recovery;
+        }
         return;
     }
 
     if top_space && has_fresh_grade {
         render_resting_gap_summary(ui, p, state, is_paste_ready);
     }
+}
+
+fn render_status_action_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    tone: Color32,
+    message: &str,
+    action_label: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    render_tinted_action_banner(
+        ui,
+        p,
+        tone,
+        CornerRadius::same(9),
+        Margin::symmetric(12, 8),
+        message,
+        true,
+        action_label.is_some(),
+        |ui, _rtl| {
+            if let Some(btn_lbl) = action_label {
+                if widgets::secondary_btn(ui, p, btn_lbl, true).clicked() {
+                    clicked = true;
+                }
+            }
+        },
+    );
+    clicked
+}
+
+/// Tinted banner that measures right-aligned actions first so the wrapping label automatically
+/// uses the exact remaining width (stacking below `340 px` to prevent narrow overlap).
+#[allow(clippy::too_many_arguments)]
+fn render_tinted_action_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    tone: Color32,
+    corner_radius: CornerRadius,
+    inner_margin: Margin,
+    message: &str,
+    bold_msg: bool,
+    has_actions: bool,
+    mut add_actions: impl FnMut(&mut Ui, bool),
+) {
+    Frame::default()
+        .fill(blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 }))
+        .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
+        .corner_radius(corner_radius)
+        .inner_margin(inner_margin)
+        .show(ui, |ui| {
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            let mut text = RichText::new(message).size(12.5).color(tone);
+            if bold_msg {
+                text = text.strong();
+            }
+            if has_actions && inner_w >= 340.0 {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    add_actions(ui, true);
+                    ui.add_space(8.0);
+                    let text_w = ui.available_width().max(110.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.set_max_width(text_w);
+                            ui.add(egui::Label::new(text).wrap());
+                        },
+                    );
+                });
+            } else if has_actions {
+                ui.add(egui::Label::new(text).wrap());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    add_actions(ui, false);
+                });
+            } else {
+                ui.add(egui::Label::new(text).wrap());
+            }
+        });
 }
 
 fn render_resting_gap_summary(
@@ -5931,15 +6261,18 @@ fn render_lab_cloud_model_combo(
     id: &str,
     provider: PromptProvider,
     settings: &Settings,
+    width: f32,
     actions: &mut Vec<UiAction>,
-) {
+) -> Response {
     let (current, presets): (&str, &[(&str, &str)]) = match provider {
-        PromptProvider::Local => return,
+        PromptProvider::Local => {
+            return ui.allocate_response(Vec2::ZERO, Sense::hover());
+        }
         PromptProvider::Anthropic => (settings.claude_model.as_str(), CLAUDE_MODEL_PRESETS),
         PromptProvider::OpenAi => (settings.openai_model.as_str(), OPENAI_MODEL_PRESETS),
         PromptProvider::Gemini => (settings.gemini_model.as_str(), GEMINI_MODEL_PRESETS),
     };
-    widgets::bounded_combo(ui, id, current, Some(current), 160.0, |ui| {
+    widgets::bounded_combo(ui, id, current, Some(current), width, |ui| {
         for &(model_id, label) in presets {
             if ui.selectable_label(current == model_id, label).clicked() && current != model_id {
                 match provider {
@@ -5957,7 +6290,8 @@ fn render_lab_cloud_model_combo(
                 }
             }
         }
-    });
+    })
+    .response
 }
 
 fn provider_model_summary(
@@ -8461,19 +8795,6 @@ mod tests {
             deeplink_os_registered: false,
         };
 
-        fn collect_text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
-            match shape {
-                egui::epaint::Shape::Text(t) => {
-                    out.push((
-                        t.galley.text().to_owned(),
-                        t.galley.rect.translate(t.pos.to_vec2()),
-                    ));
-                }
-                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_text_rects(s, out)),
-                _ => {}
-            }
-        }
-
         for (width, height) in [(920.0_f32, 720.0_f32), (480.0_f32, 760.0_f32)] {
             // Viewport check at exact 920x720 / 480x760 for horizontal overflow & above-fold controls
             let mut dictate_ui = DictateUiState::default();
@@ -8680,5 +9001,496 @@ mod tests {
             actions.iter().any(|a| matches!(a, UiAction::MicQuizOpen)),
             "Clicking Mic test must emit UiAction::MicQuizOpen, got {actions:?}"
         );
+    }
+
+    fn collect_text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                let bounds = if t.galley.mesh_bounds.is_positive() {
+                    t.galley.mesh_bounds
+                } else {
+                    t.galley.rect
+                };
+                out.push((
+                    t.galley.text().to_owned(),
+                    bounds.translate(t.pos.to_vec2()),
+                ));
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_text_rects(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn models_popover_controls_never_overlap_across_widths() {
+        struct LabViewFixture {
+            snap: crate::app::Snap,
+            levels: std::collections::VecDeque<f32>,
+            history_stats: crate::ui::HistoryStatsView,
+            model_status: crate::ui::ModelStatusSnapshot,
+            update_status: crate::updater::UpdateSnapshot,
+            file_import: crate::engine::FileImportSnapshot,
+            favorites: Vec<crate::storage::Favorite>,
+            retained: Vec<(String, String)>,
+        }
+
+        impl LabViewFixture {
+            fn new() -> Self {
+                Self {
+                    snap: crate::app::Snap {
+                        phase: Phase::Idle,
+                        started: None,
+                        generation: 0,
+                        anchor: 0,
+                        engine: EngineState::Ready("Parakeet".into()),
+                        status: String::new(),
+                        live_text: String::new(),
+                        live_note: String::new(),
+                        recording_error: String::new(),
+                        outcome: None,
+                    },
+                    levels: std::collections::VecDeque::new(),
+                    history_stats: crate::ui::HistoryStatsView::default(),
+                    model_status: crate::ui::ModelStatusSnapshot::default(),
+                    update_status: crate::updater::UpdateSnapshot::default(),
+                    file_import: crate::engine::FileImportSnapshot::default(),
+                    favorites: vec![crate::storage::Favorite {
+                        name: "Bug triage".into(),
+                        text: "Investigate root cause and write regression test.".into(),
+                        when: "12:00".into(),
+                        uses: 2,
+                    }],
+                    retained: vec![("v2".into(), "Retained draft content".into())],
+                }
+            }
+
+            fn view<'a>(
+                &'a self,
+                settings: &'a crate::storage::Settings,
+                local_models: &'a [String],
+                ollama_available: bool,
+                api_keys_present: (bool, bool, bool),
+            ) -> UiView<'a> {
+                UiView {
+                    page: Page::Lab,
+                    settings,
+                    snap: &self.snap,
+                    levels: &self.levels,
+                    history: &[],
+                    history_stats: &self.history_stats,
+                    favorites: &self.favorites,
+                    vocab_suggestions: &[],
+                    models: local_models,
+                    ollama_available,
+                    mics: &[],
+                    model_status: &self.model_status,
+                    update_status: &self.update_status,
+                    api_keys_present,
+                    elevenlabs_key_present: false,
+                    hotkey_display: "Ctrl + Space",
+                    hotkey_parts: &[],
+                    demo_recording: false,
+                    demo_score_tooltip: false,
+                    retained: &self.retained,
+                    clipboard_recovery: false,
+                    assistant_reply: None,
+                    assistant_speaking: false,
+                    meeting_active: false,
+                    file_import: &self.file_import,
+                    toast: None,
+                    time_secs: 0.0,
+                    dictionary: &crate::ui::test_stores().dictionary,
+                    folders: &crate::ui::test_stores().folders,
+                    scratchpad: &crate::ui::test_stores().scratchpad,
+                    tasks_store: &crate::ui::test_stores().tasks_store,
+                    unified_tasks: &crate::ui::test_stores().unified_tasks,
+                    transforms: &crate::ui::test_stores().transforms,
+                    transform_run: &crate::ui::test_stores().transform_run,
+                    style_profile: &crate::ui::test_stores().style_profile,
+                    insights_report: &crate::ui::test_stores().insights_report,
+                    voice_profile: &crate::ui::test_stores().voice_profile,
+                    voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                    meeting_templates: &crate::ui::test_stores().meeting_templates,
+                    meeting_skills: &crate::ui::test_stores().meeting_skills,
+                    meeting_qa: &crate::ui::test_stores().meeting_qa,
+                    local_llm_status: &crate::ui::test_stores().local_llm_status,
+                    installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+                    vibe_stats: &crate::ui::test_stores().vibe_stats,
+                    active_call: None,
+                    tour_registry: &crate::ui::test_stores().tour_registry,
+                    checklist: &crate::ui::test_stores().checklist,
+                    mic_quiz: &crate::ui::test_stores().mic_quiz,
+                    stacked_in_flight: 0,
+                    deeplink_os_registered: false,
+                }
+            }
+        }
+
+        fn assert_painted_texts_clean(
+            out: &egui::FullOutput,
+            width: f32,
+            label: &str,
+        ) -> Vec<(String, Rect)> {
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_rects(&clipped.shape, &mut texts);
+            }
+            assert!(!texts.is_empty(), "{label}: expected painted text shapes");
+            for (txt, rect) in &texts {
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= width + 1.0,
+                    "{label}: `{txt}` ({rect:?}) overflowed viewport width {width}"
+                );
+            }
+            for i in 0..texts.len() {
+                for j in (i + 1)..texts.len() {
+                    let (a_txt, a_rect) = &texts[i];
+                    let (b_txt, b_rect) = &texts[j];
+                    let overlap = a_rect.intersect(*b_rect);
+                    assert!(
+                        !overlap.is_positive(),
+                        "{label}: `{a_txt}` ({a_rect:?}) overlapped `{b_txt}` ({b_rect:?})"
+                    );
+                }
+            }
+            texts
+        }
+
+        let fx = LabViewFixture::new();
+        let populated_models = vec!["qwen3:8b".to_owned(), "llama3.1:8b".to_owned()];
+        let empty_models: Vec<String> = Vec::new();
+
+        let cloud_settings = crate::storage::Settings {
+            prompt_engine: PromptProvider::OpenAi,
+            openai_model: "gpt-5-mini".into(),
+            prompt_judge: PromptProvider::Gemini,
+            gemini_model: "gemini-3.8-flash".into(),
+            cloud_enabled: true,
+            ..Default::default()
+        };
+        let missing_key_settings = crate::storage::Settings {
+            prompt_engine: PromptProvider::Anthropic,
+            claude_model: "claude-sonnet-4-6".into(),
+            prompt_judge: PromptProvider::Gemini,
+            gemini_model: "gemini-3.8-flash".into(),
+            cloud_enabled: true,
+            ..Default::default()
+        };
+        let offline_local_settings = crate::storage::Settings {
+            prompt_engine: PromptProvider::Local,
+            engine_local_model: "qwen3:8b".into(),
+            prompt_judge: PromptProvider::Gemini,
+            gemini_model: "gemini-3.8-flash".into(),
+            cloud_enabled: false,
+            ..Default::default()
+        };
+
+        // 1. Verify zero painted text overlap & zero horizontal overflow across dark, light,
+        //    HighContrast themes and every responsive breakpoint (including wide_header && !two_col
+        //    at 565 px, two_col boundary at 628 px, Compact 480 px, and zoomed Compact 320 px).
+        for theme in [
+            ThemeId::CadSlate,
+            ThemeId::BlueprintPaper,
+            ThemeId::Paper,
+            ThemeId::HighContrast,
+        ] {
+            for (cfg_name, settings, models_slice, ollama_ok, keys) in [
+                ("cloud", &cloud_settings, populated_models.as_slice(), true, (true, true, true)),
+                ("missing_key", &missing_key_settings, populated_models.as_slice(), true, (false, false, false)),
+                ("offline_local", &offline_local_settings, empty_models.as_slice(), false, (false, false, false)),
+            ] {
+                for width in [920.0_f32, 790.0, 628.0, 565.0, 480.0, 320.0] {
+                    let (ctx, p) = test_egui_ctx(theme);
+                    let view = fx.view(settings, models_slice, ollama_ok, keys);
+                    let mut state = LabUiState {
+                        show_models_popover: true,
+                        ..Default::default()
+                    };
+                    let mut actions = Vec::new();
+                    let mut out = egui::FullOutput::default();
+
+                    for _ in 0..2 {
+                        actions.clear();
+                        out = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(
+                                    pos2(0.0, 0.0),
+                                    vec2(width, 760.0),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    render_models_popover(
+                                        ui,
+                                        &p,
+                                        &view,
+                                        &mut state,
+                                        false,
+                                        &mut actions,
+                                    );
+                                });
+                            },
+                        );
+                    }
+
+                    let texts = assert_painted_texts_clean(
+                        &out,
+                        width,
+                        &format!("{theme:?}/{cfg_name} w={width}"),
+                    );
+                    if cfg_name == "missing_key" {
+                        assert!(
+                            texts.iter().any(|(t, _)| t.contains("ANTHROPIC_API_KEY")),
+                            "{theme:?} w={width}: expected ANTHROPIC_API_KEY warning"
+                        );
+                    }
+                    if cfg_name == "offline_local" {
+                        assert!(
+                            texts.iter().any(|(t, _)| t == "qwen3:8b"),
+                            "{theme:?} w={width}: configured local model should stay visible when Ollama is offline"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Verify Target segment click, busy=true click suppression, and More settings… click.
+        let (ctx, p) = test_egui_ctx(ThemeId::CadSlate);
+        let view = fx.view(&cloud_settings, &populated_models, true, (true, true, true));
+        let mut state = LabUiState {
+            show_models_popover: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_models_popover(ui, &p, &view, &mut state, false, &mut actions);
+                    });
+                },
+            );
+        }
+        let texts = assert_painted_texts_clean(&out, 920.0, "interaction_probe");
+        let coding_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Coding")
+            .map(|(_, r)| r.center())
+            .expect("Coding segment painted rect");
+        let more_pos = texts
+            .iter()
+            .find(|(t, _)| t == "More settings…")
+            .map(|(_, r)| r.center())
+            .expect("More settings… painted rect");
+
+        actions.clear();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(coding_pos),
+                        egui::Event::PointerButton {
+                            pos: coding_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_models_popover(ui, &p, &view, &mut state, true, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            !actions.iter().any(|a| matches!(a, UiAction::SetPromptTarget(_))),
+            "Clicking Coding while busy=true must not emit SetPromptTarget, got {actions:?}"
+        );
+
+        actions.clear();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(coding_pos),
+                        egui::Event::PointerButton {
+                            pos: coding_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_models_popover(ui, &p, &view, &mut state, false, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::SetPromptTarget(PromptTarget::ClaudeCode))),
+            "Clicking Coding segment must emit SetPromptTarget(ClaudeCode), got {actions:?}"
+        );
+
+        actions.clear();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(more_pos),
+                        egui::Event::PointerButton {
+                            pos: more_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_models_popover(ui, &p, &view, &mut state, false, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(!state.show_models_popover, "More settings… must close popover");
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::OpenSettingsSection(SettingsSection::PromptLab))),
+            "Clicking More settings… must emit OpenSettingsSection(PromptLab), got {actions:?}"
+        );
+
+        // 3. Non-vacuous header clamping test at both Compact (480 px) and Sidebar single-row (556 px).
+        for (layout, width, expect_title) in [
+            (crate::theme::LayoutId::Compact, 480.0_f32, false),
+            (crate::theme::LayoutId::Sidebar, 556.0_f32, true),
+        ] {
+            let long_settings = crate::storage::Settings {
+                layout,
+                openai_model: "very-long-experimental-model-name-2026-preview-edition".into(),
+                ..cloud_settings.clone()
+            };
+            let long_view = fx.view(&long_settings, &populated_models, true, (true, true, true));
+            let (ctx_hdr, p_hdr) = test_egui_ctx(ThemeId::CadSlate);
+            let mut hdr_state = LabUiState::default();
+            let mut hdr_actions = Vec::new();
+            let mut hdr_out = egui::FullOutput::default();
+            for _ in 0..2 {
+                hdr_out = ctx_hdr.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_lab_header(
+                                ui,
+                                &p_hdr,
+                                &long_view,
+                                &mut hdr_state,
+                                false,
+                                &mut hdr_actions,
+                            );
+                        });
+                    },
+                );
+            }
+            let hdr_texts = assert_painted_texts_clean(
+                &hdr_out,
+                width,
+                &format!("header {layout:?} w={width}"),
+            );
+            assert!(
+                hdr_texts.iter().any(|(t, _)| t == "New draft"),
+                "Expected New draft in header at {width}"
+            );
+            assert!(
+                hdr_texts.iter().any(|(t, _)| t.starts_with("Models")),
+                "Expected clamped Models button in header at {width}"
+            );
+            if expect_title {
+                assert!(
+                    hdr_texts.iter().any(|(t, _)| t == "Prompt Lab"),
+                    "Expected Prompt Lab title in header at {width}"
+                );
+            }
+        }
+
+        // 4. Refactored undo and status/recovery banners stay clean and non-overlapping at 480 px & 320 px.
+        let banner_view = fx.view(&cloud_settings, &populated_models, true, (true, true, true));
+        for width in [480.0_f32, 320.0_f32] {
+            let (ctx_b, p_b) = test_egui_ctx(ThemeId::CadSlate);
+            let mut b_state = LabUiState {
+                show_library: true,
+                last_removed_favorite: Some((
+                    0,
+                    crate::storage::Favorite {
+                        name: "Long favorite prompt template for cross-team bug triage".into(),
+                        text: "Details".into(),
+                        when: "12:00".into(),
+                        uses: 1,
+                    },
+                )),
+                status_note: "Pass kept v2 — rewrite scored lower (7.5 vs 8.0/10).".into(),
+                status_kind: "dropped".into(),
+                status_retained: true,
+                ..Default::default()
+            };
+            let mut b_actions = Vec::new();
+            let mut b_out = egui::FullOutput::default();
+            for _ in 0..2 {
+                b_out = ctx_b.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_favorites_panel(
+                                ui,
+                                &p_b,
+                                &banner_view,
+                                &mut b_state,
+                                &mut b_actions,
+                            );
+                            ui.add_space(8.0);
+                            render_lab_status_bars(
+                                ui,
+                                &p_b,
+                                &banner_view,
+                                &mut b_state,
+                                false,
+                                false,
+                                false,
+                                true,
+                                &mut b_actions,
+                            );
+                        });
+                    },
+                );
+            }
+            let b_texts = assert_painted_texts_clean(&b_out, width, &format!("banners w={width}"));
+            assert!(b_texts.iter().any(|(t, _)| t == "Undo"));
+            assert!(b_texts.iter().any(|(t, _)| t == "Dismiss"));
+            assert!(b_texts.iter().any(|(t, _)| t == "View recovery"));
+        }
     }
 }
