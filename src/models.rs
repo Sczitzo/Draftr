@@ -237,7 +237,11 @@ pub fn installed_managed_whisper_models(dir: &Path) -> Vec<&'static SpeechCatalo
 }
 
 pub fn active_speech_id(settings: &Settings) -> String {
-    if settings.speech_engine == SpeechChoice::WhisperCli {
+    let uses_whisper = settings.speech_engine == SpeechChoice::WhisperCli
+        || (settings.speech_engine == SpeechChoice::Auto
+            && !parakeet_installed(settings)
+            && !settings.whisper_model.is_empty());
+    if uses_whisper {
         let file = Path::new(&settings.whisper_model)
             .file_name()
             .and_then(|n| n.to_str())
@@ -3194,5 +3198,17 @@ mod tests {
         std::fs::write(&srv, b"srv").unwrap();
         assert_eq!(find_whisper_server_for_cli(&cli), Some(srv));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_speech_id_resolves_auto_whisper_when_parakeet_absent() {
+        let mut s = Settings::default();
+        s.transcribe_dir = "/nonexistent/draftr/transcribe".into();
+        s.speech_model = "/nonexistent/draftr/parakeet.gguf".into();
+        assert_eq!(active_speech_id(&s), PARAKEET_ID);
+
+        s.speech_engine = SpeechChoice::Auto;
+        s.whisper_model = "/Users/test/Library/Application Support/Draftr/models/speech/ggml-large-v3-turbo-q5_0.bin".into();
+        assert_eq!(active_speech_id(&s), "whisper:ggml-large-v3-turbo-q5_0.bin");
     }
 }

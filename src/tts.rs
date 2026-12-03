@@ -308,13 +308,17 @@ pub fn fetch_elevenlabs_voices(cloud_enabled: bool) -> Result<Vec<ElevenLabsVoic
     Ok(voices)
 }
 
-/// List installed Windows SAPI5 voices that `ISpVoice::SetVoice` can speak offline.
+/// List installed Windows SAPI5 voices (or macOS `say` voices) that offline TTS can speak.
 pub fn list_windows_voices() -> Vec<WindowsVoiceInfo> {
     #[cfg(windows)]
     {
         imp::list_windows_voices()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_tts::list_windows_voices()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Vec::new()
     }
@@ -1629,7 +1633,11 @@ fn speak_windows_sapi(
     {
         imp::speak_windows_sapi(text, voice_id, stop_flag)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_tts::speak_windows_sapi(text, voice_id, stop_flag)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (text, voice_id, stop_flag);
         Err("Windows speech is only supported on Windows".into())
@@ -1637,16 +1645,161 @@ fn speak_windows_sapi(
 }
 
 /// Synthesize spoken audio silently to an in-memory 16 kHz mono `f32` buffer using Windows SAPI
-/// (used to benchmark local speech recognition models offline without touching audio output).
+/// or macOS `/usr/bin/say` (used to benchmark local speech recognition models offline).
 pub(crate) fn synthesize_sapi_wav_16k(text: &str) -> Result<Vec<f32>, String> {
     #[cfg(windows)]
     {
         imp::synthesize_sapi_wav_16k(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_tts::synthesize_sapi_wav_16k(text)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = text;
         Err("Speech recognition benchmarking requires Windows SAPI.".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_tts {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    pub(super) fn parse_say_voices(output: &str) -> Vec<WindowsVoiceInfo> {
+        let mut seen = HashSet::new();
+        let mut voices = Vec::new();
+        for line in output.lines() {
+            let head = line.split('#').next().unwrap_or("").trim();
+            if head.is_empty() {
+                continue;
+            }
+            let Some((raw_name, raw_locale)) = head.rsplit_once(char::is_whitespace) else {
+                continue;
+            };
+            let id = raw_name.trim();
+            let locale = raw_locale.trim();
+            if id.is_empty() || locale.is_empty() || !seen.insert(id.to_owned()) {
+                continue;
+            }
+            voices.push(WindowsVoiceInfo {
+                id: id.to_owned(),
+                name: format!("{id} ({locale})"),
+            });
+        }
+        voices.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        voices
+    }
+
+    pub(super) fn list_windows_voices() -> Vec<WindowsVoiceInfo> {
+        let Ok(out) = Command::new("/usr/bin/say")
+            .args(["-v", "?"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        parse_say_voices(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    pub(super) fn speak_windows_sapi(
+        text: &str,
+        voice_id: &str,
+        stop_flag: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let clean = sanitize_for_speech(text);
+        if clean.is_empty() || stop_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut cmd = Command::new("/usr/bin/say");
+        let trimmed_voice = voice_id.trim();
+        if !trimmed_voice.is_empty() {
+            cmd.arg("-v").arg(trimmed_voice);
+        }
+        let mut child = cmd
+            .arg("--")
+            .arg(&clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("macOS speech could not start: {e}"))?;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let mut stderr = String::new();
+                    if let Some(mut err_pipe) = child.stderr.take() {
+                        let _ = err_pipe.read_to_string(&mut stderr);
+                    }
+                    let tail = stderr.lines().last().unwrap_or("").trim();
+                    return Err(if tail.is_empty() {
+                        format!("macOS speech exited with status {status}")
+                    } else {
+                        format!("macOS speech failed: {tail}")
+                    });
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("macOS speech monitor error: {e}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn synthesize_sapi_wav_16k(text: &str) -> Result<Vec<f32>, String> {
+        static BENCH_SEQ: AtomicU64 = AtomicU64::new(0);
+        let clean = sanitize_for_speech(text);
+        if clean.is_empty() {
+            return Err("Speech benchmark prompt text is empty.".into());
+        }
+        let seq = BENCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let wav_path =
+            std::env::temp_dir().join(format!("draftr-tts-bench-{}-{seq}.wav", std::process::id()));
+        let output = Command::new("/usr/bin/say")
+            .arg("--data-format=LEI16@16000")
+            .arg("--channels=1")
+            .arg("-o")
+            .arg(&wav_path)
+            .arg("--")
+            .arg(&clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output();
+        let decode_res = match output {
+            Ok(out) if out.status.success() => crate::file_import::decode_wav_to_16k_mono(&wav_path),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let tail = stderr.lines().last().unwrap_or("").trim();
+                Err(if tail.is_empty() {
+                    format!("macOS speech synthesis exited with status {}", out.status)
+                } else {
+                    format!("macOS speech synthesis failed: {tail}")
+                })
+            }
+            Err(e) => Err(format!("could not run /usr/bin/say: {e}")),
+        };
+        let _ = std::fs::remove_file(&wav_path);
+        let samples = decode_res?;
+        if samples.is_empty() {
+            return Err("macOS speech synthesis produced empty audio.".into());
+        }
+        Ok(samples)
     }
 }
 
@@ -2082,18 +2235,18 @@ mod tests {
         assert!(byte_cache.get("big2").is_some());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn list_windows_voices_returns_valid_sorted_entries() {
         let voices = list_windows_voices();
-        assert!(!voices.is_empty(), "expected at least one installed SAPI5 voice on Windows");
+        assert!(!voices.is_empty(), "expected at least one installed offline voice");
         assert!(voices.iter().all(|v| !v.id.is_empty() && !v.name.is_empty()));
         for pair in voices.windows(2) {
             assert!(pair[0].name.to_ascii_lowercase() <= pair[1].name.to_ascii_lowercase());
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn synthesize_sapi_wav_16k_produces_audible_mono_samples_and_cleans_up() {
         let samples = synthesize_sapi_wav_16k("Testing speech benchmark audio.").unwrap();
@@ -2104,9 +2257,10 @@ mod tests {
         );
         assert!(
             crate::speech::peak_window_rms(&samples) > 1e-4,
-            "synthesized SAPI WAV should contain non-silent speech"
+            "synthesized speech WAV should contain non-silent speech"
         );
-        let prefix = format!("draftr-sbench-{}-", std::process::id());
+        let win_prefix = format!("draftr-sbench-{}-", std::process::id());
+        let mac_prefix = format!("draftr-tts-bench-{}-", std::process::id());
         let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
             .into_iter()
             .flatten()
@@ -2114,12 +2268,29 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_str()
-                    .is_some_and(|name| name.starts_with(&prefix))
+                    .is_some_and(|name| name.starts_with(&win_prefix) || name.starts_with(&mac_prefix))
             })
             .collect();
         assert!(
             leftovers.is_empty(),
-            "temp SAPI WAV files must be cleaned up on drop: {leftovers:?}"
+            "temp speech WAV files must be cleaned up: {leftovers:?}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_say_voices_parses_multiword_names_and_dedups() {
+        let sample = "\
+Albert              en_US    # Hello! My name is Albert.\n\
+Bad News            en_US    # Hello! My name is Bad News.\n\
+Amélie              fr_CA    # Bonjour! Je m'appelle Amélie.\n\
+Bad News            en_GB    # Duplicate id ignored.\n";
+        let voices = mac_tts::parse_say_voices(sample);
+        assert_eq!(voices.len(), 3);
+        assert_eq!(voices[0].id, "Albert");
+        assert_eq!(voices[0].name, "Albert (en_US)");
+        assert_eq!(voices[1].id, "Amélie");
+        assert_eq!(voices[2].id, "Bad News");
+        assert_eq!(voices[2].name, "Bad News (en_US)");
     }
 }

@@ -1571,9 +1571,9 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    #[ignore = "live binary smoke test requires installed whisper-server.exe and ggml-large-v3-turbo-q5_0.bin"]
+    #[ignore = "live binary smoke test requires installed whisper-server and ggml-large-v3-turbo-q5_0.bin"]
     fn whisper_server_live_smoke() {
         let s = Settings::default();
         let Some(cli) = crate::models::find_whisper_cli(&s) else {
