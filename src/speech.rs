@@ -18,6 +18,9 @@ pub const SAMPLE_RATE: usize = 16_000;
 pub const WHISPER_SERVER_MAX_CHUNK_SAMPLES: usize = 8 * SAMPLE_RATE + SAMPLE_RATE / 2;
 pub const WHISPER_SERVER_SEARCH_MIN_SAMPLES: usize = 6 * SAMPLE_RATE;
 const WHISPER_SERVER_AUDIO_CTX: usize = 512;
+#[cfg(target_os = "macos")]
+const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "macos"))]
 const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const WHISPER_SERVER_INFER_TIMEOUT: Duration = Duration::from_secs(60);
 const WHISPER_STDERR_CAP: usize = 8 * 1024;
@@ -28,6 +31,10 @@ pub enum Speech {
     Cli { exe: PathBuf, model: PathBuf, threads: i32, language: String },
     #[cfg(target_os = "macos")]
     PipeWorker(WhisperPipeWorker),
+    #[cfg(target_os = "macos")]
+    AppleSpeech(crate::macos_speech::AppleSpeechEngine),
+    #[cfg(target_os = "macos")]
+    Qwen3Asr(crate::qwen3_asr::Qwen3AsrEngine),
 }
 
 impl Speech {
@@ -44,17 +51,48 @@ impl Speech {
             ),
             #[cfg(target_os = "macos")]
             Speech::PipeWorker(w) => format!("whisper.cpp · Metal · {}", w.model_label()),
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.label(),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.label(),
         }
     }
 
     /// Whether `live_preview` can commit incremental finalized pieces while speaking.
     pub fn supports_live_preview(&self) -> bool {
-        matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                self,
+                Speech::Dll(_)
+                    | Speech::WhisperServer(_)
+                    | Speech::PipeWorker(_)
+                    | Speech::AppleSpeech(_)
+                    | Speech::Qwen3Asr(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        }
     }
 
     /// Whether `live_preview` should also run speculative mid-sentence tail transcription.
     pub fn supports_speculative_tail(&self) -> bool {
-        matches!(self, Speech::Dll(_))
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                self,
+                Speech::Dll(_)
+                    | Speech::WhisperServer(_)
+                    | Speech::PipeWorker(_)
+                    | Speech::AppleSpeech(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Speech::Dll(_))
+        }
     }
 
     /// `(max_chunk_samples, search_min_samples)` used by `live_preview` commit cuts.
@@ -64,6 +102,10 @@ impl Speech {
             Speech::WhisperServer(_) | Speech::Cli { .. } => {
                 (WHISPER_SERVER_MAX_CHUNK_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
             }
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(_) => (18 * SAMPLE_RATE, 15 * SAMPLE_RATE),
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(_) | Speech::Qwen3Asr(_) => (15 * SAMPLE_RATE, 12 * SAMPLE_RATE),
         }
     }
 
@@ -74,6 +116,12 @@ impl Speech {
             Speech::Dll(_) => {}
             Speech::WhisperServer(srv) => srv.language = normalized,
             Speech::Cli { language: lang, .. } => *lang = normalized,
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(_) => {}
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.set_language(&normalized),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.set_language(&normalized),
         }
     }
 
@@ -110,6 +158,10 @@ impl Speech {
                 }
                 Ok(parts.join(" "))
             }
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.transcribe(samples, vocab),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.transcribe(samples, vocab),
         }
     }
 }
@@ -176,29 +228,89 @@ pub fn effective_whisper_language(model: &Path, configured: &str) -> String {
     crate::storage::normalize_speech_language(configured)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn try_auto_macos<T>(
+    explicit_whisper: bool,
+    whisper: impl FnOnce() -> Result<T, String>,
+    apple: impl FnOnce() -> Result<T, String>,
+    qwen: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut errs = Vec::new();
+    if explicit_whisper {
+        match whisper() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+        match apple() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+    } else {
+        match apple() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+        match whisper() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+    }
+    match qwen() {
+        Ok(v) => return Ok(v),
+        Err(e) => errs.push(e),
+    }
+    Err(errs.join("; "))
+}
+
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         if s.speech_engine == SpeechChoice::Transcribe {
-            return Err("Parakeet is Windows-only. Choose a Whisper model in Settings.".into());
+            return Err("Parakeet is Windows-only. Choose a macOS speech engine in Settings.".into());
         }
-        let has_worker = crate::models::find_whisper_pipe_worker().is_some();
-        let managed_model = resolve_macos_whisper_model(s);
-        let cli_ready = Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file();
-        if s.speech_engine == SpeechChoice::WhisperCli && cli_ready {
-            return Ok("whisper.cpp · Metal".into());
-        }
-        if has_worker && managed_model.is_some() {
-            return Ok("whisper.cpp · Metal".into());
-        }
-        if cli_ready {
-            return Ok("whisper.cpp".into());
-        }
-        if !has_worker {
-            return Err("draftr-whisper-worker was not found in the app bundle.".into());
-        }
-        return Err("Download a Whisper speech model in Settings → Voice & AI.".into());
+        let whisper_ok = || -> Result<String, String> {
+            let has_worker = crate::models::find_whisper_pipe_worker().is_some();
+            let managed_model = resolve_macos_whisper_model(s);
+            let cli_exe = if !s.whisper_cli.is_empty() && Path::new(&s.whisper_cli).is_file() {
+                Some(PathBuf::from(&s.whisper_cli))
+            } else {
+                crate::models::find_whisper_cli(s)
+            };
+            if s.speech_engine == SpeechChoice::WhisperCli
+                && cli_exe.as_ref().is_some_and(|p| p.is_file())
+                && managed_model.is_some()
+            {
+                return Ok("whisper.cpp · Metal".into());
+            }
+            if (has_worker || cli_exe.as_ref().is_some_and(|p| p.is_file()))
+                && managed_model.is_some()
+            {
+                return Ok("whisper.cpp · Metal".into());
+            }
+            if !has_worker && cli_exe.is_none() {
+                return Err("draftr-whisper-worker or whisper.cpp was not found.".into());
+            }
+            Err("Download a Whisper speech model in Settings → Voice & AI.".into())
+        };
+        return match s.speech_engine {
+            SpeechChoice::Transcribe => unreachable!(),
+            SpeechChoice::WhisperCli => whisper_ok(),
+            SpeechChoice::AppleSpeech => {
+                crate::macos_speech::AppleSpeechEngine::probe(&s.speech_language)
+            }
+            SpeechChoice::Qwen3Asr => crate::qwen3_asr::Qwen3AsrEngine::probe(),
+            SpeechChoice::Auto => {
+                let explicit_whisper =
+                    !s.whisper_model.is_empty() && Path::new(&s.whisper_model).is_file();
+                try_auto_macos(
+                    explicit_whisper,
+                    whisper_ok,
+                    || crate::macos_speech::AppleSpeechEngine::probe(&s.speech_language),
+                    crate::qwen3_asr::Qwen3AsrEngine::probe,
+                )
+            }
+        };
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -222,6 +334,8 @@ pub fn probe(s: &Settings) -> Result<String, String> {
         match s.speech_engine {
             SpeechChoice::Transcribe => dll_ok(),
             SpeechChoice::WhisperCli => cli_ok(),
+            SpeechChoice::AppleSpeech => Err("Apple SpeechAnalyzer is only available on macOS.".into()),
+            SpeechChoice::Qwen3Asr => Err("Qwen3-ASR 0.6B is only available on macOS.".into()),
             SpeechChoice::Auto => dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}"))),
         }
     }
@@ -264,33 +378,59 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
     #[cfg(target_os = "macos")]
     {
         if s.speech_engine == SpeechChoice::Transcribe {
-            return Err("Parakeet is Windows-only. Choose a Whisper model in Settings.".into());
+            return Err("Parakeet is Windows-only. Choose a macOS speech engine in Settings.".into());
         }
         let threads = s.speech_threads.clamp(1, 32);
-        if let (Some(worker_exe), Some(model)) = (
-            crate::models::find_whisper_pipe_worker(),
-            resolve_macos_whisper_model(s),
-        ) {
-            return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
-                worker_exe,
-                model,
-                threads,
-            )?));
-        }
-        let exe = PathBuf::from(&s.whisper_cli);
-        let model = PathBuf::from(&s.whisper_model);
-        if exe.is_file() && model.is_file() {
-            return Ok(load_whisper_backend(
-                exe,
-                model,
-                threads,
-                crate::storage::normalize_speech_language(&s.speech_language),
-            ));
-        }
-        if crate::models::find_whisper_pipe_worker().is_none() {
-            return Err("draftr-whisper-worker was not found in the app bundle.".into());
-        }
-        return Err("Download a Whisper speech model in Settings → Voice & AI.".into());
+        let load_whisper = || -> Result<Speech, String> {
+            let model = resolve_macos_whisper_model(s)
+                .ok_or_else(|| "Download a Whisper speech model in Settings → Voice & AI.".to_owned())?;
+            if let Some(worker_exe) = crate::models::find_whisper_pipe_worker() {
+                return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
+                    worker_exe, model, threads,
+                )?));
+            }
+            let cli_exe = if !s.whisper_cli.is_empty() && Path::new(&s.whisper_cli).is_file() {
+                Some(PathBuf::from(&s.whisper_cli))
+            } else {
+                crate::models::find_whisper_cli(s)
+            };
+            if let Some(exe) = cli_exe {
+                return Ok(load_whisper_backend(
+                    exe,
+                    model,
+                    threads,
+                    crate::storage::normalize_speech_language(&s.speech_language),
+                ));
+            }
+            Err("draftr-whisper-worker or whisper-cli was not found.".into())
+        };
+        return match s.speech_engine {
+            SpeechChoice::Transcribe => unreachable!(),
+            SpeechChoice::WhisperCli => load_whisper(),
+            SpeechChoice::AppleSpeech => {
+                crate::macos_speech::AppleSpeechEngine::spawn(&s.speech_language)
+                    .map(Speech::AppleSpeech)
+            }
+            SpeechChoice::Qwen3Asr => {
+                crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language).map(Speech::Qwen3Asr)
+            }
+            SpeechChoice::Auto => {
+                let explicit_whisper =
+                    !s.whisper_model.is_empty() && Path::new(&s.whisper_model).is_file();
+                try_auto_macos(
+                    explicit_whisper,
+                    load_whisper,
+                    || {
+                        crate::macos_speech::AppleSpeechEngine::spawn(&s.speech_language)
+                            .map(Speech::AppleSpeech)
+                    },
+                    || {
+                        crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language)
+                            .map(Speech::Qwen3Asr)
+                    },
+                )
+            }
+        };
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -319,13 +459,37 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
         match s.speech_engine {
             SpeechChoice::Transcribe => dll(),
             SpeechChoice::WhisperCli => cli(),
+            SpeechChoice::AppleSpeech => Err("Apple SpeechAnalyzer is only available on macOS.".into()),
+            SpeechChoice::Qwen3Asr => Err("Qwen3-ASR 0.6B is only available on macOS.".into()),
             SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
         }
     }
 }
 
-/// Loads a specific catalog speech model (`PARAKEET_ID` or `whisper:*`) without mutating settings.
+/// Loads a specific catalog speech model (`PARAKEET_ID`, `whisper:*`, or macOS native backends) without mutating settings.
 pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech, String> {
+    if speech_id == crate::models::APPLE_SPEECH_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::macos_speech::AppleSpeechEngine::spawn(&settings.speech_language)
+                .map(Speech::AppleSpeech);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Apple SpeechAnalyzer is only available on macOS.".into());
+        }
+    }
+    if speech_id == crate::models::QWEN3_ASR_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::qwen3_asr::Qwen3AsrEngine::spawn(&settings.speech_language)
+                .map(Speech::Qwen3Asr);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Qwen3-ASR 0.6B is only available on macOS.".into());
+        }
+    }
     if speech_id == crate::models::PARAKEET_ID {
         return DllEngine::load(
             &crate::storage::effective_transcribe_dir(&settings.transcribe_dir),
@@ -337,15 +501,23 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
     let Some(entry) = crate::models::find_speech_entry(speech_id) else {
         return Err(format!("Unknown speech model: {speech_id}"));
     };
-    let Some(exe) = crate::models::find_whisper_cli(settings) else {
-        return Err("whisper.cpp runtime is not installed.".into());
-    };
     let Some(model) = crate::models::managed_whisper_model_path(entry) else {
         return Err(format!("{} has no managed model file.", entry.name));
     };
     if !model.is_file() {
         return Err(format!("{} is not installed.", entry.name));
     }
+    #[cfg(target_os = "macos")]
+    if let Some(worker_exe) = crate::models::find_whisper_pipe_worker() {
+        return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
+            worker_exe,
+            model,
+            settings.speech_threads.clamp(1, 32),
+        )?));
+    }
+    let Some(exe) = crate::models::find_whisper_cli(settings) else {
+        return Err("whisper.cpp runtime is not installed.".into());
+    };
     Ok(load_whisper_backend(
         exe,
         model,
@@ -1104,7 +1276,7 @@ pub fn build_whisper_server_args(
     language: &str,
 ) -> Vec<String> {
     let eff_lang = effective_whisper_language(model, language);
-    vec![
+    let mut args = vec![
         "-m".into(),
         model.to_string_lossy().into_owned(),
         "--host".into(),
@@ -1121,10 +1293,13 @@ pub fn build_whisper_server_args(
         "1".into(),
         "-nf".into(),
         "-nt".into(),
-        "-ng".into(),
-        "-ac".into(),
-        WHISPER_SERVER_AUDIO_CTX.to_string(),
-    ]
+    ];
+    if !cfg!(target_os = "macos") {
+        args.push("-ng".into());
+    }
+    args.push("-ac".into());
+    args.push(WHISPER_SERVER_AUDIO_CTX.to_string());
+    args
 }
 
 /// Builds an RFC 7578 `multipart/form-data` request body for `whisper-server.exe /inference`.
@@ -1295,6 +1470,8 @@ impl WhisperServerEngine {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("couldn't start whisper-server: {e}"))?;
+        #[cfg(target_os = "macos")]
+        crate::winput::register_child_pid(child.id());
 
         #[cfg(windows)]
         let job = {
@@ -1337,7 +1514,7 @@ impl WhisperServerEngine {
             }
             if let Ok(resp) = agent.get(&health_url).timeout(Duration::from_secs(1)).call() {
                 if resp.status() == 200 {
-                    return Ok(Self {
+                    let srv = Self {
                         server_exe: server_exe.to_path_buf(),
                         model: model.to_path_buf(),
                         threads: threads.clamp(1, 32),
@@ -1347,7 +1524,13 @@ impl WhisperServerEngine {
                         #[cfg(windows)]
                         _job: job,
                         agent,
-                    });
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        let warm = vec![0.0f32; SAMPLE_RATE / 4];
+                        let _ = srv.infer_chunk(&warm, "");
+                    }
+                    return Ok(srv);
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1446,15 +1629,24 @@ impl WhisperServerEngine {
     }
 
     fn shutdown_child(&mut self) {
+        let pid = self.child.id();
         let _ = self.child.kill();
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    #[cfg(target_os = "macos")]
+                    crate::winput::unregister_child_pid(pid);
+                    return;
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                _ => return,
+                _ => {
+                    #[cfg(target_os = "macos")]
+                    crate::winput::unregister_child_pid(pid);
+                    return;
+                }
             }
         }
     }
@@ -1966,7 +2158,11 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-bs", "1"]));
         assert!(args.contains(&"-nf".to_string()));
         assert!(args.contains(&"-nt".to_string()));
-        assert!(args.contains(&"-ng".to_string()));
+        if cfg!(target_os = "macos") {
+            assert!(!args.contains(&"-ng".to_string()));
+        } else {
+            assert!(args.contains(&"-ng".to_string()));
+        }
         assert!(args.windows(2).any(|w| w == ["-ac", "512"]));
     }
 

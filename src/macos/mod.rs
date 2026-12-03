@@ -181,3 +181,123 @@ pub fn activate_app() {
         }
     });
 }
+
+extern "C" {
+    fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
+}
+
+static CHILD_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn child_pids_file() -> std::path::PathBuf {
+    crate::storage::data_dir().join("child-pids.txt")
+}
+
+fn persist_child_pids(pids: &[u32]) {
+    let path = child_pids_file();
+    if pids.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let body = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(path, body);
+}
+
+fn process_path_for_pid(pid: u32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe { proc_pidpath(pid as i32, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let path = String::from_utf8_lossy(slice)
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    (!path.is_empty()).then_some(path)
+}
+
+fn is_managed_helper_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "whisper-server"
+                    | "llama-server"
+                    | "draftr-apple-speech"
+                    | "draftr-qwen3-asr-server"
+                    | "draftr-whisper-worker"
+            )
+        })
+}
+
+pub fn register_child_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut g = CHILD_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.contains(&pid) {
+        g.push(pid);
+        persist_child_pids(&g);
+    }
+}
+
+pub fn unregister_child_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut g = CHILD_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = g.len();
+    g.retain(|&p| p != pid);
+    if g.len() != before {
+        persist_child_pids(&g);
+    }
+}
+
+pub fn sweep_orphaned_children() {
+    let path = child_pids_file();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for line in raw.lines() {
+        let Ok(pid) = line.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        if process_path_for_pid(pid).is_some_and(|exe| is_managed_helper_path(&exe)) {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_helper_path_matches_only_draftr_helpers() {
+        assert!(is_managed_helper_path("/opt/homebrew/bin/llama-server"));
+        assert!(is_managed_helper_path("/opt/homebrew/bin/whisper-server"));
+        assert!(is_managed_helper_path(
+            "/Applications/Draftr.app/Contents/Helpers/draftr-whisper-worker"
+        ));
+        assert!(is_managed_helper_path(
+            "/Users/test/Library/Application Support/Draftr/runtimes/apple-speech/draftr-apple-speech"
+        ));
+        assert!(is_managed_helper_path(
+            "/Users/test/Library/Application Support/Draftr/runtimes/qwen3-asr/draftr-qwen3-asr-server"
+        ));
+        assert!(!is_managed_helper_path("/usr/bin/ssh"));
+        assert!(!is_managed_helper_path("/usr/bin/draftr-other"));
+    }
+}

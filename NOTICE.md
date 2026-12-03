@@ -15,12 +15,18 @@ Embedded brand font (`assets/fonts/Sora-SemiBold.ttf`, converted to static SemiB
 Optional on-demand built-in local AI runtime (downloaded only if requested by the user into `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp\`, run strictly as an isolated child process):
 - llama.cpp (https://github.com/ggml-org/llama.cpp, release `b12900`, asset `llama-b12900-bin-win-vulkan-x64.zip`, MIT License)
 
-Optional on-demand built-in local AI GGUF model catalog (downloaded only if requested by the user into `%APPDATA%\Draftr\models\llm\`):
+Optional on-demand built-in local AI GGUF model catalog (downloaded only if requested by the user into `%APPDATA%\Draftr\models\llm\` or `~/Library/Application Support/Draftr/models/llm/`):
 - Qwen2.5-1.5B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct, Apache-2.0 License)
 - Qwen3-4B-Q4_K_M.gguf (https://huggingface.co/Qwen/Qwen3-4B-GGUF, Apache-2.0 License)
 - Qwen2.5-7B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-7B-Instruct, Apache-2.0 License)
+- Qwen_Qwen3.5-2B-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF, upstream https://huggingface.co/Qwen/Qwen3.5-2B, Apache-2.0 License)
+- granite-4.0-h-micro-Q4_K_M.gguf (https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF, upstream https://huggingface.co/ibm-granite/granite-4.0-h-micro, Apache-2.0 License)
 
 macOS platform dependencies (`aarch64-apple-darwin`, MIT / Apache-2.0):
 - libc v0.2.191 (https://github.com/rust-lang/libc, MIT OR Apache-2.0 License)
 - objc2 v0.6.5, objc2-foundation v0.3.2, objc2-app-kit v0.3.2 (https://github.com/madsmtm/objc2, MIT License)
 - whisper.cpp (https://github.com/ggml-org/whisper.cpp, release `v1.9.6`, MIT License; compiled statically with Metal support as `Draftr.app/Contents/Helpers/draftr-whisper-worker`)
+- Apple SpeechAnalyzer / SpeechTranscriber (macOS 26+ Apple OS system framework helper `draftr-apple-speech` compiled from `tools/macos/draftr_apple_speech.swift`, Apple SDK frameworks only)
+- Optional native Qwen3-ASR 0.6B speech engine (`~/Library/Application Support/Draftr/runtimes/qwen3-asr/draftr-qwen3-asr-server` and `models/speech/qwen3-asr-0.6b/`):
+  - antirez/qwen-asr (https://github.com/antirez/qwen-asr, commit `924694251d9e0f18e5d86bbd06aa3ab5f870002d`, MIT License)
+  - Qwen/Qwen3-ASR-0.6B (https://huggingface.co/Qwen/Qwen3-ASR-0.6B, commit `5eb144179a02acc5e5ba31e748d22b0cf3e303b0`, Apache-2.0 License)

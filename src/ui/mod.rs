@@ -472,6 +472,7 @@ pub struct ModelStatusSnapshot {
     pub active_speech_id: String,
     pub parakeet_installed: bool,
     pub installed_whisper_ids: HashSet<String>,
+    pub installed_speech_ids: HashSet<String>,
     pub install_active: bool,
     pub install_kind: String,
     pub install_target_id: String,

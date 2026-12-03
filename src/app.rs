@@ -326,6 +326,7 @@ struct LabStageMetric {
 struct CachedDiskModels {
     speech_dir: String,
     installed_whisper_ids: HashSet<String>,
+    installed_speech_ids: HashSet<String>,
     parakeet_installed: bool,
     saved_benchmarks: SavedBenchmarks,
     was_busy: bool,
@@ -1690,9 +1691,21 @@ impl DraftrApp {
                     .map(|e| e.id.to_owned())
                     .collect()
             };
+            #[allow(unused_mut)]
+            let mut installed_speech_ids = HashSet::new();
+            #[cfg(target_os = "macos")]
+            if !self.preview() {
+                if models::apple_speech_installed() {
+                    installed_speech_ids.insert(models::APPLE_SPEECH_ID.to_owned());
+                }
+                if models::qwen3_asr_installed() {
+                    installed_speech_ids.insert(models::QWEN3_ASR_ID.to_owned());
+                }
+            }
             self.cached_disk_models = Some(CachedDiskModels {
                 speech_dir,
                 installed_whisper_ids,
+                installed_speech_ids,
                 parakeet_installed: self.preview() || models::parakeet_installed(&self.settings),
                 saved_benchmarks: models::load_benchmarks(self.preview()),
                 was_busy: any_busy,
@@ -1863,6 +1876,7 @@ impl DraftrApp {
             active_speech_id,
             parakeet_installed: disk.parakeet_installed,
             installed_whisper_ids: disk.installed_whisper_ids.clone(),
+            installed_speech_ids: disk.installed_speech_ids.clone(),
             install_active: self.installer.is_active(),
             install_kind: inst["kind"].as_str().unwrap_or("").to_owned(),
             install_target_id: inst["id"].as_str().unwrap_or("").to_owned(),

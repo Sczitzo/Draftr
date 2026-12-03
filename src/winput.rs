@@ -2110,6 +2110,15 @@ mod imp {
     }
     pub(crate) fn prewarm_clipboard() {}
     pub(crate) fn shutdown_clipboard() {}
+    pub fn register_child_pid(pid: u32) {
+        crate::macos::register_child_pid(pid);
+    }
+    pub fn unregister_child_pid(pid: u32) {
+        crate::macos::unregister_child_pid(pid);
+    }
+    pub fn sweep_orphaned_children() {
+        crate::macos::sweep_orphaned_children();
+    }
     pub fn single_instance() -> bool {
         crate::macos::single_instance()
     }

@@ -242,6 +242,15 @@ fn speech_options(settings: &Settings, preview: bool) -> Map<String, Value> {
     if speech::probe(&probe_parakeet).is_ok() {
         options.insert(PARAKEET_LABEL.into(), json!(PARAKEET));
     }
+    #[cfg(target_os = "macos")]
+    {
+        if models::apple_speech_installed() {
+            options.insert("Apple SpeechAnalyzer".into(), json!(models::APPLE_SPEECH_ID));
+        }
+        if models::qwen3_asr_installed() {
+            options.insert("Qwen3-ASR 0.6B".into(), json!(models::QWEN3_ASR_ID));
+        }
+    }
     if models::find_whisper_cli(settings).is_some() {
         for entry in models::installed_managed_whisper_models(&models::speech_models_dir()) {
             options.insert(entry.name.into(), json!(entry.id));
@@ -371,6 +380,18 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
         match (key, string, value.as_bool()) {
             ("microphone", name, _) => s.microphone = name.unwrap_or_default().into(),
             ("speech_model", Some(PARAKEET), _) => s.speech_engine = SpeechChoice::Transcribe,
+            ("speech_model", Some(id), _) if id == models::APPLE_SPEECH_ID => {
+                if !models::apple_speech_installed() {
+                    return false;
+                }
+                s.speech_engine = SpeechChoice::AppleSpeech;
+            }
+            ("speech_model", Some(id), _) if id == models::QWEN3_ASR_ID => {
+                if !models::qwen3_asr_installed() {
+                    return false;
+                }
+                s.speech_engine = SpeechChoice::Qwen3Asr;
+            }
             ("speech_model", Some("whisper-cpp"), _) => s.speech_engine = SpeechChoice::WhisperCli,
             ("speech_model", Some(id), _) if id.starts_with("whisper:") => {
                 let Some(entry) = models::find_speech_entry(id) else { return false };

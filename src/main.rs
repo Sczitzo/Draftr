@@ -26,6 +26,8 @@ mod lantern_anim;
 mod local_llm;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_speech;
 mod mark;
 mod mcp;
 mod mechanics;
@@ -33,6 +35,8 @@ mod media_duck;
 mod meeting;
 mod meeting_qa;
 mod models;
+#[cfg(target_os = "macos")]
+mod qwen3_asr;
 mod release_notes;
 mod scratchpad;
 mod screen_capture;
@@ -184,6 +188,8 @@ fn main() -> eframe::Result<()> {
     }
     let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
     if !preview {
+        #[cfg(target_os = "macos")]
+        winput::sweep_orphaned_children();
         updater::wait_for_previous_instance(after_update_pid);
         let acquired = if after_update_pid.is_some() {
             let mut ok = false;

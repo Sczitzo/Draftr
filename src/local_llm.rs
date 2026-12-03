@@ -96,6 +96,30 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         disable_thinking: false,
         note: "Higher-capacity 7B model for complex rewrites and long meeting transcripts.",
     },
+    LocalLlmCatalogEntry {
+        id: "qwen3.5-2b",
+        name: "Qwen 3.5 2B (Q4_K_M)",
+        filename: "Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        tier: "Fast · ~1.9 GB VRAM",
+        disk_mb: 1396,
+        est_vram_mb: 1900,
+        download_url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        license: "Apache-2.0",
+        disable_thinking: true,
+        note: "Compact Qwen 3.5 2B model with thinking disabled for crisp dictation cleanup and transforms.",
+    },
+    LocalLlmCatalogEntry {
+        id: "granite-4.0-h-micro",
+        name: "IBM Granite 4.0 H-Micro (Q4_K_M)",
+        filename: "granite-4.0-h-micro-Q4_K_M.gguf",
+        tier: "Balanced · ~2.5 GB VRAM",
+        disk_mb: 1943,
+        est_vram_mb: 2450,
+        download_url: "https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF/resolve/main/granite-4.0-h-micro-Q4_K_M.gguf",
+        license: "Apache-2.0",
+        disable_thinking: false,
+        note: "3B hybrid Mamba-2 + Transformer model for fast cleanup, Prompt Lab, and rewrites on 8 GB GPUs.",
+    },
 ];
 
 pub fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
@@ -170,7 +194,15 @@ pub fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn runtime_exe_path() -> Option<PathBuf> {
-    find_llama_server_in(&runtime_dir())
+    if let Some(managed) = find_llama_server_in(&runtime_dir()) {
+        return Some(managed);
+    }
+    #[cfg(not(windows))]
+    {
+        return crate::storage::find_system_exe("llama-server");
+    }
+    #[cfg(windows)]
+    None
 }
 
 pub fn runtime_installed() -> bool {
@@ -254,7 +286,7 @@ fn build_llama_server_args(
 ) -> Vec<String> {
     let ngl = if cpu_fallback { "0" } else { "99" };
     let flash_attn = if cpu_fallback { "off" } else { "on" };
-    vec![
+    let mut args = vec![
         "--model".into(),
         model_path.to_string_lossy().into_owned(),
         "--host".into(),
@@ -272,7 +304,17 @@ fn build_llama_server_args(
         "--parallel".into(),
         "1".into(),
         "--no-webui".into(),
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    if !cpu_fallback {
+        args.extend([
+            "--cache-type-k".into(),
+            "q8_0".into(),
+            "--cache-type-v".into(),
+            "q8_0".into(),
+        ]);
+    }
+    args
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -467,8 +509,11 @@ impl RunningChild {
     }
 
     fn terminate(mut self) {
+        let pid = self.child.id();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        #[cfg(target_os = "macos")]
+        crate::winput::unregister_child_pid(pid);
         // Dropping `_job` closes the Win32 Job handle (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
     }
 }
@@ -809,6 +854,8 @@ fn spawn_and_wait_ready(
     let child = cmd
         .spawn()
         .map_err(|e| format!("could not launch llama-server: {e}"))?;
+    #[cfg(target_os = "macos")]
+    crate::winput::register_child_pid(child.id());
 
     #[cfg(windows)]
     let job = {
@@ -915,9 +962,18 @@ mod tests {
 
     #[test]
     fn catalog_strictly_apache2_and_excludes_qwen25_3b() {
-        assert_eq!(LOCAL_LLM_CATALOG.len(), 3);
+        assert_eq!(LOCAL_LLM_CATALOG.len(), 5);
         let ids: Vec<&str> = LOCAL_LLM_CATALOG.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec!["qwen2.5-1.5b", "qwen3-4b", "qwen2.5-7b"]);
+        assert_eq!(
+            ids,
+            vec![
+                "qwen2.5-1.5b",
+                "qwen3-4b",
+                "qwen2.5-7b",
+                "qwen3.5-2b",
+                "granite-4.0-h-micro",
+            ]
+        );
 
         for entry in LOCAL_LLM_CATALOG {
             assert_eq!(
@@ -926,8 +982,8 @@ mod tests {
                 entry.id
             );
             assert!(
-                !entry.id.to_ascii_lowercase().contains("3b")
-                    && !entry.filename.to_ascii_lowercase().contains("3b"),
+                !entry.id.eq_ignore_ascii_case("qwen2.5-3b")
+                    && !entry.filename.to_ascii_lowercase().contains("qwen2.5-3b"),
                 "Qwen2.5-3B must never appear in catalog"
             );
             assert!(entry.download_url.starts_with("https://huggingface.co/"));
@@ -938,6 +994,8 @@ mod tests {
         assert!(find_catalog_entry("qwen2.5-1.5b").is_some_and(|e| !e.disable_thinking));
         assert!(find_catalog_entry("qwen3-4b").is_some_and(|e| e.disable_thinking));
         assert!(find_catalog_entry("qwen2.5-7b").is_some_and(|e| !e.disable_thinking));
+        assert!(find_catalog_entry("qwen3.5-2b").is_some_and(|e| e.disable_thinking));
+        assert!(find_catalog_entry("granite-4.0-h-micro").is_some_and(|e| !e.disable_thinking));
         assert!(find_catalog_entry("qwen2.5-3b").is_none());
         assert_eq!(LLAMA_CPP_LICENSE, "MIT");
         assert_eq!(LLAMA_CPP_WIN_VULKAN_SHA256.len(), 64);
@@ -988,6 +1046,11 @@ mod tests {
         assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
+        assert!(!cpu_args.iter().any(|a| a == "--cache-type-k"));
+        if cfg!(target_os = "macos") {
+            assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+            assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
+        }
     }
 
     #[test]

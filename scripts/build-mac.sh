@@ -35,6 +35,17 @@ fi
 echo "==> Building Rust release binaries (draftr, draftr-cli)"
 cargo build --release --locked --bin draftr --bin draftr-cli
 
+APPLE_SPEECH_BIN=""
+SDK_VERSION="$(xcrun --show-sdk-version 2>/dev/null || echo 0)"
+SDK_MAJOR="${SDK_VERSION%%.*}"
+if [[ "${SDK_MAJOR:-0}" -ge 26 ]] && [[ -f "$ROOT/tools/macos/draftr_apple_speech.swift" ]]; then
+    echo "==> Building Apple SpeechAnalyzer helper (SDK ${SDK_VERSION})"
+    APPLE_SPEECH_BIN="$ROOT/target/release/draftr-apple-speech"
+    swiftc -O -parse-as-library -target arm64-apple-macosx26.0 \
+        "$ROOT/tools/macos/draftr_apple_speech.swift" \
+        -o "$APPLE_SPEECH_BIN"
+fi
+
 ICONSET_DIR="$ROOT/target/macos-icon/draftr.iconset"
 ICNS_PATH="$ROOT/target/macos-icon/draftr.icns"
 rm -rf "$ICONSET_DIR"
@@ -66,6 +77,10 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Content
 cp "$ROOT/target/release/draftr" "$APP_DIR/Contents/MacOS/draftr"
 cp "$WORKER_BIN" "$APP_DIR/Contents/Helpers/draftr-whisper-worker"
 cp "$ROOT/target/release/draftr-cli" "$APP_DIR/Contents/Helpers/draftr-cli"
+if [[ -n "$APPLE_SPEECH_BIN" && -x "$APPLE_SPEECH_BIN" ]]; then
+    cp "$APPLE_SPEECH_BIN" "$APP_DIR/Contents/Helpers/draftr-apple-speech"
+    chmod +x "$APP_DIR/Contents/Helpers/draftr-apple-speech"
+fi
 cp "$ICNS_PATH" "$APP_DIR/Contents/Resources/draftr.icns"
 sed "s/__VERSION__/${VERSION}/g" "$ROOT/tools/macos/Info.plist.template" > "$APP_DIR/Contents/Info.plist"
 chmod +x "$APP_DIR/Contents/MacOS/draftr" "$APP_DIR/Contents/Helpers/draftr-whisper-worker" "$APP_DIR/Contents/Helpers/draftr-cli"
@@ -76,11 +91,17 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_ID\"
     DESIGNATED="designated => identifier \"com.sczitzo.draftr\" and certificate leaf[subject.CN] = \"${SIGN_ID}\""
     codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/draftr-whisper-worker"
     codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/draftr-cli"
+    if [[ -x "$APP_DIR/Contents/Helpers/draftr-apple-speech" ]]; then
+        codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/draftr-apple-speech"
+    fi
     codesign --force --sign "$SIGN_ID" -r="$DESIGNATED" "$APP_DIR"
 else
     echo "==> Personal cert '$SIGN_ID' not found; applying ad-hoc signature (-s -)"
     codesign --force --sign - "$APP_DIR/Contents/Helpers/draftr-whisper-worker"
     codesign --force --sign - "$APP_DIR/Contents/Helpers/draftr-cli"
+    if [[ -x "$APP_DIR/Contents/Helpers/draftr-apple-speech" ]]; then
+        codesign --force --sign - "$APP_DIR/Contents/Helpers/draftr-apple-speech"
+    fi
     codesign --force --sign - "$APP_DIR"
 fi
 
