@@ -130,8 +130,10 @@ pub struct State {
     animated: bool,
     exclude_from_capture: bool,
     demo_mode: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     applied_capture_exclusion: Option<bool>,
+    #[cfg(target_os = "macos")]
+    macos_configured_win: usize,
     #[cfg(windows)]
     last_excluded_shadow_hwnd: isize,
     #[cfg(windows)]
@@ -205,7 +207,7 @@ impl State {
             let style = self.style;
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let applied_capture_exclusion = self.applied_capture_exclusion;
             *self = Self {
                 generation: Some(card.generation),
@@ -213,7 +215,7 @@ impl State {
                 style,
                 exclude_from_capture,
                 demo_mode,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 applied_capture_exclusion,
                 ..Self::default()
             };
@@ -687,6 +689,49 @@ impl State {
             self.applied_capture_exclusion = None;
             self.last_excluded_shadow_hwnd = 0;
             self.shadow = native_shadow::Shadow::default();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let prev_configured = self.macos_configured_win;
+            if let Some(info) = crate::macos::prepare_lantern_window(
+                _title,
+                _anchor,
+                &mut self.macos_configured_win,
+                _t > 0.0,
+            ) {
+                let just_configured = prev_configured != info.win_ptr;
+                let want_exclude = self.effective_exclude_from_capture();
+                if self.applied_capture_exclusion != Some(want_exclude) || just_configured {
+                    crate::macos::set_lantern_capture_exclusion(info.win_ptr, want_exclude);
+                    self.applied_capture_exclusion = Some(want_exclude);
+                }
+                let scale = _scale.max(0.5);
+                let work_logical = Rect::from_min_max(
+                    pos2(info.work.left, info.work.top),
+                    pos2(info.work.right, info.work.bottom),
+                );
+                let card_logical = vec2(info.width.max(1.0), info.height.max(1.0));
+                let cursor_logical = info.cursor.map(|(x, y)| pos2(x, y));
+                let target_logical = self.avoid.step_interactive(
+                    work_logical,
+                    card_logical,
+                    scale,
+                    cursor_logical,
+                    _recording,
+                    _recovery,
+                    _t,
+                    _animated,
+                    _pointer_down,
+                );
+                return crate::macos::position_and_show_lantern_window(
+                    &info,
+                    target_logical.x,
+                    target_logical.y,
+                    just_configured,
+                );
+            }
+            self.applied_capture_exclusion = None;
+            self.macos_configured_win = 0;
         }
         false
     }
@@ -1443,6 +1488,10 @@ pub fn work_area_size(ctx: &egui::Context, _anchor: isize) -> egui::Vec2 {
     if let Some(rect) = native_work_area(_anchor) {
         let scale = ctx.pixels_per_point();
         return vec2((rect.right - rect.left) as f32 / scale, (rect.bottom - rect.top) as f32 / scale);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((w, h)) = crate::macos::work_area_dimensions(_anchor) {
+        return vec2(w, h);
     }
     ctx.input(|i| i.viewport().monitor_size)
         .unwrap_or(vec2(1920.0, 1080.0))

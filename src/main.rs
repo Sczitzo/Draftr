@@ -259,6 +259,12 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(size)
         .with_min_inner_size(min_size)
         .with_icon(std::sync::Arc::new(icon(256)));
+    #[cfg(target_os = "macos")]
+    {
+        // Enable an alpha-capable GL pixel format on the shared display config so secondary
+        // transparent viewports (the Lantern overlay) composite with crisp rounded corners.
+        viewport = viewport.with_transparent(true);
+    }
     let start_minimized = !preview
         && opts.hardware_trial.is_none()
         && !is_fresh_install
