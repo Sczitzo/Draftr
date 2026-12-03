@@ -16,6 +16,9 @@ pub const LAB_TIMEOUT: Duration = Duration::from_secs(120);
 pub const NUM_CTX: u32 = 8192;
 const ASSESS_MAX_TOKENS: u32 = 1400;
 const REWRITE_MAX_TOKENS: u32 = 4000;
+const GEMINI_ASSESS_MAX_TOKENS: u32 = 8192;
+const GEMINI_REWRITE_MAX_TOKENS: u32 = 16384;
+const GEMINI_ASSISTANT_MAX_TOKENS: u32 = 4096;
 const VERIFY_TTL: Duration = Duration::from_secs(15);
 const WARM_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_CLOUD_RETRIES: usize = 2;
@@ -96,85 +99,57 @@ pub(crate) fn is_coding_app_context(app_name: &str) -> bool {
         .trim()
         .to_ascii_lowercase();
     let stem = normalized.strip_suffix(".exe").unwrap_or(&normalized);
-    const EXACT_APPS: &[&str] = &[
+    const TOKEN_APPS: &[&str] = &[
         "cursor",
-        "code",
-        "code - insiders",
-        "vs code",
         "vscode",
         "codium",
         "vscodium",
         "windsurf",
         "zed",
         "terminal",
-        "windows terminal",
         "windowsterminal",
         "wt",
         "powershell",
         "pwsh",
-        "cmd",
         "alacritty",
         "wezterm",
         "wezterm-gui",
-        "iterm",
-        "iterm2",
-        "kitty",
-        "warp",
         "claude",
         "codex",
         "neovim",
         "nvim",
-        "vim",
         "rustrover",
         "clion",
         "pycharm",
         "webstorm",
         "goland",
         "rider",
-        "idea",
-        "idea64",
         "xcode",
         "antigravity",
+    ];
+    const EXACT_ONLY_APPS: &[&str] = &[
+        "code",
+        "code - insiders",
+        "vs code",
+        "windows terminal",
+        "cmd",
+        "iterm",
+        "iterm2",
+        "kitty",
+        "warp",
+        "vim",
+        "idea",
+        "idea64",
         "helix",
         "hx",
         "sublime_text",
     ];
-    if EXACT_APPS.contains(&stem) {
+    if TOKEN_APPS.contains(&stem) || EXACT_ONLY_APPS.contains(&stem) {
         return true;
     }
     stem.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|tok| !tok.is_empty())
-        .any(|tok| {
-            matches!(
-                tok,
-                "cursor"
-                    | "vscode"
-                    | "codium"
-                    | "vscodium"
-                    | "windsurf"
-                    | "zed"
-                    | "terminal"
-                    | "windowsterminal"
-                    | "wt"
-                    | "powershell"
-                    | "pwsh"
-                    | "alacritty"
-                    | "wezterm"
-                    | "wezterm-gui"
-                    | "claude"
-                    | "codex"
-                    | "neovim"
-                    | "nvim"
-                    | "rustrover"
-                    | "clion"
-                    | "pycharm"
-                    | "webstorm"
-                    | "goland"
-                    | "rider"
-                    | "xcode"
-                    | "antigravity"
-            )
-        })
+        .any(|tok| TOKEN_APPS.contains(&tok))
 }
 
 pub fn resolve_prompt_target(target: PromptTarget, draft: &str) -> ResolvedTarget {
@@ -785,70 +760,46 @@ fn check_local_context_budget(system: &str, prompt: &str, max_predict: u32) -> R
     Ok(())
 }
 
-fn assessment_json_schema() -> Value {
-    let criterion = json!({
-        "type": "number",
-        "minimum": 1,
-        "maximum": 5
-    });
-    json!({
+fn assessment_json_schema(strict: bool) -> Value {
+    let criterion = if strict {
+        json!({ "type": "number", "minimum": 1, "maximum": 5 })
+    } else {
+        json!({ "type": "number" })
+    };
+    let score = if strict {
+        json!({ "type": "number", "minimum": 1, "maximum": 10 })
+    } else {
+        json!({ "type": "number" })
+    };
+    let criteria = json!({
         "type": "object",
-        "additionalProperties": false,
+        "required": ["clarity", "context", "task", "constraints", "success_criteria", "format"],
+        "properties": {
+            "clarity": criterion.clone(),
+            "context": criterion.clone(),
+            "task": criterion.clone(),
+            "constraints": criterion.clone(),
+            "success_criteria": criterion.clone(),
+            "format": criterion
+        }
+    });
+    let mut root = json!({
+        "type": "object",
         "required": ["score", "criteria", "gaps"],
         "properties": {
-            "score": {
-                "type": "number",
-                "minimum": 1,
-                "maximum": 10
-            },
-            "criteria": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["clarity", "context", "task", "constraints", "success_criteria", "format"],
-                "properties": {
-                    "clarity": criterion,
-                    "context": criterion,
-                    "task": criterion,
-                    "constraints": criterion,
-                    "success_criteria": criterion,
-                    "format": criterion
-                }
-            },
+            "score": score,
+            "criteria": criteria,
             "gaps": {
                 "type": "array",
                 "items": { "type": "string" }
             }
         }
-    })
-}
-
-fn gemini_assessment_response_schema() -> Value {
-    let criterion = json!({
-        "type": "number"
     });
-    json!({
-        "type": "object",
-        "required": ["score", "criteria", "gaps"],
-        "properties": {
-            "score": { "type": "number" },
-            "criteria": {
-                "type": "object",
-                "required": ["clarity", "context", "task", "constraints", "success_criteria", "format"],
-                "properties": {
-                    "clarity": criterion,
-                    "context": criterion,
-                    "task": criterion,
-                    "constraints": criterion,
-                    "success_criteria": criterion,
-                    "format": criterion
-                }
-            },
-            "gaps": {
-                "type": "array",
-                "items": { "type": "string" }
-            }
-        }
-    })
+    if strict {
+        root["additionalProperties"] = json!(false);
+        root["properties"]["criteria"]["additionalProperties"] = json!(false);
+    }
+    root
 }
 
 fn ollama_chat_payload(
@@ -1742,7 +1693,7 @@ fn claude_request_payload_with_stream(
         payload["tools"] = json!([{
             "name": "submit_assessment",
             "description": "Submit the structured prompt assessment JSON.",
-            "input_schema": assessment_json_schema()
+            "input_schema": assessment_json_schema(true)
         }]);
         payload["tool_choice"] = json!({
             "type": "tool",
@@ -1812,6 +1763,22 @@ fn gemini_endpoint_url(model: &str, stream: bool) -> Result<String, String> {
     }
 }
 
+fn is_gemini_3_or_newer(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
+    let base = normalized.strip_prefix("models/").unwrap_or(&normalized);
+    let Some(rest) = base.strip_prefix("gemini-") else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().is_ok_and(|major| major >= 3)
+}
+
+fn supports_minimal_reasoning(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    base.starts_with("gpt-5") && !base.contains("chat-latest") && !base.ends_with("-pro")
+}
+
 fn openai_request_payload(
     model: &str,
     system: &str,
@@ -1829,16 +1796,18 @@ fn openai_request_payload(
         "store": false,
         "instructions": system,
         "input": input_text,
-        "max_output_tokens": if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS },
-        "reasoning": {"effort": "minimal"}
+        "max_output_tokens": if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS }
     });
+    if supports_minimal_reasoning(model) {
+        payload["reasoning"] = json!({"effort": "minimal"});
+    }
     if json_output {
         payload["text"] = json!({
             "format": {
                 "type": "json_schema",
                 "name": "prompt_assessment",
                 "strict": true,
-                "schema": assessment_json_schema()
+                "schema": assessment_json_schema(true)
             }
         });
     } else if stream {
@@ -1847,14 +1816,16 @@ fn openai_request_payload(
     payload
 }
 
-fn gemini_request_payload(system: &str, user_prompt: &str, json_output: bool) -> Value {
+fn gemini_request_payload(model: &str, system: &str, user_prompt: &str, json_output: bool) -> Value {
     let mut gen_cfg = json!({
-        "maxOutputTokens": if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS }
+        "maxOutputTokens": if json_output { GEMINI_ASSESS_MAX_TOKENS } else { GEMINI_REWRITE_MAX_TOKENS }
     });
     if json_output {
-        gen_cfg["temperature"] = json!(0);
+        if !is_gemini_3_or_newer(model) {
+            gen_cfg["temperature"] = json!(0);
+        }
         gen_cfg["responseMimeType"] = json!("application/json");
-        gen_cfg["responseSchema"] = gemini_assessment_response_schema();
+        gen_cfg["responseSchema"] = assessment_json_schema(false);
     }
     json!({
         "systemInstruction": {"parts": [{"text": system}]},
@@ -2357,45 +2328,6 @@ fn read_gemini_sse_stream<R: BufRead>(
     }
 }
 
-fn claude_request(
-    key: &str,
-    model: &str,
-    system: &str,
-    prompt: &str,
-    deadline: Instant,
-    json_output: bool,
-    cancel: Option<&Arc<AtomicBool>>,
-    on_chunk: Option<&mut dyn FnMut(&str)>,
-) -> Result<String, String> {
-    let stream = !json_output;
-    let payload = claude_request_payload_with_stream(model, system, prompt, json_output, stream);
-    let resp = execute_cloud_with_retry(PromptProvider::Anthropic, deadline, cancel, |remaining| {
-        if stream {
-            with_cloud_streaming_agent(remaining, |stream_agent| {
-                stream_agent
-                    .post("https://api.anthropic.com/v1/messages")
-                    .set("x-api-key", key)
-                    .set("anthropic-version", "2023-06-01")
-                    .send_json(payload.clone())
-            })
-        } else {
-            cloud_agent()
-                .post("https://api.anthropic.com/v1/messages")
-                .set("x-api-key", key)
-                .set("anthropic-version", "2023-06-01")
-                .timeout(remaining)
-                .send_json(payload.clone())
-        }
-    })?;
-    if stream {
-        let mut reader = BufReader::new(resp.into_reader());
-        read_claude_sse_stream(&mut reader, deadline, cancel, on_chunk)
-    } else {
-        let v: Value = resp.into_json().map_err(|_| "Claude returned an unreadable response")?;
-        extract_claude_text(&v)
-    }
-}
-
 pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &str) {
     let (provider, chosen_local) = if checking {
         (settings.prompt_judge, settings.judge_local_model.as_str())
@@ -2445,7 +2377,7 @@ pub fn run_prompt_stage_cancelable(
         return Err("Request canceled.".into());
     }
     if provider == PromptProvider::Local {
-        let json_format = json_output.then(assessment_json_schema);
+        let json_format = json_output.then(|| assessment_json_schema(true));
         let max_predict = if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS };
         let stream = !json_output;
         let out = ollama_chat_with_options(
@@ -2506,53 +2438,55 @@ pub fn run_prompt_stage_cancelable(
         return Err("Request canceled.".into());
     }
     let deadline = Instant::now() + LAB_TIMEOUT;
-    let raw = if provider == PromptProvider::Anthropic {
-        claude_request(&key, model, system, user_prompt, deadline, json_output, cancel, on_chunk)?
-    } else {
-        let stream = !json_output;
-        let (endpoint, body, auth_header, auth_value) = match provider {
-            PromptProvider::OpenAi => (
-                "https://api.openai.com/v1/responses".to_owned(),
-                openai_request_payload(model, system, user_prompt, json_output, stream),
-                "Authorization",
-                format!("Bearer {key}"),
-            ),
-            PromptProvider::Gemini => (
-                gemini_endpoint_url(model, stream)?,
-                gemini_request_payload(system, user_prompt, json_output),
-                "x-goog-api-key",
-                key.clone(),
-            ),
-            _ => return Err("Unknown prompt provider".into()),
+    let stream = !json_output;
+    let bearer = format!("Bearer {key}");
+    let (endpoint, body, headers): (String, Value, Vec<(&str, &str)>) = match provider {
+        PromptProvider::Anthropic => (
+            "https://api.anthropic.com/v1/messages".to_owned(),
+            claude_request_payload_with_stream(model, system, user_prompt, json_output, stream),
+            vec![("x-api-key", key.as_str()), ("anthropic-version", "2023-06-01")],
+        ),
+        PromptProvider::OpenAi => (
+            "https://api.openai.com/v1/responses".to_owned(),
+            openai_request_payload(model, system, user_prompt, json_output, stream),
+            vec![("Authorization", bearer.as_str())],
+        ),
+        PromptProvider::Gemini => (
+            gemini_endpoint_url(model, stream)?,
+            gemini_request_payload(model, system, user_prompt, json_output),
+            vec![("x-goog-api-key", key.as_str())],
+        ),
+        PromptProvider::Local => return Err("Unknown prompt provider".into()),
+    };
+    let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
+        let send = |mut req: ureq::Request| {
+            for (name, val) in &headers {
+                req = req.set(name, val);
+            }
+            req.send_json(body.clone())
         };
-        let resp = execute_cloud_with_retry(provider, deadline, cancel, |remaining| {
-            if stream {
-                with_cloud_streaming_agent(remaining, |stream_agent| {
-                    stream_agent
-                        .post(&endpoint)
-                        .set(auth_header, &auth_value)
-                        .send_json(body.clone())
-                })
-            } else {
-                cloud_agent()
-                    .post(&endpoint)
-                    .set(auth_header, &auth_value)
-                    .timeout(remaining)
-                    .send_json(body.clone())
-            }
-        })?;
         if stream {
-            let mut reader = BufReader::new(resp.into_reader());
-            match provider {
-                PromptProvider::OpenAi => read_openai_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
-                PromptProvider::Gemini => read_gemini_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
-                _ => return Err("Unknown prompt provider".into()),
-            }
+            with_cloud_streaming_agent(remaining, |stream_agent| send(stream_agent.post(&endpoint)))
         } else {
-            let response: Value = resp
-                .into_json()
-                .map_err(|_| format!("{} returned an unreadable response", provider.label()))?;
-            extract_cloud_response(provider, &response)?
+            send(cloud_agent().post(&endpoint).timeout(remaining))
+        }
+    })?;
+    let raw = if stream {
+        let mut reader = BufReader::new(resp.into_reader());
+        match provider {
+            PromptProvider::Anthropic => read_claude_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
+            PromptProvider::OpenAi => read_openai_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
+            PromptProvider::Gemini => read_gemini_sse_stream(&mut reader, deadline, cancel, on_chunk)?,
+            PromptProvider::Local => return Err("Unknown prompt provider".into()),
+        }
+    } else {
+        let response: Value = resp
+            .into_json()
+            .map_err(|_| format!("{} returned an unreadable response", provider.label()))?;
+        match provider {
+            PromptProvider::Anthropic => extract_claude_text(&response)?,
+            PromptProvider::OpenAi | PromptProvider::Gemini => extract_cloud_response(provider, &response)?,
+            PromptProvider::Local => return Err("Unknown prompt provider".into()),
         }
     };
     if json_output {
@@ -3174,7 +3108,7 @@ pub(crate) fn gemini_vision_payload(
             ]
         }],
         "generationConfig": {
-            "maxOutputTokens": ASSISTANT_MAX_TOKENS
+            "maxOutputTokens": GEMINI_ASSISTANT_MAX_TOKENS
         }
     })
 }
@@ -3234,9 +3168,11 @@ pub(crate) fn openai_vision_payload(
                 {"type": "input_image", "image_url": format!("data:{mime_type};base64,{img_base64}")}
             ]
         }],
-        "max_output_tokens": ASSISTANT_MAX_TOKENS,
-        "reasoning": {"effort": "minimal"}
+        "max_output_tokens": ASSISTANT_MAX_TOKENS
     });
+    if supports_minimal_reasoning(model) {
+        payload["reasoning"] = json!({"effort": "minimal"});
+    }
     if stream {
         payload["stream"] = json!(true);
     }
@@ -4628,7 +4564,7 @@ mod local_tests {
             "deepseek-r1:8b",
             "System",
             "Prompt",
-            Some(assessment_json_schema()),
+            Some(assessment_json_schema(true)),
             ASSESS_MAX_TOKENS,
             false,
             true,
@@ -4654,6 +4590,7 @@ mod local_tests {
 
         let openai_assess = openai_request_payload("gpt-5-mini", "System", "User", true, false);
         assert_eq!(openai_assess["max_output_tokens"], ASSESS_MAX_TOKENS);
+        assert_eq!(openai_assess["reasoning"]["effort"], "minimal");
         assert_eq!(openai_assess["text"]["format"]["type"], "json_schema");
         assert_eq!(openai_assess["text"]["format"]["strict"], true);
         assert_eq!(openai_assess["text"]["format"]["name"], "prompt_assessment");
@@ -4661,10 +4598,17 @@ mod local_tests {
         let openai_stream = openai_request_payload("gpt-5-mini", "System", "User", false, true);
         assert_eq!(openai_stream["stream"], true);
         assert_eq!(openai_stream["max_output_tokens"], REWRITE_MAX_TOKENS);
+        assert_eq!(openai_stream["reasoning"]["effort"], "minimal");
+        let openai_non_reasoning = openai_request_payload("gpt-4.1-mini", "System", "User", true, false);
+        assert!(openai_non_reasoning.get("reasoning").is_none(), "gpt-4.1 must omit reasoning");
+        let openai_41 = openai_request_payload("gpt-4.1", "System", "User", false, true);
+        assert!(openai_41.get("reasoning").is_none(), "gpt-4.1 must omit reasoning");
+        assert!(openai_request_payload("o3-mini", "System", "User", true, false).get("reasoning").is_none());
+        assert!(openai_request_payload("gpt-5-chat-latest", "System", "User", false, true).get("reasoning").is_none());
 
-        let gemini_assess = gemini_request_payload("System", "User", true);
-        assert_eq!(gemini_assess["generationConfig"]["temperature"], 0);
-        assert_eq!(gemini_assess["generationConfig"]["maxOutputTokens"], ASSESS_MAX_TOKENS);
+        let gemini_assess = gemini_request_payload("gemini-3.5-flash-lite", "System", "User", true);
+        assert!(gemini_assess["generationConfig"].get("temperature").is_none(), "Gemini 3+ must omit temperature: 0");
+        assert_eq!(gemini_assess["generationConfig"]["maxOutputTokens"], GEMINI_ASSESS_MAX_TOKENS);
         assert_eq!(gemini_assess["generationConfig"]["responseMimeType"], "application/json");
         assert!(gemini_assess["generationConfig"]["responseSchema"]["properties"]["criteria"].is_object());
         assert_eq!(
@@ -4673,6 +4617,15 @@ mod local_tests {
         );
         assert!(gemini_assess["generationConfig"]["responseSchema"]["properties"].get("improved").is_none());
         assert!(gemini_assess["generationConfig"]["responseSchema"].get("additionalProperties").is_none());
+        assert!(gemini_assess["generationConfig"].get("thinkingConfig").is_none());
+
+        let gemini_rewrite = gemini_request_payload("gemini-3.8-flash", "System", "User", false);
+        assert_eq!(gemini_rewrite["generationConfig"]["maxOutputTokens"], GEMINI_REWRITE_MAX_TOKENS);
+        assert!(gemini_rewrite["generationConfig"].get("thinkingConfig").is_none());
+
+        let gemini_25_assess = gemini_request_payload("gemini-2.5-flash", "System", "User", true);
+        assert_eq!(gemini_25_assess["generationConfig"]["temperature"], 0);
+        assert_eq!(gemini_25_assess["generationConfig"]["maxOutputTokens"], GEMINI_ASSESS_MAX_TOKENS);
 
         let claude_assess = claude_request_payload_with_stream("claude-sonnet-4-5", "System", "User", true, false);
         assert_eq!(claude_assess["temperature"], 0);
@@ -5071,6 +5024,7 @@ mod local_tests {
         assert_eq!(g["systemInstruction"]["parts"][0]["text"], "SYS");
         assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["mime_type"], "image/jpeg");
         assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["data"], "QUJD");
+        assert_eq!(g["generationConfig"]["maxOutputTokens"], GEMINI_ASSISTANT_MAX_TOKENS);
 
         let c = claude_vision_payload("claude-haiku-5-5", "SYS", &prompt, "image/jpeg", "QUJD", true);
         assert_eq!(c["model"], "claude-haiku-5-5");
@@ -5084,8 +5038,11 @@ mod local_tests {
         assert_eq!(o["model"], "gpt-5-mini");
         assert_eq!(o["stream"], true);
         assert_eq!(o["store"], false);
+        assert_eq!(o["reasoning"]["effort"], "minimal");
         assert_eq!(o["input"][0]["content"][1]["type"], "input_image");
         assert_eq!(o["input"][0]["content"][1]["image_url"], "data:image/jpeg;base64,QUJD");
+        let o41 = openai_vision_payload("gpt-4.1-mini", "SYS", &prompt, "image/jpeg", "QUJD", true);
+        assert!(o41.get("reasoning").is_none());
 
         let ol = ollama_vision_payload("gemma3:4b", "SYS", &prompt, "QUJD", true, true);
         assert_eq!(ol["model"], "gemma3:4b");

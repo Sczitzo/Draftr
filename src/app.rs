@@ -2641,45 +2641,13 @@ impl DraftrApp {
                         continue;
                     }
                     let app_ctx = self.lab_app_context.as_deref();
-                    let req = if try_refine {
-                        self.workspace
-                            .begin_local_with_context(
-                                "draft_pass",
-                                &[
-                                    json!(ctx_id),
-                                    json!(text),
-                                    json!(true),
-                                    json!(selected_gaps),
-                                    json!(note),
-                                ],
-                                &model_name,
-                                settings.prompt_target,
-                                &settings.vocab,
-                                app_ctx,
-                            )
-                            .or_else(|| {
-                                self.workspace.begin_local_with_context(
-                                    "draft_pass",
-                                    &[
-                                        json!(ctx_id),
-                                        json!(text),
-                                        json!(false),
-                                        json!(selected_gaps),
-                                        json!(note),
-                                    ],
-                                    &model_name,
-                                    settings.prompt_target,
-                                    &settings.vocab,
-                                    app_ctx,
-                                )
-                            })
-                    } else {
+                    let mut start_pass = |refine: bool| {
                         self.workspace.begin_local_with_context(
                             "draft_pass",
                             &[
                                 json!(ctx_id),
                                 json!(text),
-                                json!(false),
+                                json!(refine),
                                 json!(selected_gaps),
                                 json!(note),
                             ],
@@ -2688,6 +2656,11 @@ impl DraftrApp {
                             &settings.vocab,
                             app_ctx,
                         )
+                    };
+                    let req = if try_refine {
+                        start_pass(true).or_else(|| start_pass(false))
+                    } else {
+                        start_pass(false)
                     };
                     if let Some(request) = req {
                         self.lab_ui.floating_annotation = None;
@@ -4895,27 +4868,18 @@ impl DraftrApp {
                             self.record_lab_metric(&job, "error", classify_lab_error(err));
                         }
                     }
+                    let prev_ctx = self.workspace.context();
                     if let Some(request) = self.workspace.finish_local(id, result, &model) {
                         self.flush_claude_model();
                         let live_settings = self.settings.clone();
                         self.run_workspace_stage(request, live_settings, true, true);
-                    } else if let Some(pass_id) = self
-                        .workspace
-                        .call("get_lab", &[])
-                        .and_then(|s| s.get("prepared_pass").and_then(Value::as_u64))
-                    {
-                        let ctx_id = self.workspace.context();
-                        let _ = self
-                            .workspace
-                            .call("finish_draft_pass", &[json!(ctx_id), json!(pass_id)]);
-                        if self.workspace.context() != ctx_id {
-                            self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                            self.lab_draft_dirty = None;
-                            self.lab_draft_save_error = None;
-                            self.lab_ui.custom_annotations.clear();
-                            self.lab_ui.annotation_draft.clear();
-                            self.lab_ui.expanded_annotations.clear();
-                        }
+                    } else if self.workspace.context() != prev_ctx {
+                        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                        self.lab_draft_dirty = None;
+                        self.lab_draft_save_error = None;
+                        self.lab_ui.custom_annotations.clear();
+                        self.lab_ui.annotation_draft.clear();
+                        self.lab_ui.expanded_annotations.clear();
                     }
                     self.sync_lab_ui();
                 }
@@ -9043,6 +9007,8 @@ fn classify_lab_error(err: &str) -> &'static str {
         "cloud_disabled"
     } else if lower.contains("ollama") {
         "ollama_offline"
+    } else if lower.contains("output limit") || lower.contains("incomplete") {
+        "max_tokens"
     } else if lower.contains("nothing") || lower.contains("empty") {
         "empty"
     } else {
@@ -10254,6 +10220,10 @@ mod close_policy_tests {
         assert_eq!(
             super::classify_lab_error("The local model took too long."),
             "timeout"
+        );
+        assert_eq!(
+            super::classify_lab_error("Gemini reached its output limit before finishing."),
+            "max_tokens"
         );
     }
 

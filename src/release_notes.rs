@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.6.3",
+        date: "December 2026",
+        summary: "Gemini Prompt Lab output-limit fix, OpenAI gpt-4.1 compatibility, and leaner Prompt Lab backend",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Fixed Gemini output-limit errors in Prompt Lab",
+                detail: "Gives Gemini dedicated output ceilings (8K scoring, 16K rewriting, 4K Screen Assistant) and drops temperature: 0 on Gemini 3+ models to prevent MAX_TOKENS loops.",
+            },
+            ReleaseHighlight {
+                title: "Fixed OpenAI gpt-4.1 reasoning compatibility",
+                detail: "Sends minimal reasoning effort only for supported GPT-5 models so gpt-4.1, o-series, and chat-latest snapshots work cleanly without HTTP 400 errors.",
+            },
+            ReleaseHighlight {
+                title: "Leaner Prompt Lab backend",
+                detail: "Removes ~416 lines of dead legacy workspace code and commits accepted rewrites directly while preserving workspace.json compatibility and Recovery safety.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.6.2",
         date: "December 2026",
         summary: "Bottom-border Settings summary cards with centered values and DPI border polish",
