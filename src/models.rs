@@ -148,8 +148,25 @@ pub fn find_cleanup_entry(id: &str) -> Option<&'static CleanupCatalogEntry> {
     CLEANUP_CATALOG.iter().find(|entry| entry.id == id)
 }
 
+fn whisper_cli_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "whisper-cli.exe"
+    } else {
+        "whisper-cli"
+    }
+}
+
+fn whisper_server_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "whisper-server.exe"
+    } else {
+        "whisper-server"
+    }
+}
+
 pub fn find_whisper_cli_in(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join("whisper-cli.exe");
+    let exe_name = whisper_cli_exe_name();
+    let direct = dir.join(exe_name);
     if direct.is_file() {
         return Some(direct);
     }
@@ -157,13 +174,13 @@ pub fn find_whisper_cli_in(dir: &Path) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let nested = path.join("whisper-cli.exe");
+            let nested = path.join(exe_name);
             if nested.is_file() {
                 return Some(nested);
             }
             if let Ok(sub) = std::fs::read_dir(&path) {
                 for sub_entry in sub.flatten() {
-                    let candidate = sub_entry.path().join("whisper-cli.exe");
+                    let candidate = sub_entry.path().join(exe_name);
                     if candidate.is_file() {
                         return Some(candidate);
                     }
@@ -184,12 +201,17 @@ pub fn find_whisper_cli(settings: &Settings) -> Option<PathBuf> {
             return Some(configured);
         }
     }
+    #[cfg(not(windows))]
+    {
+        return storage::find_system_exe(whisper_cli_exe_name());
+    }
+    #[cfg(windows)]
     None
 }
 
-/// Returns the sibling `whisper-server.exe` alongside a resolved `whisper-cli.exe` binary.
+/// Returns the sibling `whisper-server` binary alongside a resolved `whisper-cli` binary.
 pub fn find_whisper_server_for_cli(cli_exe: &Path) -> Option<PathBuf> {
-    let server = cli_exe.with_file_name("whisper-server.exe");
+    let server = cli_exe.with_file_name(whisper_server_exe_name());
     server.is_file().then_some(server)
 }
 
@@ -523,7 +545,19 @@ impl InstallManager {
             sweep_stale_artifacts(parent);
         }
         if find_whisper_cli_in(&runtime_dir).is_none() {
-            self.install_whisper_runtime(&runtime_dir)?;
+            #[cfg(windows)]
+            {
+                self.install_whisper_runtime(&runtime_dir)?;
+            }
+            #[cfg(not(windows))]
+            {
+                if storage::find_system_exe(whisper_cli_exe_name()).is_none() {
+                    return Err(
+                        "whisper.cpp runtime is not installed. Run `brew install whisper-cpp` and try again."
+                            .into(),
+                    );
+                }
+            }
         }
         if self.cancel.load(Ordering::Relaxed) {
             return Err("Download canceled.".into());
@@ -860,43 +894,57 @@ pub fn install_local_llm_runtime(
     cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(&str, u64, u64),
 ) -> Result<PathBuf, String> {
-    if !is_safe_release_tag(local_llm::LLAMA_CPP_PINNED_TAG) {
-        return Err("Invalid llama.cpp release tag.".into());
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Download canceled.".into());
     }
-    let runtime_dir = local_llm::runtime_dir();
-    let parent = runtime_dir
-        .parent()
-        .ok_or_else(|| "Invalid llama.cpp runtime directory.".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("Could not create runtime folder: {e}"))?;
-    sweep_stale_artifacts(parent);
+    #[cfg(not(windows))]
+    {
+        let _ = &mut on_progress;
+        return local_llm::runtime_exe_path().ok_or_else(|| {
+            "llama.cpp runtime is not installed. Run `brew install llama.cpp` and try again."
+                .to_string()
+        });
+    }
+    #[cfg(windows)]
+    {
+        if !is_safe_release_tag(local_llm::LLAMA_CPP_PINNED_TAG) {
+            return Err("Invalid llama.cpp release tag.".into());
+        }
+        let runtime_dir = local_llm::runtime_dir();
+        let parent = runtime_dir
+            .parent()
+            .ok_or_else(|| "Invalid llama.cpp runtime directory.".to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create runtime folder: {e}"))?;
+        sweep_stale_artifacts(parent);
 
-    let zip_path = parent.join(format!("llama-runtime-{}.zip", std::process::id()));
-    let label = format!(
-        "Downloading llama.cpp runtime ({})…",
-        local_llm::LLAMA_CPP_PINNED_TAG
-    );
-    let download_res = download_https_file_to(
-        local_llm::LLAMA_CPP_WIN_VULKAN_URL,
-        &zip_path,
-        &label,
-        MAX_LLAMA_RUNTIME_ZIP_BYTES,
-        "part",
-        cancel,
-        |s, dl, tot| on_progress(s, dl, tot),
-    );
-    if let Err(err) = download_res {
+        let zip_path = parent.join(format!("llama-runtime-{}.zip", std::process::id()));
+        let label = format!(
+            "Downloading llama.cpp runtime ({})…",
+            local_llm::LLAMA_CPP_PINNED_TAG
+        );
+        let download_res = download_https_file_to(
+            local_llm::LLAMA_CPP_WIN_VULKAN_URL,
+            &zip_path,
+            &label,
+            MAX_LLAMA_RUNTIME_ZIP_BYTES,
+            "part",
+            cancel,
+            |s, dl, tot| on_progress(s, dl, tot),
+        );
+        if let Err(err) = download_res {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(err);
+        }
+        on_progress("Verifying llama.cpp runtime SHA-256…", 0, 0);
+        if let Err(err) = verify_sha256_file(&zip_path, local_llm::LLAMA_CPP_WIN_VULKAN_SHA256) {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(err);
+        }
+        let extract_res = extract_llama_runtime_zip(&zip_path, &runtime_dir, &mut on_progress);
         let _ = std::fs::remove_file(&zip_path);
-        return Err(err);
+        extract_res
     }
-    on_progress("Verifying llama.cpp runtime SHA-256…", 0, 0);
-    if let Err(err) = verify_sha256_file(&zip_path, local_llm::LLAMA_CPP_WIN_VULKAN_SHA256) {
-        let _ = std::fs::remove_file(&zip_path);
-        return Err(err);
-    }
-    let extract_res = extract_llama_runtime_zip(&zip_path, &runtime_dir, &mut on_progress);
-    let _ = std::fs::remove_file(&zip_path);
-    extract_res
 }
 
 /// Downloads the selected verified Apache-2.0 GGUF model from `local_llm::LOCAL_LLM_CATALOG`
@@ -3128,5 +3176,23 @@ mod tests {
             )["ok"],
             false
         );
+    }
+
+    #[test]
+    fn find_whisper_cli_and_sibling_server_resolve_platform_names() {
+        let root = std::env::temp_dir().join(format!("draftr-whisper-find-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("bin");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let cli = nested.join(whisper_cli_exe_name());
+        let srv = nested.join(whisper_server_exe_name());
+        std::fs::write(&cli, b"cli").unwrap();
+        assert_eq!(find_whisper_cli_in(&root), Some(cli.clone()));
+        assert_eq!(find_whisper_server_for_cli(&cli), None);
+
+        std::fs::write(&srv, b"srv").unwrap();
+        assert_eq!(find_whisper_server_for_cli(&cli), Some(srv));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

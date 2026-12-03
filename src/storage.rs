@@ -247,6 +247,27 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+#[cfg(any(not(windows), test))]
+fn find_exe_in_dirs(exe_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(exe_name))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(not(windows))]
+pub fn find_system_exe(exe_name: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_env));
+    }
+    find_exe_in_dirs(exe_name, &dirs)
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hotkey {
     RightCtrl,
@@ -2114,5 +2135,27 @@ mod tests {
             resolve_app_data_base(None, home, None, false, false),
             PathBuf::from("/Users/alice").join(".local").join("share")
         );
+    }
+
+    #[test]
+    fn find_exe_in_dirs_picks_first_existing_file_in_order() {
+        let root = std::env::temp_dir().join(format!("draftr-find-exe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let exe_b = dir_b.join("whisper-server");
+        let exe_c = dir_c.join("whisper-server");
+        std::fs::write(&exe_b, b"b").unwrap();
+        std::fs::write(&exe_c, b"c").unwrap();
+
+        let found = find_exe_in_dirs("whisper-server", &[dir_a.clone(), dir_b, dir_c.clone()]);
+        assert_eq!(found, Some(exe_b));
+        assert_eq!(find_exe_in_dirs("missing-bin", &[dir_a, dir_c]), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

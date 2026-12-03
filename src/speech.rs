@@ -18,6 +18,9 @@ pub const SAMPLE_RATE: usize = 16_000;
 pub const WHISPER_SERVER_MAX_CHUNK_SAMPLES: usize = 8 * SAMPLE_RATE + SAMPLE_RATE / 2;
 pub const WHISPER_SERVER_SEARCH_MIN_SAMPLES: usize = 6 * SAMPLE_RATE;
 const WHISPER_SERVER_AUDIO_CTX: usize = 512;
+#[cfg(target_os = "macos")]
+const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "macos"))]
 const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const WHISPER_SERVER_INFER_TIMEOUT: Duration = Duration::from_secs(60);
 const WHISPER_STDERR_CAP: usize = 8 * 1024;
@@ -158,6 +161,25 @@ pub fn effective_whisper_language(model: &Path, configured: &str) -> String {
     crate::storage::normalize_speech_language(configured)
 }
 
+fn resolve_whisper_paths(s: &Settings) -> Option<(PathBuf, PathBuf)> {
+    let exe = if !s.whisper_cli.is_empty() && Path::new(&s.whisper_cli).is_file() {
+        PathBuf::from(&s.whisper_cli)
+    } else {
+        crate::models::find_whisper_cli(s)?
+    };
+    let model = if !s.whisper_model.is_empty() {
+        let p = PathBuf::from(&s.whisper_model);
+        p.is_file().then_some(p)?
+    } else {
+        let dir = crate::models::speech_models_dir();
+        let entry = crate::models::installed_managed_whisper_models(&dir)
+            .into_iter()
+            .next()?;
+        crate::models::managed_whisper_model_path(entry)?
+    };
+    Some((exe, model))
+}
+
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
     let dll_ok = || -> Result<String, String> {
@@ -171,7 +193,7 @@ pub fn probe(s: &Settings) -> Result<String, String> {
         Ok("Parakeet 0.6B · CPU".into())
     };
     let cli_ok = || -> Result<String, String> {
-        if Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file() {
+        if resolve_whisper_paths(s).is_some() {
             Ok("whisper.cpp".into())
         } else {
             Err("no whisper.cpp program is set".into())
@@ -209,9 +231,7 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
             .map(Speech::Dll)
     };
     let cli = || {
-        let exe = PathBuf::from(&s.whisper_cli);
-        let model = PathBuf::from(&s.whisper_model);
-        if exe.is_file() && model.is_file() {
+        if let Some((exe, model)) = resolve_whisper_paths(s) {
             Ok(load_whisper_backend(
                 exe,
                 model,
@@ -1009,7 +1029,7 @@ pub fn build_whisper_server_args(
     language: &str,
 ) -> Vec<String> {
     let eff_lang = effective_whisper_language(model, language);
-    vec![
+    let mut args = vec![
         "-m".into(),
         model.to_string_lossy().into_owned(),
         "--host".into(),
@@ -1026,10 +1046,12 @@ pub fn build_whisper_server_args(
         "1".into(),
         "-nf".into(),
         "-nt".into(),
-        "-ng".into(),
-        "-ac".into(),
-        WHISPER_SERVER_AUDIO_CTX.to_string(),
-    ]
+    ];
+    #[cfg(not(target_os = "macos"))]
+    args.push("-ng".into());
+    args.push("-ac".into());
+    args.push(WHISPER_SERVER_AUDIO_CTX.to_string());
+    args
 }
 
 /// Builds an RFC 7578 `multipart/form-data` request body for `whisper-server.exe /inference`.
@@ -1101,10 +1123,11 @@ pub fn build_whisper_cli_args(
         "-bs".into(),
         "1".into(),
         "-nf".into(),
-        "-ng".into(),
         "-t".into(),
         threads.clamp(1, 32).to_string(),
     ];
+    #[cfg(not(target_os = "macos"))]
+    args.push("-ng".into());
     if let Some(ac) = compute_whisper_cli_audio_ctx(samples_len) {
         args.push("-ac".into());
         args.push(ac.to_string());
@@ -1183,11 +1206,12 @@ impl WhisperServerEngine {
         let args = build_whisper_server_args(model, port, threads, &norm_lang);
         let mut cmd = Command::new(server_exe);
         cmd.args(&args)
-            .env("VK_DRIVER_FILES", "nonexistent")
-            .env("VK_ICD_FILENAMES", "nonexistent")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        #[cfg(not(target_os = "macos"))]
+        cmd.env("VK_DRIVER_FILES", "nonexistent")
+            .env("VK_ICD_FILENAMES", "nonexistent");
         if let Some(dir) = server_exe.parent() {
             cmd.current_dir(dir);
         }
@@ -1477,7 +1501,11 @@ mod tests {
         assert!(args_4s.windows(2).any(|w| w == ["-bo", "1"]));
         assert!(args_4s.windows(2).any(|w| w == ["-bs", "1"]));
         assert!(args_4s.contains(&"-nf".to_string()));
-        assert!(args_4s.contains(&"-ng".to_string()));
+        if cfg!(target_os = "macos") {
+            assert!(!args_4s.contains(&"-ng".to_string()));
+        } else {
+            assert!(args_4s.contains(&"-ng".to_string()));
+        }
         assert!(args_4s.windows(2).any(|w| w == ["-ac", "320"]));
         assert!(args_4s.windows(2).any(|w| w == ["--prompt", "Draftr, Rust"]));
 
@@ -1498,7 +1526,11 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-bs", "1"]));
         assert!(args.contains(&"-nf".to_string()));
         assert!(args.contains(&"-nt".to_string()));
-        assert!(args.contains(&"-ng".to_string()));
+        if cfg!(target_os = "macos") {
+            assert!(!args.contains(&"-ng".to_string()));
+        } else {
+            assert!(args.contains(&"-ng".to_string()));
+        }
         assert!(args.windows(2).any(|w| w == ["-ac", "512"]));
     }
 

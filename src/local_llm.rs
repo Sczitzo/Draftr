@@ -163,7 +163,15 @@ pub fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn runtime_exe_path() -> Option<PathBuf> {
-    find_llama_server_in(&runtime_dir())
+    if let Some(managed) = find_llama_server_in(&runtime_dir()) {
+        return Some(managed);
+    }
+    #[cfg(not(windows))]
+    {
+        return crate::storage::find_system_exe("llama-server");
+    }
+    #[cfg(windows)]
+    None
 }
 
 pub fn runtime_installed() -> bool {
