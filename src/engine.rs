@@ -1919,10 +1919,10 @@ fn capture_command_selection(
     let snap = crate::winput::snapshot_clipboard_for_command(restore_clipboard)
         .map_err(SelectionCaptureErr::Other)?;
     let seq_before = crate::winput::clipboard_sequence();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let copy_result =
         crate::command_mode::copy_selection_with_ctrl_c_checked(expected_hwnd, allow_modifier_wait);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let copy_result: Result<Option<String>, crate::command_mode::CopySelectionError> = {
         let _ = (expected_hwnd, allow_modifier_wait);
         Ok(None)

@@ -18,7 +18,9 @@ pub(crate) fn exceeds_recording_limit(elapsed: f32) -> bool {
 pub(crate) fn clipboard_sequence() -> Option<u32> {
     #[cfg(windows)]
     { clipboard_win::seq_num().map(std::num::NonZeroU32::get) }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { imp::clipboard_sequence() }
+    #[cfg(not(any(windows, target_os = "macos")))]
     { None }
 }
 
@@ -54,12 +56,26 @@ fn write_clipboard_if_unchanged(text: &str, start: Option<u32>) -> Option<u32> {
     clipboard_sequence()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_if_clipboard_unchanged(text: &str, start: Option<u32>) -> bool {
+    imp::copy_if_clipboard_unchanged(text, start)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_for_manual_paste(
+    text: &str,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    imp::copy_for_manual_paste(text, start, restore_clipboard)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn copy_if_clipboard_unchanged(_text: &str, _start: Option<u32>) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn copy_for_manual_paste(
     _text: &str,
     _start: Option<u32>,
@@ -282,16 +298,16 @@ impl Target {
     }
 
     pub fn history_app(self) -> Option<(String, Option<String>)> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         { imp::history_app(self) }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { None }
     }
 
     pub fn app_name(self) -> Option<String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         { imp::app_name(self) }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { None }
     }
 
@@ -299,9 +315,9 @@ impl Target {
     /// strictly for browser web-app tone classification. Never stored on `Target`,
     /// logged, or included in `history_app()`.
     pub fn browser_tone_title(self) -> Option<String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         { imp::browser_tone_title(self) }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { None }
     }
 }
@@ -364,6 +380,38 @@ fn admit_delivery(
         return Err("A modifier key is still held. Your text was kept in Draftr.");
     }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn write_hotkey(core: &crate::engine::Core, choice: &str, parsed: Binding) -> bool {
+    let mut settings = core.settings.lock().unwrap();
+    let mut proposed = settings.clone();
+    match parsed {
+        Binding::Legacy(key) => {
+            proposed.hotkey = key;
+            proposed.registered_hotkey = None;
+            if proposed.command_hotkey == Some(key) {
+                proposed.command_hotkey = None;
+            }
+            if proposed.assistant_hotkey == Some(key) {
+                proposed.assistant_hotkey = None;
+            }
+        }
+        Binding::Registered { .. } | Binding::Controller(_) | Binding::MouseButton(_) => {
+            proposed.registered_hotkey = Some(choice.into());
+            if proposed.command_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
+                proposed.command_hotkey = None;
+            }
+            if proposed.assistant_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
+                proposed.assistant_hotkey = None;
+            }
+        }
+    }
+    if !core.preview && crate::storage::save_settings_checked(&proposed).is_err() {
+        return false;
+    }
+    *settings = proposed;
+    true
 }
 
 #[cfg(windows)]
@@ -469,36 +517,7 @@ mod imp {
         configure(core, choice, Some(warning_acknowledged)).0 == "saved"
     }
 
-    fn write_hotkey(core: &Core, choice: &str, parsed: Binding) -> bool {
-        let mut settings = core.settings.lock().unwrap();
-        let mut proposed = settings.clone();
-        match parsed {
-            Binding::Legacy(key) => {
-                proposed.hotkey = key;
-                proposed.registered_hotkey = None;
-                if proposed.command_hotkey == Some(key) {
-                    proposed.command_hotkey = None;
-                }
-                if proposed.assistant_hotkey == Some(key) {
-                    proposed.assistant_hotkey = None;
-                }
-            }
-            Binding::Registered { .. } | Binding::Controller(_) | Binding::MouseButton(_) => {
-                proposed.registered_hotkey = Some(choice.into());
-                if proposed.command_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
-                    proposed.command_hotkey = None;
-                }
-                if proposed.assistant_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
-                    proposed.assistant_hotkey = None;
-                }
-            }
-        }
-        if !core.preview && storage::save_settings_checked(&proposed).is_err() {
-            return false;
-        }
-        *settings = proposed;
-        true
-    }
+    use super::write_hotkey;
 
     struct Registration {
         id: i32,
@@ -1980,7 +1999,13 @@ mod imp {
 #[cfg(windows)]
 pub use imp::*;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "macos_input.rs"]
+mod imp;
+#[cfg(target_os = "macos")]
+pub use imp::*;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::{Assessment, Delivery, DeliveryError, Hotkey, Target};
     use crate::engine::Core;
@@ -2076,7 +2101,7 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use imp::*;
 
 #[cfg(test)]
