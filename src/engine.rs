@@ -4673,7 +4673,7 @@ fn run_dictation_pipeline(
     let effective_vocab = merge_effective_vocab(&settings.vocab, dict_entries);
 
     // 3. Prepare dictation (self-corrections, spoken commands, spoken lists).
-    let prepared = crate::formatting::prepare_dictation(&after_dict, &effective_vocab);
+    let mut prepared = crate::formatting::prepare_dictation(&after_dict, &effective_vocab);
     if prepared.discarded {
         return PipelineOutcome::Discarded;
     }
@@ -4706,6 +4706,16 @@ fn run_dictation_pipeline(
         matched_transform_id = Some(recipe.id.clone());
     } else {
         // 5. Normal cleanup + per-app Style Profile integration.
+        let check_pause = settings.cleanup && prepared.local_list.is_none() && !has_cross_chunk_command(raw);
+        let needs_context = check_pause && crate::formatting::has_possible_period_pause(&prepared.corrected);
+        let repaired_pause = if check_pause {
+            crate::formatting::join_dangling_pause_phrase(&prepared.corrected)
+        } else {
+            None
+        };
+        if let Some(repaired) = repaired_pause {
+            prepared.corrected = repaired;
+        }
         let style_category = (!to_workspace)
             .then_some(app_name)
             .flatten()
@@ -4717,7 +4727,7 @@ fn run_dictation_pipeline(
 
         let mut used_llm = false;
         if let Some((pc_cleaned, pc_note)) =
-            precleaned.filter(|_| dict_count == 0 && style_prompt_block.is_none())
+            precleaned.filter(|_| !needs_context && dict_count == 0 && style_prompt_block.is_none())
         {
             current_text = if pc_cleaned.is_empty() {
                 prepared.corrected.clone()
@@ -4730,6 +4740,7 @@ fn run_dictation_pipeline(
             current_text = prepared.corrected.clone();
         } else if tone == crate::app_tone::TonePreset::Default
             && style_prompt_block.is_none()
+            && !needs_context
             && is_already_clean_short(settings, &prepared.corrected)
         {
             current_text = prepared
@@ -4741,7 +4752,8 @@ fn run_dictation_pipeline(
             let preserved_triggers = matched_snippet_triggers(input, &settings.snippets);
             match clean(input, style_prompt_block.as_deref(), &effective_vocab) {
                 Ok(text)
-                    if prepared.is_safe_output_for_style(
+                    if (!check_pause || crate::formatting::keeps_short_followup(input, &text))
+                        && prepared.is_safe_output_for_style(
                         &text,
                         settings.style,
                         &preserved_triggers,
@@ -4794,6 +4806,12 @@ fn run_dictation_pipeline(
                         fallback_note
                     };
                 }
+            }
+        }
+
+        if check_pause {
+            if let Some(repaired) = crate::formatting::join_dangling_pause_phrase(&current_text) {
+                current_text = repaired;
             }
         }
 
@@ -5972,6 +5990,7 @@ fn process_dictation_into_delivery(
         && !prepared_check.self_corrected
         && prepared_check.local_list.is_none()
         && !has_cross_chunk_command(&raw)
+        && !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
     {
         let committed_pieces = {
             let (lock, cvar) = &core.live_cache;
@@ -6818,6 +6837,79 @@ mod offline_flow {
     }
 
     #[test]
+    fn cleanup_joins_a_dangling_pause_phrase_and_keeps_real_sentence_breaks() {
+        for (raw, expected) in [
+            ("Maybe we're done. With this.", "Maybe we're done with this."),
+            ("Maybe we're done. With this", "Maybe we're done with this"),
+            ("We're done. With this, we can move on.", "We're done. With this, we can move on."),
+            ("Maybe we're done. This is enough.", "Maybe we're done. This is enough."),
+            ("You bought a gift. For me?", "You bought a gift. For me?"),
+            ("We can talk later. About this?", "We can talk later. About this?"),
+            ("Ask Dr. With this?", "Ask Dr. With this?"),
+            ("Open the link https://example.org. With this?", "Open the link https://example.org. With this?"),
+            ("It is version 3. With this?", "It is version 3. With this?"),
+            ("Maybe we're done full stop. With this?", "Maybe we're done full stop. With this?"),
+            ("Maybe we're done.\nWith this?", "Maybe we're done.\nWith this?"),
+            ("Say \"Maybe we're done. With this?\"", "Say \"Maybe we're done. With this?\""),
+        ] {
+            let settings = Settings { cleanup: true, ..Settings::default() };
+            let outcome = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, None,
+                |_, _, _| Err("the cleanup model is unavailable".into()),
+                |_, _, _| panic!("no transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = outcome else { panic!("expected dictation delivery") };
+            assert_eq!(if cleaned.is_empty() { raw } else { &cleaned }, expected);
+        }
+    }
+
+    #[test]
+    fn cleanup_reconsiders_a_pause_before_reusing_cached_fragments() {
+        let raw = "Maybe we're done. With this.";
+        for (cleanup, expected) in [(true, "Maybe we're done with this."), (false, raw)] {
+            let settings = Settings { cleanup, ..Settings::default() };
+            let precleaned = cleanup.then(|| (raw.to_owned(), String::new()));
+            let outcome = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, precleaned,
+                |input, _, _| {
+                    assert!(cleanup);
+                    assert_eq!(input, expected);
+                    Ok(raw.into())
+                },
+                |_, _, _| panic!("no transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = outcome else { panic!("expected dictation delivery") };
+            assert_eq!(if cleaned.is_empty() { raw } else { &cleaned }, expected);
+        }
+    }
+
+    #[test]
+    fn cleanup_checks_ambiguous_periods_in_context_and_protects_short_followups() {
+        let settings = Settings { cleanup: true, style: crate::storage::Style::Clean, ..Settings::default() };
+        for (raw, candidate, expected) in [
+            ("Can you check. The settings before I send it?", "Can you check the settings before I send it?", "Can you check the settings before I send it?"),
+            ("I'm not sure. What I want to do from here.", "I'm not sure what I want to do from here.", "I'm not sure what I want to do from here."),
+            ("You bought a gift. For me?", "You bought a gift for me?", "You bought a gift. For me?"),
+        ] {
+            for precleaned in [None, Some((raw.to_owned(), String::new()))] {
+                let outcome = run_dictation_pipeline(
+                    &settings, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                    &[], None, None, None, None, precleaned,
+                    |input, _, _| {
+                        assert_eq!(input, raw, "the selected cleaner should see the full dictation");
+                        Ok(candidate.into())
+                    },
+                    |_, _, _| panic!("no transform"),
+                );
+                let PipelineOutcome::Deliver { cleaned, .. } = outcome else { panic!("expected dictation delivery") };
+                assert_eq!(if cleaned.is_empty() { raw } else { &cleaned }, expected);
+            }
+        }
+    }
+
+    #[test]
     fn thinking_pause_cleanup_cannot_restore_the_repaired_split() {
         let input = "Can you check it before you send it?";
         let settings = Settings {
@@ -6899,6 +6991,38 @@ mod offline_flow {
             }
         }
         assert!(saw_repair, "sample voice must reproduce an early question mark to exercise repair");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local Parakeet and generated WAV samples for the early period and a true break"]
+    fn pause_period_live_parakeet() {
+        let install = std::path::PathBuf::from(std::env::var_os("DRAFTR_PAUSE_SMOKE_INSTALL").unwrap());
+        let audio_dir = std::path::PathBuf::from(std::env::var_os("DRAFTR_PAUSE_SMOKE_AUDIO").unwrap());
+        let runtime = install.join("runtime/transcribe-0.4.2-cpu-vulkan");
+        let model = install.join("models/parakeet-unified-en-0.6b-Q8_0.gguf");
+        let mut speech = Speech::Dll(crate::speech::DllEngine::load(&runtime, &model, 8).unwrap());
+        let settings = Settings { cleanup: true, ..Settings::default() };
+        let read = |name| crate::file_import::decode_wav_to_16k_mono(&audio_dir.join(name)).unwrap();
+        let first = speech.transcribe(&read("period-first.wav"), "").unwrap();
+        assert!(first.ends_with('.'), "test audio must exercise an early period: {first}");
+        for (filename, expected) in [
+            ("period-continuation.wav", "maybe we're done with this"),
+            ("period-real-break.wav", "maybe we're done. with this we can move on"),
+        ] {
+            let following = speech.transcribe(&read(filename), "").unwrap();
+            let raw = format!("{first} {following}");
+            let outcome = run_dictation_pipeline(
+                &settings, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some((raw.clone(), String::new())),
+                |_, _, _| Err("the cleanup model is unavailable".into()),
+                |_, _, _| panic!("no transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = outcome else { panic!("expected dictation delivery") };
+            let delivered = if cleaned.is_empty() { &raw } else { &cleaned };
+            eprintln!("Raw: {raw}\nDelivered: {delivered}");
+            assert_eq!(delivered.trim_end_matches(['.', '?']).to_ascii_lowercase().replace(',', ""), expected);
+        }
     }
 
     #[test]

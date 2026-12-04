@@ -46,6 +46,12 @@ static NEWLINE_CMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?P<pre>[ \t,]*)\b(?P<cmd>new\s+(?:paragraph|line))\b(?P<post>[ \t,.]*)")
         .unwrap()
 });
+static DANGLING_PAUSE_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.[ \t]+((?:about|at|for|from|in|of|on|to|with|without)[ \t]+(?:here|there|this|that|these|those|it|them|me|us|you|him|her))[ \t]*([.!?])?[ \t]*$").unwrap()
+});
+static POSSIBLE_PERIOD_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.[ \t]+(?:a|an|the|about|at|for|from|in|of|on|to|with|without|what|that|whether|if|because|before|after|until|unless|while)[ \t]+\S").unwrap()
+});
 static SCRATCH_CMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?P<sep>(?:\s*[,;—]\s*|\s+--?\s+|\s*[.!?]+\s+|\s+))(?P<cmd>scratch\s+that|delete\s+that)\b(?P<after>[ \t]*(?:[.!?]+|[,;])?[ \t]*)",
@@ -57,6 +63,71 @@ fn words(text: &str) -> Vec<String> {
     WORD.find_iter(text)
         .map(|word| word.as_str().to_lowercase().replace('’', "'"))
         .collect()
+}
+
+/// Join a bare trailing prepositional phrase without guessing where complete sentences end.
+pub(crate) fn join_dangling_pause_phrase(text: &str) -> Option<String> {
+    let (left, phrase, mark) = trailing_pause_phrase(text)?;
+    if matches!(mark, "?" | "!") {
+        return None;
+    }
+    Some(format!("{left} {}{mark}", phrase.to_ascii_lowercase()))
+}
+
+pub(crate) fn has_possible_period_pause(text: &str) -> bool {
+    !text.contains(['\r', '\n']) && POSSIBLE_PERIOD_PAUSE.find_iter(text).any(|split| {
+        pause_period_body(text, split.start(), split.end()).is_some()
+    })
+}
+
+pub(crate) fn keeps_short_followup(input: &str, output: &str) -> bool {
+    let Some((_, phrase, mark @ ("?" | "!"))) = trailing_pause_phrase(input) else { return true };
+    trailing_pause_phrase(output).is_some_and(|(_, candidate, ending)| {
+        phrase.eq_ignore_ascii_case(candidate) && mark == ending
+    })
+}
+
+fn trailing_pause_phrase(text: &str) -> Option<(&str, &str, &str)> {
+    if text.contains(['\r', '\n']) {
+        return None;
+    }
+    let captures = DANGLING_PAUSE_PHRASE.captures(text)?;
+    let split = captures.get(0)?;
+    let phrase = captures.get(1)?.as_str();
+    let left = pause_period_body(text, split.start(), split.end())?;
+    if phrase.chars().skip(1).any(char::is_uppercase) {
+        return None;
+    }
+    Some((left, phrase, captures.get(2).map_or("", |mark| mark.as_str())))
+}
+
+fn pause_period_body(text: &str, period: usize, following: usize) -> Option<&str> {
+    let left = &text[..period];
+    let left_sentence = &left[find_sentence_start(left, left.len())..];
+    let mut left_words = WORD.find_iter(left_sentence);
+    left_words.next()?;
+    let last = left_words.last()?;
+    let final_word = last.as_str();
+    if last.end() != left_sentence.len()
+        || final_word.chars().count() < 2
+        || !final_word.chars().all(char::is_alphabetic)
+        || is_short_abbreviation(final_word)
+        || matches!(final_word.to_ascii_lowercase().as_str(), "period" | "stop")
+        || is_inside_quotes_or_backticks(text, period, following)
+        || URL_SPAN.find_iter(left).any(|span| span.end() == left.len())
+        || EMAIL_SPAN.find_iter(left).any(|span| span.end() == left.len())
+        || technical_literal_matches(left).iter().any(|(_, end, _)| *end == left.len())
+    {
+        return None;
+    }
+    Some(left)
+}
+
+fn is_short_abbreviation(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(),
+        "etc" | "vs" | "dr" | "mr" | "mrs" | "ms" | "prof" | "inc"
+            | "ltd" | "jr" | "sr" | "st" | "approx" | "dept" | "est" | "fig"
+    )
 }
 
 fn question_mark_anchors(text: &str) -> Vec<(String, usize)> {
@@ -2953,14 +3024,9 @@ pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32
                         .chars()
                         .rev()
                         .collect();
-                    let is_abbrev = matches!(
-                        word_before_dot.to_ascii_lowercase().as_str(),
-                        "etc" | "vs" | "dr" | "mr" | "mrs" | "ms" | "prof" | "inc"
-                            | "ltd" | "jr" | "sr" | "st" | "approx" | "dept" | "est" | "fig"
-                    );
                     let rest = strip_after_filler_punct(after_trim);
                     !in_tech
-                        && !is_abbrev
+                        && !is_short_abbreviation(&word_before_dot)
                         && word_before_dot.chars().count() >= 2
                         && rest.chars().next().is_some_and(char::is_lowercase)
                 };
