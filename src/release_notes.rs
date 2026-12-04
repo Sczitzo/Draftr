@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.7.0",
+        date: "December 2026",
+        summary: "Inline Transforms editing, editable recipes, revised preset instructions, and improved punctuation around dictation pauses",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Edit a selection in place",
+                detail: "Highlight a passage in Transforms and right-click to open the editing toolbar. Review the edit in the same draft.",
+            },
+            ReleaseHighlight {
+                title: "Editable recipes and revised presets",
+                detail: "Edit built-in and custom recipes from Manage recipes. The eight revised defaults keep saved recipe edits and assignments. Technical Spec separates requirements from open questions, and Fix Grammar Only aims for minimal corrections.",
+            },
+            ReleaseHighlight {
+                title: "Punctuation around dictation pauses",
+                detail: "Improves how Draftr handles some thinking pauses that could split a sentence too early.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.6.4",
         date: "December 2026",
         summary: "Prompt Lab Active models panel fix, accessible Target segmented control, and responsive header/banner polish",
