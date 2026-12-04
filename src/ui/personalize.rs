@@ -2,14 +2,13 @@
 //! and Style & Writing Samples.
 
 use crate::dictionary::{DictSource, DictionaryEntry};
-use crate::engine::Phase;
 use crate::snippets::{Snippet, SnippetFormat};
 use crate::style_profile::{
     apply_deterministic_style, AutoCleanupLevel, CategoryStyleConfig, StyleCategory, StyleLevel,
     MAX_SAMPLES_PER_CATEGORY, MAX_SAMPLE_CHARS,
 };
 use crate::theme::{blend, Palette};
-use crate::transforms::{TransformRecipe, TransformTier};
+use crate::transforms::TransformRecipe;
 use crate::ui::scratchpad_tasks::{close_icon_btn, filter_chip, icon_toggle_btn, painter_checkbox};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{
@@ -17,15 +16,13 @@ use crate::ui::{
     DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID, TRANSFORMS_INPUT_ID,
 };
 use eframe::egui::{
-    self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label, Layout,
+    self, vec2, Align, Color32, CornerRadius, Frame, Id, Key, Label, Layout,
     Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
 const DICTIONARY_BANNER_ID: &str = "dictionary.intro";
 const DICT_SORT_STATE_ID: &str = "draftr_dict_sort_mode";
-const SAMPLE_TRANSFORM_TEXT: &str =
-    "um basically we should actually ship the pure rust update on Friday after we verify all 18 themes.";
 
 /// Sort modes for the local Dictionary rules list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -46,20 +43,6 @@ impl DictionarySort {
             Self::Alpha => "A–Z",
         }
     }
-}
-
-/// Diff segment for the Transforms Before / After Diff viewer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DiffKind {
-    Unchanged,
-    Removed,
-    Added,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct DiffSegment {
-    pub kind: DiffKind,
-    pub text: String,
 }
 
 /// Starter snippet templates shown as 1-click chips on the Snippets tab.
@@ -97,84 +80,6 @@ pub const SNIPPET_STARTER_TEMPLATES: [SnippetTemplate; 3] = [
 ];
 
 pub const SNIPPET_DYNAMIC_VARS: [&str; 4] = ["{{date}}", "{{time}}", "{{clipboard}}", "{{app}}"];
-
-/// Compute a clean word-level diff between `before` and `after` using bounded LCS.
-pub fn compute_word_diff(before: &str, after: &str) -> Vec<DiffSegment> {
-    let a: Vec<&str> = before.split_whitespace().collect();
-    let b: Vec<&str> = after.split_whitespace().collect();
-    if a.is_empty() && b.is_empty() {
-        return Vec::new();
-    }
-    // Cap DP table for very long texts to keep UI rendering strictly O(1) ms.
-    if a.len() * b.len() > 40_000 {
-        let mut out = Vec::new();
-        if !before.trim().is_empty() {
-            out.push(DiffSegment {
-                kind: DiffKind::Removed,
-                text: before.trim().to_owned(),
-            });
-        }
-        if !after.trim().is_empty() {
-            out.push(DiffSegment {
-                kind: DiffKind::Added,
-                text: after.trim().to_owned(),
-            });
-        }
-        return out;
-    }
-
-    let n = a.len();
-    let m = b.len();
-    let mut dp = vec![vec![0u16; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1].saturating_add(1)
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-
-    let mut raw: Vec<(DiffKind, &str)> = Vec::with_capacity(n + m);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            raw.push((DiffKind::Unchanged, a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            raw.push((DiffKind::Removed, a[i]));
-            i += 1;
-        } else {
-            raw.push((DiffKind::Added, b[j]));
-            j += 1;
-        }
-    }
-    while i < n {
-        raw.push((DiffKind::Removed, a[i]));
-        i += 1;
-    }
-    while j < m {
-        raw.push((DiffKind::Added, b[j]));
-        j += 1;
-    }
-
-    // Coalesce adjacent tokens of the same DiffKind for compact readable spans.
-    let mut merged: Vec<DiffSegment> = Vec::new();
-    for (kind, tok) in raw {
-        if let Some(last) = merged.last_mut().filter(|seg| seg.kind == kind) {
-            last.text.push(' ');
-            last.text.push_str(tok);
-        } else {
-            merged.push(DiffSegment {
-                kind,
-                text: tok.to_owned(),
-            });
-        }
-    }
-    merged
-}
 
 /// Filter and sort Dictionary entries by search query, starred flag, and sort mode.
 pub fn filter_and_sort_dictionary<'a>(
@@ -342,7 +247,7 @@ pub fn snippet_format_label(fmt: SnippetFormat) -> &'static str {
 // 1. Transforms & Polish Screen
 // ===========================================================================
 
-/// Render the Transforms & Polish recipe grid, editor, and Live Try-It Sandbox with Diff.
+/// Render the one-page Transforms editor and its recipe management controls.
 pub fn render_transforms(
     ui: &mut Ui,
     p: &Palette,
@@ -350,259 +255,57 @@ pub fn render_transforms(
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Ensure a valid recipe is selected when recipes exist
-    if (state.selected_recipe_id.is_empty()
-        || view.transforms.get(&state.selected_recipe_id).is_none())
-        && !view.transforms.recipes.is_empty()
-    {
-        state.selected_recipe_id = view.transforms.recipes[0].id.clone();
+    if view.transforms.get(&state.selected_recipe_id).is_none() {
+        if let Some(recipe) = view.transforms.recipes.first() {
+            state.selected_recipe_id.clone_from(&recipe.id);
+        }
     }
 
-    // Top dismissible info banner
-    let banner_dismissed = view
-        .settings
-        .dismissed_banners
-        .iter()
-        .any(|id| id == TRANSFORMS_BANNER_ID);
-    let mut jump_to_sandbox = false;
-    if !banner_dismissed {
+    let mut editor = std::mem::take(&mut state.editor);
+    let dismissed = view.settings.dismissed_banners.iter().any(|id| id == TRANSFORMS_BANNER_ID);
+    let empty = state.input_text.trim().is_empty();
+    let form_visible = editor.manage_recipes && state.recipe_form_open();
+    let action = if form_visible { "" } else if empty { "Try sample" } else { "Go to your text" };
+    let mut choose_sample = false;
+    if !dismissed && !editor.sample_loaded() {
         let mut dismiss = false;
-        let input_empty = state.input_text.trim().is_empty();
-        let action_label = if state.creating_custom || view.transforms.recipes.is_empty() {
-            ""
-        } else if input_empty {
-            "Try sample"
-        } else {
-            "Go to your text"
-        };
         widgets::info_banner_card(
-            ui,
-            p,
-            TRANSFORMS_BANNER_ID,
+            ui, p, TRANSFORMS_BANNER_ID,
             "Transform works anywhere you write",
-            "Polish dictated drafts with built-in or custom recipes, pin favorites to hotkey slots 1–9, or auto-apply per app.",
-            action_label,
-            || jump_to_sandbox = true,
+            "Polish dictated drafts with built-in or custom recipes, or apply a recipe automatically in specific apps.",
+            action,
+            || choose_sample = true,
             || dismiss = true,
         );
-        if jump_to_sandbox {
-            if input_empty {
-                state.input_text = SAMPLE_TRANSFORM_TEXT.to_owned();
-            }
-            ui.ctx().memory_mut(|m| m.request_focus(Id::new(TRANSFORMS_INPUT_ID)));
-        }
         if dismiss {
             actions.push(UiAction::DismissInfoBanner(TRANSFORMS_BANNER_ID.to_owned()));
         }
         ui.add_space(10.0);
+    } else if dismissed && empty && !form_visible {
+        choose_sample = widgets::secondary_btn(ui, p, "Try sample", true).clicked();
     }
-
-    // Header + Create custom CTA
-    ui.horizontal(|ui| {
-        widgets::page_title(ui, p, "Transforms & polish");
-        ui.add_space(6.0);
-        widgets::badge(
-            ui,
-            p,
-            &format!("{} recipes", view.transforms.recipes.len()),
-            None,
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let lbl = if state.creating_custom {
-                "Back to sandbox"
-            } else {
-                "+ Create custom"
-            };
-            let btn = if state.creating_custom {
-                widgets::secondary_btn(ui, p, lbl, true)
-            } else {
-                widgets::primary_btn(ui, p, lbl, true)
-            };
-            if btn.clicked() {
-                state.creating_custom = !state.creating_custom;
-                state.error = None;
-            }
-        });
-    });
-    ui.add_space(10.0);
-
-    // Responsive recipe cards grid (registered as TourRegistry anchor "transforms.grid")
-    let avail_w = ui.available_width();
-    let cols = if avail_w >= 720.0 {
-        3
-    } else if avail_w >= 440.0 {
-        2
-    } else {
-        1
-    };
-    let gap = 10.0_f32;
-    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
-
-    let grid_resp = ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = gap;
-        for row in view.transforms.recipes.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for recipe in row {
-                    let selected = !state.creating_custom && state.selected_recipe_id == recipe.id;
-                    render_transform_card(ui, p, recipe, selected, card_w, state, actions);
-                }
-            });
+    if choose_sample {
+        if empty {
+            state.input_text = super::transform_editor::SAMPLE.to_owned();
+            editor.open_sample(ui.ctx(), &state.input_text);
+        } else {
+            ui.ctx().memory_mut(|m| m.request_focus(Id::new(TRANSFORMS_INPUT_ID)));
+            ui.scroll_to_cursor(None);
         }
-    });
-    view.tour_registry
-        .register("transforms.grid", grid_resp.response.rect);
-
-    ui.add_space(12.0);
-
-    // Either Custom Recipe Creator OR Selected Recipe Editor + Live Try-It Sandbox.
-    // Sharing `TRANSFORMS_INPUT_ID` across mutually exclusive branches guarantees both multiline
-    // fields stay guarded against global shortcuts without ever colliding in the same frame.
-    if state.creating_custom {
-        render_create_custom_transform(ui, p, state, actions);
-    } else if let Some(selected) = view.transforms.get(&state.selected_recipe_id) {
-        render_selected_transform_sandbox(
-            ui, p, view, selected, state, actions, jump_to_sandbox,
-        );
     }
+
+    editor.render(ui, p, view, state, actions);
+    state.editor = editor;
 }
 
-fn render_transform_card(
-    ui: &mut Ui,
-    p: &Palette,
-    recipe: &TransformRecipe,
-    selected: bool,
-    width: f32,
-    state: &mut TransformsUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let fill = if selected {
-        blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.08 })
-    } else {
-        p.card_fill()
-    };
-    let stroke = if selected {
-        Stroke::new(1.5_f32, p.accent)
-    } else {
-        Stroke::new(1.0_f32, p.line_soft())
-    };
-
-    let mut star_clicked = false;
-    let inner_w = (width - 24.0).max(120.0);
-    let card_resp = widgets::vframe(
-        ui,
-        Frame::default()
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(11))
-            .inner_margin(Margin::symmetric(12, 10)),
-        |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.set_min_height(88.0);
-            let title_w = (inner_w - 30.0).max(60.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(title_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(title_w);
-                        ui.add(
-                            Label::new(
-                                RichText::new(&recipe.name)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(p.fg),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if icon_toggle_btn(
-                        ui,
-                        p,
-                        Icon::Star,
-                        recipe.favorite,
-                        p.amber,
-                        if recipe.favorite {
-                            "Remove from favorites"
-                        } else {
-                            "Star transform"
-                        },
-                    )
-                    .clicked()
-                    {
-                        star_clicked = true;
-                        actions.push(UiAction::TransformToggleFavorite(recipe.id.clone()));
-                    }
-                });
-            });
-
-            if !recipe.description.trim().is_empty() {
-                ui.add_space(4.0);
-                ui.add(
-                    Label::new(RichText::new(&recipe.description).size(12.0).color(p.muted)).wrap(),
-                );
-            }
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                if !recipe.auto_apply_apps.is_empty() {
-                    widgets::badge(
-                        ui,
-                        p,
-                        &format!("Auto-Apply ({})", recipe.auto_apply_apps.len()),
-                        Some(p.green),
-                    );
-                }
-                if let Some(slot) = recipe.hotkey_slot {
-                    widgets::badge(ui, p, &format!("Slot #{slot}"), Some(p.accent));
-                }
-                if !recipe.builtin {
-                    widgets::badge(ui, p, "Custom", Some(p.blue));
-                }
-                let uses = if recipe.use_count == 1 {
-                    "1 use".to_owned()
-                } else {
-                    format!("{} uses", recipe.use_count)
-                };
-                ui.label(RichText::new(uses).size(11.0).color(p.faint));
-            });
-        },
-    )
-    .response;
-
-    let hit = ui
-        .interact(
-            card_resp.rect,
-            Id::new(("transform_card_hit", &recipe.id)),
-            Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if hit.has_focus() {
-        ui.painter().rect_stroke(
-            card_resp.rect.expand(2.0),
-            CornerRadius::same(12),
-            Stroke::new(2.0_f32, p.accent),
-            StrokeKind::Outside,
-        );
-    }
-    if hit.clicked() && !star_clicked {
-        state.creating_custom = false;
-        state.selected_recipe_id = recipe.id.clone();
-        state.error = None;
-    }
-}
-
-fn render_create_custom_transform(
+fn render_recipe_form(
     ui: &mut Ui,
     p: &Palette,
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    widgets::frame_titled(ui, p, "Create custom transform", None, true, |ui| {
+    let title = if state.editing_recipe.is_some() { "Edit recipe" } else { "Create custom transform" };
+    widgets::frame_titled(ui, p, title, None, true, |ui| {
         ui.label(RichText::new("Name").size(12.0).color(p.muted));
         ui.add(
             TextEdit::singleline(&mut state.custom_name)
@@ -620,7 +323,7 @@ fn render_create_custom_transform(
         ui.label(RichText::new("Transform prompt instructions").size(12.0).color(p.muted));
         ui.add(
             TextEdit::multiline(&mut state.custom_prompt)
-                .id(Id::new(TRANSFORMS_INPUT_ID))
+                .id(Id::new(super::transform_editor::RECIPE_PROMPT))
                 .desired_width(f32::INFINITY)
                 .desired_rows(5)
                 .hint_text("Describe how Draftr should rewrite or structure the text…"),
@@ -633,283 +336,124 @@ fn render_create_custom_transform(
         ui.horizontal_wrapped(|ui| {
             let can_save =
                 !state.custom_name.trim().is_empty() && !state.custom_prompt.trim().is_empty();
-            if widgets::primary_btn(ui, p, "Save Transform", can_save).clicked() {
-                actions.push(UiAction::TransformAddCustom {
-                    name: state.custom_name.clone(),
-                    description: state.custom_desc.clone(),
-                    prompt: state.custom_prompt.clone(),
+            if widgets::primary_btn(ui, p, "Save recipe", can_save).clicked() {
+                let name = state.custom_name.clone();
+                let description = state.custom_desc.clone();
+                let prompt = state.custom_prompt.clone();
+                actions.push(if let Some(id) = &state.editing_recipe {
+                    UiAction::TransformUpdateRecipe { id: id.clone(), name, description, prompt }
+                } else {
+                    UiAction::TransformAddCustom { name, description, prompt }
                 });
             }
             if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                state.creating_custom = false;
-                state.error = None;
+                state.close_recipe_form();
             }
         });
     });
 }
 
-fn render_selected_transform_sandbox(
+pub(super) fn render_recipe_management(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut TransformsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.recipe_form_open() {
+        render_recipe_form(ui, p, state, actions);
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        let selected_name = view.transforms.get(&state.selected_recipe_id)
+            .map_or("Select recipe", |recipe| recipe.name.as_str());
+        widgets::bounded_combo(ui, "preview-manage-recipe", selected_name, Some(selected_name), 180.0, |ui| {
+            for recipe in &view.transforms.recipes {
+                if ui.selectable_label(state.selected_recipe_id == recipe.id, &recipe.name).clicked() {
+                    state.selected_recipe_id.clone_from(&recipe.id);
+                    state.auto_apply_app_input.clear();
+                    state.error = None;
+                }
+            }
+        });
+        if let Some(recipe) = view.transforms.get(&state.selected_recipe_id) {
+            let label = if recipe.favorite { "Unpin" } else { "Pin" };
+            if widgets::ghost_btn(ui, p, label, true).clicked() {
+                actions.push(UiAction::TransformToggleFavorite(recipe.id.clone()));
+            }
+            if widgets::secondary_btn(ui, p, "Edit recipe", true).clicked() {
+                state.editing_recipe = Some(recipe.id.clone());
+                state.custom_name.clone_from(&recipe.name);
+                state.custom_desc.clone_from(&recipe.description);
+                state.custom_prompt.clone_from(&recipe.prompt);
+                state.error = None;
+            }
+        }
+        if widgets::secondary_btn(ui, p, "+ Create custom", true).clicked() {
+            state.close_recipe_form();
+            state.creating_custom = true;
+            state.error = None;
+        }
+    });
+    if let Some(recipe) = view.transforms.get(&state.selected_recipe_id) {
+        render_recipe_settings(ui, p, recipe, state, actions);
+    }
+    if let Some(err) = &state.error {
+        ui.label(RichText::new(err).size(12.0).color(p.rec));
+    }
+    widgets::hline_soft(ui, p);
+}
+
+fn render_recipe_settings(
+    ui: &mut Ui,
+    p: &Palette,
     recipe: &TransformRecipe,
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
-    jump_to_sandbox: bool,
 ) {
-    let input_focused = ui
-        .ctx()
-        .memory(|m| m.has_focus(Id::new(TRANSFORMS_INPUT_ID)));
+    if !recipe.builtin && widgets::danger_btn(ui, p, "Delete custom", true).clicked() {
+        actions.push(UiAction::TransformDeleteCustom(recipe.id.clone()));
+    }
 
-    widgets::frame_titled(
-        ui,
-        p,
-        &format!("{} · Try-It Sandbox", recipe.name),
-        if recipe.builtin { Some("Built-in") } else { Some("Custom") },
-        input_focused,
-        |ui| {
-            // Recipe prompt summary + Hotkey Slot + Delete (if custom)
-            ui.add(
-                Label::new(RichText::new(&recipe.prompt).size(12.0).color(p.muted)).wrap(),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                ui.label(RichText::new("Hotkey slot:").size(12.0).color(p.muted));
-                let slot_label = recipe
-                    .hotkey_slot
-                    .map(|s| format!("Slot #{s}"))
-                    .unwrap_or_else(|| "None".to_owned());
-                widgets::bounded_combo(
-                    ui,
-                    ("transform_hotkey_slot", &recipe.id),
-                    &slot_label,
-                    Some(&slot_label),
-                    96.0,
-                    |ui| {
-                        if ui
-                            .selectable_label(recipe.hotkey_slot.is_none(), "None")
-                            .clicked()
-                            && recipe.hotkey_slot.is_some()
-                        {
-                            actions.push(UiAction::TransformSetHotkeySlot {
+    // Auto-Apply apps strip
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+        ui.label(RichText::new("Auto-Apply apps:").size(12.0).color(p.muted));
+        for app in &recipe.auto_apply_apps {
+            Frame::default()
+                .fill(blend(p.surface, p.green, if p.dark { 0.16 } else { 0.09 }))
+                .stroke(Stroke::new(1.0_f32, blend(p.line, p.green, 0.45)))
+                .corner_radius(CornerRadius::same(99))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new(app).size(11.5).strong().color(p.fg));
+                        if close_icon_btn(ui, p, "Remove auto-apply app").clicked() {
+                            actions.push(UiAction::TransformRemoveAutoApplyApp {
                                 recipe_id: recipe.id.clone(),
-                                slot: None,
+                                app: app.clone(),
                             });
                         }
-                        for slot in 1u8..=9 {
-                            let label = format!("Slot #{slot}");
-                            if ui
-                                .selectable_label(recipe.hotkey_slot == Some(slot), label)
-                                .clicked()
-                                && recipe.hotkey_slot != Some(slot)
-                            {
-                                actions.push(UiAction::TransformSetHotkeySlot {
-                                    recipe_id: recipe.id.clone(),
-                                    slot: Some(slot),
-                                });
-                            }
-                        }
                     });
-
-                if !recipe.builtin && widgets::danger_btn(ui, p, "Delete custom", true).clicked() {
-                    actions.push(UiAction::TransformDeleteCustom(recipe.id.clone()));
-                }
-            });
-
-            // Auto-Apply apps strip
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                ui.label(RichText::new("Auto-Apply apps:").size(12.0).color(p.muted));
-                for app in &recipe.auto_apply_apps {
-                    Frame::default()
-                        .fill(blend(p.surface, p.green, if p.dark { 0.16 } else { 0.09 }))
-                        .stroke(Stroke::new(1.0_f32, blend(p.line, p.green, 0.45)))
-                        .corner_radius(CornerRadius::same(99))
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new(app).size(11.5).strong().color(p.fg));
-                                if close_icon_btn(ui, p, "Remove auto-apply app").clicked() {
-                                    actions.push(UiAction::TransformRemoveAutoApplyApp {
-                                        recipe_id: recipe.id.clone(),
-                                        app: app.clone(),
-                                    });
-                                }
-                            });
-                        });
-                }
-                let app_resp = ui.add(
-                    TextEdit::singleline(&mut state.auto_apply_app_input)
-                        .desired_width(148.0)
-                        .hint_text("App (e.g. Outlook, Slack)"),
-                );
-                let can_add_app = !state.auto_apply_app_input.trim().is_empty();
-                let submit_app = (app_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                    || widgets::secondary_btn(ui, p, "Add app", can_add_app).clicked();
-                if submit_app && can_add_app {
-                    actions.push(UiAction::TransformAddAutoApplyApp {
-                        recipe_id: recipe.id.clone(),
-                        app: state.auto_apply_app_input.clone(),
-                    });
-                }
-            });
-
-            ui.add_space(10.0);
-            widgets::hline_soft(ui, p);
-            ui.add_space(10.0);
-
-            // Sandbox input
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Input text").size(12.5).strong().color(p.fg));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if state.input_text.trim().is_empty() {
-                        if widgets::ghost_btn(ui, p, "Load sample", true).clicked() {
-                            state.input_text = SAMPLE_TRANSFORM_TEXT.to_owned();
-                        }
-                    } else if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
-                        state.input_text.clear();
-                        state.result = None;
-                        state.error = None;
-                    }
                 });
+        }
+        let app_resp = ui.add(
+            TextEdit::singleline(&mut state.auto_apply_app_input)
+                .desired_width(148.0)
+                .hint_text("App (e.g. Outlook, Slack)"),
+        );
+        let can_add_app = !state.auto_apply_app_input.trim().is_empty();
+        let submit_app = (app_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+            || widgets::secondary_btn(ui, p, "Add app", can_add_app).clicked();
+        if submit_app && can_add_app {
+            actions.push(UiAction::TransformAddAutoApplyApp {
+                recipe_id: recipe.id.clone(),
+                app: state.auto_apply_app_input.clone(),
             });
-            ui.add_space(4.0);
-            ui.add(
-                TextEdit::multiline(&mut state.input_text)
-                    .id(Id::new(TRANSFORMS_INPUT_ID))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(5)
-                    .hint_text("Paste or dictate sample text to test this transform…"),
-            );
-            ui.add_space(8.0);
-
-            // Sandbox action bar
-            let running = view.transform_run.running;
-            let current = state.result_is_current(&recipe.id, running);
-            let is_recording = view.snap.phase == Phase::Recording;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if running {
-                    ui.add(egui::Spinner::new().size(15.0).color(p.accent));
-                }
-                let run_button = widgets::primary_btn(
-                    ui,
-                    p,
-                    if running { "Running…" } else { "Run Transform" },
-                    !running && !state.input_text.trim().is_empty(),
-                );
-                if jump_to_sandbox {
-                    // A long draft can fill the screen, so anchor the jump on the action.
-                    run_button.scroll_to_me_animation(
-                        Some(Align::Center),
-                        egui::style::ScrollAnimation::none(),
-                    );
-                }
-                if run_button.clicked() {
-                    actions.push(UiAction::TransformRun {
-                        recipe_id: recipe.id.clone(),
-                        text: state.input_text.clone(),
-                    });
-                }
-
-                if is_recording {
-                    if widgets::danger_btn(ui, p, "Stop dictation", true).clicked() {
-                        actions.push(UiAction::FinishDictation);
-                    }
-                } else if widgets::secondary_btn(ui, p, "Dictate", true)
-                    .on_hover_text("Dictate sample text directly")
-                    .clicked()
-                {
-                    actions.push(UiAction::StartDictation);
-                }
-
-                if state
-                    .result
-                    .as_ref()
-                    .is_some_and(|result| !result.output.trim().is_empty())
-                    && filter_chip(ui, p, "Before / After Diff", None, None, state.show_diff)
-                        .clicked()
-                {
-                    state.show_diff = !state.show_diff;
-                }
-            });
-
-            if let Some(err) = &state.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).size(12.0).color(p.rec));
-            }
-
-            // Tier note when a run completed for this recipe
-            if let Some(Ok(ref res)) = view.transform_run.result {
-                if current {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let (tier_lbl, tier_col) = match res.tier {
-                            TransformTier::Tier1Llm => ("Local / Cloud AI", p.green),
-                            TransformTier::Tier0Fallback => ("Instant Tier-0", p.accent),
-                        };
-                        widgets::badge(ui, p, tier_lbl, Some(tier_col));
-                        if let Some(note) = res.note.as_deref() {
-                            ui.label(RichText::new(note).size(11.5).color(p.muted));
-                        }
-                    });
-                }
-            }
-
-            // Output & Before/After Diff viewer
-            if let Some(result) = state.result.as_ref().filter(|result| !result.output.trim().is_empty()) {
-                ui.add_space(10.0);
-                Frame::default()
-                    .fill(p.bg)
-                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let label = if current { "Output" } else { "Previous result" };
-                        ui.label(RichText::new(label).size(11.5).strong().color(p.muted));
-                        ui.add_space(4.0);
-                        if !current && !running {
-                            ui.label(
-                                RichText::new("Run Transform again to use a fresh result.")
-                                    .size(12.0)
-                                    .color(p.muted),
-                            );
-                        }
-                        if state.show_diff {
-                            render_before_after_diff(ui, p, &result.input, &result.output);
-                        } else {
-                            ui.add(
-                                Label::new(RichText::new(&result.output).size(13.5).color(p.fg))
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        }
-                    });
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if widgets::primary_btn(ui, p, "Copy", current).clicked() {
-                        actions.push(UiAction::CopyText(
-                            result.output.clone(),
-                            "Copied transformed text",
-                        ));
-                    }
-                    if widgets::secondary_btn(ui, p, "Send to Prompt Lab", current).clicked() {
-                        actions.push(UiAction::TransformSendToLab(result.output.clone()));
-                    }
-                    if widgets::secondary_btn(ui, p, "Paste into last app", current).clicked() {
-                        actions.push(UiAction::TransformPasteOutput(result.output.clone()));
-                    }
-                });
-            }
-        },
-    );
+        }
+    });
 }
 
 /// WCAG-AA tinted Before / After word-level diff panel (`p.green` added / `p.rec` removed).
@@ -919,75 +463,6 @@ pub(crate) fn diff_highlight_fills(p: &Palette) -> (Color32, Color32) {
     (added_bg, removed_bg)
 }
 
-fn render_before_after_diff(ui: &mut Ui, p: &Palette, before: &str, after: &str) {
-    let segments = compute_word_diff(before, after);
-    let (added_bg, removed_bg) = diff_highlight_fills(p);
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-        ui.label(RichText::new("Before / After Diff").size(11.5).strong().color(p.muted));
-        widgets::badge(ui, p, "Added", Some(p.green));
-        widgets::badge(ui, p, "Removed", Some(p.rec));
-    });
-    ui.add_space(6.0);
-
-    let mut job = egui::text::LayoutJob::default();
-    let base_font = FontId::proportional(13.5);
-    let bold_font = FontId::new(13.5, FontFamily::Name("semibold".into()));
-    for (idx, seg) in segments.iter().enumerate() {
-        if idx > 0 {
-            job.append(
-                " ",
-                0.0,
-                egui::TextFormat {
-                    font_id: base_font.clone(),
-                    color: p.fg,
-                    ..Default::default()
-                },
-            );
-        }
-        match seg.kind {
-            DiffKind::Unchanged => {
-                job.append(
-                    &seg.text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: base_font.clone(),
-                        color: p.fg,
-                        ..Default::default()
-                    },
-                );
-            }
-            DiffKind::Removed => {
-                job.append(
-                    &seg.text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: base_font.clone(),
-                        color: p.fg,
-                        background: removed_bg,
-                        strikethrough: Stroke::new(1.2_f32, p.rec),
-                        ..Default::default()
-                    },
-                );
-            }
-            DiffKind::Added => {
-                job.append(
-                    &seg.text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: bold_font.clone(),
-                        color: p.fg,
-                        background: added_bg,
-                        underline: Stroke::new(1.2_f32, p.green),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    }
-    ui.add(Label::new(job).wrap().selectable(true));
-}
 
 // ===========================================================================
 // 2. Dictionary & Rich Snippets Screen
@@ -2253,31 +1728,6 @@ mod tests {
     }
 
     #[test]
-    fn transform_result_requires_the_same_recipe_and_draft_and_a_successful_run() {
-        let mut state = TransformsUiState {
-            input_text: "Please deliver Friday.".into(),
-            result: Some(crate::ui::TransformPreviewResult {
-                recipe_id: "polish-clarify".into(),
-                input: "Please deliver Friday.".into(),
-                output: "Could you deliver on Friday?".into(),
-            }),
-            ..Default::default()
-        };
-
-        assert!(state.result_is_current("polish-clarify", false));
-        assert!(!state.result_is_current("make-concise", false));
-        assert!(!state.result_is_current("polish-clarify", true));
-
-        state.input_text = "Please deliver Thursday.".into();
-        assert!(!state.result_is_current("polish-clarify", false));
-        assert_eq!(state.result.as_ref().unwrap().input, "Please deliver Friday.");
-
-        state.input_text = "Please deliver Friday.".into();
-        state.error = Some("Transform recipe was not found.".into());
-        assert!(!state.result_is_current("polish-clarify", false));
-    }
-
-    #[test]
     fn style_preview_formatting_reflects_each_level_and_custom_input() {
         let base = CategoryStyleConfig::default_for(StyleCategory::WorkMessages);
         let input = "Um, We can't ship the update until it's verified.";
@@ -2316,15 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn word_diff_highlights_removed_and_added_tokens_and_meets_wcag_aa_across_all_18_themes() {
-        let diff = compute_word_diff(
-            "um basically we should ship today",
-            "We should ship today.",
-        );
-        assert!(diff.iter().any(|s| s.kind == DiffKind::Removed && s.text.contains("um")));
-        assert!(diff.iter().any(|s| s.kind == DiffKind::Unchanged && s.text.contains("should ship")));
-        assert!(diff.iter().any(|s| s.kind == DiffKind::Added && s.text.contains("today.")));
-
+    fn inline_highlight_meets_wcag_aa_across_all_18_themes() {
         for theme in ThemeId::ALL {
             let p = theme.palette();
             let (added_bg, removed_bg) = diff_highlight_fills(&p);
@@ -2407,12 +1849,6 @@ mod tests {
         let mut tf_ui = TransformsUiState {
             selected_recipe_id: "polish-clarify".into(),
             input_text: "um hello world".into(),
-            result: Some(crate::ui::TransformPreviewResult {
-                recipe_id: "polish-clarify".into(),
-                input: "um hello world".into(),
-                output: "Hello world.".into(),
-            }),
-            show_diff: true,
             ..Default::default()
         };
         let mut dict_ui = DictionaryUiState::default();
@@ -2506,6 +1942,7 @@ mod tests {
         }
 
         // Also exercise Custom Transform creator + Snippets tab at compact width (480x760)
+        tf_ui.editor.manage_recipes = true;
         tf_ui.creating_custom = true;
         dict_ui.tab = DictionaryTab::Snippets;
         apply_snippet_template(&mut dict_ui, &SNIPPET_STARTER_TEMPLATES[0]);

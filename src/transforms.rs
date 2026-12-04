@@ -37,6 +37,8 @@ pub struct TransformRecipe {
     pub description: String,
     pub prompt: String,
     pub builtin: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    definition_edited: bool,
     pub favorite: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_apply_apps: Vec<String>,
@@ -70,6 +72,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Smooth grammar, flow, and punctuation while keeping your voice and meaning intact.".into(),
             prompt: "Polish the text for clarity, natural flow, grammar, and clean punctuation. Preserve all facts, names, technical terms, and the speaker's intent without adding new information.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: true,
             auto_apply_apps: Vec::new(),
             hotkey_slot: Some(1),
@@ -81,6 +84,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Restructure rough spoken instructions into a clear, unambiguous AI prompt.".into(),
             prompt: "Rewrite the spoken draft into a crisp, well-structured prompt for an AI assistant. Organize into clear goal, context, constraints, and expected output format where relevant. Never invent requirements not stated in the draft.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: true,
             auto_apply_apps: Vec::new(),
             hotkey_slot: Some(2),
@@ -92,6 +96,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Cut filler, repetition, and wordiness while preserving every key fact.".into(),
             prompt: "Tighten the text to be concise and direct. Remove filler words, hedges, and redundant phrasing while preserving every concrete detail, number, and decision.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: true,
             auto_apply_apps: Vec::new(),
             hotkey_slot: Some(3),
@@ -103,6 +108,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Format spoken thoughts into a clear, courteous workplace email.".into(),
             prompt: "Rewrite the text as a clear, professional, courteous email. Use clean paragraphs and natural workplace tone. Do not invent names, dates, or commitments not present in the source.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: false,
             auto_apply_apps: Vec::new(),
             hotkey_slot: None,
@@ -114,6 +120,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Keep it relaxed, friendly, and natural for chat apps like Slack or Discord.".into(),
             prompt: "Rewrite the text as a relaxed, natural chat message. Keep contractions, remove filler words, avoid stiff punctuation, and stay concise.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: false,
             auto_apply_apps: Vec::new(),
             hotkey_slot: None,
@@ -125,6 +132,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Turn rambling notes into crisp scannable Markdown bullet points.".into(),
             prompt: "Convert the text into concise, actionable Markdown bullet points (`- ...`). Group related thoughts cleanly and keep all names, numbers, and deadlines exact.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: false,
             auto_apply_apps: Vec::new(),
             hotkey_slot: None,
@@ -136,6 +144,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Organize engineering ideas into a crisp spec preserving exact identifiers and paths.".into(),
             prompt: "Organize the text into a concise technical specification using clean Markdown headings and bullet points. Preserve exact code identifiers, CLI flags, file paths, and numbers verbatim.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: false,
             auto_apply_apps: Vec::new(),
             hotkey_slot: None,
@@ -147,6 +156,7 @@ pub fn builtin_recipes() -> Vec<TransformRecipe> {
             description: "Minimal edits: fix spelling, punctuation, and grammar without changing wording.".into(),
             prompt: "Fix only spelling, grammar, capitalization, and punctuation errors. Remove vocal fillers (um, uh) and keep the speaker's exact wording, sentence structure, and vocabulary.".into(),
             builtin: true,
+            definition_edited: false,
             favorite: false,
             auto_apply_apps: Vec::new(),
             hotkey_slot: None,
@@ -202,9 +212,18 @@ fn normalize_app_pattern(name: &str) -> String {
         .to_owned()
 }
 
+fn validate_definition(name: &str, prompt: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("Transform name cannot be empty.".into());
+    }
+    if prompt.trim().is_empty() {
+        return Err("Transform prompt cannot be empty.".into());
+    }
+    Ok(())
+}
+
 impl TransformStore {
-    /// Merge loaded user customizations onto the canonical built-in list so
-    /// upgrades never lose new built-ins or overwrite user favorites/auto-apply rules.
+    /// Merge saved settings and edits onto the canonical built-in list.
     pub fn merge_with_builtins(&mut self) {
         let builtins = builtin_recipes();
         let builtin_ids: std::collections::HashSet<&str> =
@@ -229,6 +248,14 @@ impl TransformStore {
                 builtin.auto_apply_apps = saved.auto_apply_apps;
                 builtin.hotkey_slot = saved.hotkey_slot.filter(|&s| (1..=9).contains(&s));
                 builtin.use_count = saved.use_count;
+                if saved.definition_edited {
+                    // Legacy files also saved built-in text, but its labels were never user-editable.
+                    builtin.definition_edited = true;
+                    if !saved.name.trim().is_empty() {
+                        builtin.name = saved.name;
+                    }
+                    builtin.description = saved.description;
+                }
                 if !saved.prompt.trim().is_empty() {
                     builtin.prompt = saved.prompt;
                 }
@@ -263,12 +290,7 @@ impl TransformStore {
     ) -> Result<&TransformRecipe, String> {
         let name = name.trim();
         let prompt = prompt.trim();
-        if name.is_empty() {
-            return Err("Transform name cannot be empty.".into());
-        }
-        if prompt.is_empty() {
-            return Err("Transform prompt cannot be empty.".into());
-        }
+        validate_definition(name, prompt)?;
         let base_id = slugify_recipe_id(name);
         let mut id = base_id.clone();
         let mut suffix = 2u32;
@@ -282,12 +304,29 @@ impl TransformStore {
             description: description.trim().to_owned(),
             prompt: prompt.to_owned(),
             builtin: false,
+            definition_edited: false,
             favorite: false,
             auto_apply_apps: Vec::new(),
             hotkey_slot: None,
             use_count: 0,
         });
         Ok(self.recipes.last().expect("just pushed"))
+    }
+
+    pub fn edit_recipe(
+        &mut self,
+        id: &str,
+        name: &str,
+        description: &str,
+        prompt: &str,
+    ) -> Result<(), String> {
+        validate_definition(name, prompt)?;
+        let recipe = self.get_mut(id).ok_or("Transform recipe not found.")?;
+        recipe.name = name.trim().to_owned();
+        recipe.description = description.trim().to_owned();
+        recipe.prompt = prompt.trim().to_owned();
+        recipe.definition_edited = recipe.builtin;
+        Ok(())
     }
 
     /// Delete a custom recipe; built-in recipes are protected and return `false`.
@@ -432,6 +471,15 @@ pub fn run_tier0_fallback(recipe: &TransformRecipe, input: &str, vocab: &str) ->
             polish_sentence_caps_and_punctuation(&base),
             Some("Enable Built-in AI for full LLM rewrites with this recipe.".into()),
         ),
+    };
+
+    let custom_prompt = !recipe.builtin || builtin_recipes().iter().any(|preset| {
+        preset.id == recipe.id && preset.prompt != recipe.prompt
+    });
+    let note = if custom_prompt {
+        Some("Basic formatting only. Enable Built-in AI or a local model to use your recipe instructions.".into())
+    } else {
+        note
     };
 
     TransformResult {
@@ -652,6 +700,61 @@ mod tests {
         assert_eq!(store.recipes.len(), 8);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recipe_edits_round_trip_and_preserve_recipe_settings() {
+        let legacy = r#"{"recipes":[{
+            "id":"polish-clarify","builtin":true,"name":"Outdated label",
+            "prompt":"Keep exact names.","auto_apply_apps":["Notepad"],
+            "favorite":true,"hotkey_slot":7,"use_count":42
+        }]}"#;
+        let mut store: TransformStore = serde_json::from_str(legacy).unwrap();
+        store.merge_with_builtins();
+        let id = "polish-clarify";
+        let recipe = store.get(id).unwrap();
+        assert_eq!(recipe.name, "Polish & Clarify");
+        assert_eq!(recipe.prompt, "Keep exact names.");
+        assert!(!recipe.description.is_empty());
+
+        let custom_id = store
+            .add_custom("Work notes", "Old description", "Old instructions.")
+            .unwrap()
+            .id
+            .clone();
+        store.set_hotkey_slot(&custom_id, Some(9)).unwrap();
+        store
+            .edit_recipe(id, "  My polish  ", " ", " Write in UK English. ")
+            .unwrap();
+        store
+            .edit_recipe(&custom_id, "Staff update", "For chat", "Write two sentences.")
+            .unwrap();
+
+        let before_invalid_edit = store.clone();
+        assert!(store.edit_recipe(id, " ", "", "Valid prompt.").is_err());
+        assert!(store.edit_recipe(&custom_id, "Valid name", "", " ").is_err());
+        assert!(store.edit_recipe("unknown-id", "Valid name", "", "Valid prompt.").is_err());
+        assert_eq!(store, before_invalid_edit);
+
+        let mut reloaded: TransformStore =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        reloaded.merge_with_builtins();
+        assert_eq!(reloaded, store);
+        let preset = reloaded.get(id).unwrap();
+        assert_eq!(preset.name, "My polish");
+        assert!(preset.description.is_empty());
+        assert_eq!(preset.prompt, "Write in UK English.");
+        assert!(preset.builtin);
+        assert!(preset.favorite);
+        assert_eq!(preset.hotkey_slot, Some(7));
+        assert_eq!(preset.auto_apply_apps, ["Notepad"]);
+        assert_eq!(preset.use_count, 42);
+        let custom = reloaded.get(&custom_id).unwrap();
+        assert_eq!(custom.name, "Staff update");
+        assert_eq!(custom.description, "For chat");
+        assert_eq!(custom.prompt, "Write two sentences.");
+        assert_eq!(custom.hotkey_slot, Some(9));
+        assert!(!custom.builtin);
     }
 
     #[test]

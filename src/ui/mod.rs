@@ -12,6 +12,7 @@ pub mod help;
 pub mod insights_view;
 pub mod meetings_history;
 pub mod personalize;
+pub(crate) mod transform_editor;
 pub mod scratchpad_tasks;
 pub mod settings;
 pub mod tour_overlay;
@@ -211,9 +212,9 @@ pub struct TasksUiState {
 pub struct TransformsUiState {
     pub selected_recipe_id: String,
     pub input_text: String,
-    pub result: Option<TransformPreviewResult>,
-    pub show_diff: bool,
+    pub(crate) editor: transform_editor::TransformEditor,
     pub creating_custom: bool,
+    pub editing_recipe: Option<String>,
     pub custom_name: String,
     pub custom_desc: String,
     pub custom_prompt: String,
@@ -221,20 +222,18 @@ pub struct TransformsUiState {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct TransformPreviewResult {
-    pub recipe_id: String,
-    pub input: String,
-    pub output: String,
-}
-
 impl TransformsUiState {
-    pub fn result_is_current(&self, recipe_id: &str, running: bool) -> bool {
-        !running
-            && self.error.is_none()
-            && self.result.as_ref().is_some_and(|result| {
-                result.recipe_id == recipe_id && result.input == self.input_text
-            })
+    pub fn recipe_form_open(&self) -> bool {
+        self.creating_custom || self.editing_recipe.is_some()
+    }
+
+    pub fn close_recipe_form(&mut self) {
+        self.creating_custom = false;
+        self.editing_recipe = None;
+        self.custom_name.clear();
+        self.custom_desc.clear();
+        self.custom_prompt.clear();
+        self.error = None;
     }
 }
 
@@ -826,21 +825,23 @@ pub enum UiAction {
     InsightsExportCardPng,
 
     // Transforms / Polish
-    TransformRun {
-        recipe_id: String,
-        text: String,
+    TransformRewrite {
+        target: transform_editor::EditTarget,
+        rewrite: transform_editor::Rewrite,
     },
     TransformAddCustom {
         name: String,
         description: String,
         prompt: String,
     },
+    TransformUpdateRecipe {
+        id: String,
+        name: String,
+        description: String,
+        prompt: String,
+    },
     TransformDeleteCustom(String),
     TransformToggleFavorite(String),
-    TransformSetHotkeySlot {
-        recipe_id: String,
-        slot: Option<u8>,
-    },
     TransformAddAutoApplyApp {
         recipe_id: String,
         app: String,

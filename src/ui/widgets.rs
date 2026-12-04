@@ -45,6 +45,8 @@ pub enum Icon {
     Play,
     Stop,
     Copy,
+    Paste,
+    Cut,
     Plug,
     Edit,
 }
@@ -342,6 +344,22 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 pos2(c.x + 2.2 * s, c.y + 2.2 * s),
             ];
             painter.add(Shape::line(back, st));
+        }
+        Icon::Paste => {
+            let body = Rect::from_center_size(c + vec2(0.0, 0.8 * s), vec2(8.8 * s, 10.4 * s));
+            painter.rect_stroke(body, CornerRadius::same((1.4 * s).round() as u8), st, StrokeKind::Inside);
+            let clip = Rect::from_center_size(c + vec2(0.0, -4.8 * s), vec2(4.7 * s, 2.7 * s));
+            painter.rect_stroke(clip, CornerRadius::same((0.7 * s).round() as u8), st, StrokeKind::Inside);
+            painter.line_segment([c + vec2(-2.0 * s, 0.6 * s), c + vec2(2.0 * s, 0.6 * s)], st);
+            painter.line_segment([c + vec2(-2.0 * s, 3.1 * s), c + vec2(2.0 * s, 3.1 * s)], st);
+        }
+        Icon::Cut => {
+            let left = c + vec2(-3.8 * s, 3.5 * s);
+            let right = c + vec2(3.8 * s, 3.5 * s);
+            painter.circle_stroke(left, 1.9 * s, st);
+            painter.circle_stroke(right, 1.9 * s, st);
+            painter.line_segment([left + vec2(1.3 * s, -1.4 * s), c + vec2(4.0 * s, -5.5 * s)], st);
+            painter.line_segment([right + vec2(-1.3 * s, -1.4 * s), c + vec2(-4.0 * s, -5.5 * s)], st);
         }
         Icon::Plug => {
             // Two prongs + plug body + cord tail.
@@ -3243,6 +3261,8 @@ mod tests {
             Icon::Pin,
             Icon::Play,
             Icon::Copy,
+            Icon::Paste,
+            Icon::Cut,
             Icon::Plug,
             Icon::Edit,
         ];

@@ -5,6 +5,7 @@ use crate::audio::{self, Cue, Recorder};
 use crate::cleanup;
 use crate::speech::{self, Speech};
 use crate::storage::{self, Destination, FixCounts, HistoryEntry, LocalAiBackend, Settings};
+use crate::transforms::{TransformRecipe, TransformResult, TransformTier};
 use crate::winput::Target;
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -56,7 +57,26 @@ pub struct TransformRunState {
     pub running: bool,
     pub recipe_id: String,
     pub input: String,
-    pub result: Option<Result<crate::transforms::TransformResult, String>>,
+    pub result: Option<Result<TransformResult, String>>,
+}
+
+impl TransformRunState {
+    fn begin(&mut self, recipe_id: String, input: String) -> u64 {
+        // Keep both versions of this request distinct from any superseding request.
+        let version = self.version.wrapping_add(1) | 1;
+        *self = Self { version, running: true, recipe_id, input, result: None };
+        version
+    }
+
+    fn finish(&mut self, version: u64, result: Result<TransformResult, String>) -> bool {
+        if !self.running || self.version != version {
+            return false;
+        }
+        self.version = version.wrapping_add(1);
+        self.running = false;
+        self.result = Some(result);
+        true
+    }
 }
 
 #[allow(dead_code)]
@@ -96,7 +116,7 @@ pub enum Cmd {
     /// Unload the managed local AI runtime immediately to drop VRAM to 0 MB.
     UnloadLocalAi,
     /// Run a Transform recipe asynchronously and publish the result in `Core::transform_snapshot()`.
-    RunTransform { recipe_id: String, text: String },
+    RunTransform { version: u64, recipe: TransformRecipe, one_off: bool },
     /// Ask a grounded Q&A question over one meeting (`Some(id)`) or all meetings (`None`).
     AskMeeting { meeting_id: Option<u64>, question: String },
     /// Rebuild the bounded Vibe Coding workspace file & symbol index asynchronously.
@@ -140,6 +160,7 @@ pub struct Shared {
     pub paste_waiting: bool,
     pub active_draft: Option<(u64, u64)>,
     captured_draft: Option<(u64, u64)>,
+    captured_in_app: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,6 +389,12 @@ impl<T> OrderedDeliveryQueue<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CapturedDictation {
+    draft: Option<(u64, u64)>,
+    in_app: bool,
+}
+
 struct QueuedDelivery {
     raw: String,
     outcome: PipelineOutcome,
@@ -379,7 +406,7 @@ struct QueuedDelivery {
     restore_clipboard: bool,
     allow_ctrl_v: bool,
     destination: Destination,
-    captured_draft: Option<(u64, u64)>,
+    capture: CapturedDictation,
 }
 
 pub struct Core {
@@ -456,6 +483,7 @@ impl Core {
                 paste_waiting: false,
                 active_draft: None,
                 captured_draft: None,
+                captured_in_app: false,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -1330,9 +1358,30 @@ impl Core {
         self.send(Cmd::UnloadLocalAi);
     }
 
-    #[allow(dead_code)]
-    pub fn run_transform(&self, recipe_id: String, text: String) {
-        self.send(Cmd::RunTransform { recipe_id, text });
+    pub fn run_transform(&self, recipe: TransformRecipe, text: String) -> u64 {
+        self.queue_transform(recipe, text, false)
+    }
+
+    pub fn run_transform_instruction(&self, instruction: String, text: String) -> u64 {
+        let mut recipe = TransformRecipe::default();
+        recipe.prompt = instruction;
+        self.queue_transform(recipe, text, true)
+    }
+
+    fn queue_transform(&self, recipe: TransformRecipe, text: String, one_off: bool) -> u64 {
+        let version = self.transform_state.lock().unwrap().begin(recipe.id.clone(), text);
+        if self.tx.send(Cmd::RunTransform { version, recipe, one_off }).is_err() {
+            self.finish_transform(version, Err("Could not start Transform. Try again.".into()));
+        } else {
+            self.repaint();
+        }
+        version.wrapping_add(1)
+    }
+
+    fn finish_transform(&self, version: u64, result: Result<TransformResult, String>) {
+        if self.transform_state.lock().unwrap().finish(version, result) {
+            self.repaint();
+        }
     }
 
     #[allow(dead_code)]
@@ -2956,9 +3005,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     for cmd in rx {
         match cmd {
             Cmd::Start { target, hands_free } => {
+                let captured_in_app =
+                    target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target();
                 let phase = core.phase();
                 let allow_stacked_start =
-                    phase == Phase::Working && core.settings.lock().unwrap().stacked_messages;
+                    phase == Phase::Working
+                        && !target.is_some_and(Target::is_ours)
+                        && core.settings.lock().unwrap().stacked_messages;
                 if (phase != Phase::Idle && !allow_stacked_start)
                     || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire)
@@ -3005,6 +3058,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let mut sh = core.shared.lock().unwrap();
                             sh.last_target = target;
                             sh.captured_draft = sh.active_draft;
+                            sh.captured_in_app = captured_in_app;
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
@@ -3134,6 +3188,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let mut sh = core.shared.lock().unwrap();
                             sh.last_target = target;
                             sh.captured_draft = None;
+                            sh.captured_in_app = false;
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
@@ -3304,6 +3359,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let mut sh = core.shared.lock().unwrap();
                             sh.last_target = target;
                             sh.captured_draft = None;
+                            sh.captured_in_app = false;
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
@@ -3371,16 +3427,19 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if core.phase() != Phase::Recording {
                     continue;
                 }
-                let (held, target, gen, captured_draft) = {
+                let (held, target, gen, capture) = {
                     let mut state = core.shared.lock().unwrap();
                     let held = state.started.map(|started| started.elapsed()).unwrap_or_default();
                     let target = state.last_target;
                     let gen = state.rec_gen;
-                    let captured_draft = state.captured_draft;
+                    let capture = CapturedDictation {
+                        draft: state.captured_draft,
+                        in_app: state.captured_in_app,
+                    };
                     // Transition to Working BEFORE stopping the mic so live_preview won't start
                     // another transcription pass while audio is flushing.
                     state.phase = Phase::Working;
-                    (held, target, gen, captured_draft)
+                    (held, target, gen, capture)
                 };
                 core.repaint();
                 let samples = recorder.stop();
@@ -3403,7 +3462,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     if core.stacked_queue.in_flight() == 0 {
                         core.set_phase(Phase::Idle);
                     }
-                } else if stacked_messages && !core.preview {
+                } else if stacked_messages && !core.preview && !capture.in_app && !target.is_some_and(Target::is_ours) {
                     let clip_seq = recording_clipboard.take();
                     let clip_text = read_clipboard_text_for_snippets(&snippets_for_clip);
                     let seq = core.stacked_queue.enqueue();
@@ -3428,6 +3487,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     if remaining == 0 {
                                         let mut sh = c.shared.lock().unwrap();
                                         if sh.phase == Phase::Working
+                                            && !sh.captured_in_app
                                             && c.stacked_queue.in_flight() == 0
                                         {
                                             sh.live_text.clear();
@@ -3451,6 +3511,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         if remaining == 0 {
                                             let mut sh = c.shared.lock().unwrap();
                                             if sh.phase == Phase::Working
+                                                && !sh.captured_in_app
                                                 && c.stacked_queue.in_flight() == 0
                                             {
                                                 sh.live_text.clear();
@@ -3476,7 +3537,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 target,
                                 clip_seq,
                                 clip_text,
-                                captured_draft,
+                                capture,
                             );
                             guard.finish(delivery);
                         });
@@ -3494,7 +3555,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 } else {
                     process(&core, samples, held, target, recording_clipboard.take());
-                    core.shared.lock().unwrap().live_text.clear();
+                    {
+                        let mut state = core.shared.lock().unwrap();
+                        state.live_text.clear();
+                        state.captured_in_app = false;
+                    }
                     if core.stacked_queue.in_flight() == 0 {
                         core.set_phase(Phase::Idle);
                     }
@@ -3526,7 +3591,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         cache.gen = cache.gen.wrapping_add(1);
                         cvar.notify_all();
                     }
-                    core.shared.lock().unwrap().live_text.clear();
+                    {
+                        let mut state = core.shared.lock().unwrap();
+                        state.live_text.clear();
+                        state.captured_in_app = false;
+                    }
                     let next_phase = if core.stacked_queue.in_flight() > 0 {
                         Phase::Working
                     } else {
@@ -4076,55 +4145,40 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 core.set_status("Local AI unloaded (0 MB VRAM).");
                 core.repaint();
             }
-            Cmd::RunTransform { recipe_id, text } => {
+            Cmd::RunTransform { version, recipe, one_off } => {
+                let text = {
+                    let st = core.transform_state.lock().unwrap();
+                    if !st.running || st.version != version { continue; }
+                    st.input.clone()
+                };
                 let c = core.clone();
                 let s = core.settings();
-                let run_version = {
-                    let mut st = c.transform_state.lock().unwrap();
-                    st.version = st.version.wrapping_add(1);
-                    st.running = true;
-                    st.recipe_id = recipe_id.clone();
-                    st.input = text.clone();
-                    st.result = None;
-                    st.version
-                };
-                c.repaint();
                 let job = std::thread::Builder::new()
                     .name("run-transform".into())
                     .spawn(move || {
-                        let store = crate::transforms::load_transforms();
-                        let res = match store.get(&recipe_id).cloned() {
-                            Some(recipe) => {
-                                let out = run_transform_resolved(&s, &recipe, &text, &s.vocab);
-                                if !c.preview {
+                        let result = if text.trim().is_empty() {
+                            Err("Select text to transform.".into())
+                        } else if one_off && recipe.prompt.trim().is_empty() {
+                            Err("Enter or dictate an edit instruction.".into())
+                        } else {
+                            let output = run_transform_resolved(&s, &recipe, &text, &s.vocab);
+                            if one_off && output.tier == TransformTier::Tier0Fallback {
+                                Err("Could not apply the instruction. Check your local AI model in Settings and try again.".into())
+                            } else {
+                                if !one_off && !c.preview {
                                     let _io = c.transforms_io.lock().unwrap();
                                     let mut fresh = crate::transforms::load_transforms();
-                                    if fresh.record_use(&recipe_id) {
+                                    if fresh.record_use(&recipe.id) {
                                         let _ = crate::transforms::save_transforms(&fresh);
                                     }
                                 }
-                                Ok(out)
+                                Ok(output)
                             }
-                            None => Err(format!("Transform recipe “{recipe_id}” was not found.")),
                         };
-                        {
-                            let mut st = c.transform_state.lock().unwrap();
-                            if st.version != run_version {
-                                return;
-                            }
-                            st.version = st.version.wrapping_add(1);
-                            st.running = false;
-                            st.result = Some(res);
-                        }
-                        c.repaint();
+                        c.finish_transform(version, result);
                     });
                 if job.is_err() {
-                    let mut st = core.transform_state.lock().unwrap();
-                    st.version = st.version.wrapping_add(1);
-                    st.running = false;
-                    st.result = Some(Err("Could not start Transform. Try again.".into()));
-                    drop(st);
-                    core.repaint();
+                    core.finish_transform(version, Err("Could not start Transform. Try again.".into()));
                 }
             }
             Cmd::AskMeeting { meeting_id, question } => {
@@ -5084,7 +5138,7 @@ fn apply_pipeline_outcome(
     speech_secs: f32,
     total_secs: f32,
     target: Option<Target>,
-    captured_draft_override: Option<Option<(u64, u64)>>,
+    capture: Option<CapturedDictation>,
     deliver: impl FnOnce(
         &str,
         Option<&str>,
@@ -5114,7 +5168,7 @@ fn apply_pipeline_outcome(
         target,
         false,
         fixes,
-        captured_draft_override,
+        capture,
         |text, tgt| deliver(text, rich_html.as_deref(), tgt),
         copy_fallback,
     )?;
@@ -5778,6 +5832,8 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     let auto_learn_edits = !core.preview && core.settings().auto_learn_edits;
     let final_target = if matches!(job.outcome, PipelineOutcome::Discarded)
         || core.preview
+        || job.capture.in_app
+        || job.target.is_some_and(Target::is_ours)
         || (job.destination == Destination::Workspace && !core.settings().dictation_only)
     {
         job.target
@@ -5793,7 +5849,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
         job.speech_secs,
         job.total_secs,
         final_target,
-        Some(job.captured_draft),
+        Some(job.capture),
         |text, rich_html, target| {
             // Trailing space on single-line dictation keeps back-to-back dictations separated,
             // matching original Draftr (`dictate.py`), while History and clipboard recovery keep
@@ -5852,7 +5908,7 @@ fn process_dictation_into_delivery(
     target: Option<Target>,
     clipboard: Option<u32>,
     clipboard_text: Option<String>,
-    captured_draft: Option<(u64, u64)>,
+    capture: CapturedDictation,
 ) -> Option<QueuedDelivery> {
     struct ProcessCacheGuard<'a> {
         core: &'a Core,
@@ -5944,7 +6000,7 @@ fn process_dictation_into_delivery(
     }
     core.shared.lock().unwrap().live_text = raw.clone();
 
-    let to_workspace = s.effective_destination() == Destination::Workspace
+    let to_workspace = capture.in_app || s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
     let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
     let browser_title = if !to_workspace
@@ -6110,14 +6166,14 @@ fn process_dictation_into_delivery(
         restore_clipboard: s.restore_clipboard,
         allow_ctrl_v: s.registered_hotkey.as_deref() != Some("ctrl+v"),
         destination: s.effective_destination(),
-        captured_draft,
+        capture,
     })
 }
 
 fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<Target>, clipboard: Option<u32>) {
-    let (gen, captured_draft) = {
+    let (gen, capture) = {
         let sh = core.shared.lock().unwrap();
-        (sh.rec_gen, sh.captured_draft)
+        (sh.rec_gen, CapturedDictation { draft: sh.captured_draft, in_app: sh.captured_in_app })
     };
     let clipboard_text = if core.preview {
         None
@@ -6132,7 +6188,7 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
         target,
         clipboard,
         clipboard_text,
-        captured_draft,
+        capture,
     ) {
         deliver_queued_dictation(core, job);
     }
@@ -6199,7 +6255,7 @@ fn save_and_deliver_inner_with_fixes(
     target: Option<Target>,
     is_command: bool,
     fixes: FixCounts,
-    captured_draft_override: Option<Option<(u64, u64)>>,
+    capture: Option<CapturedDictation>,
     deliver: impl FnOnce(&str, Option<Target>) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
     copy_fallback: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
@@ -6212,7 +6268,7 @@ fn save_and_deliver_inner_with_fixes(
         target,
         is_command,
         fixes,
-        captured_draft_override,
+        capture,
         deliver,
         copy_fallback,
         storage::append_history,
@@ -6266,7 +6322,7 @@ fn save_and_deliver_with_store_and_fixes(
     target: Option<Target>,
     is_command: bool,
     fixes: FixCounts,
-    captured_draft_override: Option<Option<(u64, u64)>>,
+    capture: Option<CapturedDictation>,
     deliver: impl FnOnce(&str, Option<Target>) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
     copy_fallback: impl FnOnce(&str) -> bool,
     append_history: impl FnOnce(&HistoryEntry) -> std::io::Result<()>,
@@ -6274,7 +6330,8 @@ fn save_and_deliver_with_store_and_fixes(
 ) -> Option<String> {
     use crate::winput::Delivery;
     let to_workspace = !is_command
-        && (core.settings.lock().unwrap().effective_destination() == Destination::Workspace
+        && (capture.is_some_and(|capture| capture.in_app)
+            || core.settings.lock().unwrap().effective_destination() == Destination::Workspace
             || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target()));
     let (app_name, mut app_icon) = if to_workspace { Default::default() }
         else { target.and_then(Target::history_app).unwrap_or_default() };
@@ -6310,7 +6367,8 @@ fn save_and_deliver_with_store_and_fixes(
         return None;
     }
     let outcome = if to_workspace {
-        let draft = captured_draft_override.unwrap_or_else(|| core.shared.lock().unwrap().captured_draft);
+        let draft = capture.map(|capture| capture.draft)
+            .unwrap_or_else(|| core.shared.lock().unwrap().captured_draft);
         let target_is_ours = target.is_some_and(Target::is_ours);
         let app_label = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
         core.emit(UiEvent::ToWorkspace {
@@ -6598,6 +6656,36 @@ mod offline_flow {
         );
         assert_eq!(outcome_ws.as_deref(), Some("added to Prompt Lab"));
         assert!(ws_rx.try_iter().any(|e| matches!(e, UiEvent::ToWorkspace { target_is_ours: false, .. })));
+    }
+
+    #[test]
+    fn in_app_dictation_keeps_its_workspace_route_after_focus_moves() {
+        let (core, rx) = Core::new(
+            Settings { destination: Destination::LastApp, sounds: false, ..Settings::default() },
+            true,
+        );
+        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true };
+        core.set_in_app_dictation_target(false);
+        let outcome = save_and_deliver_with_store_and_fixes(
+            &core,
+            "make this clearer".into(),
+            String::new(),
+            1.0,
+            0.2,
+            Some(Target::our_fixture()),
+            false,
+            FixCounts::default(),
+            Some(capture),
+            |_, _| panic!("Captured in-app text must not paste outside the workspace"),
+            |_| panic!("Captured in-app text must not fall back to the clipboard"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("added to Prompt Lab"));
+        assert!(rx.try_iter().any(|event| matches!(event,
+            UiEvent::ToWorkspace { text, draft: Some((17, 4)), target_is_ours: true, .. }
+                if text == "make this clearer"
+        )));
     }
 
     #[test]
@@ -7577,6 +7665,21 @@ mod offline_flow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn repeated_transform_runs_publish_only_the_current_completion() {
+        let mut state = TransformRunState::default();
+        let first = state.begin("make-concise".into(), "Same input".into());
+        let current = state.begin("make-concise".into(), "Same input".into());
+        assert_ne!(first.wrapping_add(1), current);
+        assert!(!state.finish(first, Err("Earlier response".into())));
+        assert!(state.running);
+        assert!(state.result.is_none());
+        assert!(state.finish(current, Err("Latest response".into())));
+        assert_eq!(state.version, current.wrapping_add(1));
+        assert_eq!(state.result, Some(Err("Latest response".into())));
+        assert!(!state.finish(current, Err("Duplicate response".into())));
+    }
+
     fn sample_note(id: u64, title: &str) -> crate::meeting::MeetingNote {
         crate::meeting::MeetingNote {
             id,
@@ -8354,6 +8457,7 @@ mod tests {
                 paste_waiting: false,
                 active_draft: None,
                 captured_draft: None,
+                captured_in_app: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -8648,6 +8752,7 @@ mod tests {
                 paste_waiting: false,
                 active_draft: None,
                 captured_draft: None,
+                captured_in_app: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -8768,6 +8873,7 @@ mod tests {
                 paste_waiting: false,
                 active_draft: None,
                 captured_draft: None,
+                captured_in_app: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),

@@ -335,6 +335,8 @@ enum FocusedDraftrField {
     LabAnnotationNote,
     LabFloatingAnnotation,
     ScratchpadEditor,
+    TransformDraft(u64),
+    TransformInstruction(u64),
     HistorySearch,
     MeetingsSearch,
 }
@@ -2336,6 +2338,51 @@ impl DraftrApp {
         self.last_min_size_key = None;
     }
 
+    fn update_recipes<T>(
+        &mut self,
+        edit: impl FnOnce(&mut transforms::TransformStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.preview() {
+            return edit(&mut self.transforms);
+        }
+        let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fresh = transforms::load_transforms();
+        let result = edit(&mut fresh)?;
+        transforms::save_transforms(&fresh).map_err(|e| format!("Could not save recipes: {e}"))?;
+        self.transforms = fresh;
+        Ok(result)
+    }
+
+    fn start_transform(
+        &mut self,
+        ctx: &egui::Context,
+        target: ui::transform_editor::EditTarget,
+        rewrite: ui::transform_editor::Rewrite,
+    ) {
+        use ui::transform_editor::Rewrite;
+        if self.transforms_ui.input_text != target.draft {
+            self.transforms_ui.editor.reject("Draft changed. Highlight the passage again.");
+            return;
+        }
+        let Some(text) = target.draft.get(target.range.clone()).filter(|text| !text.trim().is_empty()) else {
+            self.transforms_ui.editor.reject("Highlight some text to edit.");
+            return;
+        };
+        let completion = match rewrite {
+            Rewrite::Recipe(id) => {
+                let Some(recipe) = self.transforms.get(&id).cloned() else {
+                    self.transforms_ui.editor.reject("Recipe not found. Choose another recipe.");
+                    return;
+                };
+                self.core.run_transform(recipe, text.to_owned())
+            }
+            Rewrite::Instruction(instruction) => self.core.run_transform_instruction(instruction, text.to_owned()),
+        };
+        self.transforms_ui.editor.start(target, completion);
+        self.transform_run = self.core.transform_snapshot();
+        ctx.request_repaint();
+    }
+
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
         for action in actions {
             match action {
@@ -4021,9 +4068,11 @@ impl DraftrApp {
                 UiAction::ScratchpadRunTransform { note_id, recipe_id } => {
                     if let Some(note) = self.scratchpad.get(note_id).cloned() {
                         self.transforms_ui.selected_recipe_id = recipe_id.clone();
+                        self.transforms_ui.editor.replace_draft();
                         self.transforms_ui.input_text = note.body.clone();
                         self.switch_page(Page::Transforms);
-                        self.core.run_transform(recipe_id, note.body);
+                        let target = ui::transform_editor::EditTarget { range: 0..note.body.len(), draft: note.body.clone() };
+                        self.start_transform(ctx, target, ui::transform_editor::Rewrite::Recipe(recipe_id));
                     }
                 }
                 UiAction::ScratchpadExportMarkdown(id) => {
@@ -4175,103 +4224,67 @@ impl DraftrApp {
                 }
 
                 // Transforms / Polish
-                UiAction::TransformRun { recipe_id, text } => {
-                    self.transforms_ui.selected_recipe_id = recipe_id.clone();
-                    self.transforms_ui.error = None;
-                    if text.trim().is_empty() {
-                        self.transforms_ui.error = Some("Enter or dictate text to transform.".into());
-                    } else {
-                        self.transforms.record_use(&recipe_id);
-                        if !self.preview() {
-                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = transforms::save_transforms(&self.transforms);
+                UiAction::TransformRewrite { target, rewrite } => self.start_transform(ctx, target, rewrite),
+                UiAction::TransformAddCustom { name, description, prompt } => {
+                    match self.update_recipes(|store| store.add_custom(&name, &description, &prompt).map(|recipe| recipe.id.clone())) {
+                        Ok(id) => {
+                            self.transforms_ui.selected_recipe_id = id;
+                            self.transforms_ui.close_recipe_form();
+                            self.toast("Saved custom Transform recipe");
                         }
-                        self.core.run_transform(recipe_id, text);
-                        self.transform_run = self.core.transform_snapshot();
+                        Err(e) => self.transforms_ui.error = Some(e),
                     }
                 }
-                UiAction::TransformAddCustom {
-                    name,
-                    description,
-                    prompt,
-                } => match self.transforms.add_custom(&name, &description, &prompt) {
-                    Ok(rec) => {
-                        let id = rec.id.clone();
-                        if !self.preview() {
-                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = transforms::save_transforms(&self.transforms);
-                        }
-                        self.transforms_ui.selected_recipe_id = id;
-                        self.transforms_ui.creating_custom = false;
-                        self.transforms_ui.custom_name.clear();
-                        self.transforms_ui.custom_desc.clear();
-                        self.transforms_ui.custom_prompt.clear();
-                        self.transforms_ui.error = None;
-                        self.toast("Saved custom Transform recipe");
-                    }
-                    Err(e) => self.transforms_ui.error = Some(e),
-                },
-                UiAction::TransformDeleteCustom(id) => {
-                    if self.transforms.delete_custom(&id) {
-                        if !self.preview() {
-                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = transforms::save_transforms(&self.transforms);
-                        }
-                        if self.transforms_ui.selected_recipe_id == id {
-                            self.transforms_ui.selected_recipe_id = self
-                                .transforms
-                                .recipes
-                                .first()
-                                .map(|r| r.id.clone())
-                                .unwrap_or_default();
-                        }
-                    }
-                }
-                UiAction::TransformToggleFavorite(id) => {
-                    if self.transforms.toggle_favorite(&id).is_some() && !self.preview() {
-                        let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = transforms::save_transforms(&self.transforms);
-                    }
-                }
-                UiAction::TransformSetHotkeySlot { recipe_id, slot } => {
-                    match self.transforms.set_hotkey_slot(&recipe_id, slot) {
+                UiAction::TransformUpdateRecipe { id, name, description, prompt } => {
+                    match self.update_recipes(|store| store.edit_recipe(&id, &name, &description, &prompt)) {
                         Ok(()) => {
-                            if !self.preview() {
-                                let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = transforms::save_transforms(&self.transforms);
+                            self.transforms_ui.close_recipe_form();
+                            self.toast("Saved Transform recipe");
+                        }
+                        Err(e) => self.transforms_ui.error = Some(e),
+                    }
+                }
+                UiAction::TransformDeleteCustom(id) => {
+                    match self.update_recipes(|store| {
+                        store.delete_custom(&id).then_some(()).ok_or_else(|| "Custom recipe not found.".into())
+                    }) {
+                        Ok(()) => {
+                            if self.transforms_ui.selected_recipe_id == id {
+                                self.transforms_ui.selected_recipe_id.clear();
                             }
                         }
                         Err(e) => self.transforms_ui.error = Some(e),
                     }
                 }
+                UiAction::TransformToggleFavorite(id) => {
+                    self.transforms_ui.error = self.update_recipes(|store| {
+                        store.toggle_favorite(&id).map(|_| ()).ok_or_else(|| "Recipe not found.".into())
+                    }).err();
+                }
                 UiAction::TransformAddAutoApplyApp { recipe_id, app } => {
                     let clean = app.trim().to_owned();
                     if !clean.is_empty() {
-                        if let Some(rec) = self.transforms.get_mut(&recipe_id) {
-                            if !rec
-                                .auto_apply_apps
-                                .iter()
-                                .any(|a| a.eq_ignore_ascii_case(&clean))
-                            {
-                                rec.auto_apply_apps.push(clean);
-                                if !self.preview() {
-                                    let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = transforms::save_transforms(&self.transforms);
-                                }
+                        match self.update_recipes(|store| {
+                            let recipe = store.get_mut(&recipe_id).ok_or("Recipe not found.")?;
+                            if !recipe.auto_apply_apps.iter().any(|a| a.eq_ignore_ascii_case(&clean)) {
+                                recipe.auto_apply_apps.push(clean);
                             }
+                            Ok(())
+                        }) {
+                            Ok(()) => {
+                                self.transforms_ui.auto_apply_app_input.clear();
+                                self.transforms_ui.error = None;
+                            }
+                            Err(e) => self.transforms_ui.error = Some(e),
                         }
-                        self.transforms_ui.auto_apply_app_input.clear();
                     }
                 }
                 UiAction::TransformRemoveAutoApplyApp { recipe_id, app } => {
-                    if let Some(rec) = self.transforms.get_mut(&recipe_id) {
-                        rec.auto_apply_apps
-                            .retain(|a| !a.eq_ignore_ascii_case(&app));
-                        if !self.preview() {
-                            let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = transforms::save_transforms(&self.transforms);
-                        }
-                    }
+                    self.transforms_ui.error = self.update_recipes(|store| {
+                        let recipe = store.get_mut(&recipe_id).ok_or("Recipe not found.")?;
+                        recipe.auto_apply_apps.retain(|a| !a.eq_ignore_ascii_case(&app));
+                        Ok(())
+                    }).err();
                 }
                 UiAction::TransformPasteOutput(text) => {
                     let trimmed = text.trim().to_owned();
@@ -4993,6 +5006,8 @@ impl DraftrApp {
                 || m.has_focus(egui::Id::new(crate::ui::dictate_lab::DICTATE_SANDBOX_ID))
                 || m.has_focus(egui::Id::new(crate::ui::SCRATCHPAD_BODY_ID))
                 || m.has_focus(egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID))
+                || m.has_focus(egui::Id::new(ui::transform_editor::RECIPE_PROMPT))
+                || m.has_focus(egui::Id::new(ui::transform_editor::INSTRUCTION))
                 || m.has_focus(egui::Id::new(crate::ui::STYLE_SAMPLE_ID))
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_ASK_INPUT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_TEMPLATE_INSTR_ID))
@@ -7403,6 +7418,11 @@ impl DraftrApp {
             FocusedDraftrField::LabFloatingAnnotation
         } else if fid == egui::Id::new(ui::SCRATCHPAD_BODY_ID) {
             FocusedDraftrField::ScratchpadEditor
+        } else if self.page == Page::Transforms && fid == egui::Id::new(ui::TRANSFORMS_INPUT_ID) {
+            FocusedDraftrField::TransformDraft(self.transforms_ui.editor.draft_id())
+        } else if self.page == Page::Transforms && fid == egui::Id::new(ui::transform_editor::INSTRUCTION) {
+            self.transforms_ui.editor.instruction_id()
+                .map_or(FocusedDraftrField::None, FocusedDraftrField::TransformInstruction)
         } else if fid == egui::Id::new(ui::meetings_history::HISTORY_SEARCH_ID) {
             FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
@@ -7424,6 +7444,22 @@ impl DraftrApp {
             return false;
         }
         match self.focused_draftr_field {
+            FocusedDraftrField::TransformDraft(id) => {
+                if self.page == Page::Transforms && self.transforms_ui.editor.draft_id() == id {
+                    append_block_text(&mut self.transforms_ui.input_text, trimmed);
+                } else {
+                    self.retained.push((trimmed.to_owned(), "Transforms closed before dictation finished.".into()));
+                }
+                return true;
+            }
+            FocusedDraftrField::TransformInstruction(id) => {
+                if self.page == Page::Transforms && self.transforms_ui.editor.instruction_id() == Some(id) {
+                    append_inline_text(&mut self.transforms_ui.editor.instruction_text, trimmed);
+                } else {
+                    self.retained.push((trimmed.to_owned(), "The edit instruction closed before dictation finished.".into()));
+                }
+                return true;
+            }
             FocusedDraftrField::LabFloatingAnnotation => {
                 if let Some(ref mut floating) = self.lab_ui.floating_annotation {
                     append_inline_text(&mut floating.note, trimmed);
@@ -8415,15 +8451,14 @@ impl eframe::App for DraftrApp {
         let tf_snap = self.core.transform_snapshot();
         if tf_snap.version != self.last_transform_run_ver {
             self.last_transform_run_ver = tf_snap.version;
-            if let Some(Ok(ref res)) = tf_snap.result {
-                self.transforms_ui.result = Some(ui::TransformPreviewResult {
-                    recipe_id: tf_snap.recipe_id.clone(),
-                    input: tf_snap.input.clone(),
-                    output: res.output.clone(),
-                });
-                self.transforms_ui.error = None;
-            } else if let Some(Err(ref err)) = tf_snap.result {
-                self.transforms_ui.error = Some(err.clone());
+            if !tf_snap.running {
+                let focus = self.page == Page::Transforms
+                    && ctx.memory(|m| m.has_focus(egui::Id::new(ui::TRANSFORMS_INPUT_ID)));
+                self.transforms_ui.editor.complete(ctx, &mut self.transforms_ui.input_text, &tf_snap, focus);
+                if !self.preview() && !tf_snap.recipe_id.is_empty() {
+                    let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                    self.transforms = transforms::load_transforms();
+                }
             }
         }
         self.transform_run = tf_snap;
@@ -11028,6 +11063,62 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn compact_manage_recipes_edits_a_preset_and_a_custom_recipe() {
+        use eframe::egui;
+        let path = test_profile("compact-edit-recipes");
+        let mut app = make_test_app(&path);
+        app.page = super::Page::Transforms;
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        let mut source = app.transforms.clone();
+        let custom = source.add_custom("Project notes", "Summary", "Keep the deadlines.").unwrap().id.clone();
+        let palette = app.settings.theme.palette();
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let frame = |app: &mut super::DraftrApp, events| ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 760.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                let actions = app.render_shell(ctx, &palette);
+                app.handle_actions(ctx, actions);
+            }
+        );
+        let click = |app: &mut super::DraftrApp, name: &str| {
+            let _ = frame(app, vec![]);
+            let pos = frame(app, vec![]).shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                (text.galley.text() == name && clipped.clip_rect.contains_rect(rect)).then(|| rect.center())
+            }).unwrap_or_else(|| panic!("{name} must be visible in Compact"));
+            for pressed in [true, false] {
+                let _ = frame(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+        };
+        app.transforms = source;
+        click(&mut app, "Manage recipes");
+        for (id, name) in [("polish-clarify", "My polish"), (custom.as_str(), "Team notes")] {
+            app.transforms_ui.selected_recipe_id = id.into();
+            let stored_slot = app.transforms.get(id).unwrap().hotkey_slot;
+            click(&mut app, "Edit recipe");
+            assert_eq!(app.transforms_ui.editing_recipe.as_deref(), Some(id));
+            assert!(!app.transforms_ui.custom_prompt.is_empty());
+            app.transforms_ui.custom_name = name.into();
+            app.transforms_ui.custom_prompt = "Preserve every number.".into();
+            click(&mut app, "Save recipe");
+            let recipe = app.transforms.get(id).unwrap();
+            assert_eq!(recipe.name, name);
+            assert_eq!(recipe.prompt, "Preserve every number.");
+            assert_eq!(recipe.hotkey_slot, stored_slot);
+            assert!(!app.transforms_ui.recipe_form_open());
+        }
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn transforms_banner_reveals_run_without_replacing_a_draft_or_running_it() {
         use eframe::egui::{self, Pos2};
 
@@ -11072,7 +11163,7 @@ mod close_policy_tests {
                                 let actions = app.render_shell(ctx, &palette);
                                 assert!(!actions.iter().any(|action| matches!(
                                     action,
-                                    crate::ui::UiAction::TransformRun { .. }
+                                    crate::ui::UiAction::TransformRewrite { .. }
                                 )));
                             },
                         )
@@ -11080,7 +11171,6 @@ mod close_policy_tests {
                     frame(&ctx, &mut app, vec![]);
                     let before = frame(&ctx, &mut app, vec![]);
                     let pos = visible_text(&before, label).expect("banner action should be visible");
-                    assert!(visible_text(&before, "Run Transform").is_none());
                     for pressed in [true, false] {
                         frame(&ctx, &mut app, vec![
                             egui::Event::PointerMoved(pos),
@@ -11094,17 +11184,19 @@ mod close_policy_tests {
                     }
                     assert!(ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID))));
                     if input.is_empty() {
-                        assert!(app.transforms_ui.input_text.starts_with("um basically"));
+                        assert!(app.transforms_ui.input_text == crate::ui::transform_editor::SAMPLE);
                     } else {
                         assert_eq!(app.transforms_ui.input_text, input);
                     }
                     let brought_into_view = (0..5).any(|_| {
                         let after = frame(&ctx, &mut app, vec![]);
-                        visible_text(&after, "Run Transform").is_some()
+                        visible_text(&after, "Edit selection").is_some()
                     });
                     assert!(brought_into_view, "{layout:?}/{theme:?}/{label}");
 
                     // A fresh viewport represents returning to the banner with an editor open.
+                    app.transforms_ui.editor = Default::default();
+                    app.transforms_ui.editor.manage_recipes = true;
                     app.transforms_ui.creating_custom = true;
                     app.transforms_ui.custom_prompt = "Keep these instructions.".into();
                     let ctx = egui::Context::default();
@@ -11354,27 +11446,15 @@ mod close_policy_tests {
             "Home Hero must render above tip carousel: hero_y={hero_y}, tip_y={tip_y}"
         );
 
-        // 2. Transforms cards wrap horizontally without 1-char-per-line collapse.
+        // 2. The one-page editor keeps its keyboard entry and recipe controls visible.
         let (tf_boxes, _) = run_sidebar_page(&mut app, super::Page::Transforms, crate::ui::SettingsSection::General);
-        let tf_grid = app
-            .tour_registry
-            .rect_of("transforms.grid")
-            .expect("transforms.grid anchor must exist");
-        assert!(
-            tf_grid.height() < 620.0,
-            "Transforms grid collapsed vertically: height={}",
-            tf_grid.height()
-        );
-        let tf_desc = tf_boxes
-            .iter()
-            .find(|(_, t)| t.contains("Smooth grammar"))
-            .map(|(r, _)| *r)
-            .expect("Polish & Clarify description must render");
-        assert!(
-            tf_desc.width() > 60.0,
-            "Transforms description collapsed to narrow column: width={}",
-            tf_desc.width()
-        );
+        let toolbar = app.tour_registry.rect_of("transforms.grid")
+            .expect("Transforms tour anchor must exist");
+        assert!(toolbar.height() < 100.0, "Transforms controls should fit in a short toolbar");
+        for label in ["Edit selection", "Manage recipes"] {
+            assert!(tf_boxes.iter().any(|(rect, text)| text == label && toolbar.contains_rect(*rect)),
+                "{label} should be visible in the Transforms toolbar");
+        }
 
         // 3. Style cards wrap horizontally (including selected Neutral card).
         let (style_boxes, _) = run_sidebar_page(&mut app, super::Page::Style, crate::ui::SettingsSection::General);
