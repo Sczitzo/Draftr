@@ -772,7 +772,7 @@ fn render_selected_transform_sandbox(
                         }
                     } else if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
                         state.input_text.clear();
-                        state.output_text.clear();
+                        state.result = None;
                         state.error = None;
                     }
                 });
@@ -789,6 +789,7 @@ fn render_selected_transform_sandbox(
 
             // Sandbox action bar
             let running = view.transform_run.running;
+            let current = state.result_is_current(&recipe.id, running);
             let is_recording = view.snap.phase == Phase::Recording;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -826,7 +827,10 @@ fn render_selected_transform_sandbox(
                     actions.push(UiAction::StartDictation);
                 }
 
-                if !state.output_text.trim().is_empty()
+                if state
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| !result.output.trim().is_empty())
                     && filter_chip(ui, p, "Before / After Diff", None, None, state.show_diff)
                         .clicked()
                 {
@@ -841,7 +845,7 @@ fn render_selected_transform_sandbox(
 
             // Tier note when a run completed for this recipe
             if let Some(Ok(ref res)) = view.transform_run.result {
-                if view.transform_run.recipe_id == recipe.id {
+                if current {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         let (tier_lbl, tier_col) = match res.tier {
@@ -857,7 +861,7 @@ fn render_selected_transform_sandbox(
             }
 
             // Output & Before/After Diff viewer
-            if !state.output_text.trim().is_empty() {
+            if let Some(result) = state.result.as_ref().filter(|result| !result.output.trim().is_empty()) {
                 ui.add_space(10.0);
                 Frame::default()
                     .fill(p.bg)
@@ -866,13 +870,21 @@ fn render_selected_transform_sandbox(
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let label = if current { "Output" } else { "Previous result" };
+                        ui.label(RichText::new(label).size(11.5).strong().color(p.muted));
+                        ui.add_space(4.0);
+                        if !current && !running {
+                            ui.label(
+                                RichText::new("Run Transform again to use a fresh result.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                        }
                         if state.show_diff {
-                            render_before_after_diff(ui, p, &state.input_text, &state.output_text);
+                            render_before_after_diff(ui, p, &result.input, &result.output);
                         } else {
-                            ui.label(RichText::new("Output").size(11.5).strong().color(p.muted));
-                            ui.add_space(4.0);
                             ui.add(
-                                Label::new(RichText::new(&state.output_text).size(13.5).color(p.fg))
+                                Label::new(RichText::new(&result.output).size(13.5).color(p.fg))
                                     .wrap()
                                     .selectable(true),
                             );
@@ -882,17 +894,17 @@ fn render_selected_transform_sandbox(
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if widgets::primary_btn(ui, p, "Copy", true).clicked() {
+                    if widgets::primary_btn(ui, p, "Copy", current).clicked() {
                         actions.push(UiAction::CopyText(
-                            state.output_text.clone(),
+                            result.output.clone(),
                             "Copied transformed text",
                         ));
                     }
-                    if widgets::secondary_btn(ui, p, "Send to Prompt Lab", true).clicked() {
-                        actions.push(UiAction::TransformSendToLab(state.output_text.clone()));
+                    if widgets::secondary_btn(ui, p, "Send to Prompt Lab", current).clicked() {
+                        actions.push(UiAction::TransformSendToLab(result.output.clone()));
                     }
-                    if widgets::secondary_btn(ui, p, "Paste into last app", true).clicked() {
-                        actions.push(UiAction::TransformPasteOutput(state.output_text.clone()));
+                    if widgets::secondary_btn(ui, p, "Paste into last app", current).clicked() {
+                        actions.push(UiAction::TransformPasteOutput(result.output.clone()));
                     }
                 });
             }
@@ -2241,6 +2253,31 @@ mod tests {
     }
 
     #[test]
+    fn transform_result_requires_the_same_recipe_and_draft_and_a_successful_run() {
+        let mut state = TransformsUiState {
+            input_text: "Please deliver Friday.".into(),
+            result: Some(crate::ui::TransformPreviewResult {
+                recipe_id: "polish-clarify".into(),
+                input: "Please deliver Friday.".into(),
+                output: "Could you deliver on Friday?".into(),
+            }),
+            ..Default::default()
+        };
+
+        assert!(state.result_is_current("polish-clarify", false));
+        assert!(!state.result_is_current("make-concise", false));
+        assert!(!state.result_is_current("polish-clarify", true));
+
+        state.input_text = "Please deliver Thursday.".into();
+        assert!(!state.result_is_current("polish-clarify", false));
+        assert_eq!(state.result.as_ref().unwrap().input, "Please deliver Friday.");
+
+        state.input_text = "Please deliver Friday.".into();
+        state.error = Some("Transform recipe was not found.".into());
+        assert!(!state.result_is_current("polish-clarify", false));
+    }
+
+    #[test]
     fn style_preview_formatting_reflects_each_level_and_custom_input() {
         let base = CategoryStyleConfig::default_for(StyleCategory::WorkMessages);
         let input = "Um, We can't ship the update until it's verified.";
@@ -2370,7 +2407,11 @@ mod tests {
         let mut tf_ui = TransformsUiState {
             selected_recipe_id: "polish-clarify".into(),
             input_text: "um hello world".into(),
-            output_text: "Hello world.".into(),
+            result: Some(crate::ui::TransformPreviewResult {
+                recipe_id: "polish-clarify".into(),
+                input: "um hello world".into(),
+                output: "Hello world.".into(),
+            }),
             show_diff: true,
             ..Default::default()
         };

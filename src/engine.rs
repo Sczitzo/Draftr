@@ -4079,16 +4079,17 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             Cmd::RunTransform { recipe_id, text } => {
                 let c = core.clone();
                 let s = core.settings();
-                {
+                let run_version = {
                     let mut st = c.transform_state.lock().unwrap();
                     st.version = st.version.wrapping_add(1);
                     st.running = true;
                     st.recipe_id = recipe_id.clone();
                     st.input = text.clone();
                     st.result = None;
-                }
+                    st.version
+                };
                 c.repaint();
-                let _ = std::thread::Builder::new()
+                let job = std::thread::Builder::new()
                     .name("run-transform".into())
                     .spawn(move || {
                         let store = crate::transforms::load_transforms();
@@ -4108,12 +4109,23 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         };
                         {
                             let mut st = c.transform_state.lock().unwrap();
+                            if st.version != run_version {
+                                return;
+                            }
                             st.version = st.version.wrapping_add(1);
                             st.running = false;
                             st.result = Some(res);
                         }
                         c.repaint();
                     });
+                if job.is_err() {
+                    let mut st = core.transform_state.lock().unwrap();
+                    st.version = st.version.wrapping_add(1);
+                    st.running = false;
+                    st.result = Some(Err("Could not start Transform. Try again.".into()));
+                    drop(st);
+                    core.repaint();
+                }
             }
             Cmd::AskMeeting { meeting_id, question } => {
                 let c = core.clone();

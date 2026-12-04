@@ -8416,7 +8416,11 @@ impl eframe::App for DraftrApp {
         if tf_snap.version != self.last_transform_run_ver {
             self.last_transform_run_ver = tf_snap.version;
             if let Some(Ok(ref res)) = tf_snap.result {
-                self.transforms_ui.output_text = res.output.clone();
+                self.transforms_ui.result = Some(ui::TransformPreviewResult {
+                    recipe_id: tf_snap.recipe_id.clone(),
+                    input: tf_snap.input.clone(),
+                    output: res.output.clone(),
+                });
                 self.transforms_ui.error = None;
             } else if let Some(Err(ref err)) = tf_snap.result {
                 self.transforms_ui.error = Some(err.clone());

@@ -211,7 +211,7 @@ pub struct TasksUiState {
 pub struct TransformsUiState {
     pub selected_recipe_id: String,
     pub input_text: String,
-    pub output_text: String,
+    pub result: Option<TransformPreviewResult>,
     pub show_diff: bool,
     pub creating_custom: bool,
     pub custom_name: String,
@@ -219,6 +219,23 @@ pub struct TransformsUiState {
     pub custom_prompt: String,
     pub auto_apply_app_input: String,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransformPreviewResult {
+    pub recipe_id: String,
+    pub input: String,
+    pub output: String,
+}
+
+impl TransformsUiState {
+    pub fn result_is_current(&self, recipe_id: &str, running: bool) -> bool {
+        !running
+            && self.error.is_none()
+            && self.result.as_ref().is_some_and(|result| {
+                result.recipe_id == recipe_id && result.input == self.input_text
+            })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
