@@ -153,6 +153,7 @@ enum PieceClean {
 struct CommittedPiece {
     raw: String,
     cleaned: PieceClean,
+    sample_end: usize,
 }
 
 struct LiveCache {
@@ -1698,6 +1699,7 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
                     cache.committed.push(CommittedPiece {
                         raw: piece_text,
                         cleaned: PieceClean::Pending,
+                        sample_end: committed_upto,
                     });
                 }
                 cache.tail_end = committed_upto;
@@ -5116,6 +5118,52 @@ struct IncrementalTranscript {
     tail_raw: String,
     committed_count: usize,
     preclean_eligible: bool,
+    repaired_question_pause: bool,
+}
+
+fn finish_cached_transcript(
+    samples: &[f32],
+    pieces: &[CommittedPiece],
+    tail_raw: String,
+    tail_end: usize,
+    transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> IncrementalTranscript {
+    let mut parts: Vec<_> = pieces.iter().map(|p| p.raw.clone()).collect();
+    if !tail_raw.is_empty() {
+        parts.push(tail_raw.clone());
+    }
+    let mut repaired = false;
+    let end = if tail_raw.is_empty() {
+        pieces.last().map_or(tail_end, |piece| piece.sample_end)
+    } else {
+        tail_end
+    };
+    for i in (0..parts.len().saturating_sub(1)).rev() {
+        let start = i.checked_sub(1).map_or(0, |previous| pieces[previous].sample_end);
+        let seam = pieces[i].sample_end;
+        if parts[i].ends_with('?') && start < seam && seam < end && end <= samples.len() {
+            // Keep each retry within a single request even on Whisper's smaller context.
+            let limit = speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES;
+            let from = if end - start <= limit {
+                start
+            } else {
+                start.max(seam.saturating_sub(limit / 2))
+            };
+            let to = end.min(from + limit);
+            let Ok(context) = transcribe(&samples[from..to]) else { break };
+            let later_pieces = pieces[i + 1..].iter().take_while(|piece| piece.sample_end < to).count();
+            let right_count = (later_pieces + 1).min(parts.len() - i - 1);
+            let (left, right) = parts.split_at_mut(i + 1);
+            repaired |= crate::formatting::repair_question_pause(&mut left[i], &mut right[..right_count], &context).is_some();
+        }
+    }
+    IncrementalTranscript {
+        raw: join_non_empty(&parts, ""),
+        tail_raw,
+        committed_count: if repaired { 0 } else { pieces.len() },
+        preclean_eligible: !repaired,
+        repaired_question_pause: repaired,
+    }
 }
 
 fn resolve_incremental_transcript(
@@ -5147,15 +5195,9 @@ fn resolve_incremental_transcript(
         && (cache.committed_upto > 0 || !cache.tail_text.is_empty())
         && speech::peak_window_rms(&samples[cache.tail_end..]) < silence_rms
     {
-        let committed_raws: Vec<String> = cache.committed.iter().map(|p| p.raw.clone()).collect();
-        let tail_raw = cache.tail_text.trim().to_string();
-        let raw = join_non_empty(&committed_raws, &tail_raw);
-        return Ok(IncrementalTranscript {
-            raw,
-            tail_raw,
-            committed_count: committed_raws.len(),
-            preclean_eligible: true,
-        });
+        return Ok(finish_cached_transcript(
+            samples, &cache.committed, cache.tail_text.trim().to_owned(), cache.tail_end, &mut transcribe,
+        ));
     }
 
     if can_reuse && cache.committed_upto > 0 {
@@ -5165,14 +5207,9 @@ fn resolve_incremental_transcript(
         } else {
             String::new()
         };
-        let committed_raws: Vec<String> = cache.committed.iter().map(|p| p.raw.clone()).collect();
-        let raw = join_non_empty(&committed_raws, &tail_raw);
-        return Ok(IncrementalTranscript {
-            raw,
-            tail_raw,
-            committed_count: committed_raws.len(),
-            preclean_eligible: true,
-        });
+        return Ok(finish_cached_transcript(
+            samples, &cache.committed, tail_raw, samples.len(), &mut transcribe,
+        ));
     }
 
     let raw = transcribe(samples)?.trim().to_string();
@@ -5181,6 +5218,7 @@ fn resolve_incremental_transcript(
         tail_raw: raw,
         committed_count: 0,
         preclean_eligible: false,
+        repaired_question_pause: false,
     })
 }
 
@@ -6013,7 +6051,12 @@ fn process_dictation_into_delivery(
             core.set_status("Formatting…");
             core.shared.lock().unwrap().live_note = "Formatting".into();
             core.repaint();
-            clean_dictation_resolved(&s, text, tone, style_block, eff_vocab)
+            let cleaned = clean_dictation_resolved(&s, text, tone, style_block, eff_vocab)?;
+            if transcript.repaired_question_pause {
+                crate::formatting::keep_repaired_question_marks(text, cleaned)
+            } else {
+                Ok(cleaned)
+            }
         },
         |recipe, text, eff_vocab| {
             core.set_status(format!("Applying {}…", recipe.name));
@@ -6602,7 +6645,7 @@ mod offline_flow {
             gen: 7,
             vocab: "Draftr".into(),
             committed_upto: 3 * sr,
-            committed: vec![CommittedPiece { raw: "First sentence.".into(), cleaned: PieceClean::Pending }],
+            committed: vec![CommittedPiece { raw: "First sentence.".into(), cleaned: PieceClean::Pending, sample_end: 3 * sr }],
             tail_end: 4 * sr + PREVIEW_WIN,
             tail_text: "Second sentence.".into(),
             failed: false,
@@ -6636,7 +6679,7 @@ mod offline_flow {
             gen: 7,
             vocab: "Draftr".into(),
             committed_upto: 3 * sr,
-            committed: vec![CommittedPiece { raw: "First sentence.".into(), cleaned: PieceClean::Pending }],
+            committed: vec![CommittedPiece { raw: "First sentence.".into(), cleaned: PieceClean::Pending, sample_end: 3 * sr }],
             tail_text: "Second sent".into(),
             ..LiveCache::default()
         }};
@@ -6667,6 +6710,195 @@ mod offline_flow {
         assert_eq!(lang_full_len, samples.len());
         assert_eq!(lang_fallback.committed_count, 0);
         assert!(!lang_fallback.preclean_eligible);
+    }
+
+    #[test]
+    fn thinking_pause_keeps_a_question_together_and_preserves_real_questions() {
+        let sr = speech::SAMPLE_RATE;
+        let samples = vec![0.2; 5 * sr];
+        for (first, second, in_context, repaired) in [
+            (
+                "Can you check?",
+                "The settings before I send it.",
+                "Can you check the settings before I send it?",
+                true,
+            ),
+            (
+                "Could you tell me?",
+                "What time the office closes?",
+                "Could you tell me what time the office closes?",
+                true,
+            ),
+            (
+                "Can you check?",
+                "I am about to send it.",
+                "Can you check? I am about to send it.",
+                false,
+            ),
+        ] {
+            let cache = LiveCache {
+                gen: 7,
+                committed_upto: 2 * sr,
+                committed: vec![CommittedPiece {
+                    raw: first.into(),
+                    cleaned: PieceClean::Done(first.into(), String::new()),
+                    sample_end: 2 * sr,
+                }],
+                tail_end: samples.len(),
+                tail_text: second.into(),
+                ..LiveCache::default()
+            };
+            let result = resolve_incremental_transcript(
+                &samples, &cache, 7, "", "en", SILENCE_RMS, true, |slice| {
+                    assert_eq!(slice, samples);
+                    Ok(in_context.into())
+                },
+            )
+            .unwrap();
+            assert_eq!(result.raw, in_context);
+            assert_eq!(result.preclean_eligible, !repaired);
+            assert_eq!(result.repaired_question_pause, repaired);
+        }
+    }
+
+    #[test]
+    fn thinking_pause_retry_is_bounded_and_keeps_the_original_on_uncertainty() {
+        let sr = speech::SAMPLE_RATE;
+        let samples = vec![0.2; 16 * sr];
+        let pieces = [
+            CommittedPiece {
+                raw: "Before I send that could you check?".into(),
+                cleaned: PieceClean::Pending,
+                sample_end: 8 * sr,
+            },
+            CommittedPiece {
+                raw: "The settings for me. The rest stays here.".into(),
+                cleaned: PieceClean::Pending,
+                sample_end: samples.len(),
+            },
+        ];
+        let repair = |response: Result<&str, &str>| {
+            finish_cached_transcript(&samples, &pieces, String::new(), samples.len(), &mut |clip| {
+                assert_eq!(clip.len(), speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+                response.map(str::to_owned).map_err(str::to_owned)
+            })
+        };
+        let repaired = repair(Ok("Could you check the settings for me?"));
+        assert_eq!(repaired.raw, "Before I send that could you check the settings for me? The rest stays here.");
+        assert_eq!(repaired.committed_count, 0);
+        for response in [
+            Err("model busy"),
+            Ok(""),
+            Ok("Could you check the settings for me."),
+            Ok("Could you check the settings or me?"),
+            Ok("Could you check the settings?"),
+            Ok("Could you check the settings. Could you check the settings for me?"),
+        ] {
+            let kept = repair(response);
+            assert_eq!(kept.raw, "Before I send that could you check? The settings for me. The rest stays here.");
+            assert_eq!(kept.committed_count, 2);
+        }
+        let final_question = finish_cached_transcript(&samples, &pieces[..1], String::new(), 8 * sr, &mut |_| {
+            panic!("A question followed only by silence should keep the cached result")
+        });
+        assert_eq!(final_question.raw, pieces[0].raw);
+
+        let samples = vec![0.2; 6 * sr];
+        let pieces = [
+            CommittedPiece { raw: "Can you check?".into(), cleaned: PieceClean::Pending, sample_end: 2 * sr },
+            CommittedPiece { raw: "The settings and make sure".into(), cleaned: PieceClean::Pending, sample_end: 4 * sr },
+        ];
+        let repaired = finish_cached_transcript(
+            &samples, &pieces, "The report is ready.".into(), samples.len(), &mut |audio| {
+                assert_eq!(audio.len(), 6 * sr);
+                Ok("Can you check the settings and make sure the report is ready?".into())
+            },
+        );
+        assert_eq!(repaired.raw, "Can you check the settings and make sure the report is ready?");
+    }
+
+    #[test]
+    fn thinking_pause_cleanup_cannot_restore_the_repaired_split() {
+        let input = "Can you check it before you send it?";
+        let settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Tighten,
+            ..Settings::default()
+        };
+        let outcome = run_dictation_pipeline(
+            &settings, input, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, None,
+            |text, _, _| crate::formatting::keep_repaired_question_marks(
+                text, "Can you check it? Before you send it.".into(),
+            ),
+            |_, _, _| panic!("no transform"),
+        );
+        let PipelineOutcome::Deliver { cleaned, note, .. } = outcome else { panic!("expected dictation delivery") };
+        assert!(cleaned.is_empty(), "delivery should use the repaired original text");
+        assert!(note.contains("changed the resolved question punctuation"));
+        assert_eq!(crate::formatting::keep_repaired_question_marks(input, input.into()).unwrap(), input);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local Parakeet and generated WAV samples for both pause cases"]
+    fn thinking_pause_live_parakeet() {
+        let install = std::env::var_os("DRAFTR_PAUSE_SMOKE_INSTALL")
+            .map(std::path::PathBuf::from)
+            .expect("set DRAFTR_PAUSE_SMOKE_INSTALL to the Draftr install directory");
+        let runtime = install.join("runtime/transcribe-0.4.2-cpu-vulkan");
+        let model = install.join("models/parakeet-unified-en-0.6b-Q8_0.gguf");
+        let mut speech = Speech::Dll(crate::speech::DllEngine::load(&runtime, &model, 8).unwrap());
+        let audio_dir = std::env::var_os("DRAFTR_PAUSE_SMOKE_AUDIO")
+            .map(std::path::PathBuf::from)
+            .expect("set DRAFTR_PAUSE_SMOKE_AUDIO to the generated WAV directory");
+        let load = |name| {
+            let audio = crate::file_import::decode_wav_to_16k_mono(&audio_dir.join(name)).unwrap();
+            let first = audio.iter().position(|sample| sample.abs() >= 0.01).unwrap();
+            let last = audio.iter().rposition(|sample| sample.abs() >= 0.01).unwrap();
+            let pad = speech::SAMPLE_RATE / 10;
+            audio[first.saturating_sub(pad)..(last + 1 + pad).min(audio.len())].to_vec()
+        };
+        let half_pause = 450 * speech::SAMPLE_RATE / 1000;
+        let mut saw_repair = false;
+        for (first, second, is_continuation) in [
+            ("pause-first.wav", "pause-second.wav", true),
+            ("question-first.wav", "question-second.wav", false),
+        ] {
+            let mut samples = load(first);
+            samples.resize(samples.len() + half_pause, 0.0);
+            let seam = samples.len();
+            samples.resize(seam + half_pause, 0.0);
+            samples.extend(load(second));
+            let left = speech.transcribe(&samples[..seam], "").unwrap();
+            let right = speech.transcribe(&samples[seam..], "").unwrap();
+            let cache = LiveCache {
+                gen: 7,
+                committed_upto: seam,
+                committed: vec![CommittedPiece {
+                    raw: left.clone(),
+                    cleaned: PieceClean::Pending,
+                    sample_end: seam,
+                }],
+                tail_end: samples.len(),
+                tail_text: right.clone(),
+                ..LiveCache::default()
+            };
+            let start = Instant::now();
+            let result = resolve_incremental_transcript(
+                &samples, &cache, 7, "", "en", SILENCE_RMS, true,
+                |clip| speech.transcribe(clip, ""),
+            ).unwrap();
+            eprintln!("Split result: {left} {right}\nAfter pause check: {} ({:.0} ms)", result.raw, start.elapsed().as_secs_f64() * 1000.0);
+            if is_continuation {
+                saw_repair = result.repaired_question_pause;
+                assert!(result.raw.ends_with("check the settings before I send it?"));
+            } else {
+                assert!(result.raw.contains("yesterday? I can send it again"));
+                assert!(!result.repaired_question_pause);
+            }
+        }
+        assert!(saw_repair, "sample voice must reproduce an early question mark to exercise repair");
     }
 
     #[test]
@@ -6712,6 +6944,7 @@ mod offline_flow {
             committed: vec![CommittedPiece {
                 raw: "First committed piece.".into(),
                 cleaned: PieceClean::Pending,
+                sample_end: 7 * sr,
             }],
             tail_end: 7 * sr,
             tail_text: String::new(),
@@ -6745,6 +6978,7 @@ mod offline_flow {
             CommittedPiece {
                 raw: "Um first sentence.".into(),
                 cleaned: PieceClean::Done("First sentence.".into(), String::new()),
+                sample_end: 0,
             },
         ];
 
@@ -6789,6 +7023,7 @@ mod offline_flow {
         let multiline = vec![CommittedPiece {
             raw: "Apples and pears.".into(),
             cleaned: PieceClean::Done("- Apples\n- pears.".into(), String::new()),
+            sample_end: 0,
         }];
         assert!(assemble_precleaned(
             &settings,
@@ -6805,6 +7040,7 @@ mod offline_flow {
         let skipped = vec![CommittedPiece {
             raw: "Please send the updated report to".into(),
             cleaned: PieceClean::Skipped,
+            sample_end: 0,
         }];
         assert!(assemble_precleaned(
             &settings,
@@ -6950,6 +7186,7 @@ mod offline_flow {
         let committed = vec![CommittedPiece {
             raw: "Let's meet at 4 PM.".into(),
             cleaned: PieceClean::Done("Let's meet at 4 PM.".into(), String::new()),
+            sample_end: 0,
         }];
         assert!(assemble_precleaned(
             &clean_on,

@@ -59,6 +59,95 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn question_mark_anchors(text: &str) -> Vec<(String, usize)> {
+    let mut occurrences = std::collections::HashMap::new();
+    let mut questions = Vec::new();
+    for word in WORD.find_iter(text) {
+        let key = word.as_str().to_lowercase().replace('’', "'");
+        let occurrence = occurrences.entry(key.clone()).or_insert(0);
+        *occurrence += 1;
+        if text[word.end()..].starts_with('?') {
+            questions.push((key, *occurrence));
+        }
+    }
+    questions
+}
+
+/// Move a chunk-final question mark only when overlapping speech confirms where it belongs.
+pub(crate) fn repair_question_pause(left: &mut String, continuation: &mut [String], context: &str) -> Option<()> {
+    let left_body = left.strip_suffix('?')?;
+    let right = continuation.join(" ");
+    let left_words: Vec<_> = WORD.find_iter(left_body).collect();
+    let right_words: Vec<_> = WORD.find_iter(&right).collect();
+    let spoken: Vec<_> = WORD.find_iter(context).collect();
+    let anchor = left_words.get(left_words.len().checked_sub(3)?..)?;
+    let first = right_words.first()?;
+    if anchor.last()?.end() != left_body.len() || first.start() != 0 || right_words.len() < 2
+        || URL_SPAN.find_iter(left_body).any(|span| span.end() == left_body.len())
+        || technical_literal_matches(left_body).iter().any(|(_, end, _)| *end == left_body.len())
+    {
+        return None;
+    }
+    let same_word = |a: &regex::Match<'_>, b: &regex::Match<'_>| {
+        a.as_str().to_lowercase() == b.as_str().to_lowercase()
+    };
+    let mut matches = spoken.windows(anchor.len() + 2).enumerate().filter(|(_, words)| {
+        words.iter().zip(anchor.iter().chain(&right_words[..2])).all(|(a, b)| same_word(a, b))
+    });
+    let (start, words) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let first_heard = words[anchor.len()];
+    let separator = context[words[anchor.len() - 1].end()..first_heard.start()].trim();
+    if !matches!(separator, "" | ",") {
+        return None;
+    }
+    let aligned: Vec<_> = right_words.iter().zip(&spoken[start + anchor.len()..])
+        .take_while(|(original, heard)| same_word(original, heard))
+        .collect();
+    let (end, heard_end) = aligned.iter().copied()
+        .find(|(_, heard)| context[heard.end()..].starts_with('?'))?;
+    if end.end() == first.end()
+        || SENTENCE_END.is_match(&context[first_heard.start()..heard_end.end()])
+        || SENTENCE_END.is_match(&right[..end.end()])
+    {
+        return None;
+    }
+    let ending = &right[end.end()..];
+    let old_mark_len = match ending.strip_prefix(['.', '?']) {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => 1,
+        None if ending.is_empty() => 0,
+        _ => return None,
+    };
+    let mut offset = 0;
+    for piece in continuation {
+        let next = offset + piece.len() + 1;
+        if (offset..next).contains(&end.end()) {
+            let at = end.end() - offset;
+            piece.replace_range(at..at + old_mark_len, "?");
+        }
+        if let Some((original, heard)) = aligned.iter().find(|(original, _)| {
+            original.start() == offset && offset < end.end()
+        }) {
+            piece.replace_range(..original.as_str().len(), heard.as_str());
+        }
+        offset = next;
+    }
+    left.pop();
+    left.push_str(separator);
+    Some(())
+}
+
+pub(crate) fn keep_repaired_question_marks(input: &str, cleaned: String) -> Result<String, String> {
+    if input.matches('?').count() != cleaned.matches('?').count()
+        || question_mark_anchors(input) != question_mark_anchors(&cleaned)
+    {
+        return Err("Cleanup changed the resolved question punctuation".into());
+    }
+    Ok(cleaned)
+}
+
 fn tokens<'a>(pattern: &'static Regex, text: &'a str) -> impl Iterator<Item = &'a str> {
     pattern.find_iter(text).map(|m| m.as_str())
 }
