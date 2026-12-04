@@ -11024,6 +11024,99 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn transforms_banner_reveals_run_without_replacing_a_draft_or_running_it() {
+        use eframe::egui::{self, Pos2};
+
+        fn visible_text(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+            output.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                (text.galley.text() == label && clipped.clip_rect.contains_rect(bounds))
+                    .then(|| bounds.center())
+            })
+        }
+
+        let path = test_profile("transforms-banner");
+        let mut app = make_test_app(&path);
+        app.page = super::Page::Transforms;
+        let draft = "Keep this draft.\n".repeat(140);
+        for layout in [crate::theme::LayoutId::Sidebar, crate::theme::LayoutId::Compact] {
+            app.settings.layout = layout;
+            for theme in crate::theme::ThemeId::ALL {
+                app.settings.theme = theme;
+                let palette = theme.palette();
+                for (input, label) in [("", "Try sample"), (draft.as_str(), "Go to your text")] {
+                    let ctx = egui::Context::default();
+                    super::install_fonts(&ctx);
+                    app.transforms_ui = crate::ui::TransformsUiState {
+                        input_text: input.to_owned(),
+                        ..Default::default()
+                    };
+                    let frame = |ctx: &egui::Context, app: &mut super::DraftrApp, events| {
+                        ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    Pos2::ZERO,
+                                    egui::Vec2::from(layout.default_inner_size()),
+                                )),
+                                events,
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                let actions = app.render_shell(ctx, &palette);
+                                assert!(!actions.iter().any(|action| matches!(
+                                    action,
+                                    crate::ui::UiAction::TransformRun { .. }
+                                )));
+                            },
+                        )
+                    };
+                    frame(&ctx, &mut app, vec![]);
+                    let before = frame(&ctx, &mut app, vec![]);
+                    let pos = visible_text(&before, label).expect("banner action should be visible");
+                    assert!(visible_text(&before, "Run Transform").is_none());
+                    for pressed in [true, false] {
+                        frame(&ctx, &mut app, vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                pressed,
+                                button: egui::PointerButton::Primary,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]);
+                    }
+                    assert!(ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID))));
+                    if input.is_empty() {
+                        assert!(app.transforms_ui.input_text.starts_with("um basically"));
+                    } else {
+                        assert_eq!(app.transforms_ui.input_text, input);
+                    }
+                    let brought_into_view = (0..5).any(|_| {
+                        let after = frame(&ctx, &mut app, vec![]);
+                        visible_text(&after, "Run Transform").is_some()
+                    });
+                    assert!(brought_into_view, "{layout:?}/{theme:?}/{label}");
+
+                    // A fresh viewport represents returning to the banner with an editor open.
+                    app.transforms_ui.creating_custom = true;
+                    app.transforms_ui.custom_prompt = "Keep these instructions.".into();
+                    let ctx = egui::Context::default();
+                    super::install_fonts(&ctx);
+                    let custom = frame(&ctx, &mut app, vec![]);
+                    assert!(visible_text(&custom, "Transform works anywhere you write").is_some());
+                    assert!(visible_text(&custom, "Go to your text").is_none());
+                    assert!(visible_text(&custom, "Try sample").is_none());
+                    assert_eq!(app.transforms_ui.custom_prompt, "Keep these instructions.");
+                }
+            }
+        }
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn tactile_atelier_shell_and_pages_render_without_glitches() {
         fn collect_texts(shape: &eframe::egui::Shape, out: &mut Vec<(eframe::egui::Pos2, String)>) {
             match shape {

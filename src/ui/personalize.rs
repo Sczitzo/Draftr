@@ -364,22 +364,29 @@ pub fn render_transforms(
         .dismissed_banners
         .iter()
         .any(|id| id == TRANSFORMS_BANNER_ID);
+    let mut jump_to_sandbox = false;
     if !banner_dismissed {
-        let mut try_sample = false;
         let mut dismiss = false;
+        let input_empty = state.input_text.trim().is_empty();
+        let action_label = if state.creating_custom || view.transforms.recipes.is_empty() {
+            ""
+        } else if input_empty {
+            "Try sample"
+        } else {
+            "Go to your text"
+        };
         widgets::info_banner_card(
             ui,
             p,
             TRANSFORMS_BANNER_ID,
             "Transform works anywhere you write",
             "Polish dictated drafts with built-in or custom recipes, pin favorites to hotkey slots 1–9, or auto-apply per app.",
-            "Try sample",
-            || try_sample = true,
+            action_label,
+            || jump_to_sandbox = true,
             || dismiss = true,
         );
-        if try_sample {
-            state.creating_custom = false;
-            if state.input_text.trim().is_empty() {
+        if jump_to_sandbox {
+            if input_empty {
                 state.input_text = SAMPLE_TRANSFORM_TEXT.to_owned();
             }
             ui.ctx().memory_mut(|m| m.request_focus(Id::new(TRANSFORMS_INPUT_ID)));
@@ -454,7 +461,9 @@ pub fn render_transforms(
     if state.creating_custom {
         render_create_custom_transform(ui, p, state, actions);
     } else if let Some(selected) = view.transforms.get(&state.selected_recipe_id) {
-        render_selected_transform_sandbox(ui, p, view, selected, state, actions);
+        render_selected_transform_sandbox(
+            ui, p, view, selected, state, actions, jump_to_sandbox,
+        );
     }
 }
 
@@ -646,6 +655,7 @@ fn render_selected_transform_sandbox(
     recipe: &TransformRecipe,
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
+    jump_to_sandbox: bool,
 ) {
     let input_focused = ui
         .ctx()
@@ -785,14 +795,20 @@ fn render_selected_transform_sandbox(
                 if running {
                     ui.add(egui::Spinner::new().size(15.0).color(p.accent));
                 }
-                if widgets::primary_btn(
+                let run_button = widgets::primary_btn(
                     ui,
                     p,
                     if running { "Running…" } else { "Run Transform" },
                     !running && !state.input_text.trim().is_empty(),
-                )
-                .clicked()
-                {
+                );
+                if jump_to_sandbox {
+                    // A long draft can fill the screen, so anchor the jump on the action.
+                    run_button.scroll_to_me_animation(
+                        Some(Align::Center),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+                if run_button.clicked() {
                     actions.push(UiAction::TransformRun {
                         recipe_id: recipe.id.clone(),
                         text: state.input_text.clone(),
