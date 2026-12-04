@@ -4161,7 +4161,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         } else if one_off && recipe.prompt.trim().is_empty() {
                             Err("Enter or dictate an edit instruction.".into())
                         } else {
-                            let output = run_transform_resolved(&s, &recipe, &text, &s.vocab);
+                            let output = run_transform_resolved(&s, &recipe, &text, &s.vocab, cleanup::LAB_TIMEOUT);
                             if one_off && output.tier == TransformTier::Tier0Fallback {
                                 Err("Could not apply the instruction. Check your local AI model in Settings and try again.".into())
                             } else {
@@ -4601,6 +4601,7 @@ fn run_transform_resolved(
     recipe: &crate::transforms::TransformRecipe,
     input: &str,
     vocab: &str,
+    timeout: Duration,
 ) -> crate::transforms::TransformResult {
     let resolved = resolve_local_endpoint_for_settings(s);
     if !matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }) {
@@ -4609,7 +4610,7 @@ fn run_transform_resolved(
             &resolved,
             &system,
             &user,
-            cleanup::CLEANUP_TIMEOUT,
+            timeout,
             2048,
             None,
             false,
@@ -6149,7 +6150,7 @@ fn process_dictation_into_delivery(
             core.set_status(format!("Applying {}…", recipe.name));
             core.shared.lock().unwrap().live_note = recipe.name.clone();
             core.repaint();
-            run_transform_resolved(&s, recipe, text, eff_vocab)
+            run_transform_resolved(&s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT)
         },
     );
 
@@ -9378,7 +9379,7 @@ mod tests {
             .push("Slack".into());
         let transformed = run_dictation_pipeline(
             &s_on,
-            "um basically we should actually ship this today",
+            "Um, we might ship this today if QA signs off.",
             crate::app_tone::TonePreset::Default,
             Some("Slack.exe"),
             None,
@@ -9398,7 +9399,7 @@ mod tests {
                 matched_transform_id,
                 ..
             } => {
-                assert_eq!(cleaned, "We should ship this today.");
+                assert_eq!(cleaned, "We might ship this today if QA signs off.");
                 assert_eq!(matched_transform_id.as_deref(), Some("make-concise"));
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),

@@ -1986,11 +1986,11 @@ mod tests {
             &json!({
                 "action": "run_transform",
                 "recipe_id": "make-concise",
-                "text": "um basically we should actually ship this today"
+                "text": "Um, we might ship this today if QA signs off."
             }),
         )
         .unwrap();
-        assert_eq!(t_run["output"], "We should ship this today.");
+        assert_eq!(t_run["output"], "We might ship this today if QA signs off.");
         assert_eq!(t_run["tier"], "tier0_fallback");
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1389,10 +1389,10 @@ mod cli_tests {
             "run",
             "make-concise",
             "--text",
-            "um basically ship this today",
+            "Um, we might ship this today if QA signs off.",
         ]));
         assert_eq!(code, 0);
-        assert_eq!(out.trim(), "Ship this today.");
+        assert_eq!(out.trim(), "We might ship this today if QA signs off.");
 
         // mcp-config works for all 4 clients and rejects unknown client with exit code 2.
         for client in ["claude", "cursor", "antigravity", "vscode"] {
