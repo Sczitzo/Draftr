@@ -23,6 +23,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.9.1",
+        date: "December 2026",
+        summary: "Cycle Lantern voice animations with prev/next buttons, preview click, or hover scroll wheel",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Lantern style stepper buttons",
+                detail: "Step backward or forward through all seven Lantern voice animations right beside the dropdown, with an X/7 position pill.",
+            },
+            ReleaseHighlight {
+                title: "Click preview or hover-scroll",
+                detail: "Click the live preview box to advance, or hover over the preview or picker row and scroll the mouse wheel without jumping the page.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.9.0",
         date: "December 2026",
         summary: "Rewrite text and Prompt Lab share the Writing workspace, and narrow windows widen when the sidebar opens",
