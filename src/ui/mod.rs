@@ -654,6 +654,7 @@ pub(crate) fn test_stores() -> &'static TestUiStores {
 pub enum UiAction {
     // Navigation & lifecycle
     GoPage(Page),
+    OpenWriting,
     GoInsightsTab(InsightsTab),
     GoDictionaryTab(DictionaryTab),
     OpenSettingsSection(SettingsSection),

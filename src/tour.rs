@@ -51,21 +51,28 @@ impl TourRegistry {
     /// One-line helper for UI screens: registers `resp.rect` AND scrolls the widget into view
     /// if the Spotlight tour requested a reveal for `target_id`.
     pub fn track(&self, target_id: &'static str, resp: &egui::Response) {
-        let should_scroll = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if resp.rect.is_positive() {
-                g.rects.insert(target_id, resp.rect);
-            }
-            if g.requested_reveal == Some(target_id) {
-                g.requested_reveal = None;
-                true
-            } else {
-                false
-            }
-        };
-        if should_scroll {
+        if self.track_reveal(target_id, resp.rect) {
             resp.scroll_to_me(Some(egui::Align::Center));
         }
+    }
+
+    pub fn track_rect(&self, target_id: &'static str, ui: &egui::Ui, rect: egui::Rect) {
+        if self.track_reveal(target_id, rect) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+        }
+    }
+
+    fn track_reveal(&self, target_id: &'static str, rect: egui::Rect) -> bool {
+        if !rect.is_positive() {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rects.insert(target_id, rect);
+        if g.requested_reveal == Some(target_id) {
+            g.requested_reveal = None;
+            return true;
+        }
+        false
     }
 
     /// Ask the next frame that renders `target_id` to auto-scroll it into view.
@@ -134,11 +141,11 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
     TourStep {
         id: "prompt-lab",
-        target_id: "lab.editor",
+        target_id: "writing.tabs",
         page: Page::Lab,
         settings_section: None,
         title: "Prompt Lab",
-        body: "Dictate rough ideas, right-drag any phrase to annotate, score your prompt, and compare revisions side-by-side without ever losing a draft.",
+        body: "Switch between Rewrite text and Prompt Lab in Writing. In Prompt Lab, dictate rough ideas, annotate phrases, and check your draft before refining it.",
     },
     TourStep {
         id: "meetings",
@@ -166,15 +173,15 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
     TourStep {
         id: "transforms-style",
-        target_id: "nav.transforms",
+        target_id: "transforms.grid",
         page: Page::Transforms,
         settings_section: None,
-        title: "Transforms & Style",
-        body: "Apply polish recipes, choose a dictation tone in Settings, and add your own examples in Writing samples.",
+        title: "Rewrite text",
+        body: "Select a passage and choose Edit selection to use a recipe. Open Manage recipes to edit a recipe or add your own.",
     },
     TourStep {
         id: "dictionary-snippets",
-        target_id: "nav.dictionary",
+        target_id: "dictionary.add",
         page: Page::Dictionary,
         settings_section: None,
         title: "Dictionary & Snippets",
@@ -241,10 +248,17 @@ impl TourState {
     /// Start a single-target spotlight for a known or custom `target_id`.
     pub fn spotlight_target(&mut self, target_id: &str) -> TourNavigation {
         let trimmed = target_id.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let built_in_target = match lower.as_str() {
+            "nav.transforms" => "transforms.grid",
+            "nav.dictionary" => "dictionary.add",
+            "nav.lab" | "nav.writing" => "writing.tabs",
+            _ => trimmed,
+        };
         // Check built-in steps first for exact match.
         if let Some(step) = BUILT_IN_TOUR_STEPS
             .iter()
-            .find(|s| s.target_id.eq_ignore_ascii_case(trimmed) || s.id.eq_ignore_ascii_case(trimmed))
+            .find(|s| s.target_id.eq_ignore_ascii_case(built_in_target) || s.id.eq_ignore_ascii_case(built_in_target))
         {
             self.active = true;
             self.ad_hoc = Some(AdHocSpotlight {
@@ -266,7 +280,14 @@ impl TourState {
             Option<SettingsSection>,
             &str,
             &str,
-        ) = match trimmed.to_ascii_lowercase().as_str() {
+        ) = match lower.as_str() {
+            "lab.editor" => (
+                Some("lab.editor"),
+                Some(Page::Lab),
+                None,
+                "Prompt Lab draft",
+                "Dictate or type your draft here, then annotate, check, or refine it.",
+            ),
             "dictate.quiet" | "quiet" => (
                 Some("dictate.quiet"),
                 Some(Page::Dictate),
@@ -463,7 +484,7 @@ pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
         subtitle: "Teach Draftr custom spellings or voice shortcuts",
         page: Page::Dictionary,
         settings_section: None,
-        spotlight_target: Some("nav.dictionary"),
+        spotlight_target: Some("dictionary.add"),
     },
     ChecklistMilestone {
         id: "meeting_or_lab",

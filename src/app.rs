@@ -95,6 +95,7 @@ impl Page {
         Page::Help,
     ];
 
+    // Shell lists use Lab for the Writing entry. The editors keep their own Page routes.
     pub const WORKSPACE_GROUP: [Page; 5] = [
         Page::Dictate,
         Page::Lab,
@@ -103,10 +104,8 @@ impl Page {
         Page::Tasks,
     ];
 
-    pub const PERSONALIZE_GROUP: [Page; 4] = [
+    pub const PERSONALIZE_GROUP: [Page; 2] = [
         Page::Insights,
-        Page::Transforms,
-        Page::Dictionary,
         Page::Style,
     ];
 
@@ -118,11 +117,9 @@ impl Page {
         Page::Settings,
     ];
 
-    pub const DESK_MORE: [Page; 6] = [
+    pub const DESK_MORE: [Page; 4] = [
         Page::Scratchpad,
         Page::Tasks,
-        Page::Transforms,
-        Page::Dictionary,
         Page::Style,
         Page::Help,
     ];
@@ -134,11 +131,9 @@ impl Page {
         Page::Insights,
     ];
 
-    pub const COMPACT_MORE: [Page; 7] = [
+    pub const COMPACT_MORE: [Page; 5] = [
         Page::Scratchpad,
         Page::Tasks,
-        Page::Transforms,
-        Page::Dictionary,
         Page::Style,
         Page::Settings,
         Page::Help,
@@ -170,10 +165,27 @@ impl Page {
         }
     }
 
-    pub fn short_sidebar_label(self) -> &'static str {
+    fn is_writing_tool(self) -> bool {
+        matches!(self, Page::Lab | Page::Transforms)
+    }
+
+    fn shell_label(self) -> &'static str {
         match self {
+            Page::Lab => "Writing",
             Page::Dictionary => "Dictionary",
             other => other.label(),
+        }
+    }
+
+    fn shell_selected(self, current: Page) -> bool {
+        self == current || (self == Page::Lab && current.is_writing_tool())
+    }
+
+    fn shell_action(self) -> UiAction {
+        if self == Page::Lab {
+            UiAction::OpenWriting
+        } else {
+            UiAction::GoPage(self)
         }
     }
 
@@ -195,7 +207,7 @@ impl Page {
     pub fn tour_target_id(self) -> &'static str {
         match self {
             Page::Dictate => "nav.home",
-            Page::Lab => "nav.lab",
+            Page::Lab => "nav.writing",
             Page::Meetings => "nav.meetings",
             Page::Scratchpad => "nav.scratchpad",
             Page::Tasks => "nav.tasks",
@@ -475,6 +487,7 @@ pub struct DraftrApp {
     last_layout: LayoutId,
     last_min_size_key: Option<(LayoutId, bool, u32, Option<(i32, i32)>)>,
     page: Page,
+    last_writing_page: Page,
 
     history: Vec<HistoryEntry>,
     favorites: Vec<Favorite>,
@@ -924,6 +937,7 @@ impl DraftrApp {
             } else {
                 opts.page.unwrap_or(Page::Dictate)
             },
+            last_writing_page: Page::Transforms,
             history,
             favorites,
             retained: Vec::new(),
@@ -1073,6 +1087,9 @@ impl DraftrApp {
             if !SettingsSection::DICTATION_ONLY.contains(&app.settings_ui.section) {
                 app.settings_ui.section = SettingsSection::General;
             }
+        }
+        if app.page.is_writing_tool() {
+            app.last_writing_page = app.page;
         }
         app.apply_capture_exclusion();
         app.refresh_insights_cache();
@@ -2271,6 +2288,12 @@ impl DraftrApp {
     }
 
     fn switch_page(&mut self, next: Page) {
+        if self.settings.dictation_only && next.is_writing_tool() {
+            return;
+        }
+        if next.is_writing_tool() {
+            self.last_writing_page = next;
+        }
         self.desk_more_open = false;
         self.compact_more_open = false;
         if self.page != next {
@@ -2502,6 +2525,7 @@ impl DraftrApp {
         for action in actions {
             match action {
                 UiAction::GoPage(p) => self.switch_page(p),
+                UiAction::OpenWriting => self.switch_page(self.last_writing_page),
                 UiAction::OpenSettingsSection(section) => {
                     self.settings_ui.section = section;
                     self.settings_ui.filter.clear();
@@ -5731,11 +5755,13 @@ impl DraftrApp {
         time_secs: f64,
         actions: &mut Vec<UiAction>,
     ) {
-        let active = self.page == page;
+        let active = page.shell_selected(self.page);
         let icon = ui::widgets::page_icon(page);
-        let tip = match page.shortcut_hint() {
-            Some(sc) => format!("{} ({sc})", page.label()),
-            None => page.label().to_owned(),
+        let label = page.shell_label();
+        let tip = match (page, page.shortcut_hint()) {
+            (Page::Lab, _) => "Writing (Ctrl+7 Rewrite text, Ctrl+2 Prompt Lab)".to_owned(),
+            (_, Some(sc)) => format!("{} ({sc})", page.label()),
+            (_, None) => page.label().to_owned(),
         };
         let resp = if collapsed {
             let avail_w = ui.available_width();
@@ -5822,7 +5848,7 @@ impl DraftrApp {
             ui.painter().text(
                 pos2(row_rect.left() + 33.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
-                page.short_sidebar_label(),
+                label,
                 FontId::proportional(13.2),
                 text_col,
             );
@@ -5870,9 +5896,10 @@ impl DraftrApp {
                 r
             }
         };
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
         self.tour_registry.track(page.tour_target_id(), &resp);
         if resp.clicked() {
-            actions.push(UiAction::GoPage(page));
+            actions.push(page.shell_action());
         }
     }
 
@@ -6613,23 +6640,21 @@ impl DraftrApp {
                                                         ui.horizontal(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 2.0;
                                                             for pg in Page::DESK_PRIMARY {
-                                                                let lbl = if nav.short_lab && pg == Page::Lab {
-                                                                    "Lab"
-                                                                } else {
-                                                                    pg.label()
-                                                                };
+                                                                let label = pg.shell_label();
+                                                                let active = pg.shell_selected(self.page);
                                                                 let resp = nav_pill_sized(
                                                                     ui,
                                                                     p,
-                                                                    lbl,
-                                                                    self.page == pg,
+                                                                    label,
+                                                                    active,
                                                                     false,
                                                                     nav.font_size,
                                                                     nav.btn_pad_x,
                                                                 );
+                                                                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
                                                                 self.tour_registry.track(pg.tour_target_id(), &resp);
                                                                 if resp.clicked() {
-                                                                    actions.push(UiAction::GoPage(pg));
+                                                                    actions.push(pg.shell_action());
                                                                 }
                                                             }
                                                             // Crisp `More` dropdown pill with Painter chevron (zero Unicode tofu)
@@ -7026,7 +7051,7 @@ impl DraftrApp {
                             ui::widgets::brand_mark(ui, p, 24.0);
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new(self.page.label())
+                                RichText::new(if self.page.is_writing_tool() { "Writing" } else { self.page.label() })
                                     .font(FontId::new(15.5, FontFamily::Name("humanist".into())))
                                     .strong()
                                     .color(p.fg),
@@ -7060,19 +7085,18 @@ impl DraftrApp {
                             Stroke::new(1.0_f32, p.line_soft()),
                         );
                         let avail_w = ui.available_width();
-                        // Exact 5-column bottom dock: Home | Lab | Meet | Insights | More
+                        // Exact 5-column bottom dock: Home | Writing | Meet | Insights | More
                         let col_w = (avail_w / 5.0).floor().max(52.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             for pg in Page::COMPACT_DOCK {
                                 let short = match pg {
                                     Page::Dictate => "Home",
-                                    Page::Lab => "Lab",
                                     Page::Meetings => "Meet",
                                     Page::Insights => "Insights",
-                                    _ => pg.label(),
+                                    _ => pg.shell_label(),
                                 };
-                                let active = self.page == pg && !self.compact_more_open;
+                                let active = pg.shell_selected(self.page) && !self.compact_more_open;
                                 let resp = compact_dock_tile(
                                     ui,
                                     p,
@@ -7084,7 +7108,7 @@ impl DraftrApp {
                                 self.tour_registry.track(pg.tour_target_id(), &resp);
                                 if resp.clicked() {
                                     self.compact_more_open = false;
-                                    actions.push(UiAction::GoPage(pg));
+                                    actions.push(pg.shell_action());
                                 }
                             }
                             let more_active =
@@ -7387,7 +7411,50 @@ impl DraftrApp {
                     grid_rect,
                     p,
                 );
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if self.page.is_writing_tool() {
+                    let inner_avail = (ui.available_width() - 14.0).max(220.0);
+                    let width = inner_avail.min(max_w);
+                    let pad = (inner_avail - width) * 0.5;
+                    ui.horizontal(|ui| {
+                        if pad > 0.0 {
+                            ui.add_space(pad);
+                        }
+                        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(width);
+                            ui.set_max_width(width);
+                            let tabs = ui.horizontal(|ui| {
+                                for (page, label) in [(Page::Transforms, "Rewrite text"), (Page::Lab, "Prompt Lab")] {
+                                    let selected = self.page == page;
+                                    let response = nav_pill_sized(ui, p, label, selected, false, 13.5, 10.0);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+                                    });
+                                    if response.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            response.rect,
+                                            CornerRadius::same(7),
+                                            Stroke::new(2.0_f32, p.accent),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        actions.push(UiAction::GoPage(page));
+                                    }
+                                }
+                            });
+                            self.tour_registry.track("writing.tabs", &tabs.response);
+                            if self.page == Page::Transforms {
+                                let label = ui::personalize::rewrite_model_label(&view);
+                                ui.label(RichText::new(label).size(12.0).color(p.muted));
+                                self.transforms_ui.editor.render_controls(ui, p, &view, &self.transforms_ui.input_text);
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    scroll = scroll.id_salt(self.page.label());
+                }
+                scroll.show(ui, |ui| {
                     // Reserve a clean 14px right gutter so the vertical scrollbar never overlaps cards
                     let inner_avail = (ui.available_width() - 14.0).max(220.0);
                     let w = inner_avail.min(max_w);
@@ -7721,7 +7788,7 @@ impl DraftrApp {
             cmds.push(("Go", "Insights".into(), PCmd::Go(Page::Insights)));
             cmds.push(("Go", "History (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::History)));
             cmds.push(("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)));
-            cmds.push(("Go", "Transforms".into(), PCmd::Go(Page::Transforms)));
+            cmds.push(("Go", "Rewrite text (Transforms)".into(), PCmd::Go(Page::Transforms)));
         }
         cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
         if !dict_only {
@@ -9104,6 +9171,7 @@ fn compact_dock_tile(
             egui::StrokeKind::Inside,
         );
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, short));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -9114,7 +9182,6 @@ struct DeskNavMetrics {
     show_wordmark: bool,
     brand_gap: f32,
     item_gap: f32,
-    short_lab: bool,
     font_size: f32,
     btn_pad_x: f32,
 }
@@ -9127,7 +9194,6 @@ fn desk_nav_metrics(win_w: f32) -> DeskNavMetrics {
             show_wordmark: true,
             brand_gap: 16.0,
             item_gap: 6.0,
-            short_lab: false,
             font_size: 13.5,
             btn_pad_x: 10.0,
         }
@@ -9138,7 +9204,6 @@ fn desk_nav_metrics(win_w: f32) -> DeskNavMetrics {
             show_wordmark: false,
             brand_gap: 8.0,
             item_gap: 4.0,
-            short_lab: win_w < 610.0,
             font_size: 13.0,
             btn_pad_x: 8.0,
         }
@@ -9149,7 +9214,6 @@ fn desk_nav_metrics(win_w: f32) -> DeskNavMetrics {
             show_wordmark: false,
             brand_gap: 4.0,
             item_gap: 3.0,
-            short_lab: true,
             font_size: 12.5,
             btn_pad_x: 6.0,
         }
@@ -9813,15 +9877,14 @@ mod close_policy_tests {
     fn desk_nav_metrics_compacts_cleanly_at_narrow_widths() {
         let wide = desk_nav_metrics(920.0);
         assert!(wide.show_wordmark);
-        assert!(!wide.short_lab);
 
         let mid = desk_nav_metrics(620.0);
         assert!(!mid.show_wordmark);
-        assert!(!mid.short_lab);
+        assert!(!mid.show_wordmark);
 
         let narrow = desk_nav_metrics(480.0);
         assert!(!narrow.show_wordmark);
-        assert!(narrow.short_lab);
+        assert!(!narrow.show_wordmark);
         assert!(narrow.pad_x < wide.pad_x);
         assert!(narrow.btn_pad_x < wide.btn_pad_x);
     }
@@ -10052,6 +10115,10 @@ mod close_policy_tests {
     }
 
     fn make_test_app(profile: &std::path::Path) -> super::DraftrApp {
+        make_test_app_on_page(profile, super::Page::Lab)
+    }
+
+    fn make_test_app_on_page(profile: &std::path::Path, page: super::Page) -> super::DraftrApp {
         let settings = Settings::default();
         let settings_ui = crate::ui::SettingsUiState {
             claude_model_input: settings.claude_model.clone(),
@@ -10073,7 +10140,8 @@ mod close_policy_tests {
             last_layout: settings.layout,
             last_min_size_key: None,
             settings,
-            page: super::Page::Lab,
+            page,
+            last_writing_page: if page.is_writing_tool() { page } else { super::Page::Transforms },
             history: Vec::new(),
             favorites: Vec::new(),
             retained: Vec::new(),
@@ -11538,7 +11606,7 @@ mod close_policy_tests {
                             );
                         }
                         if layout == crate::theme::LayoutId::Compact {
-                            for expected in ["Home", "Lab", "Meet", "Insights", "More"] {
+                            for expected in ["Home", "Writing", "Meet", "Insights", "More"] {
                                 assert!(
                                     texts.iter().any(|(pos, txt)| txt == expected && pos.y >= 700.0),
                                     "{theme:?}/{page:?}: Compact bottom dock missing '{expected}'"
@@ -12492,6 +12560,19 @@ mod close_policy_tests {
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
 
+        for (alias, page, target) in [
+            ("nav.lab", super::Page::Lab, "writing.tabs"),
+            ("nav.transforms", super::Page::Transforms, "transforms.grid"),
+            ("transforms-style", super::Page::Transforms, "transforms.grid"),
+            ("nav.dictionary", super::Page::Dictionary, "dictionary.add"),
+            ("dictionary-snippets", super::Page::Dictionary, "dictionary.add"),
+            ("lab.editor", super::Page::Lab, "lab.editor"),
+        ] {
+            app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::TourSpotlight(alias.into()));
+            assert_eq!(app.page, page, "{alias}");
+            assert_eq!(app.tour_registry.requested_reveal(), Some(target), "{alias}");
+        }
+
         remove_test_profile(&path);
     }
 
@@ -13261,6 +13342,114 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn writing_shell_opens_last_tool_but_direct_entries_open_exact_pages() {
+        use super::{Page, UiAction};
+
+        let path = test_profile("writing-shell-routes");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        let ctx = eframe::egui::Context::default();
+        app.handle_actions(&ctx, vec![UiAction::OpenWriting]);
+        assert_eq!(app.page, Page::Transforms, "a new session opens Rewrite text");
+        assert!(Page::Lab.shell_selected(app.page));
+
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Lab)]);
+        assert_eq!(app.page, Page::Lab);
+        assert!(Page::Lab.shell_selected(app.page));
+        assert!(!Page::Lab.shell_selected(Page::Settings));
+        app.lab_ui.draft = "A Prompt Lab draft".into();
+        app.transforms_ui.input_text = "A Rewrite text draft".into();
+
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+        assert_eq!(app.page, Page::Transforms);
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Settings), UiAction::OpenWriting]);
+        assert_eq!(app.page, Page::Transforms);
+        assert_eq!(app.lab_ui.draft, "A Prompt Lab draft");
+        assert_eq!(app.transforms_ui.input_text, "A Rewrite text draft");
+
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Lab), UiAction::GoPage(Page::Dictate)]);
+        app.set_dictation_only(true);
+        app.handle_actions(&ctx, vec![UiAction::OpenWriting]);
+        assert_eq!(app.page, Page::Dictate);
+        app.set_dictation_only(false);
+        app.handle_actions(&ctx, vec![UiAction::OpenWriting]);
+        assert_eq!(app.page, Page::Lab);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn writing_shell_compact_tab_switches_keep_edit_controls_visible() {
+        use super::{Page, UiAction};
+        use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+        let path = test_profile("writing-shell-compact");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        let palette = app.settings.theme.palette();
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let frame = |app: &mut super::DraftrApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                app.tour_registry.begin_frame();
+                let actions = app.render_shell(ctx, &palette);
+                app.handle_actions(ctx, actions);
+            })
+        };
+        let label_at = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                (text.galley.text() == label && clipped.clip_rect.contains_rect(rect)).then(|| rect.center())
+            })
+        };
+        let click = |app: &mut super::DraftrApp, pos| {
+            for pressed in [true, false] {
+                let _ = frame(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+
+        let _ = frame(&mut app, vec![]);
+        let dock = app.tour_registry.rect_of("nav.writing").unwrap().center();
+        click(&mut app, dock);
+        assert_eq!(app.page, Page::Transforms);
+
+        let out = frame(&mut app, vec![]);
+        click(&mut app, label_at(&out, "Try sample").expect("Try sample is visible"));
+        let out = frame(&mut app, vec![]);
+        click(&mut app, label_at(&out, "Edit selection").expect("Edit selection is visible"));
+        let out = frame(&mut app, vec![]);
+        assert!(label_at(&out, "All recipes").is_some(), "Edit selection opens the real recipe menu");
+
+        app.transforms_ui.input_text = "A long draft.\n".repeat(200);
+        let _ = frame(&mut app, vec![
+            Event::PointerMoved(Pos2::new(230.0, 410.0)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -550.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let out = frame(&mut app, vec![]);
+        assert!(label_at(&out, "Edit selection").is_some());
+        click(&mut app, label_at(&out, "Prompt Lab").expect("Prompt Lab tab is visible"));
+        assert_eq!(app.page, Page::Lab);
+        let out = frame(&mut app, vec![]);
+        assert!(label_at(&out, "Engineer").is_some_and(|pos| pos.y > 600.0), "the Lab footer stays visible");
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Dictate)]);
+        let _ = frame(&mut app, vec![]);
+        click(&mut app, dock);
+        assert_eq!(app.page, Page::Lab);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn dictation_only_shortcuts_command_palette_and_deeplinks_are_scoped() {
         use eframe::egui::{self, Event, Key, Modifiers};
 
@@ -13345,22 +13534,34 @@ mod close_policy_tests {
                 | super::PCmd::SettingsSection(SettingsSection::PromptLab | SettingsSection::Integrations)
         )));
 
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenWriting]);
+        assert_eq!(app.page, super::Page::Dictate);
+        for tool in [super::Page::Lab, super::Page::Transforms] {
+            app.handle_actions(&ctx, vec![crate::ui::UiAction::GoPage(tool)]);
+            assert_eq!(app.page, super::Page::Dictate);
+        }
+
         // Full Workspace palette restores hidden entries.
         app.settings.dictation_only = false;
         let full_cmds = app.build_palette_commands();
         assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::Go(super::Page::Lab))));
+        assert!(full_cmds.iter().any(|(_, label, c)| {
+            label.contains("Rewrite text") && matches!(c, super::PCmd::Go(super::Page::Transforms))
+        }));
         assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::LoadFavorite(0))));
         assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::JumpMeeting(7))));
         assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::SettingsSection(SettingsSection::PromptLab))));
 
         // Deep links clamp hidden views in Dictation Only and allow valid ones.
         app.settings.dictation_only = true;
-        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page("lab".into()));
-        assert_eq!(app.page, super::Page::Dictate);
-        assert_eq!(
-            app.toast.as_ref().map(|(m, _)| m.as_str()),
-            Some("Switch to Full Workspace to open that view.")
-        );
+        for key in ["lab", "promptlab", "transforms", "polish"] {
+            app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page(key.into()));
+            assert_eq!(app.page, super::Page::Dictate);
+            assert_eq!(
+                app.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some("Switch to Full Workspace to open that view.")
+            );
+        }
 
         app.toast = None;
         app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("integrations".into()));

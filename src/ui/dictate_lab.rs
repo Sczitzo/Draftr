@@ -3044,6 +3044,8 @@ fn render_model_role_block(
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         let heading_col = if busy { p.muted } else { p.fg };
         ui.label(RichText::new(role_title).size(12.0).strong().color(heading_col));
+        let location = if provider == PromptProvider::Local { "On this device" } else { "Cloud" };
+        ui.label(RichText::new(location).size(12.0).color(p.muted));
         if let Some((warn_txt, is_missing_key)) = warn {
             widgets::badge(
                 ui,

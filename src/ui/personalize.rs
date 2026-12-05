@@ -229,6 +229,28 @@ pub fn snippet_format_label(fmt: SnippetFormat) -> &'static str {
 // ===========================================================================
 
 /// Render the one-page Transforms editor and its recipe management controls.
+pub fn rewrite_model_label(view: &UiView<'_>) -> String {
+    use crate::{local_llm, storage::LocalAiBackend};
+
+    let backend = view.settings.local_ai_backend;
+    let builtin = local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids);
+    if view.local_llm_status.runtime_installed {
+        if let Some(model) = builtin {
+            return format!("On this device · Built-in AI · {}", model.name);
+        }
+    }
+    if backend == LocalAiBackend::BuiltIn {
+        return "Built-in AI unavailable · Check Settings → Voice & AI".to_owned();
+    }
+
+    let model = view.settings.local_model.trim();
+    if view.ollama_available && super::settings::find_installed_ollama_model(view.models, model).is_some() {
+        format!("On this device · Ollama · {model}")
+    } else {
+        "Ollama model unavailable · Check Settings → Voice & AI".to_owned()
+    }
+}
+
 pub fn render_transforms(
     ui: &mut Ui,
     p: &Palette,
@@ -653,7 +675,7 @@ fn render_dictionary_tab(
             ui.label(RichText::new(err).size(12.0).color(p.rec));
         }
     });
-    view.tour_registry.register("dictionary.add", add_rect);
+    view.tour_registry.track_rect("dictionary.add", ui, add_rect);
 
     ui.add_space(10.0);
 
@@ -971,7 +993,7 @@ fn render_snippets_tab(
             }
         });
     });
-    view.tour_registry.register("dictionary.add", form_rect);
+    view.tour_registry.track_rect("dictionary.add", ui, form_rect);
 
     ui.add_space(10.0);
 
@@ -1754,6 +1776,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
                         render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                         render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
                         render_style(ui, &p, &view, &mut style_ui, &mut actions);
@@ -1844,6 +1867,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
                     render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                     render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
                 });

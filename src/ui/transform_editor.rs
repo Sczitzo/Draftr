@@ -758,6 +758,36 @@ impl TransformEditor {
         }
     }
 
+    pub fn render_controls(&mut self, ui: &mut Ui, p: &Palette, view: &UiView<'_>, draft: &str) {
+        let ctx = ui.ctx().clone();
+        let current_selection = selection(&ctx, draft);
+        let controls = ui.horizontal_wrapped(|ui| {
+            if !draft.trim().is_empty()
+                && widgets::secondary_btn(ui, p, "Select passage", true).clicked()
+            {
+                self.toolbar_menu = None;
+                self.select_passage(&ctx, draft);
+            }
+            let edit = widgets::primary_btn(
+                ui,
+                p,
+                "Edit selection",
+                current_selection.is_some() && self.pending.is_none(),
+            );
+            if let Some(range) = current_selection.filter(|_| edit.clicked()) {
+                let target = EditTarget { draft: draft.to_owned(), range };
+                self.toolbar_menu =
+                    Some(SelectionToolbar::new(edit.rect.left_bottom(), target, true));
+            }
+            let label = if self.manage_recipes { "Done managing" } else { "Manage recipes" };
+            if widgets::ghost_btn(ui, p, label, true).clicked() {
+                self.manage_recipes = !self.manage_recipes;
+                self.toolbar_menu = None;
+            }
+        });
+        view.tour_registry.track("transforms.grid", &controls.response);
+    }
+
     pub fn render(
         &mut self,
         ui: &mut Ui,
@@ -790,46 +820,11 @@ impl TransformEditor {
             self.restore(&ctx, draft);
         }
 
-        widgets::page_title(ui, p, "Transforms & polish");
         ui.label(
             RichText::new("Select a passage to polish it, shorten it, or dictate an edit.")
                 .color(p.muted),
         );
         ui.add_space(8.0);
-        let current_selection = selection(&ctx, draft);
-        let controls = ui.horizontal_wrapped(|ui| {
-            if !draft.trim().is_empty()
-                && widgets::secondary_btn(ui, p, "Select passage", true).clicked()
-            {
-                self.toolbar_menu = None;
-                self.select_passage(&ctx, draft);
-            }
-            let edit = widgets::secondary_btn(
-                ui,
-                p,
-                "Edit selection",
-                current_selection.is_some() && self.pending.is_none(),
-            );
-            if let Some(range) = current_selection.as_ref().filter(|_| edit.clicked()) {
-                let target = EditTarget {
-                    draft: draft.clone(),
-                    range: range.clone(),
-                };
-                self.toolbar_menu =
-                    Some(SelectionToolbar::new(edit.rect.left_bottom(), target, true));
-            }
-            let label = if self.manage_recipes {
-                "Done managing"
-            } else {
-                "Manage recipes"
-            };
-            if widgets::ghost_btn(ui, p, label, true).clicked() {
-                self.manage_recipes = !self.manage_recipes;
-                self.toolbar_menu = None;
-            }
-        });
-        view.tour_registry
-            .register("transforms.grid", controls.response.rect);
         if !self.status.is_empty() || has_undo {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&self.status).size(12.0).color(p.muted));
