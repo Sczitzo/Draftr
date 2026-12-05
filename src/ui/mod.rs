@@ -987,7 +987,7 @@ pub enum UiAction {
     SetTheme(ThemeId),
     SetLayout(LayoutId),
     SetZoom(f32),
-    SetLanternStyle(crate::lantern_anim::LanternStyle),
+    SetLanternStyle(crate::lantern_style::LanternStyle),
     SetPromptTarget(PromptTarget),
     SetPromptEngine(PromptProvider),
     SetPromptJudge(PromptProvider),

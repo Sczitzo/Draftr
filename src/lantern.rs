@@ -1,6 +1,7 @@
 //! Compact recording card shared by the floating window and its sample capture.
 
-use crate::lantern_anim::{LanternStyle, VoiceAnimState, VoicePalette};
+use crate::lantern_anim::{VoiceAnimState, VoicePalette};
+use crate::lantern_style::LanternStyle;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
@@ -229,7 +230,7 @@ impl State {
             self.energy = 0.0;
             self.levels = [0.0; 5];
             self.last_frame = None;
-            self.anim.step(self.style, card.text, 0.0, 0.0, false);
+            self.anim.step(self.style, 0.0, 0.0, false);
             return;
         }
         self.levels.rotate_left(1);
@@ -243,7 +244,7 @@ impl State {
             .replace(t)
             .map_or(0.016, |last| (t - last).clamp(0.0, 0.05)) as f32;
         self.energy = smooth_voice(self.energy, &self.levels, elapsed);
-        self.anim.step(self.style, card.text, self.energy, elapsed, animated);
+        self.anim.step(self.style, self.energy, elapsed, animated);
     }
 
     pub fn size(&mut self, ctx: &egui::Context, work: egui::Vec2, card: &Card<'_>) -> egui::Vec2 {

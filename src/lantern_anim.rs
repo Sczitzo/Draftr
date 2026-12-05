@@ -1,113 +1,9 @@
 //! Pure-Rust voice indicator animations for the floating Lantern card and Settings live preview.
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
-use serde::{Deserialize, Serialize};
+use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Stroke, StrokeKind};
+use crate::lantern_style::LanternStyle;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
-
-/// Selectable voice-indicator animation style for the floating Lantern card.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum LanternStyle {
-    #[default]
-    WordPlotter,
-    LetterPlotter,
-    CadPlotter,
-    Lissajous,
-    Chladni,
-    Spirograph,
-    Lorenz,
-    Phyllotaxis,
-    Fourier,
-    ClassicRing,
-}
-
-impl LanternStyle {
-    pub const ALL: [Self; 10] = [
-        Self::WordPlotter,
-        Self::LetterPlotter,
-        Self::CadPlotter,
-        Self::Lissajous,
-        Self::Chladni,
-        Self::Spirograph,
-        Self::Lorenz,
-        Self::Phyllotaxis,
-        Self::Fourier,
-        Self::ClassicRing,
-    ];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::WordPlotter => "word_plotter",
-            Self::LetterPlotter => "letter_plotter",
-            Self::CadPlotter => "cad_plotter",
-            Self::Lissajous => "lissajous",
-            Self::Chladni => "chladni",
-            Self::Spirograph => "spirograph",
-            Self::Lorenz => "lorenz",
-            Self::Phyllotaxis => "phyllotaxis",
-            Self::Fourier => "fourier",
-            Self::ClassicRing => "classic_ring",
-        }
-    }
-
-    pub fn from_id(s: &str) -> Option<Self> {
-        let norm = s.trim().to_ascii_lowercase();
-        Self::ALL
-            .into_iter()
-            .find(|st| st.id() == norm || st.label().to_ascii_lowercase() == norm)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WordPlotter => "Word-to-Shape Plotter",
-            Self::LetterPlotter => "Live Letter-Tracer Plotter",
-            Self::CadPlotter => "Architectural CAD Plotter",
-            Self::Lissajous => "Lissajous Harmonic Knot",
-            Self::Chladni => "Chladni Acoustic Plate",
-            Self::Spirograph => "Spirograph Epitrochoid",
-            Self::Lorenz => "Lorenz Strange Attractor",
-            Self::Phyllotaxis => "Phyllotaxis Golden Spiral",
-            Self::Fourier => "Fourier Epicycle Builder",
-            Self::ClassicRing => "Classic Voice Ring",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::WordPlotter => {
-                "CoreXY plotter sketches blueprint icons for spoken keywords, holds ~2s, and slowly fades for the next word."
-            }
-            Self::LetterPlotter => {
-                "CoreXY plotter traces the letters of each spoken word one crisp blueprint glyph at a time."
-            }
-            Self::CadPlotter => {
-                "CoreXY plotter cycles through 5 CAD blueprints (cube, bridge, spiral, dome, Draftr) paced by your voice."
-            }
-            Self::Lissajous => {
-                "Parametric oscilloscope harmonic knots shifting through 3:2, 4:3, and 5:4 ratios with a glowing beam."
-            }
-            Self::Chladni => {
-                "144 cymatic grains migrate along real acoustic nodal equations as vocal modes shift."
-            }
-            Self::Spirograph => {
-                "Rolling-gear hypotrochoid lace blooming outward with voice energy in dual ink layers."
-            }
-            Self::Lorenz => {
-                "Numerical 3D Lorenz butterfly attractor whose chaotic velocity and wing orbit respond to speech."
-            }
-            Self::Phyllotaxis => {
-                "108 Fibonacci golden-angle seeds pulsing with outward radial waves on vowels."
-            }
-            Self::Fourier => {
-                "Five chained rotating vector circles sketching a living harmonic curve in real time."
-            }
-            Self::ClassicRing => {
-                "Original 31 px wobbling circle and five vertical equalizer bars."
-            }
-        }
-    }
-}
 
 /// Color tokens used to render a voice indicator inside either the dark Lantern card or Settings.
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +14,6 @@ pub struct VoicePalette {
     pub border: Color32,
     pub accent: Color32,
     pub secondary: Color32,
-    pub muted: Color32,
 }
 
 impl VoicePalette {
@@ -131,7 +26,6 @@ impl VoicePalette {
             border: Color32::from_rgb(164, 147, 128),
             accent: Color32::from_rgb(220, 192, 154),
             secondary: Color32::from_rgb(241, 233, 221),
-            muted: Color32::from_rgb(200, 189, 175),
         }
     }
 
@@ -156,510 +50,6 @@ impl VoicePalette {
             border: p.line,
             accent: p.accent,
             secondary: p.fg,
-            muted: p.muted,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ShapeId {
-    Draftr,
-    Rocket,
-    Coffee,
-    House,
-    Star,
-    Gear,
-    Bug,
-    Mail,
-    Clock,
-    Heart,
-    Cloud,
-    Bolt,
-    Note,
-    Check,
-    Music,
-    Code,
-    Key,
-    Sun,
-    Chat,
-}
-
-impl ShapeId {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Draftr => "DRAFTR",
-            Self::Rocket => "ROCKET",
-            Self::Coffee => "COFFEE",
-            Self::House => "HOUSE",
-            Self::Star => "STAR",
-            Self::Gear => "GEAR",
-            Self::Bug => "BUG",
-            Self::Mail => "MAIL",
-            Self::Clock => "CLOCK",
-            Self::Heart => "HEART",
-            Self::Cloud => "CLOUD",
-            Self::Bolt => "BOLT",
-            Self::Note => "DRAFT",
-            Self::Check => "SHIP",
-            Self::Music => "AUDIO",
-            Self::Code => "CODE",
-            Self::Key => "KEY",
-            Self::Sun => "SUN",
-            Self::Chat => "CHAT",
-        }
-    }
-
-    fn from_word(word: &str) -> Option<Self> {
-        match word {
-            "draftr" => Some(Self::Draftr),
-            "rocket" | "launch" | "space" | "shipped" => Some(Self::Rocket),
-            "coffee" | "cup" | "tea" | "espresso" | "mug" => Some(Self::Coffee),
-            "house" | "home" | "room" | "building" => Some(Self::House),
-            "star" | "light" | "favorite" => Some(Self::Star),
-            "gear" | "settings" | "config" | "engine" => Some(Self::Gear),
-            "bug" | "fix" | "debug" | "error" => Some(Self::Bug),
-            "mail" | "email" | "send" | "message" | "inbox" => Some(Self::Mail),
-            "clock" | "time" | "schedule" | "timer" | "alarm" => Some(Self::Clock),
-            "heart" | "love" | "like" => Some(Self::Heart),
-            "cloud" | "save" | "sync" | "upload" => Some(Self::Cloud),
-            "bolt" | "fast" | "speed" | "quick" | "flash" => Some(Self::Bolt),
-            "draft" | "plan" | "note" | "notes" | "blueprint" | "write" => Some(Self::Note),
-            "check" | "ship" | "done" | "verify" | "pass" => Some(Self::Check),
-            "music" | "sound" | "voice" | "audio" | "mic" | "listen" => Some(Self::Music),
-            "code" | "rust" | "app" | "build" | "function" => Some(Self::Code),
-            "key" | "lock" | "secret" | "token" => Some(Self::Key),
-            "sun" | "day" | "morning" | "bright" => Some(Self::Sun),
-            "chat" | "talk" | "speak" | "say" | "hello" => Some(Self::Chat),
-            _ => None,
-        }
-    }
-
-    fn strokes(self) -> &'static [&'static [[f32; 2]]] {
-        match self {
-            Self::Draftr => &[
-                &[[0.20, 0.16], [0.52, 0.16], [0.76, 0.28], [0.84, 0.50], [0.76, 0.72], [0.52, 0.84], [0.20, 0.84]],
-                &[[0.26, 0.38], [0.26, 0.62]],
-                &[[0.44, 0.28], [0.44, 0.72]],
-                &[[0.62, 0.38], [0.62, 0.62]],
-            ],
-            Self::Rocket => &[
-                &[[0.50, 0.06], [0.68, 0.28], [0.68, 0.72], [0.32, 0.72], [0.32, 0.28], [0.50, 0.06]],
-                &[[0.32, 0.56], [0.16, 0.78], [0.32, 0.72]],
-                &[[0.68, 0.56], [0.84, 0.78], [0.68, 0.72]],
-                &[[0.50, 0.32], [0.58, 0.40], [0.50, 0.48], [0.42, 0.40], [0.50, 0.32]],
-                &[[0.38, 0.74], [0.50, 0.95], [0.62, 0.74]],
-            ],
-            Self::Coffee => &[
-                &[[0.20, 0.38], [0.20, 0.86], [0.68, 0.86], [0.68, 0.38], [0.20, 0.38]],
-                &[[0.68, 0.46], [0.84, 0.46], [0.86, 0.68], [0.68, 0.72]],
-                &[[0.34, 0.28], [0.30, 0.18], [0.38, 0.08]],
-                &[[0.52, 0.28], [0.48, 0.18], [0.56, 0.08]],
-            ],
-            Self::House => &[
-                &[[0.12, 0.46], [0.50, 0.14], [0.88, 0.46]],
-                &[[0.22, 0.42], [0.22, 0.88], [0.78, 0.88], [0.78, 0.42]],
-                &[[0.42, 0.88], [0.42, 0.60], [0.58, 0.60], [0.58, 0.88]],
-                &[[0.66, 0.28], [0.66, 0.14], [0.76, 0.14], [0.76, 0.36]],
-            ],
-            Self::Star => &[&[
-                [0.50, 0.08], [0.62, 0.36], [0.92, 0.38], [0.68, 0.58], [0.76, 0.88],
-                [0.50, 0.72], [0.24, 0.88], [0.32, 0.58], [0.08, 0.38], [0.38, 0.36], [0.50, 0.08],
-            ]],
-            Self::Gear => &[
-                &[
-                    [0.44, 0.08], [0.56, 0.08], [0.60, 0.20], [0.72, 0.24], [0.82, 0.16],
-                    [0.90, 0.26], [0.82, 0.36], [0.84, 0.44], [0.94, 0.48], [0.94, 0.58],
-                    [0.82, 0.62], [0.78, 0.72], [0.86, 0.82], [0.76, 0.90], [0.66, 0.82],
-                    [0.56, 0.84], [0.54, 0.94], [0.44, 0.94], [0.40, 0.82], [0.28, 0.78],
-                    [0.18, 0.86], [0.10, 0.76], [0.18, 0.66], [0.16, 0.56], [0.06, 0.52],
-                    [0.06, 0.42], [0.18, 0.38], [0.22, 0.28], [0.14, 0.18], [0.24, 0.10],
-                    [0.34, 0.18], [0.44, 0.16], [0.44, 0.08],
-                ],
-                &[[0.50, 0.34], [0.64, 0.40], [0.64, 0.60], [0.50, 0.66], [0.36, 0.60], [0.36, 0.40], [0.50, 0.34]],
-            ],
-            Self::Bug => &[
-                &[[0.50, 0.26], [0.68, 0.38], [0.70, 0.72], [0.50, 0.86], [0.30, 0.72], [0.32, 0.38], [0.50, 0.26]],
-                &[[0.38, 0.32], [0.50, 0.16], [0.62, 0.32]],
-                &[[0.42, 0.18], [0.32, 0.08]],
-                &[[0.58, 0.18], [0.68, 0.08]],
-                &[[0.31, 0.46], [0.14, 0.40]],
-                &[[0.30, 0.60], [0.12, 0.62]],
-                &[[0.32, 0.74], [0.18, 0.86]],
-                &[[0.69, 0.46], [0.86, 0.40]],
-                &[[0.70, 0.60], [0.88, 0.62]],
-                &[[0.68, 0.74], [0.82, 0.86]],
-            ],
-            Self::Mail => &[
-                &[[0.12, 0.24], [0.88, 0.24], [0.88, 0.78], [0.12, 0.78], [0.12, 0.24]],
-                &[[0.12, 0.26], [0.50, 0.56], [0.88, 0.26]],
-            ],
-            Self::Clock => &[
-                &[
-                    [0.50, 0.12], [0.76, 0.22], [0.88, 0.50], [0.76, 0.78],
-                    [0.50, 0.88], [0.24, 0.78], [0.12, 0.50], [0.24, 0.22], [0.50, 0.12],
-                ],
-                &[[0.50, 0.26], [0.50, 0.52], [0.70, 0.62]],
-            ],
-            Self::Heart => &[&[
-                [0.50, 0.86], [0.14, 0.52], [0.12, 0.30], [0.28, 0.16], [0.44, 0.20],
-                [0.50, 0.32], [0.56, 0.20], [0.72, 0.16], [0.88, 0.30], [0.86, 0.52], [0.50, 0.86],
-            ]],
-            Self::Cloud => &[&[
-                [0.22, 0.72], [0.78, 0.72], [0.90, 0.60], [0.84, 0.44], [0.68, 0.40],
-                [0.56, 0.26], [0.36, 0.30], [0.26, 0.44], [0.12, 0.52], [0.14, 0.66], [0.22, 0.72],
-            ]],
-            Self::Bolt => &[&[[0.58, 0.08], [0.22, 0.52], [0.48, 0.52], [0.38, 0.92], [0.78, 0.44], [0.52, 0.44], [0.58, 0.08]]],
-            Self::Note => &[
-                &[[0.22, 0.12], [0.68, 0.12], [0.80, 0.24], [0.80, 0.88], [0.22, 0.88], [0.22, 0.12]],
-                &[[0.34, 0.40], [0.66, 0.40]],
-                &[[0.34, 0.56], [0.66, 0.56]],
-                &[[0.34, 0.72], [0.54, 0.72]],
-            ],
-            Self::Check => &[
-                &[
-                    [0.50, 0.12], [0.78, 0.24], [0.88, 0.50], [0.78, 0.76],
-                    [0.50, 0.88], [0.22, 0.76], [0.12, 0.50], [0.22, 0.24], [0.50, 0.12],
-                ],
-                &[[0.30, 0.52], [0.44, 0.66], [0.72, 0.36]],
-            ],
-            Self::Music => &[
-                &[[0.20, 0.52], [0.20, 0.64]],
-                &[[0.35, 0.34], [0.35, 0.74]],
-                &[[0.50, 0.18], [0.50, 0.86]],
-                &[[0.65, 0.32], [0.65, 0.72]],
-                &[[0.80, 0.44], [0.80, 0.64]],
-            ],
-            Self::Code => &[
-                &[[0.36, 0.24], [0.14, 0.50], [0.36, 0.76]],
-                &[[0.64, 0.24], [0.86, 0.50], [0.64, 0.76]],
-                &[[0.56, 0.20], [0.44, 0.80]],
-            ],
-            Self::Key => &[
-                &[[0.30, 0.28], [0.46, 0.36], [0.46, 0.58], [0.30, 0.66], [0.14, 0.58], [0.14, 0.36], [0.30, 0.28]],
-                &[[0.46, 0.47], [0.88, 0.47], [0.88, 0.64]],
-                &[[0.70, 0.47], [0.70, 0.60]],
-            ],
-            Self::Sun => &[
-                &[[0.50, 0.30], [0.66, 0.38], [0.70, 0.50], [0.66, 0.62], [0.50, 0.70], [0.34, 0.62], [0.30, 0.50], [0.34, 0.38], [0.50, 0.30]],
-                &[[0.50, 0.10], [0.50, 0.20]],
-                &[[0.50, 0.80], [0.50, 0.90]],
-                &[[0.10, 0.50], [0.20, 0.50]],
-                &[[0.80, 0.50], [0.90, 0.50]],
-                &[[0.22, 0.22], [0.29, 0.29]],
-                &[[0.78, 0.22], [0.71, 0.29]],
-                &[[0.22, 0.78], [0.29, 0.71]],
-                &[[0.78, 0.78], [0.71, 0.71]],
-            ],
-            Self::Chat => &[
-                &[[0.14, 0.20], [0.86, 0.20], [0.86, 0.66], [0.44, 0.66], [0.24, 0.84], [0.28, 0.66], [0.14, 0.66], [0.14, 0.20]],
-                &[[0.30, 0.43], [0.70, 0.43]],
-            ],
-        }
-    }
-}
-
-fn cad_blueprint(idx: usize) -> (&'static str, &'static [&'static [[f32; 2]]]) {
-    match idx % 5 {
-        0 => (
-            "ISO CUBE",
-            &[
-                &[[0.50, 0.12], [0.84, 0.31], [0.84, 0.69], [0.50, 0.88], [0.16, 0.69], [0.16, 0.31], [0.50, 0.12]],
-                &[[0.16, 0.31], [0.50, 0.50], [0.84, 0.31]],
-                &[[0.50, 0.50], [0.50, 0.88]],
-                &[[0.50, 0.12], [0.50, 0.50]],
-            ],
-        ),
-        1 => (
-            "BRIDGE",
-            &[
-                &[[0.08, 0.66], [0.92, 0.66]],
-                &[[0.28, 0.80], [0.28, 0.24]],
-                &[[0.72, 0.80], [0.72, 0.24]],
-                &[[0.08, 0.66], [0.28, 0.24], [0.40, 0.48], [0.50, 0.56], [0.60, 0.48], [0.72, 0.24], [0.92, 0.66]],
-                &[[0.40, 0.48], [0.40, 0.66]],
-                &[[0.50, 0.56], [0.50, 0.66]],
-                &[[0.60, 0.48], [0.60, 0.66]],
-            ],
-        ),
-        2 => (
-            "GOLDEN",
-            &[
-                &[[0.14, 0.20], [0.86, 0.20], [0.86, 0.80], [0.14, 0.80], [0.14, 0.20]],
-                &[[0.58, 0.20], [0.58, 0.80]],
-                &[[0.58, 0.56], [0.86, 0.56]],
-                &[[0.68, 0.56], [0.68, 0.80]],
-                &[[0.14, 0.80], [0.18, 0.50], [0.34, 0.28], [0.58, 0.20], [0.78, 0.30], [0.86, 0.56], [0.76, 0.74], [0.58, 0.68]],
-            ],
-        ),
-        3 => (
-            "DOME",
-            &[
-                &[[0.12, 0.76], [0.88, 0.76]],
-                &[[0.12, 0.76], [0.18, 0.46], [0.34, 0.26], [0.50, 0.18], [0.66, 0.26], [0.82, 0.46], [0.88, 0.76]],
-                &[[0.18, 0.46], [0.82, 0.46]],
-                &[[0.12, 0.76], [0.34, 0.46], [0.50, 0.18], [0.66, 0.46], [0.88, 0.76]],
-                &[[0.34, 0.46], [0.50, 0.76], [0.66, 0.46]],
-            ],
-        ),
-        _ => ("DRAFTR", ShapeId::Draftr.strokes()),
-    }
-}
-
-fn glyph_strokes(ch: char) -> &'static [&'static [[f32; 2]]] {
-    match ch.to_ascii_uppercase() {
-        'A' => &[&[[0.1, 1.0], [0.5, 0.0], [0.9, 1.0]], &[[0.25, 0.65], [0.75, 0.65]]],
-        'B' => &[
-            &[[0.15, 1.0], [0.15, 0.0], [0.65, 0.0], [0.85, 0.15], [0.85, 0.35], [0.65, 0.48], [0.15, 0.48]],
-            &[[0.65, 0.48], [0.88, 0.62], [0.88, 0.85], [0.65, 1.0], [0.15, 1.0]],
-        ],
-        'C' => &[&[[0.88, 0.2], [0.65, 0.0], [0.3, 0.0], [0.12, 0.22], [0.12, 0.78], [0.3, 1.0], [0.65, 1.0], [0.88, 0.8]]],
-        'D' => &[&[[0.15, 0.0], [0.15, 1.0], [0.6, 1.0], [0.88, 0.75], [0.88, 0.25], [0.6, 0.0], [0.15, 0.0]]],
-        'E' => &[&[[0.85, 0.0], [0.15, 0.0], [0.15, 1.0], [0.85, 1.0]], &[[0.15, 0.5], [0.68, 0.5]]],
-        'F' => &[&[[0.85, 0.0], [0.15, 0.0], [0.15, 1.0]], &[[0.15, 0.5], [0.68, 0.5]]],
-        'G' => &[&[[0.86, 0.2], [0.65, 0.0], [0.3, 0.0], [0.12, 0.22], [0.12, 0.78], [0.3, 1.0], [0.72, 1.0], [0.88, 0.78], [0.88, 0.52], [0.54, 0.52]]],
-        'H' => &[&[[0.15, 0.0], [0.15, 1.0]], &[[0.85, 0.0], [0.85, 1.0]], &[[0.15, 0.5], [0.85, 0.5]]],
-        'I' => &[&[[0.28, 0.0], [0.72, 0.0]], &[[0.5, 0.0], [0.5, 1.0]], &[[0.28, 1.0], [0.72, 1.0]]],
-        'J' => &[&[[0.3, 0.0], [0.8, 0.0], [0.8, 0.78], [0.6, 1.0], [0.32, 1.0], [0.16, 0.78]]],
-        'K' => &[&[[0.16, 0.0], [0.16, 1.0]], &[[0.85, 0.0], [0.16, 0.55], [0.85, 1.0]]],
-        'L' => &[&[[0.18, 0.0], [0.18, 1.0], [0.85, 1.0]]],
-        'M' => &[&[[0.1, 1.0], [0.1, 0.0], [0.5, 0.58], [0.9, 0.0], [0.9, 1.0]]],
-        'N' => &[&[[0.14, 1.0], [0.14, 0.0], [0.86, 1.0], [0.86, 0.0]]],
-        'O' => &[&[[0.5, 0.0], [0.85, 0.22], [0.85, 0.78], [0.5, 1.0], [0.15, 0.78], [0.15, 0.22], [0.5, 0.0]]],
-        'P' => &[&[[0.18, 1.0], [0.18, 0.0], [0.7, 0.0], [0.88, 0.18], [0.88, 0.38], [0.7, 0.54], [0.18, 0.54]]],
-        'Q' => &[&[[0.5, 0.0], [0.85, 0.22], [0.85, 0.78], [0.5, 1.0], [0.15, 0.78], [0.15, 0.22], [0.5, 0.0]], &[[0.56, 0.68], [0.90, 1.0]]],
-        'R' => &[&[[0.18, 1.0], [0.18, 0.0], [0.68, 0.0], [0.86, 0.18], [0.86, 0.38], [0.68, 0.52], [0.18, 0.52]], &[[0.54, 0.52], [0.88, 1.0]]],
-        'S' => &[&[[0.84, 0.16], [0.64, 0.0], [0.3, 0.0], [0.14, 0.18], [0.18, 0.4], [0.82, 0.6], [0.86, 0.82], [0.68, 1.0], [0.32, 1.0], [0.12, 0.84]]],
-        'T' => &[&[[0.1, 0.0], [0.9, 0.0]], &[[0.5, 0.0], [0.5, 1.0]]],
-        'U' => &[&[[0.16, 0.0], [0.16, 0.76], [0.36, 1.0], [0.64, 1.0], [0.84, 0.76], [0.84, 0.0]]],
-        'V' => &[&[[0.12, 0.0], [0.5, 1.0], [0.88, 0.0]]],
-        'W' => &[&[[0.08, 0.0], [0.28, 1.0], [0.5, 0.42], [0.72, 1.0], [0.92, 0.0]]],
-        'X' => &[&[[0.14, 0.0], [0.86, 1.0]], &[[0.86, 0.0], [0.14, 1.0]]],
-        'Y' => &[&[[0.14, 0.0], [0.5, 0.5], [0.86, 0.0]], &[[0.5, 0.5], [0.5, 1.0]]],
-        'Z' => &[&[[0.14, 0.0], [0.86, 0.0], [0.14, 1.0], [0.86, 1.0]]],
-        '0' => &[&[[0.5, 0.0], [0.82, 0.2], [0.82, 0.8], [0.5, 1.0], [0.18, 0.8], [0.18, 0.2], [0.5, 0.0]], &[[0.22, 0.78], [0.78, 0.22]]],
-        '1' => &[&[[0.32, 0.2], [0.52, 0.0], [0.52, 1.0]], &[[0.28, 1.0], [0.76, 1.0]]],
-        '2' => &[&[[0.18, 0.22], [0.36, 0.0], [0.68, 0.0], [0.84, 0.2], [0.8, 0.44], [0.16, 1.0], [0.86, 1.0]]],
-        '3' => &[&[[0.18, 0.16], [0.38, 0.0], [0.68, 0.0], [0.84, 0.2], [0.66, 0.48], [0.42, 0.48]], &[[0.66, 0.48], [0.86, 0.72], [0.68, 1.0], [0.36, 1.0], [0.16, 0.84]]],
-        '4' => &[&[[0.7, 1.0], [0.7, 0.0], [0.14, 0.68], [0.88, 0.68]]],
-        '5' => &[&[[0.82, 0.0], [0.22, 0.0], [0.18, 0.44], [0.64, 0.44], [0.86, 0.64], [0.84, 0.86], [0.62, 1.0], [0.24, 1.0], [0.16, 0.84]]],
-        '6' => &[&[[0.78, 0.12], [0.56, 0.0], [0.3, 0.12], [0.16, 0.44], [0.16, 0.8], [0.38, 1.0], [0.7, 1.0], [0.86, 0.78], [0.74, 0.52], [0.32, 0.52], [0.16, 0.66]]],
-        '7' => &[&[[0.16, 0.0], [0.86, 0.0], [0.42, 1.0]]],
-        '8' => &[&[[0.5, 0.48], [0.22, 0.34], [0.22, 0.14], [0.5, 0.0], [0.78, 0.14], [0.78, 0.34], [0.5, 0.48], [0.18, 0.66], [0.18, 0.86], [0.5, 1.0], [0.82, 0.86], [0.82, 0.66], [0.5, 0.48]]],
-        '9' => &[&[[0.84, 0.34], [0.68, 0.52], [0.3, 0.52], [0.16, 0.3], [0.28, 0.0], [0.68, 0.0], [0.84, 0.2], [0.84, 0.64], [0.62, 1.0], [0.26, 0.92]]],
-        _ => &[],
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum PlotPhase {
-    Idle,
-    Drawing,
-    Holding { elapsed: f32, duration: f32 },
-    Fading { elapsed: f32, duration: f32 },
-}
-
-#[derive(Clone, Debug)]
-struct PlotJob {
-    phase: PlotPhase,
-    strokes: &'static [&'static [[f32; 2]]],
-    label: String,
-    stroke_idx: usize,
-    seg_idx: usize,
-    seg_t: f32,
-    hopping: bool,
-    hop_t: f32,
-    hop_from: [f32; 2],
-    hop_to: [f32; 2],
-    pen_norm: [f32; 2],
-    completed: Vec<[f32; 4]>,
-    flashes: Vec<([f32; 2], f32)>,
-}
-
-impl Default for PlotJob {
-    fn default() -> Self {
-        Self {
-            phase: PlotPhase::Idle,
-            strokes: &[],
-            label: String::new(),
-            stroke_idx: 0,
-            seg_idx: 0,
-            seg_t: 0.0,
-            hopping: false,
-            hop_t: 0.0,
-            hop_from: [0.5, 0.5],
-            hop_to: [0.5, 0.5],
-            pen_norm: [0.5, 0.5],
-            completed: Vec::new(),
-            flashes: Vec::new(),
-        }
-    }
-}
-
-impl PlotJob {
-    fn start(&mut self, strokes: &'static [&'static [[f32; 2]]], label: impl Into<String>) {
-        let start_pt = strokes.first().and_then(|s| s.first()).copied().unwrap_or([0.5, 0.5]);
-        self.strokes = strokes;
-        self.label = label.into();
-        self.stroke_idx = 0;
-        self.seg_idx = 0;
-        self.seg_t = 0.0;
-        self.completed.clear();
-        self.flashes.clear();
-        if strokes.is_empty() {
-            self.phase = PlotPhase::Idle;
-            self.hopping = false;
-            return;
-        }
-        self.phase = PlotPhase::Drawing;
-        let dist = (self.pen_norm[0] - start_pt[0]).hypot(self.pen_norm[1] - start_pt[1]);
-        if dist > 0.04 {
-            self.hopping = true;
-            self.hop_t = 0.0;
-            self.hop_from = self.pen_norm;
-            self.hop_to = start_pt;
-        } else {
-            self.hopping = false;
-            self.pen_norm = start_pt;
-        }
-    }
-
-    fn alpha(&self) -> f32 {
-        match self.phase {
-            PlotPhase::Idle => 0.0,
-            PlotPhase::Drawing | PlotPhase::Holding { .. } => 1.0,
-            PlotPhase::Fading { elapsed, duration } => {
-                let u = (elapsed / duration.max(1e-3)).clamp(0.0, 1.0);
-                // Smoothstep fade 1 -> 0
-                1.0 - (u * u * (3.0 - 2.0 * u))
-            }
-        }
-    }
-
-    fn advance_to_next_stroke(&mut self, from: [f32; 2], hold_secs: f32) -> bool {
-        while self.stroke_idx < self.strokes.len() && self.strokes[self.stroke_idx].is_empty() {
-            self.stroke_idx += 1;
-        }
-        if self.stroke_idx >= self.strokes.len() {
-            self.phase = PlotPhase::Holding {
-                elapsed: 0.0,
-                duration: hold_secs,
-            };
-            return false;
-        }
-        let next_pt = self.strokes[self.stroke_idx][0];
-        if (next_pt[0] - from[0]).hypot(next_pt[1] - from[1]) > 0.03 {
-            self.hopping = true;
-            self.hop_t = 0.0;
-            self.hop_from = from;
-            self.hop_to = next_pt;
-            true
-        } else {
-            self.pen_norm = next_pt;
-            false
-        }
-    }
-
-    fn step(&mut self, dt: f32, energy: f32, hold_secs: f32, fade_secs: f32) -> bool {
-        for i in (0..self.flashes.len()).rev() {
-            self.flashes[i].1 += dt;
-            if self.flashes[i].1 > 0.35 {
-                self.flashes.swap_remove(i);
-            }
-        }
-
-        match self.phase {
-            PlotPhase::Idle => false,
-            PlotPhase::Drawing => {
-                if self.hopping {
-                    self.hop_t += dt * 18.0;
-                    let k = self.hop_t.clamp(0.0, 1.0);
-                    self.pen_norm = [
-                        self.hop_from[0] + (self.hop_to[0] - self.hop_from[0]) * k,
-                        self.hop_from[1] + (self.hop_to[1] - self.hop_from[1]) * k,
-                    ];
-                    if k >= 1.0 {
-                        self.hopping = false;
-                        self.hop_t = 0.0;
-                    }
-                    return false;
-                }
-
-                // Brisk completion (~0.35-0.50s) even if voice dips briefly mid-shape.
-                let speed = 5.2 * (1.0 + energy.max(0.65) * 1.1);
-                let mut budget = dt * speed;
-                while budget > 0.0 && self.stroke_idx < self.strokes.len() {
-                    let poly = self.strokes[self.stroke_idx];
-                    if self.seg_idx + 1 >= poly.len() {
-                        self.stroke_idx += 1;
-                        self.seg_idx = 0;
-                        self.seg_t = 0.0;
-                        let entered_hop = self.advance_to_next_stroke(self.pen_norm, hold_secs);
-                        if entered_hop || self.phase != PlotPhase::Drawing {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    let a = poly[self.seg_idx];
-                    let b = poly[self.seg_idx + 1];
-                    let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.05);
-                    let rem = (1.0 - self.seg_t) * seg_len;
-                    if budget >= rem {
-                        budget -= rem;
-                        self.completed.push([a[0], a[1], b[0], b[1]]);
-                        self.flashes.push((b, 0.0));
-                        self.pen_norm = b;
-                        self.seg_idx += 1;
-                        self.seg_t = 0.0;
-                        if self.seg_idx + 1 >= poly.len() {
-                            self.stroke_idx += 1;
-                            self.seg_idx = 0;
-                            let entered_hop = self.advance_to_next_stroke(b, hold_secs);
-                            if entered_hop || self.phase != PlotPhase::Drawing {
-                                break;
-                            }
-                        }
-                    } else {
-                        self.seg_t += budget / seg_len;
-                        budget = 0.0;
-                        self.pen_norm = [
-                            a[0] + (b[0] - a[0]) * self.seg_t,
-                            a[1] + (b[1] - a[1]) * self.seg_t,
-                        ];
-                    }
-                }
-                false
-            }
-            PlotPhase::Holding { elapsed, duration } => {
-                let next = elapsed + dt;
-                if next >= duration {
-                    self.phase = PlotPhase::Fading {
-                        elapsed: 0.0,
-                        duration: fade_secs,
-                    };
-                } else {
-                    self.phase = PlotPhase::Holding {
-                        elapsed: next,
-                        duration,
-                    };
-                }
-                false
-            }
-            PlotPhase::Fading { elapsed, duration } => {
-                let next = elapsed + dt;
-                if next >= duration {
-                    self.phase = PlotPhase::Idle;
-                    self.completed.clear();
-                    self.strokes = &[];
-                    true
-                } else {
-                    self.phase = PlotPhase::Fading {
-                        elapsed: next,
-                        duration,
-                    };
-                    false
-                }
-            }
         }
     }
 }
@@ -678,18 +68,6 @@ pub struct VoiceAnimState {
     prev_energy: f32,
     onset: f32,
     time_accum: f32,
-
-    // Word / Letter / CAD plotter tracking
-    prev_tokens: Vec<String>,
-    word_job: PlotJob,
-    current_shape: Option<ShapeId>,
-    pending_shape: Option<ShapeId>,
-
-    letter_job: PlotJob,
-    letter_queue: VecDeque<(char, String)>,
-
-    cad_job: PlotJob,
-    cad_idx: usize,
 
     // Math/Science states
     lissa_phase: f32,
@@ -736,14 +114,6 @@ impl Default for VoiceAnimState {
             prev_energy: 0.0,
             onset: 0.0,
             time_accum: 0.0,
-            prev_tokens: Vec::new(),
-            word_job: PlotJob::default(),
-            current_shape: None,
-            pending_shape: None,
-            letter_job: PlotJob::default(),
-            letter_queue: VecDeque::new(),
-            cad_job: PlotJob::default(),
-            cad_idx: 0,
             lissa_phase: 0.0,
             lissa_mode_idx: 0,
             lissa_blend: 0.0,
@@ -772,7 +142,7 @@ impl VoiceAnimState {
     }
 
     /// Advance the active animation by `dt` seconds.
-    pub fn step(&mut self, style: LanternStyle, card_text: &str, energy: f32, dt: f32, animated: bool) {
+    pub fn step(&mut self, style: LanternStyle, energy: f32, dt: f32, animated: bool) {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.05) } else { 0.0 };
         let energy = if energy.is_finite() { energy.clamp(0.0, 1.0) } else { 0.0 };
         self.time_accum += dt;
@@ -792,9 +162,6 @@ impl VoiceAnimState {
         }
 
         match style {
-            LanternStyle::WordPlotter => self.step_word_plotter(card_text, energy, dt),
-            LanternStyle::LetterPlotter => self.step_letter_plotter(card_text, energy, dt),
-            LanternStyle::CadPlotter => self.step_cad_plotter(energy, dt),
             LanternStyle::Lissajous => {
                 if energy > 0.04 {
                     self.lissa_phase += dt * (1.2 + energy * 3.0);
@@ -822,152 +189,6 @@ impl VoiceAnimState {
             }
             LanternStyle::Fourier => self.step_fourier(energy, dt),
             LanternStyle::ClassicRing => {}
-        }
-    }
-
-    fn step_word_plotter(&mut self, card_text: &str, energy: f32, dt: f32) {
-        const HOLD_SECS: f32 = 2.0;
-        const FADE_SECS: f32 = 0.85;
-
-        let next_tokens: Vec<String> = card_text
-            .split_whitespace()
-            .map(|raw| {
-                raw.trim_matches(|c: char| !c.is_ascii_alphanumeric())
-                    .to_ascii_lowercase()
-            })
-            .filter(|w| !w.is_empty())
-            .collect();
-        let lcp = self
-            .prev_tokens
-            .iter()
-            .zip(next_tokens.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        for clean in &next_tokens[lcp..] {
-            if let Some(shape) = ShapeId::from_word(clean) {
-                self.enqueue_word_shape(shape, true);
-            }
-        }
-        self.prev_tokens = next_tokens;
-
-        // Keep plotting the iconic DRAFTR mark while speaking if no keyword is active/queued.
-        if energy > 0.08 && self.word_job.phase == PlotPhase::Idle && self.pending_shape.is_none() {
-            self.enqueue_word_shape(ShapeId::Draftr, false);
-        }
-
-        // If a real spoken keyword is waiting while fallback DRAFTR is holding, shorten its hold.
-        if self.current_shape == Some(ShapeId::Draftr) && self.pending_shape.is_some() {
-            if let PlotPhase::Holding { elapsed, duration } = self.word_job.phase {
-                self.word_job.phase = PlotPhase::Holding {
-                    elapsed,
-                    duration: duration.min(elapsed + 0.35),
-                };
-            }
-        }
-
-        let finished = self.word_job.step(dt, energy, HOLD_SECS, FADE_SECS);
-        if finished {
-            self.current_shape = None;
-            if let Some(next_shape) = self.pending_shape.take() {
-                self.current_shape = Some(next_shape);
-                self.word_job.start(next_shape.strokes(), next_shape.label());
-            }
-        }
-    }
-
-    fn enqueue_word_shape(&mut self, shape: ShapeId, is_keyword: bool) {
-        if self.word_job.phase == PlotPhase::Idle {
-            self.current_shape = Some(shape);
-            self.word_job.start(shape.strokes(), shape.label());
-            return;
-        }
-        if self.current_shape == Some(shape)
-            && !matches!(self.word_job.phase, PlotPhase::Fading { .. })
-        {
-            return;
-        }
-        if self.pending_shape == Some(shape) {
-            return;
-        }
-        self.pending_shape = Some(shape);
-
-        // If holding the fallback DRAFTR logo and a real spoken keyword arrived,
-        // shorten the remaining fallback hold so the spoken icon appears promptly after a smooth fade.
-        if is_keyword && self.current_shape == Some(ShapeId::Draftr) {
-            if let PlotPhase::Holding { elapsed, duration } = self.word_job.phase {
-                self.word_job.phase = PlotPhase::Holding {
-                    elapsed,
-                    duration: duration.min(elapsed + 0.35),
-                };
-            }
-        }
-    }
-
-    fn step_letter_plotter(&mut self, card_text: &str, energy: f32, dt: f32) {
-        const HOLD_SECS: f32 = 0.45;
-        const FADE_SECS: f32 = 0.25;
-
-        let next_tokens: Vec<String> = card_text
-            .split_whitespace()
-            .map(|raw| {
-                raw.chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect::<String>()
-            })
-            .filter(|w| !w.is_empty())
-            .collect();
-        let lcp = self
-            .prev_tokens
-            .iter()
-            .zip(next_tokens.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        for word in &next_tokens[lcp..] {
-            let tag: String = word.chars().take(8).collect();
-            for ch in word.chars().take(7) {
-                if !glyph_strokes(ch).is_empty() && self.letter_queue.len() < 24 {
-                    self.letter_queue.push_back((ch, tag.clone()));
-                }
-            }
-        }
-        self.prev_tokens = next_tokens;
-
-        if self.letter_job.phase == PlotPhase::Idle && self.letter_queue.is_empty() && energy > 0.08 {
-            for ch in ['D', 'R', 'A', 'F', 'T', 'R'] {
-                self.letter_queue.push_back((ch, "DRAFTR".to_owned()));
-            }
-        }
-
-        if self.letter_job.phase == PlotPhase::Idle {
-            if let Some((ch, tag)) = self.letter_queue.pop_front() {
-                self.letter_job.start(glyph_strokes(ch), tag);
-            }
-        }
-
-        let finished = self.letter_job.step(dt, energy, HOLD_SECS, FADE_SECS);
-        if finished {
-            if let Some((ch, tag)) = self.letter_queue.pop_front() {
-                self.letter_job.start(glyph_strokes(ch), tag);
-            }
-        }
-    }
-
-    fn step_cad_plotter(&mut self, energy: f32, dt: f32) {
-        const HOLD_SECS: f32 = 2.0;
-        const FADE_SECS: f32 = 0.85;
-
-        if self.cad_job.phase == PlotPhase::Idle && energy > 0.06 {
-            let (label, strokes) = cad_blueprint(self.cad_idx);
-            self.cad_idx = (self.cad_idx + 1) % 5;
-            self.cad_job.start(strokes, label);
-        }
-
-        let finished = self.cad_job.step(dt, energy, HOLD_SECS, FADE_SECS);
-        if finished && energy > 0.04 {
-            let (label, strokes) = cad_blueprint(self.cad_idx);
-            self.cad_idx = (self.cad_idx + 1) % 5;
-            self.cad_job.start(strokes, label);
         }
     }
 
@@ -1086,15 +307,6 @@ impl VoiceAnimState {
         let t = if t.is_finite() { t } else { 0.0 };
         let scale = (size / 84.0).max(0.25);
         match style {
-            LanternStyle::WordPlotter => {
-                draw_plotter_job(painter, center, scale, &self.word_job, energy, animated, pal, 19.0, 17.0, 46.0, 44.0, 2.0);
-            }
-            LanternStyle::LetterPlotter => {
-                draw_plotter_job(painter, center, scale, &self.letter_job, energy, animated, pal, 24.0, 19.0, 36.0, 40.0, 2.4);
-            }
-            LanternStyle::CadPlotter => {
-                draw_plotter_job(painter, center, scale, &self.cad_job, energy, animated, pal, 18.0, 17.0, 48.0, 44.0, 1.9);
-            }
             LanternStyle::Lissajous => {
                 draw_lissajous(painter, center, scale, self, energy, t, animated, pal);
             }
@@ -1129,10 +341,6 @@ fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     crate::theme::blend(a, b, t.clamp(0.0, 1.0))
 }
 
-fn to_screen(center: Pos2, scale: f32, x: f32, y: f32) -> Pos2 {
-    pos2(center.x + (x - 42.0) * scale, center.y + (y - 42.0) * scale)
-}
-
 fn draw_badge_tile(painter: &egui::Painter, center: Pos2, scale: f32, pal: &VoicePalette, with_grid: bool) {
     let rect = Rect::from_center_size(center, vec2(80.0 * scale, 80.0 * scale));
     let rounding = 18.0 * scale;
@@ -1150,127 +358,6 @@ fn draw_badge_tile(painter: &egui::Painter, center: Pos2, scale: f32, pal: &Voic
         }
     }
     painter.rect_stroke(rect, rounding, Stroke::new(1.0 * scale, with_alpha(pal.border, 0.45)), StrokeKind::Inside);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_plotter_job(
-    painter: &egui::Painter,
-    center: Pos2,
-    scale: f32,
-    job: &PlotJob,
-    energy: f32,
-    animated: bool,
-    pal: &VoicePalette,
-    x0: f32,
-    y0: f32,
-    w: f32,
-    h: f32,
-    stroke_w: f32,
-) {
-    draw_badge_tile(painter, center, scale, pal, true);
-
-    // Fixed left & right Y-axis guide rails
-    let rail_stroke = Stroke::new(1.5 * scale, with_alpha(pal.border, 0.45));
-    painter.line_segment(
-        [to_screen(center, scale, 10.5, 9.0), to_screen(center, scale, 10.5, 75.0)],
-        rail_stroke,
-    );
-    painter.line_segment(
-        [to_screen(center, scale, 73.5, 9.0), to_screen(center, scale, 73.5, 75.0)],
-        rail_stroke,
-    );
-
-    let alpha = if animated { job.alpha() } else { 0.55 + energy * 0.45 };
-    let map_norm = |pt: [f32; 2]| -> Pos2 { to_screen(center, scale, x0 + pt[0] * w, y0 + pt[1] * h) };
-
-    if !animated {
-        let col = with_alpha(pal.accent, alpha);
-        let target_strokes = if job.strokes.is_empty() {
-            ShapeId::Draftr.strokes()
-        } else {
-            job.strokes
-        };
-        for poly in target_strokes {
-            let pts: Vec<Pos2> = poly.iter().copied().map(map_norm).collect();
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts, Stroke::new(stroke_w * scale, col)));
-            }
-        }
-        return;
-    }
-
-    if !job.label.is_empty() && alpha > 0.02 {
-        painter.text(
-            to_screen(center, scale, 15.0, 72.5),
-            Align2::LEFT_BOTTOM,
-            &job.label,
-            FontId::monospace((8.0 * scale).max(7.0)),
-            with_alpha(pal.muted, alpha.max(0.05)),
-        );
-    }
-
-    // Completed inked segments
-    if alpha > 0.02 {
-        let done_stroke = Stroke::new(stroke_w * scale, with_alpha(pal.secondary, alpha));
-        for seg in &job.completed {
-            painter.line_segment(
-                [map_norm([seg[0], seg[1]]), map_norm([seg[2], seg[3]])],
-                done_stroke,
-            );
-        }
-
-        // Live active segment up to pen head
-        if job.phase == PlotPhase::Drawing && !job.hopping && job.stroke_idx < job.strokes.len() {
-            let poly = job.strokes[job.stroke_idx];
-            if job.seg_idx + 1 < poly.len() {
-                let a = poly[job.seg_idx];
-                painter.line_segment(
-                    [map_norm(a), map_norm(job.pen_norm)],
-                    Stroke::new(stroke_w * 1.1 * scale, pal.accent),
-                );
-            }
-        }
-    }
-
-    // Corner vertex flash rings
-    for &(pt, age) in &job.flashes {
-        let p = (age / 0.35).clamp(0.0, 1.0);
-        painter.circle_stroke(
-            map_norm(pt),
-            (1.5 + p * 3.0) * scale,
-            Stroke::new(1.0 * scale, with_alpha(pal.accent, (1.0 - p) * 0.85)),
-        );
-    }
-
-    // Sliding gantry bridge & carriage sled
-    let pen_pos = map_norm(job.pen_norm);
-    let bridge_y = pen_pos.y;
-    painter.line_segment(
-        [
-            pos2(center.x - 32.0 * scale, bridge_y),
-            pos2(center.x + 32.0 * scale, bridge_y),
-        ],
-        Stroke::new(2.1 * scale, with_alpha(pal.border, 0.72)),
-    );
-    for rx in [10.5_f32, 73.5_f32] {
-        let cap_center = pos2(to_screen(center, scale, rx, 0.0).x, bridge_y);
-        let cap_rect = Rect::from_center_size(cap_center, vec2(4.0 * scale, 5.2 * scale));
-        painter.rect_filled(cap_rect, 1.0 * scale, pal.well_bg);
-        painter.rect_stroke(cap_rect, 1.0 * scale, Stroke::new(0.9 * scale, pal.accent), StrokeKind::Inside);
-    }
-
-    let sled_rect = Rect::from_center_size(pen_pos, vec2(9.2 * scale, 9.2 * scale));
-    painter.rect_filled(sled_rect, 2.2 * scale, pal.well_bg);
-    painter.rect_stroke(sled_rect, 2.2 * scale, Stroke::new(1.2 * scale, pal.accent), StrokeKind::Inside);
-
-    let pen_down = job.phase == PlotPhase::Drawing && !job.hopping;
-    if pen_down {
-        painter.circle_filled(pen_pos, 5.5 * scale, with_alpha(pal.accent, 0.32));
-        painter.circle_filled(pen_pos, 2.2 * scale, pal.secondary);
-    } else {
-        painter.circle_stroke(pen_pos, 5.8 * scale, Stroke::new(0.9 * scale, with_alpha(pal.accent, 0.36)));
-        painter.circle_filled(pen_pos, 1.7 * scale, pal.accent);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1714,9 +801,9 @@ mod tests {
     }
 
     #[test]
-    fn default_is_word_plotter_and_all_styles_round_trip() {
-        assert_eq!(LanternStyle::default(), LanternStyle::WordPlotter);
-        assert_eq!(LanternStyle::ALL.len(), 10);
+    fn classic_ring_is_default_and_saved_styles_round_trip() {
+        assert_eq!(LanternStyle::default(), LanternStyle::ClassicRing);
+        assert_eq!(LanternStyle::ALL[0], LanternStyle::ClassicRing);
         for style in LanternStyle::ALL {
             assert_eq!(LanternStyle::from_id(style.id()), Some(style));
             assert_eq!(LanternStyle::from_id(style.label()), Some(style));
@@ -1724,88 +811,13 @@ mod tests {
             assert!(!style.description().is_empty());
             assert!(style.label().is_ascii());
         }
+        for old in ["word_plotter", "letter_plotter", "cad_plotter"] {
+            assert_eq!(LanternStyle::from_id(old), None);
+            let migrated = serde_json::from_value::<LanternStyle>(serde_json::json!(old)).unwrap();
+            assert_eq!(migrated, LanternStyle::ClassicRing);
+            assert_eq!(serde_json::to_value(migrated).unwrap(), "classic_ring");
+        }
         assert_eq!(LanternStyle::from_id("unknown"), None);
-    }
-
-    #[test]
-    fn word_plotter_draws_fast_holds_two_seconds_fades_slowly_and_queues_next() {
-        let mut anim = VoiceAnimState::default();
-
-        // Start speaking "rocket"
-        anim.step(LanternStyle::WordPlotter, "launch a rocket", 0.7, 0.02, true);
-        assert_eq!(anim.current_shape, Some(ShapeId::Rocket));
-        assert_eq!(anim.word_job.phase, PlotPhase::Drawing);
-
-        // Should finish drawing briskly (< 0.9s)
-        let mut t = 0.0;
-        while anim.word_job.phase == PlotPhase::Drawing && t < 0.9 {
-            anim.step(LanternStyle::WordPlotter, "launch a rocket", 0.7, 0.02, true);
-            t += 0.02;
-        }
-        assert!(
-            matches!(anim.word_job.phase, PlotPhase::Holding { .. }),
-            "expected Drawing -> Holding within 0.9s, got {:?} at t={t:.2}",
-            anim.word_job.phase
-        );
-        assert!((anim.word_job.alpha() - 1.0).abs() < 1e-4);
-
-        // Append "coffee" mid-hold -> queues without cutting off rocket's 2s viewing window
-        anim.step(LanternStyle::WordPlotter, "launch a rocket and coffee", 0.6, 0.02, true);
-        assert_eq!(anim.current_shape, Some(ShapeId::Rocket));
-        assert_eq!(anim.pending_shape, Some(ShapeId::Coffee));
-
-        // Hold must stay at full opacity across ~1.8s (near the 2.0s hold)
-        for _ in 0..90 {
-            anim.step(LanternStyle::WordPlotter, "launch a rocket and coffee", 0.1, 0.02, true);
-        }
-        assert!(matches!(anim.word_job.phase, PlotPhase::Holding { .. }));
-        assert!((anim.word_job.alpha() - 1.0).abs() < 1e-4);
-
-        // Advance past 2.0s into Fading (~0.85s)
-        for _ in 0..20 {
-            anim.step(LanternStyle::WordPlotter, "launch a rocket and coffee", 0.0, 0.02, true);
-        }
-        assert!(matches!(anim.word_job.phase, PlotPhase::Fading { .. }));
-        let mid_fade_alpha = anim.word_job.alpha();
-        assert!(mid_fade_alpha > 0.05 && mid_fade_alpha < 0.95);
-
-        // Complete fade -> automatically starts drawing queued "coffee" (never re-triggering "rocket")
-        for _ in 0..40 {
-            anim.step(LanternStyle::WordPlotter, "launch a rocket and coffee", 0.0, 0.02, true);
-        }
-        assert_eq!(anim.current_shape, Some(ShapeId::Coffee));
-        assert_eq!(anim.pending_shape, None);
-    }
-
-    #[test]
-    fn letter_plotter_enqueues_new_words_only_and_handles_stt_revisions() {
-        let mut anim = VoiceAnimState::default();
-        anim.step(LanternStyle::LetterPlotter, "go", 0.6, 0.02, true);
-        assert_eq!(anim.letter_job.label, "GO");
-        assert_eq!(anim.letter_queue.len(), 1); // 'G' started, 'O' queued
-        anim.step(LanternStyle::LetterPlotter, "go", 0.6, 0.02, true);
-        assert_eq!(anim.letter_queue.len(), 1); // does not re-queue "go"
-
-        // Word-plotter STT revision tests: shrinking trailing word must not re-trigger earlier keyword;
-        // revising trailing partial word ("roc" -> "rocket") must trigger the keyword.
-        let mut wanim = VoiceAnimState::default();
-        wanim.step(LanternStyle::WordPlotter, "launch a rocket in", 0.7, 0.02, true);
-        assert_eq!(wanim.current_shape, Some(ShapeId::Rocket));
-        for _ in 0..200 {
-            wanim.step(LanternStyle::WordPlotter, "launch a rocket in", 0.0, 0.02, true);
-        }
-        assert_eq!(wanim.word_job.phase, PlotPhase::Idle);
-        // Shrink removes "in": must NOT re-trigger "rocket" or "launch".
-        wanim.step(LanternStyle::WordPlotter, "launch a rocket", 0.0, 0.02, true);
-        assert_eq!(wanim.word_job.phase, PlotPhase::Idle);
-        // Revise partial trailing word "co" -> "coffee": MUST queue Coffee and transition cleanly.
-        wanim.step(LanternStyle::WordPlotter, "launch a rocket co", 0.6, 0.02, true);
-        wanim.step(LanternStyle::WordPlotter, "launch a rocket coffee", 0.6, 0.02, true);
-        assert_eq!(wanim.pending_shape, Some(ShapeId::Coffee));
-        for _ in 0..90 {
-            wanim.step(LanternStyle::WordPlotter, "launch a rocket coffee", 0.0, 0.02, true);
-        }
-        assert_eq!(wanim.current_shape, Some(ShapeId::Coffee));
     }
 
     #[test]
@@ -1819,8 +831,8 @@ mod tests {
             } else {
                 0.75
             };
-            anim.step(LanternStyle::Lorenz, "", energy, 0.03, true);
-            anim.step(LanternStyle::Chladni, "", energy, 0.03, true);
+            anim.step(LanternStyle::Lorenz, energy, 0.03, true);
+            anim.step(LanternStyle::Chladni, energy, 0.03, true);
             assert!(anim.lorenz_x.is_finite() && anim.lorenz_y.is_finite() && anim.lorenz_z.is_finite());
             for g in &anim.chladni_grains {
                 assert!(g.x.is_finite() && g.y.is_finite() && g.x.hypot(g.y) <= 0.95);
@@ -1836,11 +848,9 @@ mod tests {
             let name = theme.label();
             let sec_tile = contrast_ratio(vp.secondary, vp.tile_bg);
             let sec_well = contrast_ratio(vp.secondary, vp.well_bg);
-            let mut_tile = contrast_ratio(vp.muted, vp.tile_bg);
             let acc_tile = contrast_ratio(vp.accent, vp.tile_bg);
             assert!(sec_tile >= 4.5, "{name}: secondary vs tile_bg = {sec_tile:.2}");
             assert!(sec_well >= 4.5, "{name}: secondary vs well_bg = {sec_well:.2}");
-            assert!(mut_tile >= 4.5, "{name}: muted vs tile_bg = {mut_tile:.2}");
             assert!(acc_tile >= 3.0, "{name}: accent vs tile_bg = {acc_tile:.2}");
         }
 
@@ -1849,7 +859,7 @@ mod tests {
             for animated in [true, false] {
                 let mut anim = VoiceAnimState::default();
                 for step in 0..8 {
-                    anim.step(style, "rocket launch", 0.65, 0.04, animated);
+                    anim.step(style, 0.65, 0.04, animated);
                     let _ = ctx.run(
                         egui::RawInput {
                             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120.0, 120.0))),

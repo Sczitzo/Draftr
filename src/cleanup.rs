@@ -5461,9 +5461,9 @@ mod local_tests {
             None,
         )
         .unwrap_err();
-        assert!(auth_err.contains("HTTP 401"), "got: {auth_err}");
-        assert!(!auth_err.contains(api_key), "error leaked api_key: {auth_err}");
-        assert!(auth_err.contains("[redacted]"), "expected redacted token: {auth_err}");
+        assert!(auth_err.contains("HTTP 401"), "expected HTTP 401");
+        assert!(!auth_err.contains(api_key), "error exposed the test token");
+        assert!(auth_err.contains("[redacted]"), "expected redacted token");
 
         // Call 5: Error response echoing raw endpoint.api_key (no Bearer prefix) must still be scrubbed.
         let raw_auth_err = local_openai_compat_chat(
@@ -5476,14 +5476,14 @@ mod local_tests {
             None,
         )
         .unwrap_err();
-        assert!(raw_auth_err.contains("HTTP 401"), "got: {raw_auth_err}");
+        assert!(raw_auth_err.contains("HTTP 401"), "expected HTTP 401 for the raw token");
         assert!(
             !raw_auth_err.contains(api_key),
-            "error leaked raw api_key: {raw_auth_err}"
+            "error exposed the raw test token"
         );
         assert!(
             raw_auth_err.contains("[redacted]"),
-            "expected redacted raw token: {raw_auth_err}"
+            "expected redacted raw token"
         );
 
         let _ = server.join();

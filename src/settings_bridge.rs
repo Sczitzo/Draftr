@@ -1,5 +1,5 @@
 use crate::engine::{Cmd, Core, Phase};
-use crate::lantern_anim::LanternStyle;
+use crate::lantern_style::LanternStyle;
 use crate::storage::{
     self, Destination, Hotkey, PromptProvider, PromptTarget, Settings, SpeechChoice, Style,
 };
@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(get()["destination"], "last_app");
         assert_eq!(get()["sounds"], true);
         assert_eq!(get()["floating_card"], true);
-        assert_eq!(get()["lantern_style"], "word_plotter");
+        assert_eq!(get()["lantern_style"], "classic_ring");
         assert_eq!(get()["restore_clipboard"], true);
 
         assert_eq!(

@@ -9,6 +9,11 @@ Third-party Rust TLS & WebSocket transport:
 - tungstenite v0.30.0 (https://github.com/snapview/tungstenite-rs, MIT OR Apache-2.0 License)
 - rustls v0.23.46 (https://github.com/rustls/rustls, Apache-2.0 OR ISC OR MIT License)
 
+Windows tray icon:
+- tray-icon v0.27.0 (https://github.com/tauri-apps/tray-icon/tree/tray-icon-v0.27.0, MIT OR Apache-2.0 License)
+- muda v0.22.0 (https://github.com/tauri-apps/muda, MIT OR Apache-2.0 License)
+- keyboard-types v0.8.3 (https://github.com/rust-windowing/keyboard-types, MIT OR Apache-2.0 License)
+
 Embedded brand font (`assets/fonts/Sora-SemiBold.ttf`, converted to static SemiBold from Google Fonts):
 - Sora (https://github.com/sora-xor/sora-font, commit `7f9a9c5d0ccd1c099cfac420aa27133df1c5fdc4`, SIL Open Font License 1.1)
 

@@ -584,6 +584,8 @@ pub struct DraftrApp {
     lantern: lantern::State,
     lantern_animation: bool,
     hwnd: isize,
+    #[cfg(windows)]
+    windows_icon: Option<crate::windows_icon::WindowIcon>,
     tray: Option<crate::tray::Tray>,
     quitting: bool,
     hide_test: Option<(Instant, u32)>,
@@ -679,7 +681,7 @@ impl DraftrApp {
             None
         } else {
             let ctx = cc.egui_ctx.clone();
-            match crate::tray::Tray::new(&favorites, move || {
+            match crate::tray::Tray::new(&favorites, crate::mark::theme_accent(settings.theme), move || {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }) {
                 Ok(t) => Some(t),
@@ -689,6 +691,17 @@ impl DraftrApp {
                 }
             }
         };
+
+        #[cfg(windows)]
+        let windows_icon = (hwnd != 0 && !opts.demo_lantern).then(|| {
+            let mut icon = crate::windows_icon::WindowIcon::new(
+                hwnd,
+                profile.join("theme-icons"),
+                !preview && opts.hardware_trial.is_none(),
+            );
+            icon.apply(crate::mark::theme_accent(settings.theme));
+            icon
+        });
 
         let history = if preview {
             storage::set_app_icons_preview_mode(true);
@@ -1050,6 +1063,8 @@ impl DraftrApp {
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
             hwnd,
+            #[cfg(windows)]
+            windows_icon,
             tray,
             quitting: false,
             hide_test: None,
@@ -5093,6 +5108,16 @@ impl DraftrApp {
         let key = (self.settings.theme, self.settings.zoom.to_bits());
         if self.applied != Some(key) {
             theme::apply(ctx, &self.settings.theme.palette(), self.settings.zoom);
+            if self.applied.map(|(theme, _)| theme) != Some(self.settings.theme) {
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    ViewportCommand::Icon(Some(crate::mark::window_icon(self.settings.theme))),
+                );
+                #[cfg(windows)]
+                if let Some(icon) = self.windows_icon.as_mut() {
+                    icon.apply(crate::mark::theme_accent(self.settings.theme));
+                }
+            }
             self.applied = Some(key);
         }
         let layout = self.settings.layout;
@@ -5504,6 +5529,7 @@ impl DraftrApp {
         if let Some(t) = self.tray.as_mut() {
             t.sync(
                 state,
+                crate::mark::theme_accent(self.settings.theme),
                 status,
                 &self.favorites,
                 !self.history.is_empty(),
@@ -10180,6 +10206,8 @@ mod close_policy_tests {
             lantern: crate::lantern::State::default(),
             lantern_animation: false,
             hwnd: 0,
+            #[cfg(windows)]
+            windows_icon: None,
             tray: None,
             quitting: false,
             hide_test: None,

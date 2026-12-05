@@ -23,6 +23,7 @@ mod history_icon;
 mod insights;
 mod lantern;
 mod lantern_anim;
+mod lantern_style;
 mod local_llm;
 mod mark;
 mod mcp;
@@ -49,6 +50,8 @@ mod ui;
 mod updater;
 mod vibe_code;
 mod voice_profile;
+#[cfg(windows)]
+mod windows_icon;
 mod winput;
 mod workspace;
 mod xml_guard;
@@ -57,10 +60,6 @@ use app::{DraftrApp, LaunchOptions, Page};
 use eframe::egui;
 use std::path::PathBuf;
 use theme::{LayoutId, ThemeId};
-
-fn icon(size: u32) -> egui::IconData {
-    egui::IconData { rgba: mark::icon_rgba(size), width: size, height: size }
-}
 
 fn sanitize_deeplink_uri(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -250,7 +249,7 @@ fn main() -> eframe::Result<()> {
         .with_app_id("draftr")
         .with_inner_size(size)
         .with_min_inner_size(min_size)
-        .with_icon(std::sync::Arc::new(icon(256)));
+        .with_icon(mark::window_icon(opts.theme.unwrap_or(settings.theme)));
     let start_minimized = !preview
         && opts.hardware_trial.is_none()
         && !is_fresh_install
