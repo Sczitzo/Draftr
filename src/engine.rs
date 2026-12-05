@@ -5036,14 +5036,21 @@ fn run_dictation_pipeline(
             }
         }
 
-        // Apply deterministic Tier-0 style profile when LLM cleanup is off or fell back.
-        if !used_llm {
-            if let (Some(store), Some(cat)) = (style_store, style_category) {
-                let cfg = store.config_for(cat);
-                let styled = crate::style_profile::apply_deterministic_style(&current_text, &cfg);
-                if !styled.is_empty() {
-                    current_text = styled;
-                }
+        // Apply deterministic Style Profile switches:
+        // - When LLM cleanup was skipped or fell back (`!used_llm`), run full Tier-0
+        //   (auto-cleanup + switches).
+        // - When LLM cleanup succeeded (`used_llm`), enforce the deterministic switches
+        //   (contractions, casing, terminal punctuation) without re-running Tier-0
+        //   auto-cleanup (AI cleanup already ran vocab-aware filler stripping).
+        if let (Some(store), Some(cat)) = (style_store, style_category) {
+            let cfg = store.config_for(cat);
+            let styled = if used_llm {
+                crate::style_profile::apply_style_switches(&current_text, &cfg)
+            } else {
+                crate::style_profile::apply_deterministic_style(&current_text, &cfg)
+            };
+            if !styled.is_empty() {
+                current_text = styled;
             }
         }
     }
@@ -9799,8 +9806,13 @@ mod tests {
                 |_, _, _| panic!("precleaned chunk should have been reused for {app}"),
                 |_, _, _| panic!("no transforms"),
             );
+            let expected = if app == "Discord.exe" {
+                "Precleaned text"
+            } else {
+                "Precleaned text."
+            };
             match outcome {
-                PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, "Precleaned text."),
+                PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, expected),
                 PipelineOutcome::Discarded => panic!("unexpected discard"),
             }
 
@@ -10080,5 +10092,205 @@ mod tests {
         );
         assert_eq!(mid_invoked.load(Ordering::Acquire), 1);
         assert_eq!(mid_reported, vec![StyleLevel::ALL[0]]);
+    }
+
+    #[test]
+    fn ai_cleanup_enforces_deterministic_style_switches_on_defaults_and_custom_levels() {
+        use crate::app_tone::TonePreset;
+        use crate::style_profile::{StyleCategory, StyleLevel, StyleProfileStore};
+
+        let default_store = StyleProfileStore::default();
+        let settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Clean,
+            ..Settings::default()
+        };
+
+        // 1. Default Email (Formal, keep_contractions = false) expands contractions after AI cleanup
+        let email_out = run_dictation_pipeline(
+            &settings,
+            "We can't ship the um update until it's verified.",
+            TonePreset::Default,
+            Some("brave"),
+            Some("Gmail — Draftr Voice Check"),
+            false,
+            &[],
+            Some(&default_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("We can't ship the update until it's verified.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match email_out {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "We cannot ship the update until it is verified.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 2. Default PersonalMessages (Casual, drop_trailing_period = true) drops trailing period
+        let personal_out = run_dictation_pipeline(
+            &settings,
+            "Hey, we're running um five minutes late, see you soon.",
+            TonePreset::Default,
+            Some("brave"),
+            Some("WhatsApp — Draftr Voice Check"),
+            false,
+            &[],
+            Some(&default_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("Hey, we're running five minutes late. See you soon.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match personal_out {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "Hey, we're running five minutes late. See you soon");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 3. Multi-line LLM output under PersonalMessages preserves the trailing period
+        let multiline_out = run_dictation_pipeline(
+            &settings,
+            "First item, second item.",
+            TonePreset::Default,
+            Some("Discord.exe"),
+            None,
+            false,
+            &[],
+            Some(&default_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("- First item.\n- Second item.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match multiline_out {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "- First item.\n- Second item.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 4. Custom VeryCasual enforces lowercase start + dropped period after LLM cleanup
+        let mut custom_store = StyleProfileStore::default();
+        {
+            let cfg = custom_store.config_for_mut(StyleCategory::Other);
+            cfg.level = StyleLevel::VeryCasual;
+            cfg.lowercase_start = true;
+            cfg.drop_trailing_period = true;
+            cfg.keep_contractions = true;
+        }
+        let vc_out = run_dictation_pipeline(
+            &settings,
+            "Sounds good.",
+            TonePreset::Default,
+            Some("Notepad.exe"),
+            None,
+            false,
+            &[],
+            Some(&custom_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("Sounds good.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match vc_out {
+            PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, "sounds good"),
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 5. Custom Excited converts trailing period into '!' after LLM cleanup
+        {
+            let cfg = custom_store.config_for_mut(StyleCategory::WorkMessages);
+            cfg.level = StyleLevel::Excited;
+            cfg.lowercase_start = false;
+            cfg.drop_trailing_period = false;
+            cfg.keep_contractions = true;
+        }
+        let excited_out = run_dictation_pipeline(
+            &settings,
+            "Ship it today.",
+            TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&custom_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("Ship it today.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match excited_out {
+            PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, "Ship it today!"),
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 6. Vocab-protected "um" returned by LLM is NOT stripped by apply_style_switches
+        let vocab_settings = Settings {
+            vocab: "um".into(),
+            ..settings.clone()
+        };
+        let vocab_out = run_dictation_pipeline(
+            &vocab_settings,
+            "Uh, keep um in the sentence.",
+            TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&default_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("Keep um in the sentence.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match vocab_out {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "Keep um in the sentence.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 7. dictation_only = true must NOT apply per-app switches
+        let dict_only = Settings {
+            dictation_only: true,
+            ..settings
+        };
+        let dict_only_out = run_dictation_pipeline(
+            &dict_only,
+            "Um, we can't ship until it's verified.",
+            TonePreset::Default,
+            Some("brave"),
+            Some("Gmail — Draftr Voice Check"),
+            false,
+            &[],
+            Some(&default_store),
+            None,
+            None,
+            None,
+            None,
+            |_input, _style_block, _| Ok("We can't ship until it's verified.".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match dict_only_out {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "We can't ship until it's verified.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
     }
 }

@@ -441,7 +441,7 @@ pub fn apply_deterministic_style(text: &str, config: &CategoryStyleConfig) -> St
     }
 
     // 1. Optional auto-cleanup pass
-    let mut out = match config.auto_cleanup {
+    let out = match config.auto_cleanup {
         AutoCleanupLevel::None => trimmed.to_owned(),
         AutoCleanupLevel::Light => formatting::strip_vocal_fillers(trimmed, "").0,
         AutoCleanupLevel::Medium => {
@@ -449,7 +449,14 @@ pub fn apply_deterministic_style(text: &str, config: &CategoryStyleConfig) -> St
             formatting::strip_vocal_fillers(&sc, "").0
         }
     };
-    out = out.trim().to_owned();
+    apply_style_switches(&out, config)
+}
+
+/// Apply deterministic Style switches (`keep_contractions`, `lowercase_start`,
+/// `drop_trailing_period`, and `Excited` `!`) without running Tier-0 auto-cleanup
+/// (so AI cleanup's vocab-aware filler stripping remains authoritative).
+pub fn apply_style_switches(text: &str, config: &CategoryStyleConfig) -> String {
+    let mut out = text.trim().to_owned();
     if out.is_empty() {
         return String::new();
     }
@@ -833,5 +840,44 @@ mod tests {
         assert_eq!(StyleLevel::Neutral.display_label(), "Neutral");
         assert_eq!(StyleLevel::Formal.display_label(), "Formal");
         assert_eq!(StyleLevel::Excited.display_label(), "Excited");
+    }
+
+    #[test]
+    fn apply_style_switches_preserves_fillers_and_enforces_formatting_switches() {
+        let formal = CategoryStyleConfig::default_for(StyleCategory::Email);
+        assert_eq!(
+            apply_style_switches("we can't ship um until it's verified", &formal),
+            "We cannot ship um until it is verified."
+        );
+
+        let casual = CategoryStyleConfig::default_for(StyleCategory::PersonalMessages);
+        assert_eq!(
+            apply_style_switches("Hey, we're um running late.", &casual),
+            "Hey, we're um running late"
+        );
+        // Preserves ?, ..., and multi-line trailing punctuation
+        assert_eq!(apply_style_switches("Are you free?", &casual), "Are you free?");
+        assert_eq!(apply_style_switches("Hold on...", &casual), "Hold on...");
+        assert_eq!(
+            apply_style_switches("- First item.\n- Second item.", &casual),
+            "- First item.\n- Second item."
+        );
+
+        let very_casual = CategoryStyleConfig {
+            level: StyleLevel::VeryCasual,
+            lowercase_start: true,
+            drop_trailing_period: true,
+            ..CategoryStyleConfig::default_for(StyleCategory::Other)
+        };
+        assert_eq!(
+            apply_style_switches("Sounds good, no wait great.", &very_casual),
+            "sounds good, no wait great"
+        );
+
+        let excited = CategoryStyleConfig {
+            level: StyleLevel::Excited,
+            ..CategoryStyleConfig::default_for(StyleCategory::Other)
+        };
+        assert_eq!(apply_style_switches("Ship it today.", &excited), "Ship it today!");
     }
 }
