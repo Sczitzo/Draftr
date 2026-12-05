@@ -156,10 +156,7 @@ pub fn render_settings(
 
     ui.add_space(10.0);
 
-    if state.section == SettingsSection::VoiceAi
-        && !view.settings.dictation_only
-        && (query.is_empty() || matching.contains(&SettingsSection::VoiceAi))
-    {
+    if writing_settings_visible(state.section, view.settings.dictation_only, &query) {
         let tone_width = avail_w.min(680.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -192,6 +189,12 @@ pub fn render_settings(
 
     render_section_content(ui, p, view, state, &query, &matching, actions);
     ui.add_space(16.0);
+}
+
+pub(crate) fn writing_settings_visible(section: SettingsSection, dictation_only: bool, query_lower: &str) -> bool {
+    section == SettingsSection::VoiceAi
+        && !dictation_only
+        && section_matches(section, query_lower, dictation_only)
 }
 
 fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: bool) -> bool {

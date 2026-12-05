@@ -1640,41 +1640,42 @@ impl DraftrApp {
         &self.cached_history_stats.as_ref().unwrap().1
     }
 
+    fn apply_model_install_completion(&mut self, install: &serde_json::Value) {
+        let run_id = install["run_id"].as_u64().unwrap_or(0);
+        if install["done"].as_bool() != Some(true) || run_id == 0 || run_id == self.last_cleanup_install_run_id {
+            return;
+        }
+        self.last_cleanup_install_run_id = run_id;
+        self.cached_model_status = None;
+        match install["kind"].as_str() {
+            Some("cleanup") => self.refresh_local_models_async(),
+            Some("local_llm") => {
+                self.refresh_local_llm_installed();
+                self.cached_diagnostics_summary = None;
+                if let Some(id) = install["id"].as_str() {
+                    if self.preview() && local_llm::find_catalog_entry(id).is_some() {
+                        self.installed_local_llm_ids.insert(id.to_owned());
+                    }
+                    if self.installed_local_llm_ids.contains(id) {
+                        // Auto may stop using Ollama even when the saved Built-in selection is unchanged.
+                        if self.settings.local_ai_backend != storage::LocalAiBackend::Ollama {
+                            self.cancel_tone_comparison();
+                        }
+                        if !self.installed_local_llm_ids.contains(&self.settings.local_ai_model_id) {
+                            self.settings.local_ai_model_id = id.to_owned();
+                            self.persist();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn model_status_cached(&mut self) -> &ModelStatusSnapshot {
         let install_active = self.installer.is_active();
         if !install_active {
-            let inst = self.installer.status();
-            let run_id = inst["run_id"].as_u64().unwrap_or(0);
-            if inst["done"].as_bool() == Some(true)
-                && run_id != 0
-                && run_id != self.last_cleanup_install_run_id
-            {
-                self.last_cleanup_install_run_id = run_id;
-                self.cached_model_status = None;
-                match inst["kind"].as_str() {
-                    Some("cleanup") => {
-                        self.refresh_local_models_async();
-                    }
-                    Some("local_llm") => {
-                        self.refresh_local_llm_installed();
-                        self.cached_diagnostics_summary = None;
-                        if let Some(id) = inst["id"].as_str() {
-                            if self.preview() && local_llm::find_catalog_entry(id).is_some() {
-                                self.installed_local_llm_ids.insert(id.to_owned());
-                            }
-                            if self.installed_local_llm_ids.contains(id)
-                                && !self
-                                    .installed_local_llm_ids
-                                    .contains(&self.settings.local_ai_model_id)
-                            {
-                                self.settings.local_ai_model_id = id.to_owned();
-                                self.persist();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.apply_model_install_completion(&self.installer.status());
         }
         let benchmark_active = self.benchmarker.is_active();
         let any_busy = install_active || benchmark_active;
@@ -2449,8 +2450,11 @@ impl DraftrApp {
 
     fn tone_comparison_visible(&self) -> bool {
         self.page == Page::Settings
-            && self.settings_ui.section == SettingsSection::VoiceAi
-            && !self.settings.dictation_only
+            && ui::settings::writing_settings_visible(
+                self.settings_ui.section,
+                self.settings.dictation_only,
+                &self.settings_ui.filter.trim().to_ascii_lowercase(),
+            )
             && !self.settings_ui.writing_preferences_open
     }
 
@@ -11493,6 +11497,62 @@ mod close_policy_tests {
         drop(send);
         app.poll_tone_comparison();
         assert!(app.tone_comparison_job.is_none());
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn tone_comparison_cancels_when_a_saved_builtin_model_finishes_installing() {
+        use crate::{engine::TonePreview, storage::LocalAiBackend};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let profile = test_profile("tone-comparison-install");
+        let id = crate::local_llm::LOCAL_LLM_CATALOG[0].id;
+        for backend in [LocalAiBackend::Auto, LocalAiBackend::Ollama] {
+            let mut app = make_test_app_on_page(&profile, super::Page::Settings);
+            app.settings_ui.section = SettingsSection::VoiceAi;
+            app.settings.local_ai_backend = backend;
+            app.settings.local_ai_model_id = id.into();
+            app.installed_local_llm_ids.clear();
+            let (send, results) = std::sync::mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.tone_comparison_job = Some(super::ToneComparisonJob { cancel: cancel.clone(), results });
+            app.settings_ui.tone_comparison.running = true;
+            app.settings_ui.tone_comparison.source = "My original text.".into();
+            app.settings_ui.tone_comparison.rows[0] = Some(Ok(TonePreview {
+                text: "Earlier Ollama preview.".into(),
+                warning: None,
+            }));
+
+            app.apply_model_install_completion(&serde_json::json!({
+                "run_id": 1, "done": true, "kind": "local_llm", "id": id,
+            }));
+            let still_using_ollama = backend == LocalAiBackend::Ollama;
+            assert_eq!(cancel.load(Ordering::Acquire), !still_using_ollama);
+            assert_eq!(app.settings_ui.tone_comparison.rows[0].is_some(), still_using_ollama);
+            assert_eq!(app.settings_ui.tone_comparison.source, "My original text.");
+            assert_eq!(app.settings.local_ai_model_id, id);
+            drop(send);
+        }
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn tone_comparison_cannot_start_when_hidden_by_settings_filter() {
+        let profile = test_profile("tone-comparison-filter");
+        let mut app = make_test_app_on_page(&profile, super::Page::Settings);
+        app.settings_ui.section = SettingsSection::VoiceAi;
+        app.settings_ui.tone_comparison.source = "My original text.".into();
+        app.settings_ui.filter = "  Writing Preferences  ".into();
+        assert!(app.tone_comparison_visible());
+
+        app.settings_ui.filter = "nothing matches this".into();
+        assert!(!app.tone_comparison_visible());
+        let ctx = eframe::egui::Context::default();
+        app.start_tone_comparison(&ctx, "My original text.".into());
+        assert!(app.tone_comparison_job.is_none());
+        assert!(app.settings_ui.tone_comparison.status.is_none());
+        assert_eq!(app.settings_ui.tone_comparison.source, "My original text.");
         remove_test_profile(&profile);
     }
 
