@@ -3724,9 +3724,8 @@ impl DraftrApp {
                     self.dictionary_ui.tab = tab;
                     self.switch_page(Page::Dictionary);
                 }
-                UiAction::ToggleSidebarCollapsed => {
-                    self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
-                }
+                UiAction::ToggleSidebarCollapsed => self.toggle_sidebar(ctx),
+                UiAction::SetSidebarCollapsed(collapsed) => self.settings.sidebar_collapsed = collapsed,
                 UiAction::JumpToMeeting {
                     meeting_id,
                     timestamp_secs,
@@ -5169,6 +5168,19 @@ impl DraftrApp {
             || ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_DRAFT_ID)))
     }
 
+    fn toggle_sidebar(&mut self, ctx: &egui::Context) {
+        let size = ctx.screen_rect().size();
+        if self.settings.layout == LayoutId::Sidebar && size.x < SIDEBAR_AUTOCOLLAPSE_MIN_W {
+            self.settings.sidebar_collapsed = false;
+            // Round up at fractional display scales to stay above the collapse threshold.
+            let scale = ctx.pixels_per_point();
+            let width = (SIDEBAR_AUTOCOLLAPSE_MIN_W * scale).ceil() / scale;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(width, size.y)));
+        } else {
+            self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.hotkey_modal.open || self.show_mode_picker || self.show_whats_new {
             return;
@@ -5282,7 +5294,7 @@ impl DraftrApp {
             if p9 { self.switch_page(Page::Style); }
         }
         if toggle_sidebar {
-            self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+            self.toggle_sidebar(ctx);
         }
         if k {
             self.palette_open = !self.palette_open;
@@ -7970,9 +7982,7 @@ impl DraftrApp {
                 }
                 PCmd::Theme(t) => self.settings.theme = t,
                 PCmd::Layout(l) => self.settings.layout = l,
-                PCmd::ToggleSidebar => {
-                    self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
-                }
+                PCmd::ToggleSidebar => self.toggle_sidebar(ctx),
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
                 PCmd::ToggleQuietMode => self.settings.quiet_mode = !self.settings.quiet_mode,
                 PCmd::ToggleDictationOnly => self.set_dictation_only(!self.settings.dictation_only),
@@ -12482,6 +12492,43 @@ mod close_policy_tests {
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn expanding_narrow_sidebar_requests_enough_width() {
+        use crate::{theme::LayoutId, ui::UiAction};
+        use eframe::egui::{self, Pos2, Rect, ViewportCommand, vec2};
+
+        let path = test_profile("expand-narrow-sidebar");
+        let mut app = make_test_app(&path);
+        app.settings.layout = LayoutId::Sidebar;
+        let ctx = egui::Context::default();
+
+        for (width, was_collapsed, should_resize, should_collapse) in [
+            (850.0, false, true, false),
+            (850.0, true, true, false),
+            (906.0, true, false, false),
+            (960.0, false, false, true),
+        ] {
+            app.settings.sidebar_collapsed = was_collapsed;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.0))),
+                    ..Default::default()
+                },
+                |ctx| app.handle_actions(ctx, vec![UiAction::ToggleSidebarCollapsed]),
+            );
+            let resize = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    ViewportCommand::InnerSize(size) => Some(*size),
+                    _ => None,
+                });
+            assert_eq!(resize, should_resize.then_some(vec2(906.0, 640.0)));
+            assert_eq!(app.settings.sidebar_collapsed, should_collapse);
+        }
         remove_test_profile(&path);
     }
 

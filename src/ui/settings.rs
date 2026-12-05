@@ -4860,7 +4860,7 @@ fn render_appearance(
                 Some("Keep the left navigation rail in compact icon mode to maximize canvas width (toggle anytime with Ctrl+B)."),
                 &mut sidebar_collapsed,
             ) {
-                actions.push(UiAction::ToggleSidebarCollapsed);
+                actions.push(UiAction::SetSidebarCollapsed(sidebar_collapsed));
             }
         }
     });

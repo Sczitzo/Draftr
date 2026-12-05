@@ -658,6 +658,7 @@ pub enum UiAction {
     GoDictionaryTab(DictionaryTab),
     OpenSettingsSection(SettingsSection),
     ToggleSidebarCollapsed,
+    SetSidebarCollapsed(bool),
     JumpToMeeting {
         meeting_id: u64,
         timestamp_secs: Option<u64>,
