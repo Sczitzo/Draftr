@@ -23,7 +23,7 @@ use crate::scratchpad::{self, FolderStore, ScratchpadStore};
 use crate::storage::{
     self, Destination, Favorite, HistoryEntry, PromptProvider, Settings,
 };
-use crate::style_profile::{self, StyleProfileStore};
+use crate::style_profile::{self, StyleLevel, StyleProfileStore};
 use crate::tasks::{self, TaskStore, UnifiedTask};
 use crate::theme::{self, blend, LayoutId, Palette, ThemeId};
 use crate::tour::{
@@ -52,6 +52,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+struct ToneComparisonJob {
+    cancel: Arc<AtomicBool>,
+    results: Receiver<(StyleLevel, Result<crate::engine::TonePreview, String>)>,
+}
+
+impl Drop for ToneComparisonJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -153,7 +164,7 @@ impl Page {
             Page::Insights => "Insights",
             Page::Transforms => "Transforms",
             Page::Dictionary => "Dictionary & Snippets",
-            Page::Style => "Style",
+            Page::Style => "Writing samples",
             Page::Settings => "Settings",
             Page::Help => "Help & Tour",
         }
@@ -502,6 +513,7 @@ pub struct DraftrApp {
     last_meeting_notes_ver: Option<u64>,
     history_ui: HistoryUiState,
     settings_ui: SettingsUiState,
+    tone_comparison_job: Option<ToneComparisonJob>,
     hotkey_modal: HotkeyModalState,
     hotkey_lease: Option<(String, Instant)>,
     lease_count: u64,
@@ -956,6 +968,7 @@ impl DraftrApp {
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
             settings_ui,
+            tone_comparison_job: None,
             hotkey_modal: HotkeyModalState::default(),
             hotkey_lease: None,
             lease_count: 0,
@@ -2271,6 +2284,9 @@ impl DraftrApp {
                 self.lab_ui.draft_selection = None;
             }
             if self.page == Page::Settings {
+                if self.settings_ui.tone_comparison.running {
+                    self.cancel_tone_comparison();
+                }
                 if self.settings_ui.voice_preview_active.is_some() {
                     self.core.stop_tts();
                     self.settings_ui.voice_preview_active = None;
@@ -2381,6 +2397,105 @@ impl DraftrApp {
         self.transforms_ui.editor.start(target, completion);
         self.transform_run = self.core.transform_snapshot();
         ctx.request_repaint();
+    }
+
+    fn cancel_tone_comparison(&mut self) {
+        if let Some(job) = &self.tone_comparison_job {
+            job.cancel.store(true, Ordering::Release);
+        }
+        let comparison = &mut self.settings_ui.tone_comparison;
+        comparison.clear_results();
+        if self.tone_comparison_job.is_some() {
+            comparison.status = Some("Stopping the previous comparison…".into());
+        }
+    }
+
+    fn start_tone_comparison(&mut self, ctx: &egui::Context, source: String) {
+        if self.page != Page::Settings
+            || self.settings_ui.section != SettingsSection::VoiceAi
+            || self.settings.dictation_only
+        {
+            return;
+        }
+        if self.tone_comparison_job.is_some() {
+            if !self.settings_ui.tone_comparison.running {
+                self.settings_ui.tone_comparison.status = Some("Stopping the previous comparison…".into());
+            }
+            return;
+        }
+        let source = source.trim();
+        let comparison = &mut self.settings_ui.tone_comparison;
+        if source != comparison.source.trim() {
+            return;
+        }
+        comparison.rows = Default::default();
+        if source.is_empty() || source.chars().count() > crate::engine::TONE_COMPARISON_MAX_CHARS {
+            comparison.status = Some(format!(
+                "Enter between 1 and {} characters.",
+                crate::engine::TONE_COMPARISON_MAX_CHARS,
+            ));
+            return;
+        }
+        if self.core.preview {
+            comparison.status = Some("Tone comparison needs a running local model.".into());
+            return;
+        }
+
+        let source = source.to_owned();
+        let settings = self.settings.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, results) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new().name("draftr-tone-preview".into()).spawn(move || {
+            crate::engine::run_tone_comparison(&settings, &source, &worker_cancel, |level, result| {
+                if tx.send((level, result)).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+            drop(tx);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => {
+                comparison.running = true;
+                comparison.status = Some("Preparing five previews…".into());
+                self.tone_comparison_job = Some(ToneComparisonJob { cancel, results });
+            }
+            Err(_) => {
+                comparison.status = Some("Could not start the comparison. Try again.".into());
+            }
+        }
+    }
+
+    fn poll_tone_comparison(&mut self) {
+        let Some(job) = &self.tone_comparison_job else { return };
+        let canceled = job.cancel.load(Ordering::Acquire);
+        let comparison = &mut self.settings_ui.tone_comparison;
+        loop {
+            match job.results.try_recv() {
+                Ok(_) if canceled => {}
+                Ok((level, result)) => {
+                    if let Some(index) = StyleLevel::ALL.iter().position(|&item| item == level) {
+                        comparison.rows[index] = Some(result);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if canceled {
+                        comparison.clear_results();
+                    } else {
+                        let count = comparison.rows.iter().filter(|row| matches!(row, Some(Ok(_)))).count();
+                        for row in &mut comparison.rows {
+                            row.get_or_insert_with(|| Err("No result returned. Try again.".into()));
+                        }
+                        comparison.running = false;
+                        comparison.status = Some(format!("{count} of 5 previews ready."));
+                    }
+                    self.tone_comparison_job = None;
+                    break;
+                }
+            }
+        }
     }
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
@@ -3192,6 +3307,9 @@ impl DraftrApp {
                 }
                 UiAction::SetStyle(s) => self.settings.style = s,
                 UiAction::SetLocalModel(m) => {
+                    if self.settings.local_model != m {
+                        self.cancel_tone_comparison();
+                    }
                     self.settings.local_model = m;
                     self.cached_diagnostics_summary = None;
                 }
@@ -4433,10 +4551,23 @@ impl DraftrApp {
                 },
 
                 // Style & Writing Samples
+                UiAction::StartToneComparison { source } => self.start_tone_comparison(ctx, source),
+                UiAction::CancelToneComparison => self.cancel_tone_comparison(),
                 UiAction::StyleSetLevel { category, level } => {
-                    self.style_profile.config_for_mut(category).level = level;
+                    let config = self.style_profile.config_for_mut(category);
+                    if config.level == level {
+                        continue;
+                    }
+                    let previous = config.clone();
+                    config.level = level;
+                    config.lowercase_start = level == StyleLevel::VeryCasual;
+                    config.drop_trailing_period = matches!(level, StyleLevel::VeryCasual | StyleLevel::Casual);
+                    config.keep_contractions = level != StyleLevel::Formal;
                     if !self.preview() {
-                        let _ = style_profile::save_style_profile(&self.style_profile);
+                        if style_profile::save_style_profile(&self.style_profile).is_err() {
+                            *self.style_profile.config_for_mut(category) = previous;
+                            self.toast("Could not save your dictation tone.");
+                        }
                     }
                 }
                 UiAction::StyleSetAutoCleanup { category, level } => {
@@ -4482,6 +4613,9 @@ impl DraftrApp {
 
                 // Local AI, Privacy & Integrations Settings
                 UiAction::SetLocalAiBackend(b) => {
+                    if self.settings.local_ai_backend != b {
+                        self.cancel_tone_comparison();
+                    }
                     self.settings.local_ai_backend = b;
                     if b == storage::LocalAiBackend::Ollama && self.local_llm_status.running {
                         self.unload_running_local_ai();
@@ -4493,6 +4627,9 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SetLocalAiModelId(id) => {
+                    if self.settings.local_ai_model_id != id {
+                        self.cancel_tone_comparison();
+                    }
                     if self.local_llm_status.running
                         && self.local_llm_status.model_id.as_deref() != Some(id.as_str())
                     {
@@ -4503,6 +4640,14 @@ impl DraftrApp {
                     self.cached_diagnostics_summary = None;
                 }
                 UiAction::ActivateAiModel { backend, model_id } => {
+                    let previous_model = if backend == storage::LocalAiBackend::Ollama {
+                        &self.settings.local_model
+                    } else {
+                        &self.settings.local_ai_model_id
+                    };
+                    if self.settings.local_ai_backend != backend || previous_model != &model_id {
+                        self.cancel_tone_comparison();
+                    }
                     let switching_from_running_builtin = self.local_llm_status.running
                         && (backend == storage::LocalAiBackend::Ollama
                             || self.local_llm_status.model_id.as_deref()
@@ -4697,6 +4842,9 @@ impl DraftrApp {
                     self.settings.creator_mode = v;
                 }
                 UiAction::SetDictationOnly(v) => {
+                    if v {
+                        self.cancel_tone_comparison();
+                    }
                     self.set_dictation_only(v);
                 }
                 UiAction::SetStartMinimizedToTray(v) => {
@@ -5009,6 +5157,7 @@ impl DraftrApp {
                 || m.has_focus(egui::Id::new(ui::transform_editor::RECIPE_PROMPT))
                 || m.has_focus(egui::Id::new(ui::transform_editor::INSTRUCTION))
                 || m.has_focus(egui::Id::new(crate::ui::STYLE_SAMPLE_ID))
+                || m.has_focus(egui::Id::new(crate::ui::TONE_COMPARISON_INPUT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_ASK_INPUT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_TEMPLATE_INSTR_ID))
                 || m.has_focus(egui::Id::new(crate::ui::DICT_SNIPPET_EXPANSION_ID))
@@ -7564,7 +7713,7 @@ impl DraftrApp {
         }
         cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
         if !dict_only {
-            cmds.push(("Go", "Style".into(), PCmd::Go(Page::Style)));
+            cmds.push(("Go", "Writing samples".into(), PCmd::Go(Page::Style)));
         }
         cmds.push(("Go", "Settings".into(), PCmd::Go(Page::Settings)));
         if !dict_only {
@@ -8525,6 +8674,7 @@ impl eframe::App for DraftrApp {
             .benchmark_active
             .store(self.benchmarker.is_active(), Ordering::Relaxed);
         self.refresh_snap();
+        self.poll_tone_comparison();
         let prev_history_len = self.history.len();
         self.drain_events();
         if self.history.len() > prev_history_len && self.checklist.mark_done("first_dictation") {
@@ -8569,6 +8719,11 @@ impl eframe::App for DraftrApp {
         }
         self.update_focused_draftr_field(ctx);
         self.handle_actions(ctx, actions);
+        if self.settings_ui.section != SettingsSection::VoiceAi
+            && self.settings_ui.tone_comparison.running
+        {
+            self.cancel_tone_comparison();
+        }
 
         if self.palette_open {
             self.command_palette(ctx, &p);
@@ -9945,6 +10100,7 @@ mod close_policy_tests {
             last_meeting_notes_ver: None,
             history_ui: crate::ui::HistoryUiState::default(),
             settings_ui,
+            tone_comparison_job: None,
             hotkey_modal: crate::ui::HotkeyModalState::default(),
             hotkey_lease: None,
             lease_count: 0,
@@ -11213,6 +11369,40 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn tone_comparison_rejects_stale_results_and_model_switches() {
+        let profile = test_profile("tone-comparison-job");
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
+
+        let (send, results) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.tone_comparison_job = Some(super::ToneComparisonJob { cancel: cancel.clone(), results });
+        app.settings_ui.tone_comparison.running = true;
+        send.send((
+            crate::style_profile::StyleLevel::Formal,
+            Ok(crate::engine::TonePreview { text: "Formal example.".into(), warning: None }),
+        )).unwrap();
+        app.poll_tone_comparison();
+        assert!(app.settings_ui.tone_comparison.running);
+        assert!(matches!(&app.settings_ui.tone_comparison.rows[3], Some(Ok(row)) if row.text == "Formal example."));
+
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SetLocalModel("new-model".into())]);
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!app.settings_ui.tone_comparison.running);
+        assert!(app.settings_ui.tone_comparison.rows.iter().all(Option::is_none));
+        send.send((crate::style_profile::StyleLevel::Formal, Err("stale".into()))).unwrap();
+        app.poll_tone_comparison();
+        assert!(app.tone_comparison_job.is_some());
+        assert!(app.settings_ui.tone_comparison.rows.iter().all(Option::is_none));
+        drop(send);
+        app.poll_tone_comparison();
+        assert!(app.tone_comparison_job.is_none());
+        remove_test_profile(&profile);
+    }
+
+    #[test]
     fn tactile_atelier_shell_and_pages_render_without_glitches() {
         fn collect_texts(shape: &eframe::egui::Shape, out: &mut Vec<(eframe::egui::Pos2, String)>) {
             match shape {
@@ -11456,12 +11646,12 @@ mod close_policy_tests {
                 "{label} should be visible in the Transforms toolbar");
         }
 
-        // 3. Style cards wrap horizontally (including selected Neutral card).
-        let (style_boxes, _) = run_sidebar_page(&mut app, super::Page::Style, crate::ui::SettingsSection::General);
+        // 3. The five tone examples fit together under Voice & AI.
+        let (style_boxes, _) = run_sidebar_page(&mut app, super::Page::Settings, crate::ui::SettingsSection::VoiceAi);
         let style_cards = app
             .tour_registry
-            .rect_of("style.cards")
-            .expect("style.cards anchor must exist");
+            .rect_of("settings.dictation_tone")
+            .expect("Dictation tone group must exist");
         assert!(
             style_cards.height() < 420.0,
             "Style cards collapsed vertically: height={}",
@@ -11469,7 +11659,7 @@ mod close_policy_tests {
         );
         let neutral_quote = style_boxes
             .iter()
-            .filter(|(r, t)| t.contains("Review them when you have time") && r.left() > 500.0)
+            .filter(|(r, t)| t.contains("Review them when you have time") && style_cards.contains_rect(*r))
             .map(|(r, _)| *r)
             .next()
             .expect("Selected Neutral style preview must render");
@@ -11480,7 +11670,7 @@ mod close_policy_tests {
         );
         use eframe::egui::{Event, Id, Key, Modifiers};
         use crate::style_profile::{StyleCategory, StyleLevel};
-        let style_card_id = |level: StyleLevel| Id::new(("style_level_card", level.id()));
+        let style_card_id = |level: StyleLevel| Id::new(("tone_comparison_row", level.id()));
         ctx.memory_mut(|memory| memory.request_focus(style_card_id(StyleLevel::Neutral)));
         for key in [Key::Tab, Key::Enter] {
             let _ = ctx.run(
@@ -11505,6 +11695,7 @@ mod close_policy_tests {
             app.style_profile.config_for(StyleCategory::Other).level,
             StyleLevel::Formal,
         );
+        assert!(!app.style_profile.config_for(StyleCategory::Other).keep_contractions);
 
         // 4. Help feature cards wrap horizontally & search icon leads on the left.
         let (help_boxes, help_circles) = run_sidebar_page(&mut app, super::Page::Help, crate::ui::SettingsSection::General);

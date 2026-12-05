@@ -11,9 +11,13 @@ use crate::storage::{
     Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice, Style,
     CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
 };
+use crate::style_profile::{StyleCategory, StyleLevel};
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
-use crate::ui::widgets;
-use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
+use crate::ui::{personalize, widgets};
+use crate::ui::{
+    HotkeyModalState, SettingsSection, SettingsUiState, ToneComparisonUiState, UiAction, UiView,
+    TONE_COMPARISON_INPUT_ID,
+};
 use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Frame, Id,
@@ -151,6 +155,24 @@ pub fn render_settings(
         });
 
     ui.add_space(10.0);
+
+    if state.section == SettingsSection::VoiceAi
+        && !view.settings.dictation_only
+        && (query.is_empty() || matching.contains(&SettingsSection::VoiceAi))
+    {
+        let ai = resolve_active_ai_summary(view);
+        let tone_width = avail_w.min(680.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(((avail_w - tone_width) * 0.5).max(0.0));
+            ui.allocate_ui_with_layout(vec2(tone_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(tone_width);
+                ui.set_max_width(tone_width);
+                render_dictation_tone(ui, p, view, &ai, &mut state.tone_comparison, actions);
+            });
+        });
+        ui.add_space(12.0);
+    }
 
     // Row 3: Clickable 4-chip Active Setup Strip
     render_setup_strip(ui, p, view, state, avail_w);
@@ -2859,6 +2881,169 @@ fn render_ollama_offline_callout(
                 }
             });
         });
+}
+
+fn render_dictation_tone(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    ai: &ActiveAiSummary,
+    state: &mut ToneComparisonUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let card = ui.scope(|ui| {
+        grouped_sheet_card(ui, p, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Dictation tone").size(16.0).strong().color(p.fg));
+                ui.add_space(8.0);
+                let contexts = StyleCategory::ALL.map(|cat| (cat, cat.label()));
+                let context_label = state.category.label();
+                if widgets::styled_combo(
+                    ui,
+                    "dictation_tone_context",
+                    &mut state.category,
+                    context_label,
+                    152.0,
+                    &contexts,
+                ) {
+                    state.clear_results();
+                    actions.push(UiAction::CancelToneComparison);
+                }
+            });
+            ui.label(RichText::new("Choose the default tone for this context.").size(11.8).color(p.muted));
+            ui.add_space(4.0);
+
+            let selected_level = view.style_profile.config_for(state.category).level;
+            for (idx, level) in StyleLevel::ALL.into_iter().enumerate() {
+                widgets::hline_soft(ui, p);
+                let selected = selected_level == level;
+                let label = if level == StyleLevel::VeryCasual { "Very casual" } else { level.label() };
+                let row = Frame::default()
+                    .fill(if selected { blend(p.surface, p.accent, 0.12) } else { p.surface })
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (mark, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+                            ui.painter().circle_stroke(mark.center(), 5.5, Stroke::new(1.0_f32, p.muted));
+                            if selected {
+                                ui.painter().circle_filled(mark.center(), 3.4, p.accent);
+                            }
+                            ui.allocate_ui_with_layout(
+                                vec2(79.0, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(79.0);
+                                    ui.label(RichText::new(label).size(12.5).strong().color(p.fg));
+                                },
+                            );
+                            let sample_width = ui.available_width().max(0.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(sample_width, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(sample_width);
+                                    ui.set_max_width(sample_width);
+                                    let (text, warning, color) = match &state.rows[idx] {
+                                        Some(Ok(result)) => (result.text.as_str(), result.warning.as_deref(), p.fg),
+                                        Some(Err(error)) => (error.as_str(), None, p.muted),
+                                        None if state.running => ("Waiting for result…", None, p.muted),
+                                        None => (personalize::style_level_example(state.category, level), None, p.fg),
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
+                                    if let Some(warning) = warning {
+                                        ui.add(egui::Label::new(RichText::new(warning).size(11.5).color(p.amber)).wrap());
+                                    }
+                                },
+                            );
+                        });
+                    });
+                let hit = ui
+                    .interact(row.response.rect, Id::new(("tone_comparison_row", level.id())), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, label));
+                if hit.has_focus() {
+                    ui.painter().rect_stroke(row.response.rect, CornerRadius::same(4), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
+                }
+                if hit.clicked() && !selected {
+                    actions.push(UiAction::StyleSetLevel { category: state.category, level });
+                }
+            }
+            widgets::hline_soft(ui, p);
+            if state.rows.iter().any(|row| matches!(row, Some(Ok(_)))) {
+                ui.add(egui::Label::new(RichText::new(
+                    "Review these rewrites against your original. Dictation follows your Writing mode."
+                ).size(11.8).color(p.muted)).wrap());
+            }
+            egui::CollapsingHeader::new(RichText::new("Compare your own text").strong().color(p.accent))
+                .id_salt("dictation_tone_compare")
+                .show(ui, |ui| render_tone_comparison_input(ui, p, ai, state, actions));
+        });
+    });
+    view.tour_registry.register("settings.dictation_tone", card.response.rect);
+}
+
+fn render_tone_comparison_input(
+    ui: &mut Ui,
+    p: &Palette,
+    ai: &ActiveAiSummary,
+    state: &mut ToneComparisonUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let edit = ui.add(
+        TextEdit::multiline(&mut state.source)
+            .id(Id::new(TONE_COMPARISON_INPUT_ID))
+            .desired_width(f32::INFINITY)
+            .desired_rows(2)
+            .hint_text("Paste a short message to compare all five tones"),
+    );
+    if edit.changed() {
+        state.clear_results();
+        actions.push(UiAction::CancelToneComparison);
+    }
+    let has_results = state.rows.iter().any(Option::is_some);
+    if !state.rows.iter().any(|row| matches!(row, Some(Ok(_)))) {
+        ui.add(egui::Label::new(RichText::new(
+            "These are rewrite previews. Dictation follows your Writing mode."
+        ).size(11.8).color(p.muted)).wrap());
+    }
+    let limit = crate::engine::TONE_COMPARISON_MAX_CHARS;
+    let source = state.source.trim();
+    let over_limit = source.chars().count() > limit;
+    let can_generate = !source.is_empty() && !over_limit;
+    let mut use_sample = false;
+    let mut reset = false;
+    ui.horizontal_wrapped(|ui| {
+        use_sample = widgets::ghost_btn(ui, p, "Use test sample", source.is_empty()).clicked();
+        if state.running {
+            reset = widgets::secondary_btn(ui, p, "Cancel", true).clicked();
+        } else {
+            if has_results {
+                reset = widgets::ghost_btn(ui, p, "Restore examples", true).clicked();
+            }
+            if widgets::primary_btn(ui, p, "Generate all five", can_generate).clicked() {
+                actions.push(UiAction::StartToneComparison { source: source.to_owned() });
+            }
+        }
+    });
+    if use_sample || reset {
+        state.clear_results();
+        actions.push(UiAction::CancelToneComparison);
+        if use_sample {
+            state.source = "I'll send the notes after lunch. Please take a look when you have time.".into();
+            edit.request_focus();
+        }
+    }
+    let hint = if over_limit {
+        format!("Keep your sample to {limit} characters or fewer.")
+    } else if let Some(status) = &state.status {
+        status.clone()
+    } else {
+        format!("{} · {} · {}", ai.model_label, ai.backend_tag, ai.status_label)
+    };
+    ui.add(egui::Label::new(RichText::new(hint).size(11.8).color(p.muted)).wrap());
 }
 
 fn render_voice_ai(
@@ -6113,6 +6298,70 @@ mod tests {
     use crate::ui::ModelStatusSnapshot;
 
     #[test]
+    fn tone_comparison_input_generates_only_for_valid_text_and_can_cancel() {
+        fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let palette = ThemeId::CadSlate.palette();
+        let ai = ActiveAiSummary {
+            selected_builtin: false,
+            using_builtin: false,
+            backend_tag: "Ollama",
+            model_label: "qwen3.5:2b".into(),
+            status_label: "ready on Ollama".into(),
+            ollama_offline_warning: false,
+        };
+        let frame = |state: &mut ToneComparisonUiState, events| {
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_tone_comparison_input(ui, &palette, &ai, state, &mut actions);
+                    });
+                },
+            );
+            (output, actions)
+        };
+        let click = |state: &mut ToneComparisonUiState, label| {
+            let (output, _) = frame(state, Vec::new());
+            let point = output.shapes.iter().find_map(|shape| text_position(&shape.shape, label))
+                .expect("comparison button must be visible");
+            let mouse_button = |pressed| Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = frame(state, vec![Event::PointerMoved(point), mouse_button(true)]);
+            frame(state, vec![mouse_button(false)]).1
+        };
+        let mut state = ToneComparisonUiState::default();
+        assert!(click(&mut state, "Generate all five").is_empty());
+        assert!(matches!(&click(&mut state, "Use test sample")[..], [UiAction::CancelToneComparison]));
+        let source = state.source.clone();
+        assert!(!source.is_empty());
+        assert!(matches!(&click(&mut state, "Generate all five")[..],
+            [UiAction::StartToneComparison { source: value }] if value == &source));
+        state.running = true;
+        state.rows[0] = Some(Err("Preview failed".into()));
+        assert!(matches!(&click(&mut state, "Cancel")[..], [UiAction::CancelToneComparison]));
+        assert_eq!(state.source, source);
+        assert!(!state.running && state.rows.iter().all(Option::is_none));
+    }
+
+    #[test]
     fn ollama_model_installed_matches_exact_and_latest_tag() {
         let installed = vec!["qwen3.5:4b".to_owned(), "llama3.2:latest".to_owned()];
         assert!(is_ollama_model_installed(&installed, "qwen3.5:4b"));
@@ -6534,6 +6783,8 @@ mod tests {
         }
         assert!(section_matches(SettingsSection::VoiceAi, "llama server"));
         assert!(section_matches(SettingsSection::VoiceAi, "vram unload"));
+        assert!(section_matches(SettingsSection::VoiceAi, "dictation tone"));
+        assert!(section_matches(SettingsSection::VoiceAi, "compare your own text"));
         assert!(section_matches(SettingsSection::General, "mouse button"));
         assert!(section_matches(SettingsSection::General, "stacked messages"));
         assert!(section_matches(SettingsSection::Appearance, "screen share"));
@@ -6677,6 +6928,12 @@ mod tests {
             assert!(joined.contains("AI model"));
             assert!(joined.contains("Writing mode"));
             assert!(joined.contains("Style"));
+            let tone_rect = tour_registry.rect_of("settings.dictation_tone").expect("dictation tone module");
+            assert!(tone_rect.width() <= w, "dictation tone must fit available width");
+            assert!(tone_rect.height() < 380.0, "five examples must remain compact at {w}: {tone_rect:?}");
+            for tone in ["Very casual", "Casual", "Neutral", "Formal", "Excited"] {
+                assert!(texts.iter().any(|item| item == tone), "missing tone {tone}");
+            }
 
             ui_state.voice_modal = 2;
             ui_state.voice_ai_tab = 1;

@@ -947,7 +947,7 @@ fn ollama_chat(
         allow_cached_verify,
         json_format,
         max_predict,
-        false,
+        None,
         None,
         None,
     )
@@ -963,7 +963,7 @@ fn ollama_chat_with_options(
     allow_cached_verify: bool,
     json_format: Option<Value>,
     max_predict: u32,
-    stream: bool,
+    stream_idle_timeout: Option<Duration>,
     cancel: Option<&Arc<AtomicBool>>,
     on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
@@ -974,6 +974,7 @@ fn ollama_chat_with_options(
     check_local_context_budget(system, prompt, max_predict)?;
     let start = Instant::now();
     let deadline = start + timeout;
+    let stream = stream_idle_timeout.is_some();
     let agent = if stream { local_streaming_agent() } else { local_agent() };
     check_local_model(agent, url, model, timeout, allow_cached_verify)?;
     if is_cancelled(cancel) {
@@ -995,12 +996,13 @@ fn ollama_chat_with_options(
             include_think_false,
         );
         let chat_url = format!("{url}/api/chat");
-        if stream {
+        if let Some(idle_timeout) = stream_idle_timeout {
             // Avoid `.timeout(remaining)` on streaming requests: ureq 2.12.1 overwrites the
-            // socket read timeout with the full deadline, defeating STREAM_READ_TIMEOUT.
+            // socket read timeout with the full deadline, defeating the idle limit.
             let scoped;
-            let stream_agent = if remaining < STREAM_READ_TIMEOUT {
-                scoped = build_local_streaming_agent(remaining);
+            let idle_timeout = remaining.min(idle_timeout);
+            let stream_agent = if idle_timeout != STREAM_READ_TIMEOUT {
+                scoped = build_local_streaming_agent(idle_timeout);
                 &scoped
             } else {
                 agent
@@ -1315,6 +1317,7 @@ pub fn local_openai_compat_stream(
     timeout: Duration,
     max_tokens: u32,
     json_schema: Option<(&str, Value)>,
+    idle_timeout: Duration,
     cancel: Option<&Arc<AtomicBool>>,
     on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
@@ -1343,10 +1346,11 @@ pub fn local_openai_compat_stream(
     let url = format!("{base}/v1/chat/completions");
     let auth = format!("Bearer {}", endpoint.api_key);
     // Avoid `.timeout(remaining)` on streaming requests (ureq 2.12 overwrites the socket read
-    // timeout with the full deadline); bound socket reads via `STREAM_READ_TIMEOUT.min(remaining)`.
+    // timeout with the full deadline); bound socket reads by the configured idle limit.
     let scoped;
-    let agent = if remaining < STREAM_READ_TIMEOUT {
-        scoped = build_local_streaming_agent(remaining);
+    let idle_timeout = remaining.min(idle_timeout);
+    let agent = if idle_timeout != STREAM_READ_TIMEOUT {
+        scoped = build_local_streaming_agent(idle_timeout);
         &scoped
     } else {
         local_streaming_agent()
@@ -1461,9 +1465,40 @@ pub fn run_resolved_local_chat(
     cancel: Option<&Arc<AtomicBool>>,
     on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
+    run_local_chat_with_idle_limit(
+        resolved, system, prompt, timeout, max_tokens, json_schema,
+        stream.then_some(STREAM_READ_TIMEOUT), cancel, on_chunk,
+    )
+}
+
+pub(crate) fn run_tone_comparison_chat(
+    resolved: &ResolvedLocalEndpoint,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    // First-token initialization can outlast the ordinary stream's 30-second idle limit.
+    run_local_chat_with_idle_limit(
+        resolved, system, prompt, timeout, 768, None, Some(timeout), Some(cancel), None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_chat_with_idle_limit(
+    resolved: &ResolvedLocalEndpoint,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    max_tokens: u32,
+    json_schema: Option<(&str, Value)>,
+    stream_idle_timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
     match resolved {
         ResolvedLocalEndpoint::BuiltIn(ep) => {
-            if stream {
+            if let Some(idle_timeout) = stream_idle_timeout {
                 local_openai_compat_stream(
                     ep,
                     system,
@@ -1471,6 +1506,7 @@ pub fn run_resolved_local_chat(
                     timeout,
                     max_tokens,
                     json_schema,
+                    idle_timeout,
                     cancel,
                     on_chunk,
                 )
@@ -1487,7 +1523,7 @@ pub fn run_resolved_local_chat(
             true,
             json_schema.map(|(_, schema)| schema),
             max_tokens,
-            stream,
+            stream_idle_timeout,
             cancel,
             on_chunk,
         ),
@@ -1501,13 +1537,39 @@ pub fn ollama_warm(url: &str, model: &str) {
     let Some(_guard) = WarmGuard::try_begin(url, model) else { return };
     let agent = local_agent();
     if check_local_model(agent, url, model, Duration::from_secs(2), false).is_err() { return; }
-    let ok = agent.post(&format!("{url}/api/chat"))
-        .timeout(Duration::from_secs(60))
+    let _ = request_ollama_warm(url, model, Duration::from_secs(60));
+}
+
+fn request_ollama_warm(url: &str, model: &str, timeout: Duration) -> Result<(), String> {
+    local_agent().post(&format!("{url}/api/chat"))
+        .timeout(timeout)
         .send_json(json!({ "model": model, "messages": [], "keep_alive": "5m",
             "options": { "num_ctx": NUM_CTX, "num_batch": 128 } }))
-        .is_ok();
-    if ok {
-        mark_warm(url, model, Instant::now());
+        .map_err(friendly)?;
+    mark_warm(url, model, Instant::now());
+    Ok(())
+}
+
+pub(crate) fn warm_ollama_for_comparison(
+    resolved: &ResolvedLocalEndpoint,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let ResolvedLocalEndpoint::Ollama { url, model } = resolved else { return Ok(()) };
+    let url = local_ollama_url(url)?;
+    loop {
+        if is_cancelled(Some(cancel)) {
+            return Err("Comparison canceled.".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("The local model took too long to load.".into());
+        }
+        if let Some(_guard) = WarmGuard::try_begin(url, model) {
+            return request_ollama_warm(url, model, remaining);
+        }
+        // Recording may already be warming this model.
+        std::thread::sleep(Duration::from_millis(80).min(remaining));
     }
 }
 
@@ -1532,14 +1594,7 @@ pub fn prepare_local_model(url: &str, model: &str) {
     }
     if needs_warm(url, model, Instant::now()) {
         let Some(_guard) = WarmGuard::try_begin(url, model) else { return };
-        let ok = agent.post(&format!("{url}/api/chat"))
-            .timeout(Duration::from_secs(60))
-            .send_json(json!({ "model": model, "messages": [], "keep_alive": "5m",
-                "options": { "num_ctx": NUM_CTX, "num_batch": 128 } }))
-            .is_ok();
-        if ok {
-            mark_warm(url, model, Instant::now());
-        }
+        let _ = request_ollama_warm(url, model, Duration::from_secs(60));
     }
 }
 
@@ -2390,7 +2445,7 @@ pub fn run_prompt_stage_cancelable(
             true,
             json_format,
             max_predict,
-            stream,
+            stream.then_some(STREAM_READ_TIMEOUT),
             cancel,
             on_chunk,
         )
@@ -2580,7 +2635,7 @@ pub fn clean_dictation_cancelable(
         true,
         None,
         1024,
-        false,
+        None,
         cancel,
         None,
     )
@@ -5388,6 +5443,7 @@ mod local_tests {
             Duration::from_secs(5),
             256,
             None,
+            STREAM_READ_TIMEOUT,
             Some(&cancel_flag),
             Some(&mut cancel_on_first),
         )

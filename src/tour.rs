@@ -170,7 +170,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         page: Page::Transforms,
         settings_section: None,
         title: "Transforms & Style",
-        body: "Apply one-click polish recipes (or auto-apply per app) and teach Draftr your authentic cadence with per-app Style rules and Writing Samples.",
+        body: "Apply polish recipes, choose a dictation tone in Settings, and add your own examples in Writing samples.",
     },
     TourStep {
         id: "dictionary-snippets",
@@ -306,8 +306,8 @@ impl TourState {
                 Some("nav.style"),
                 Some(Page::Style),
                 None,
-                "Style & Writing Samples",
-                "Customize tone per app category and add short authentic samples so Draftr mirrors your voice.",
+                "Writing samples",
+                "Add short examples of your own writing. Choose a tone in Settings → Voice & AI.",
             ),
             "sidebar.checklist" | "checklist" => (
                 Some("sidebar.checklist"),

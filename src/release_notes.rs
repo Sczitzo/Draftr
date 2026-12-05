@@ -23,6 +23,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.8.0",
+        date: "December 2026",
+        summary: "Compare five dictation tones in Settings and preview your own text with your selected local model",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Dictation tone in Voice & AI",
+                detail: "See five preset examples together and select one for each writing context in Settings.",
+            },
+            ReleaseHighlight {
+                title: "Compare your own text",
+                detail: "Paste a short sample and start a comparison of all five presets with your selected local model. The comparison leaves your selected tone in place and keeps the sample in memory.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.7.0",
         date: "December 2026",
         summary: "Inline Transforms editing, editable recipes, revised preset instructions, and improved punctuation around dictation pauses",

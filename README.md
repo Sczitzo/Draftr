@@ -71,11 +71,11 @@ Add names, technical terms, or spelling replacements in **Dictionary & snippets*
 
 ![Dictionary and snippets with tabs for switching between saved words and voice snippets, and fields for a heard word and its preferred spelling.](docs/images/readme/dictionary.png)
 
-#### Style
+#### Dictation tone
 
-Pick how dictation should sound in chat, email, or technical writing. **Style** shows examples of the available tones and gives you control over formatting and cleanup.
+Open **Settings → Voice & AI → Dictation tone** to compare five presets and pick a default for each writing context. Expand **Compare your own text** to try all five with your selected local cleanup model. Review the generated wording for changes in meaning. **Writing samples** is where you can add examples of your own writing.
 
-![Style settings with writing contexts, tone examples, and controls for punctuation and contractions.](docs/images/readme/style.png)
+![Dictation tone in Voice & AI settings with five tone examples and a control to compare your own text.](docs/images/readme/style.png)
 
 #### Insights and history
 

@@ -4,7 +4,7 @@
 use crate::dictionary::{DictSource, DictionaryEntry};
 use crate::snippets::{Snippet, SnippetFormat};
 use crate::style_profile::{
-    apply_deterministic_style, AutoCleanupLevel, CategoryStyleConfig, StyleCategory, StyleLevel,
+    AutoCleanupLevel, StyleCategory, StyleLevel,
     MAX_SAMPLES_PER_CATEGORY, MAX_SAMPLE_CHARS,
 };
 use crate::theme::{blend, Palette};
@@ -12,7 +12,7 @@ use crate::transforms::TransformRecipe;
 use crate::ui::scratchpad_tasks::{close_icon_btn, filter_chip, icon_toggle_btn, painter_checkbox};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{
-    DictionaryTab, DictionaryUiState, StyleUiState, TransformsUiState, UiAction, UiView,
+    DictionaryTab, DictionaryUiState, SettingsSection, StyleUiState, TransformsUiState, UiAction, UiView,
     DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID, TRANSFORMS_INPUT_ID,
 };
 use eframe::egui::{
@@ -168,7 +168,7 @@ pub fn filter_snippets<'a>(snippets: &'a [Snippet], query: &str) -> Vec<(usize, 
 }
 
 /// Illustrative wording for the same message across all levels of a context.
-fn style_level_example(category: StyleCategory, level: StyleLevel) -> &'static str {
+pub(super) fn style_level_example(category: StyleCategory, level: StyleLevel) -> &'static str {
     let examples = match category {
         StyleCategory::PersonalMessages => [
             "hey, running five minutes late. grab us a table if you get there first",
@@ -213,61 +213,6 @@ fn style_level_example(category: StyleCategory, level: StyleLevel) -> &'static s
         StyleLevel::Formal => examples[3],
         StyleLevel::Excited => examples[4],
     }
-}
-
-/// Stylistic display title rendered on each Style Level Blueprint card.
-pub fn style_level_card_title(level: StyleLevel) -> &'static str {
-    match level {
-        StyleLevel::VeryCasual => "very casual",
-        StyleLevel::Casual => "Casual",
-        StyleLevel::Neutral => "Neutral",
-        StyleLevel::Formal => "Formal.",
-        StyleLevel::Excited => "Excited!",
-    }
-}
-
-/// Format live preview text for a specific [`StyleLevel`] card using the deterministic Tier-0 styler.
-pub fn format_style_level_preview(
-    category: StyleCategory,
-    level: StyleLevel,
-    base_cfg: &CategoryStyleConfig,
-    custom_input: &str,
-) -> String {
-    let sample = custom_input.trim();
-    if sample.is_empty() {
-        return style_level_example(category, level).to_owned();
-    }
-    let mut cfg = base_cfg.clone();
-    cfg.category = category;
-    cfg.level = level;
-    match level {
-        StyleLevel::VeryCasual => {
-            cfg.lowercase_start = true;
-            cfg.drop_trailing_period = true;
-            cfg.keep_contractions = true;
-        }
-        StyleLevel::Casual => {
-            cfg.lowercase_start = false;
-            cfg.drop_trailing_period = true;
-            cfg.keep_contractions = true;
-        }
-        StyleLevel::Neutral => {
-            cfg.lowercase_start = false;
-            cfg.drop_trailing_period = false;
-            cfg.keep_contractions = true;
-        }
-        StyleLevel::Formal => {
-            cfg.lowercase_start = false;
-            cfg.drop_trailing_period = false;
-            cfg.keep_contractions = false;
-        }
-        StyleLevel::Excited => {
-            cfg.lowercase_start = false;
-            cfg.drop_trailing_period = false;
-            cfg.keep_contractions = true;
-        }
-    }
-    apply_deterministic_style(sample, &cfg)
 }
 
 /// Format label for `SnippetFormat`.
@@ -1171,7 +1116,7 @@ pub fn render_style(
         ui,
         p,
         "Style & writing samples",
-        Some("Tune how Draftr shapes tone, casing, and punctuation for each app context — locally on your device."),
+        Some("Set formatting preferences and add examples of how you write."),
     );
     ui.add_space(10.0);
 
@@ -1194,70 +1139,13 @@ pub fn render_style(
     let category = state.selected_category;
     let cfg = view.style_profile.config_for(category);
 
-    // Visual Style Level Cards (registered as TourRegistry anchor "style.cards")
-    let style_cards_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+    let formatting_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("{} · Style Level", category.label()))
-                    .size(14.5)
-                    .strong()
-                    .color(p.fg),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut state.preview_input)
-                        .desired_width((ui.available_width() - 8.0).clamp(150.0, 260.0))
-                        .hint_text("Type to preview formatting…"),
-                );
-            });
+            ui.label(RichText::new("Formatting preferences").strong().color(p.fg));
+            if widgets::secondary_btn(ui, p, "Open Dictation tone settings", true).clicked() {
+                actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
+            }
         });
-        ui.label(
-            RichText::new("Examples show possible AI wording. Your text previews formatting.")
-                .size(12.0)
-                .color(p.muted),
-        );
-        ui.add_space(10.0);
-
-        let avail = ui.available_width();
-        let cols = if avail >= 760.0 {
-            5
-        } else if avail >= 480.0 {
-            3
-        } else if avail >= 320.0 {
-            2
-        } else {
-            1
-        };
-        let gap = 8.0_f32;
-        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-
-        for row in StyleLevel::ALL.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &lvl in row {
-                    let selected = cfg.level == lvl;
-                    let preview_text =
-                        format_style_level_preview(category, lvl, &cfg, &state.preview_input);
-                    let card = render_style_level_card(
-                        ui,
-                        p,
-                        lvl,
-                        &preview_text,
-                        selected,
-                        card_w,
-                    );
-                    if card.clicked() && !selected {
-                        actions.push(UiAction::StyleSetLevel {
-                            category,
-                            level: lvl,
-                        });
-                    }
-                }
-            });
-            ui.add_space(gap);
-        }
-
-        // Fine-tuning switches for deterministic Tier-0 shaping
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -1300,7 +1188,7 @@ pub fn render_style(
             }
         });
     });
-    view.tour_registry.register("style.cards", style_cards_rect);
+    view.tour_registry.register("style.cards", formatting_rect);
 
     ui.add_space(12.0);
 
@@ -1512,84 +1400,6 @@ fn find_importable_history_sample(
     })
 }
 
-fn render_style_level_card(
-    ui: &mut Ui,
-    p: &Palette,
-    level: StyleLevel,
-    preview_text: &str,
-    selected: bool,
-    width: f32,
-) -> egui::Response {
-    let fill = if selected {
-        blend(p.surface, p.accent, if p.dark { 0.16 } else { 0.09 })
-    } else {
-        p.bg
-    };
-    let stroke = if selected {
-        Stroke::new(1.6_f32, p.accent)
-    } else {
-        Stroke::new(1.0_f32, p.line_soft())
-    };
-    let title = style_level_card_title(level);
-    let inner_w = (width - 20.0).max(96.0);
-
-    let frame_resp = widgets::vframe(
-        ui,
-        Frame::default()
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 10)),
-        |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.set_min_height(96.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(title)
-                        .size(14.0)
-                        .strong()
-                        .color(if selected { p.accent } else { p.fg }),
-                );
-                if selected {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (cr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        widgets::draw_icon(ui.painter(), cr, Icon::Check, p.accent);
-                    });
-                }
-            });
-            ui.add_space(6.0);
-            ui.add(
-                Label::new(
-                    RichText::new(format!("“{preview_text}”"))
-                        .size(11.8)
-                        .color(p.muted),
-                )
-                .wrap(),
-            );
-        },
-    )
-    .response;
-
-    let hit = ui
-        .interact(
-            frame_resp.rect,
-            Id::new(("style_level_card", level.id())),
-            Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(level.instruction());
-    if hit.has_focus() {
-        ui.painter().rect_stroke(
-            frame_resp.rect.expand(2.0),
-            CornerRadius::same(12),
-            Stroke::new(2.0_f32, p.accent),
-            StrokeKind::Outside,
-        );
-    }
-    hit
-}
-
 fn render_selectable_blueprint_card(
     ui: &mut Ui,
     p: &Palette,
@@ -1666,7 +1476,7 @@ mod tests {
     use crate::dictionary::{AutoLearnSuggestion, DictSource, DictionaryEntry, DictionaryStore};
     use crate::engine::{EngineState, FileImportSnapshot, Phase};
     use crate::storage::Settings;
-    use crate::style_profile::{CategoryStyleConfig, StyleCategory, StyleLevel};
+    use crate::style_profile::{StyleCategory, StyleLevel};
     use crate::theme::ThemeId;
     use crate::ui::{test_stores, HistoryStatsView, ModelStatusSnapshot};
     use crate::updater::UpdateSnapshot;
@@ -1769,42 +1579,12 @@ mod tests {
     }
 
     #[test]
-    fn style_preview_formatting_reflects_each_level_and_custom_input() {
-        let base = CategoryStyleConfig::default_for(StyleCategory::WorkMessages);
-        let input = "Um, We can't ship the update until it's verified.";
-
-        assert_eq!(
-            format_style_level_preview(StyleCategory::WorkMessages, StyleLevel::VeryCasual, &base, input),
-            "we can't ship the update until it's verified"
-        );
-        assert_eq!(
-            format_style_level_preview(StyleCategory::WorkMessages, StyleLevel::Casual, &base, input),
-            "We can't ship the update until it's verified"
-        );
-        assert_eq!(
-            format_style_level_preview(StyleCategory::WorkMessages, StyleLevel::Neutral, &base, input),
-            "We can't ship the update until it's verified."
-        );
-        assert_eq!(
-            format_style_level_preview(StyleCategory::WorkMessages, StyleLevel::Formal, &base, input),
-            "We cannot ship the update until it is verified."
-        );
-        assert_eq!(
-            format_style_level_preview(StyleCategory::WorkMessages, StyleLevel::Excited, &base, input),
-            "We can't ship the update until it's verified!"
-        );
-
-        // Card display labels match Blueprint design grammar
-        assert_eq!(style_level_card_title(StyleLevel::VeryCasual), "very casual");
-        assert_eq!(style_level_card_title(StyleLevel::Formal), "Formal.");
-        assert_eq!(style_level_card_title(StyleLevel::Excited), "Excited!");
-
-        // Clearing the field shows the wording examples again, for every context.
+    fn tone_examples_use_distinct_wording_in_each_context() {
         for category in StyleCategory::ALL {
             let examples: std::collections::HashSet<_> = StyleLevel::ALL
                 .into_iter()
                 .map(|level| {
-                    format_style_level_preview(category, level, &base, "   ")
+                    style_level_example(category, level)
                         .to_lowercase()
                         .replace(|c: char| !c.is_alphanumeric(), "")
                 })
@@ -1817,6 +1597,12 @@ mod tests {
     fn inline_highlight_meets_wcag_aa_across_all_18_themes() {
         for theme in ThemeId::ALL {
             let p = theme.palette();
+            let tone_selected_fill = blend(p.surface, p.accent, 0.12);
+            assert!(
+                contrast(p.fg, tone_selected_fill) >= 4.5,
+                "{}: selected dictation tone text must stay readable",
+                theme.label(),
+            );
             let (added_bg, removed_bg) = diff_highlight_fills(&p);
             let cr_add = contrast(p.fg, added_bg);
             let cr_rem = contrast(p.fg, removed_bg);

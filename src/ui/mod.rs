@@ -51,6 +51,7 @@ pub const SCRATCHPAD_BODY_ID: &str = "draftr-scratchpad-body";
 pub const TRANSFORMS_INPUT_ID: &str = "draftr-transforms-input";
 #[allow(dead_code)]
 pub const STYLE_SAMPLE_ID: &str = "draftr-style-sample";
+pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 #[allow(dead_code)]
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
 #[allow(dead_code)]
@@ -120,7 +121,7 @@ impl SettingsSection {
     pub fn keywords(self) -> &'static str {
         match self {
             Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray",
-            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone casual polished technical rules auto learn edits snippets voice triggers expansion templates cleanup gpu memory writing mode",
+            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone dictation tone compare your own text generate all five presets casual polished technical rules auto learn edits snippets voice triggers expansion templates cleanup gpu memory writing mode",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
@@ -279,7 +280,6 @@ pub struct DictionaryUiState {
 pub struct StyleUiState {
     pub selected_category: StyleCategory,
     pub new_sample_text: String,
-    pub preview_input: String,
     pub error: Option<String>,
 }
 
@@ -481,6 +481,24 @@ pub struct SettingsUiState {
     pub voice_modal: u8,
     pub voice_style_tab: usize,
     pub voice_ai_tab: u8,
+    pub tone_comparison: ToneComparisonUiState,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToneComparisonUiState {
+    pub source: String,
+    pub category: StyleCategory,
+    pub rows: [Option<Result<crate::engine::TonePreview, String>>; StyleLevel::ALL.len()],
+    pub running: bool,
+    pub status: Option<String>,
+}
+
+impl ToneComparisonUiState {
+    pub fn clear_results(&mut self) {
+        self.rows.fill(None);
+        self.running = false;
+        self.status = None;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -883,6 +901,8 @@ pub enum UiAction {
         category: StyleCategory,
         level: StyleLevel,
     },
+    StartToneComparison { source: String },
+    CancelToneComparison,
     StyleSetAutoCleanup {
         category: StyleCategory,
         level: AutoCleanupLevel,
