@@ -676,6 +676,44 @@ impl Palette {
         self.fg
     }
 
+    /// Accent-tinted background fill for changed words in Style's Proof sheet,
+    /// preserving `>= 4.5:1` contrast with `self.fg` across all 18 themes.
+    pub fn proof_highlight_fill(&self) -> Color32 {
+        blend(
+            self.card_composite_bg(),
+            self.accent,
+            if self.dark { 0.24 } else { 0.14 },
+        )
+    }
+
+    /// Outer track border for segmented controls and disabled static pills,
+    /// stepping `line -> muted -> fg` until `>= 3.1:1` against `bg`,
+    /// `card_composite_bg()`, and `nav` across all 18 themes.
+    pub fn segmented_track_stroke(&self) -> Color32 {
+        let card_bg = self.card_composite_bg();
+        let meets = |c: Color32| {
+            contrast_ratio(c, self.bg) >= 3.1
+                && contrast_ratio(c, card_bg) >= 3.1
+                && contrast_ratio(c, self.nav) >= 3.1
+        };
+        if meets(self.line) {
+            return self.line;
+        }
+        for step in 1..=20 {
+            let cand = blend(self.line, self.muted, step as f32 * 0.05);
+            if meets(cand) {
+                return cand;
+            }
+        }
+        for step in 1..=20 {
+            let cand = blend(self.muted, self.fg, step as f32 * 0.05);
+            if meets(cand) {
+                return cand;
+            }
+        }
+        self.fg
+    }
+
     /// Theme-aware `(label_fg, ts_fg, dot, fill, stroke)` colors for Asymmetric Dialogue Thread
     /// turns (`You` on Microphone vs up to 4 distinct remote speaker colors), guaranteed `>= 4.5:1`
     /// WCAG AA contrast across all themes.
@@ -1029,6 +1067,30 @@ mod tests {
             assert!(dis_fill_cr >= 4.5, "{name}: disabled_btn_fg vs disabled_btn_fill = {dis_fill_cr:.2} (< 4.5)");
             assert!(dis_sf_cr >= 4.5, "{name}: disabled_btn_fg vs surface = {dis_sf_cr:.2} (< 4.5)");
             assert!(dis_comp_cr >= 4.5, "{name}: disabled_btn_fg vs card_composite_bg = {dis_comp_cr:.2} (< 4.5)");
+
+            // Style Proof sheet, segmented controls, and amber status/conflict subtitles across all 18 themes.
+            assert_eq!(ThemeId::ALL.len(), 18, "expected 18 themes in ThemeId::ALL");
+            let fg_sf2 = contrast_ratio(p.fg, p.surface2);
+            let muted_nav = contrast_ratio(p.muted, p.nav);
+            let muted_sf2 = contrast_ratio(p.muted, p.surface2);
+            let accent_sf2 = contrast_ratio(p.accent, p.surface2);
+            let fg_proof = contrast_ratio(p.fg, p.proof_highlight_fill());
+            let amber_comp = contrast_ratio(p.amber, p.card_composite_bg());
+            let amber_sf = contrast_ratio(p.amber, p.surface);
+            let seg_stroke = p.segmented_track_stroke();
+            let seg_bg = contrast_ratio(seg_stroke, p.bg);
+            let seg_comp = contrast_ratio(seg_stroke, p.card_composite_bg());
+            let seg_nav = contrast_ratio(seg_stroke, p.nav);
+            assert!(fg_sf2 >= 4.5, "{name}: fg vs surface2 = {fg_sf2:.2} (< 4.5)");
+            assert!(muted_nav >= 4.5, "{name}: muted vs nav = {muted_nav:.2} (< 4.5)");
+            assert!(muted_sf2 >= 4.5, "{name}: muted vs surface2 = {muted_sf2:.2} (< 4.5)");
+            assert!(accent_sf2 >= 3.0, "{name}: accent vs surface2 = {accent_sf2:.2} (< 3.0)");
+            assert!(fg_proof >= 4.5, "{name}: fg vs proof_highlight_fill = {fg_proof:.2} (< 4.5)");
+            assert!(amber_comp >= 4.5, "{name}: amber vs card_composite_bg = {amber_comp:.2} (< 4.5)");
+            assert!(amber_sf >= 4.5, "{name}: amber vs surface = {amber_sf:.2} (< 4.5)");
+            assert!(seg_bg >= 3.0, "{name}: segmented_track_stroke vs bg = {seg_bg:.2} (< 3.0)");
+            assert!(seg_comp >= 3.0, "{name}: segmented_track_stroke vs card_composite_bg = {seg_comp:.2} (< 3.0)");
+            assert!(seg_nav >= 3.0, "{name}: segmented_track_stroke vs nav = {seg_nav:.2} (< 3.0)");
 
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);

@@ -2727,6 +2727,338 @@ pub fn styled_combo<T: PartialEq + Copy>(
     changed
 }
 
+/// Response returned by [`segmented`].
+pub struct SegmentedResponse {
+    pub clicked: Option<usize>,
+    pub hovered: Option<usize>,
+    #[cfg(test)]
+    pub response: Response,
+}
+
+/// Shared GPU-painted segmented control (zero `Frame::default().show`), with automatic
+/// compact fallback to a width-capped dropdown (or non-dimmed static pill when disabled).
+#[allow(clippy::too_many_arguments)]
+pub fn segmented(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    labels: &[&str],
+    tooltips: Option<&[&str]>,
+    selected: usize,
+    full_width: bool,
+    enabled: bool,
+) -> SegmentedResponse {
+    if labels.is_empty() {
+        let (_, rect) = ui.allocate_space(vec2(0.0, 0.0));
+        let _response = ui.interact(rect, ui.make_persistent_id(id), Sense::hover());
+        return SegmentedResponse {
+            clicked: None,
+            hovered: None,
+            #[cfg(test)]
+            response: _response,
+        };
+    }
+
+    let selected = selected.min(labels.len() - 1);
+    let font_id = FontId::proportional(12.5);
+    let min_seg_w = labels
+        .iter()
+        .map(|lbl| {
+            ui.fonts(|f| f.layout_no_wrap((*lbl).to_owned(), font_id.clone(), p.fg).size().x)
+                + 16.0
+        })
+        .fold(0.0_f32, f32::max);
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let needed_w = labels.len() as f32 * min_seg_w;
+    let height = ui.spacing().interact_size.y.max(28.0);
+    let track_stroke = p.segmented_track_stroke();
+
+    if needed_w <= avail_w {
+        let bar_w = if full_width { avail_w } else { needed_w };
+        let bar_id = ui.make_persistent_id(id);
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (_, rect) = ui.allocate_space(vec2(bar_w, height));
+        let mut resp = ui.interact(rect, bar_id, sense);
+
+        let seg_w = rect.width() / labels.len() as f32;
+        let mut clicked = None;
+        let mut hovered = None;
+
+        if enabled {
+            if resp.hovered() {
+                if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                    let idx = ((pos.x - rect.left()) / seg_w)
+                        .floor()
+                        .clamp(0.0, (labels.len() - 1) as f32) as usize;
+                    hovered = Some(idx);
+                }
+            }
+            if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let idx = ((pos.x - rect.left()) / seg_w)
+                        .floor()
+                        .clamp(0.0, (labels.len() - 1) as f32) as usize;
+                    clicked = Some(idx);
+                } else {
+                    clicked = Some(selected);
+                }
+            }
+            if resp.has_focus() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        resp.id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                    clicked = Some(selected.saturating_sub(1));
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                {
+                    clicked = Some((selected + 1).min(labels.len() - 1));
+                }
+            }
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if let Some(idx) = hovered {
+                if let Some(tip) = tooltips
+                    .and_then(|t| t.get(idx))
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                {
+                    resp = resp.on_hover_text(tip);
+                }
+            }
+        }
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            p.nav,
+            Stroke::new(1.0_f32, track_stroke),
+            StrokeKind::Inside,
+        );
+
+        for (idx, &label) in labels.iter().enumerate() {
+            let seg_rect = Rect::from_min_max(
+                pos2(rect.left() + idx as f32 * seg_w, rect.top()),
+                pos2(rect.left() + (idx + 1) as f32 * seg_w, rect.bottom()),
+            );
+            let is_selected = idx == selected;
+            let is_hovered = enabled && hovered == Some(idx);
+
+            if idx > 0 && idx != selected && idx - 1 != selected {
+                let x = seg_rect.left();
+                painter.line_segment(
+                    [pos2(x, rect.top() + 5.0), pos2(x, rect.bottom() - 5.0)],
+                    Stroke::new(1.0_f32, p.line_soft()),
+                );
+            }
+
+            if is_selected {
+                let inner_rect = seg_rect.shrink(2.0);
+                let stroke = if enabled {
+                    Stroke::new(1.0_f32, p.accent)
+                } else {
+                    Stroke::new(1.0_f32, track_stroke)
+                };
+                painter.rect(
+                    inner_rect,
+                    CornerRadius::same(5),
+                    p.surface2,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            } else if is_hovered {
+                painter.rect_filled(
+                    seg_rect.shrink(2.0),
+                    CornerRadius::same(5),
+                    blend(p.nav, p.surface2, 0.55),
+                );
+            }
+
+            let text_color = if is_selected && enabled {
+                p.fg
+            } else {
+                p.muted
+            };
+            painter.text(
+                seg_rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font_id.clone(),
+                text_color,
+            );
+        }
+
+        if enabled && resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                CornerRadius::same(8),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+        }
+
+        return SegmentedResponse {
+            clicked,
+            hovered,
+            #[cfg(test)]
+            response: resp,
+        };
+    }
+
+    // Compact fallback when equal-width segments exceed available width.
+    let selected_label = labels[selected];
+    if enabled {
+        let selected_tip = tooltips.and_then(|t| t.get(selected)).copied();
+        let mut clicked = None;
+        let mut hovered = None;
+        let combo_w = if full_width {
+            avail_w.max(80.0)
+        } else {
+            avail_w.min(220.0).max(80.0)
+        };
+        let _scope_res = ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(28.0);
+            bounded_combo(ui, id, selected_label, selected_tip, combo_w, |ui| {
+                for (idx, &lbl) in labels.iter().enumerate() {
+                    let mut item_resp =
+                        ui.selectable_label(idx == selected, RichText::new(lbl).size(12.5));
+                    if let Some(tip) = tooltips
+                        .and_then(|t| t.get(idx))
+                        .copied()
+                        .filter(|s| !s.is_empty())
+                    {
+                        item_resp = item_resp.on_hover_text(tip);
+                    }
+                    if item_resp.hovered() {
+                        hovered = Some(idx);
+                    }
+                    if item_resp.clicked() {
+                        clicked = Some(idx);
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+            })
+            .response
+        });
+        return SegmentedResponse {
+            clicked,
+            hovered,
+            #[cfg(test)]
+            response: _scope_res.inner,
+        };
+    }
+
+    // Disabled compact fallback: static non-dimmed pill (avoids egui's low-contrast alpha dimming).
+    let pill_w = if full_width {
+        avail_w.max(80.0)
+    } else {
+        let text_w = ui.fonts(|f| {
+            f.layout_no_wrap(selected_label.to_owned(), font_id.clone(), p.muted)
+                .size()
+                .x
+        });
+        (text_w + 24.0).min(avail_w.max(80.0))
+    };
+    let pill_id = ui.make_persistent_id(id);
+    let (_, rect) = ui.allocate_space(vec2(pill_w, height));
+    let _resp = ui.interact(rect, pill_id, Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        p.nav,
+        Stroke::new(1.0_f32, track_stroke),
+        StrokeKind::Inside,
+    );
+    let galley = ui.fonts(|f| {
+        let mut job = egui::text::LayoutJob::single_section(
+            selected_label.to_owned(),
+            egui::TextFormat::simple(font_id.clone(), p.muted),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (rect.width() - 16.0).max(16.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        f.layout_job(job)
+    });
+    let text_pos = pos2(
+        rect.left() + ((rect.width() - galley.size().x) * 0.5).max(8.0),
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, p.muted);
+    SegmentedResponse {
+        clicked: None,
+        hovered: None,
+        #[cfg(test)]
+        response: _resp,
+    }
+}
+
+/// Shared two-column preference row (stacks cleanly below 540 px) promoted verbatim from Settings.
+pub fn grouped_pref_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    subtitle: Option<&str>,
+    help: Option<&str>,
+    subtitle_color: Color32,
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.add_space(8.0);
+    let sub = subtitle.map(str::trim).filter(|s| !s.is_empty());
+    let narrow = ui.available_width() < 540.0;
+    if narrow {
+        ui.vertical(|ui| {
+            label_with_help(ui, p, title, 13.5, true, help);
+            if let Some(sub) = sub {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color)).wrap());
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                right(ui);
+            });
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+            let left_w = (ui.available_width() - 270.0).max(220.0);
+            let min_h = 28.0_f32;
+            let layout = if sub.is_some() {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Center)
+            };
+            ui.allocate_ui_with_layout(vec2(left_w, if sub.is_some() { 0.0 } else { min_h }), layout, |ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                label_with_help(ui, p, title, 13.5, true, help);
+                if let Some(sub) = sub {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color))
+                            .wrap(),
+                    );
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        });
+    }
+    ui.add_space(8.0);
+}
+
 pub struct VoicePickerItem<'a> {
     pub id: &'a str,
     pub label: &'a str,
@@ -4191,5 +4523,398 @@ mod tests {
                 theme
             );
         }
+    }
+
+    #[test]
+    fn segmented_control_supports_click_hover_keyboard_lock_disabled_and_compact_fallback() {
+        let p = ThemeId::ClassicBlueprint.palette();
+        let make_ctx = || {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let prop = fonts
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default();
+            for fam in ["semibold", "humanist", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+            ctx.set_fonts(fonts);
+            ctx
+        };
+
+        fn collect_rects(s: &Shape, out: &mut Vec<(Rect, Color32, Stroke)>) {
+            match s {
+                Shape::Rect(r) => out.push((r.rect, r.fill, r.stroke)),
+                Shape::Vec(v) => v.iter().for_each(|x| collect_rects(x, out)),
+                _ => {}
+            }
+        }
+        fn collect_texts(s: &Shape, out: &mut Vec<(Rect, String, Color32)>) {
+            match s {
+                Shape::Text(t) => {
+                    let color = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|sec| sec.format.color)
+                        .unwrap_or(t.override_text_color.unwrap_or(Color32::TRANSPARENT));
+                    out.push((
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                        t.galley.text().to_owned(),
+                        color,
+                    ));
+                }
+                Shape::Vec(v) => v.iter().for_each(|x| collect_texts(x, out)),
+                _ => {}
+            }
+        }
+
+        // 1. Wide (900 px): equal-width full_width=true + right-aligned full_width=false inside grouped_pref_row;
+        //    hover + click (including re-clicking the active segment).
+        let ctx = make_ctx();
+        let levels = ["Very casual", "Casual", "Neutral", "Formal", "Excited"];
+        let mut full_rect = Rect::NOTHING;
+        let mut compact_bar_rect = Rect::NOTHING;
+        let mut panel_right = 0.0_f32;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel_right = ui.max_rect().right();
+                    let sr = segmented(ui, &p, "seg_full", &levels, None, 2, true, true);
+                    full_rect = sr.response.rect;
+                    grouped_pref_row(
+                        ui,
+                        &p,
+                        "AI rewording",
+                        Some("All apps"),
+                        None,
+                        p.muted,
+                        |ui| {
+                            let sr2 = segmented(
+                                ui,
+                                &p,
+                                "seg_inline",
+                                &["Keep words", "Tighten"],
+                                None,
+                                0,
+                                false,
+                                true,
+                            );
+                            compact_bar_rect = sr2.response.rect;
+                        },
+                    );
+                });
+            },
+        );
+        assert!(full_rect.height() >= 28.0, "full_width segmented height {} < 28", full_rect.height());
+        assert!(full_rect.width() > 700.0, "full_width segmented did not fill width: {}", full_rect.width());
+        assert!(compact_bar_rect.height() >= 28.0, "inline segmented height {} < 28", compact_bar_rect.height());
+        assert!(
+            compact_bar_rect.right() <= panel_right + 1.0,
+            "right-aligned segmented overflowed right edge ({} > {})",
+            compact_bar_rect.right(),
+            panel_right
+        );
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+        let level_centers: Vec<f32> = levels
+            .iter()
+            .map(|lbl| {
+                texts
+                    .iter()
+                    .find(|(_, t, _)| t == lbl)
+                    .unwrap_or_else(|| panic!("missing segment label {lbl}"))
+                    .0
+                    .center()
+                    .x
+            })
+            .collect();
+        let expected_step = full_rect.width() / levels.len() as f32;
+        for w in level_centers.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(
+                (gap - expected_step).abs() < 2.0,
+                "segments must be equal-width (gap {gap:.1} vs expected {expected_step:.1})"
+            );
+        }
+
+        // Hover segment 3 ("Formal") and click active segment 2 ("Neutral").
+        let seg_w = full_rect.width() / levels.len() as f32;
+        let seg3_center = pos2(full_rect.left() + 3.5 * seg_w, full_rect.center().y);
+        let seg2_center = pos2(full_rect.left() + 2.5 * seg_w, full_rect.center().y);
+        let mut hovered_got = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                events: vec![egui::Event::PointerMoved(seg3_center)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_full", &levels, None, 2, true, true);
+                    hovered_got = sr.hovered;
+                });
+            },
+        );
+        assert_eq!(hovered_got, Some(3), "hovering segment 3 must report Some(3)");
+
+        let mut clicked_active = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(seg2_center),
+                    egui::Event::PointerButton {
+                        pos: seg2_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: seg2_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_full", &levels, None, 2, true, true);
+                    clicked_active = sr.clicked;
+                });
+            },
+        );
+        assert_eq!(
+            clicked_active,
+            Some(2),
+            "clicking active segment 2 must still return Some(2)"
+        );
+
+        // 2. Keyboard focus lock with neighboring focusable buttons: consecutive ArrowRight/ArrowLeft
+        //    must stay locked on the segmented bar and clamp at 0 / len - 1 returning clicked: Some(new_idx).
+        let kb_ctx = make_ctx();
+        let three = ["One", "Two", "Three"];
+        let mut selected_idx = 0usize;
+        let run_kb = |ctx: &egui::Context, events: Vec<egui::Event>, sel: usize| -> (Option<usize>, bool, Id) {
+            let mut got_clicked = None;
+            let mut has_focus = false;
+            let mut id_out = Id::NULL;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = ui.button("Before");
+                            let sr = segmented(ui, &p, "seg_kb", &three, None, sel, false, true);
+                            id_out = sr.response.id;
+                            has_focus = sr.response.has_focus();
+                            got_clicked = sr.clicked;
+                            let _ = ui.button("After");
+                        });
+                    });
+                },
+            );
+            (got_clicked, has_focus, id_out)
+        };
+        let (_, _, seg_id) = run_kb(&kb_ctx, vec![], selected_idx);
+        kb_ctx.memory_mut(|m| m.request_focus(seg_id));
+        // Frame to let focus settle and register set_focus_lock_filter.
+        let (_, focused0, _) = run_kb(&kb_ctx, vec![], selected_idx);
+        assert!(focused0, "segmented bar must hold keyboard focus");
+
+        let key_ev = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // ArrowRight: 0 -> 1 -> 2 -> clamp 2
+        for expected in [1usize, 2, 2] {
+            let (clk, focused, _) = run_kb(&kb_ctx, key_ev(egui::Key::ArrowRight), selected_idx);
+            assert!(focused, "focus must stay locked on segmented bar across ArrowRight");
+            assert_eq!(clk, Some(expected));
+            selected_idx = expected;
+        }
+        // ArrowLeft: 2 -> 1 -> 0 -> clamp 0
+        for expected in [1usize, 0, 0] {
+            let (clk, focused, _) = run_kb(&kb_ctx, key_ev(egui::Key::ArrowLeft), selected_idx);
+            assert!(focused, "focus must stay locked on segmented bar across ArrowLeft");
+            assert_eq!(clk, Some(expected));
+            selected_idx = expected;
+        }
+
+        // 3. Disabled segmented bar: selected segment renders in p.surface2 / p.muted (no accent border),
+        //    and suppresses click, hover, and arrow keys.
+        let dis_ctx = make_ctx();
+        let mut dis_rect = Rect::NOTHING;
+        let out_dis = dis_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_dis", &["Keep", "Remove"], None, 1, false, false);
+                    dis_rect = sr.response.rect;
+                });
+            },
+        );
+        let mut dis_rects = Vec::new();
+        let mut dis_texts = Vec::new();
+        out_dis.shapes.iter().for_each(|c| {
+            collect_rects(&c.shape, &mut dis_rects);
+            collect_texts(&c.shape, &mut dis_texts);
+        });
+        assert!(
+            dis_rects.iter().any(|(_, fill, stroke)| *fill == p.surface2 && stroke.color == p.segmented_track_stroke()),
+            "disabled selected segment must paint p.surface2 fill with segmented_track_stroke border"
+        );
+        assert!(
+            !dis_rects.iter().any(|(_, _, stroke)| stroke.color == p.accent),
+            "disabled segmented bar must not paint accent stroke"
+        );
+        assert!(
+            dis_texts.iter().any(|(_, t, c)| t == "Remove" && *c == p.muted),
+            "disabled selected label must render in p.muted"
+        );
+        let mut dis_clk = None;
+        let mut dis_hov = None;
+        let _ = dis_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(dis_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: dis_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: dis_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_dis", &["Keep", "Remove"], None, 1, false, false);
+                    dis_clk = sr.clicked;
+                    dis_hov = sr.hovered;
+                });
+            },
+        );
+        assert_eq!(dis_clk, None, "disabled segmented bar must suppress clicks");
+        assert_eq!(dis_hov, None, "disabled segmented bar must suppress hover");
+
+        // 4. Compact fallback (480 px at 1.6x zoom => 300 px logical width):
+        //    - enabled falls back to bounded_combo (height >= 28.0, fits inside viewport)
+        //    - disabled paints static non-dimmed pill (height >= 28.0, p.nav fill, p.segmented_track_stroke(), p.muted text, suppresses interaction)
+        let cmp_ctx = make_ctx();
+        let logical_w = 480.0 / 1.6;
+        let mut en_rect = Rect::NOTHING;
+        let mut dis_pill_rect = Rect::NOTHING;
+        let mut dis_pill_clk = None;
+        let mut dis_pill_hov = None;
+        let out_cmp = cmp_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(logical_w, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr_en = segmented(ui, &p, "seg_cmp_en", &levels, None, 2, true, true);
+                    en_rect = sr_en.response.rect;
+                    let sr_dis = segmented(ui, &p, "seg_cmp_dis", &levels, None, 3, true, false);
+                    dis_pill_rect = sr_dis.response.rect;
+                    dis_pill_clk = sr_dis.clicked;
+                    dis_pill_hov = sr_dis.hovered;
+                });
+            },
+        );
+        assert!(en_rect.height() >= 28.0, "compact enabled fallback height {} < 28", en_rect.height());
+        assert!(en_rect.right() <= logical_w + 1.0, "compact enabled fallback clipped ({} > {})", en_rect.right(), logical_w);
+        assert!(dis_pill_rect.height() >= 28.0, "compact disabled pill height {} < 28", dis_pill_rect.height());
+        assert!(dis_pill_rect.right() <= logical_w + 1.0, "compact disabled pill clipped ({} > {})", dis_pill_rect.right(), logical_w);
+        assert_eq!(dis_pill_clk, None);
+        assert_eq!(dis_pill_hov, None);
+
+        let mut cmp_rects = Vec::new();
+        let mut cmp_texts = Vec::new();
+        out_cmp.shapes.iter().for_each(|c| {
+            collect_rects(&c.shape, &mut cmp_rects);
+            collect_texts(&c.shape, &mut cmp_texts);
+        });
+        assert!(
+            cmp_rects.iter().any(|(r, fill, stroke)| {
+                (r.top() - dis_pill_rect.top()).abs() < 1.0
+                    && *fill == p.nav
+                    && stroke.color == p.segmented_track_stroke()
+            }),
+            "compact disabled fallback must paint non-dimmed static pill with p.nav fill and segmented_track_stroke"
+        );
+        assert!(
+            cmp_texts.iter().any(|(r, t, c)| {
+                r.center().y >= dis_pill_rect.top()
+                    && r.center().y <= dis_pill_rect.bottom()
+                    && t == "Formal"
+                    && *c == p.muted
+            }),
+            "compact disabled pill must display selected label 'Formal' in non-dimmed p.muted"
+        );
+        // Verify clicking the disabled compact pill also suppresses interaction.
+        let mut dis_pill_clk2 = None;
+        let mut dis_pill_hov2 = None;
+        let _ = cmp_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(logical_w, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(dis_pill_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: dis_pill_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: dis_pill_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = segmented(ui, &p, "seg_cmp_en", &levels, None, 2, true, true);
+                    let sr_dis = segmented(ui, &p, "seg_cmp_dis", &levels, None, 3, true, false);
+                    dis_pill_clk2 = sr_dis.clicked;
+                    dis_pill_hov2 = sr_dis.hovered;
+                });
+            },
+        );
+        assert_eq!(dis_pill_clk2, None, "compact disabled pill must suppress clicks");
+        assert_eq!(dis_pill_hov2, None, "compact disabled pill must suppress hover");
     }
 }

@@ -55,6 +55,16 @@ impl StyleCategory {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PersonalMessages => "Personal",
+            Self::WorkMessages => "Work",
+            Self::Email => "Email",
+            Self::CodeAndTechnical => "Code",
+            Self::Other => "Other",
+        }
+    }
+
     /// Map an active app name and optional browser title into a [`StyleCategory`].
     pub fn from_app(app_name: &str, browser_title: Option<&str>) -> Self {
         match classify_app_with_title(app_name, browser_title) {
@@ -108,6 +118,16 @@ impl StyleLevel {
         }
     }
 
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::VeryCasual => "Very casual",
+            Self::Casual => "Casual",
+            Self::Neutral => "Neutral",
+            Self::Formal => "Formal",
+            Self::Excited => "Excited",
+        }
+    }
+
     pub fn instruction(self) -> &'static str {
         match self {
             Self::VeryCasual => "Very casual chat style: relaxed lowercase starts, minimal punctuation, omit trailing periods on short replies, keep contractions.",
@@ -116,6 +136,17 @@ impl StyleLevel {
             Self::Formal => "Formal professional style: complete sentences, polished punctuation, avoid slang.",
             Self::Excited => "Warm, upbeat, enthusiastic tone with energetic phrasing and natural exclamation punctuation where fitting.",
         }
+    }
+}
+
+/// Default `(lowercase_start, drop_trailing_period, keep_contractions)` partner switches for a [`StyleLevel`].
+pub fn level_preset(level: StyleLevel) -> (bool, bool, bool) {
+    match level {
+        StyleLevel::VeryCasual => (true, true, true),
+        StyleLevel::Casual => (false, true, true),
+        StyleLevel::Neutral => (false, false, true),
+        StyleLevel::Formal => (false, false, false),
+        StyleLevel::Excited => (false, false, true),
     }
 }
 
@@ -203,6 +234,20 @@ impl CategoryStyleConfig {
             },
         }
     }
+
+    /// Enforce switch invariants forced by the active [`StyleLevel`].
+    pub fn normalize_forced_flags(&mut self) {
+        match self.level {
+            StyleLevel::VeryCasual => {
+                self.lowercase_start = true;
+                self.drop_trailing_period = true;
+            }
+            StyleLevel::Excited => {
+                self.drop_trailing_period = false;
+            }
+            StyleLevel::Casual | StyleLevel::Neutral | StyleLevel::Formal => {}
+        }
+    }
 }
 
 /// Persisted Style Profile & Writing Samples store (`%APPDATA%\Draftr\style.json`).
@@ -235,11 +280,14 @@ impl StyleProfileStore {
     pub fn normalize(&mut self) {
         let mut normalized = Vec::with_capacity(StyleCategory::ALL.len());
         for cat in StyleCategory::ALL {
-            if let Some(existing) = self.categories.iter().find(|c| c.category == cat).cloned() {
-                normalized.push(existing);
-            } else {
-                normalized.push(CategoryStyleConfig::default_for(cat));
-            }
+            let mut cfg = self
+                .categories
+                .iter()
+                .find(|c| c.category == cat)
+                .cloned()
+                .unwrap_or_else(|| CategoryStyleConfig::default_for(cat));
+            cfg.normalize_forced_flags();
+            normalized.push(cfg);
         }
         self.categories = normalized;
 
@@ -348,7 +396,9 @@ impl StyleProfileStore {
         if cfg.lowercase_start || cfg.level == StyleLevel::VeryCasual {
             prefs.push("prefer lowercase sentence starts");
         }
-        if cfg.drop_trailing_period || cfg.level == StyleLevel::VeryCasual {
+        if cfg.level != StyleLevel::Excited
+            && (cfg.drop_trailing_period || cfg.level == StyleLevel::VeryCasual)
+        {
             prefs.push("omit trailing period on short single-line replies");
         }
         if cfg.keep_contractions {
@@ -380,7 +430,7 @@ impl StyleProfileStore {
 
 /// Apply deterministic Tier-0 styling (0 MB VRAM, <1 ms) according to `config`:
 /// - Optional auto-cleanup (`Light` vocal fillers / `Medium` self-corrections + fillers)
-/// - Contraction preservation (or formal expansion when `level == Formal && !keep_contractions`)
+/// - Contraction preservation (or formal expansion when `!keep_contractions`)
 /// - Lowercase sentence start (`lowercase_start` or `VeryCasual`) preserving `"I"` / acronyms
 /// - Drop trailing period (`drop_trailing_period` or `VeryCasual`) preserving `...` / `?` / `!`
 /// - Exclamation tone for `StyleLevel::Excited`
@@ -404,8 +454,8 @@ pub fn apply_deterministic_style(text: &str, config: &CategoryStyleConfig) -> St
         return String::new();
     }
 
-    // 2. Contraction expansion ONLY when Formal and `keep_contractions` is explicitly false
-    if config.level == StyleLevel::Formal && !config.keep_contractions {
+    // 2. Contraction expansion whenever `keep_contractions` is false
+    if !config.keep_contractions {
         out = expand_common_contractions(&out);
     }
 
@@ -715,5 +765,73 @@ mod tests {
         assert!(block.contains("</writing_style_examples>"));
         // Embedded closing tag must be escaped/neutralized
         assert_eq!(block.matches("</writing_style_examples>").count(), 1);
+    }
+
+    #[test]
+    fn t2_contraction_honesty_forced_flags_and_excited_prompt_guard() {
+        // 1. keep_contractions = false expands contractions on non-Formal levels (e.g. Neutral)
+        let neutral_no_contractions = CategoryStyleConfig {
+            category: StyleCategory::Other,
+            level: StyleLevel::Neutral,
+            auto_cleanup: AutoCleanupLevel::Light,
+            lowercase_start: false,
+            drop_trailing_period: false,
+            keep_contractions: false,
+        };
+        assert_eq!(
+            apply_deterministic_style("Sounds good, I'll go.", &neutral_no_contractions),
+            "Sounds good, I will go."
+        );
+
+        // 2. normalize() clears drop_trailing_period on Excited and enforces VeryCasual flags
+        let mut store = StyleProfileStore::default();
+        {
+            let excited = store.config_for_mut(StyleCategory::Email);
+            excited.level = StyleLevel::Excited;
+            excited.drop_trailing_period = true;
+        }
+        {
+            let vc = store.config_for_mut(StyleCategory::PersonalMessages);
+            vc.level = StyleLevel::VeryCasual;
+            vc.lowercase_start = false;
+            vc.drop_trailing_period = false;
+        }
+        store.normalize();
+        let excited = store.config_for(StyleCategory::Email);
+        assert!(!excited.drop_trailing_period, "Excited must clear drop_trailing_period");
+        let vc = store.config_for(StyleCategory::PersonalMessages);
+        assert!(vc.lowercase_start && vc.drop_trailing_period, "VeryCasual must enforce forced flags");
+
+        // 3. build_style_prompt_block omits trailing-period instruction on Excited even if struct field was true
+        let mut excited_store = StyleProfileStore::default();
+        {
+            let cfg = excited_store.config_for_mut(StyleCategory::Other);
+            cfg.level = StyleLevel::Excited;
+            cfg.drop_trailing_period = true;
+        }
+        let block = excited_store.build_style_prompt_block(StyleCategory::Other);
+        assert!(
+            !block.contains("omit trailing period"),
+            "Excited prompt block must not instruct omitting trailing period: {block}"
+        );
+
+        // 4. level_preset, short_label, and display_label match spec
+        assert_eq!(level_preset(StyleLevel::VeryCasual), (true, true, true));
+        assert_eq!(level_preset(StyleLevel::Casual), (false, true, true));
+        assert_eq!(level_preset(StyleLevel::Neutral), (false, false, true));
+        assert_eq!(level_preset(StyleLevel::Formal), (false, false, false));
+        assert_eq!(level_preset(StyleLevel::Excited), (false, false, true));
+
+        assert_eq!(StyleCategory::PersonalMessages.short_label(), "Personal");
+        assert_eq!(StyleCategory::WorkMessages.short_label(), "Work");
+        assert_eq!(StyleCategory::Email.short_label(), "Email");
+        assert_eq!(StyleCategory::CodeAndTechnical.short_label(), "Code");
+        assert_eq!(StyleCategory::Other.short_label(), "Other");
+
+        assert_eq!(StyleLevel::VeryCasual.display_label(), "Very casual");
+        assert_eq!(StyleLevel::Casual.display_label(), "Casual");
+        assert_eq!(StyleLevel::Neutral.display_label(), "Neutral");
+        assert_eq!(StyleLevel::Formal.display_label(), "Formal");
+        assert_eq!(StyleLevel::Excited.display_label(), "Excited");
     }
 }
