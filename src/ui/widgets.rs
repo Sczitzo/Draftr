@@ -2924,7 +2924,7 @@ pub fn segmented(
         let combo_w = if full_width {
             avail_w.max(80.0)
         } else {
-            avail_w.min(220.0).max(80.0)
+            avail_w.clamp(80.0, 220.0)
         };
         let _scope_res = ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(28.0);
