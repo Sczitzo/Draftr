@@ -41,15 +41,15 @@ Open **Meetings** and choose **Start meeting** to capture your microphone and, i
 
 ### Prompt Lab
 
-Open **Prompt Lab**, then type or dictate a rough prompt. Use **Check** for feedback and add your own instructions in **Annotations** before you ask Draftr to revise the draft. Prompt checking and rewriting need a configured AI model.
+Open **Writing → Prompt Lab**, then type or dictate a rough prompt. Use **Check** for feedback and add your own instructions in **Annotations** before you ask Draftr to revise the draft. Prompt checking and rewriting need a configured AI model.
 
 ![Prompt Lab with a draft editor, a model selector, and an Annotations area for notes before an AI-assisted revision.](docs/images/readme/prompt-lab.png)
 
-### Transforms
+### Rewrite text
 
-Open **Transforms**, paste some text or choose **Try sample**, and highlight the passage you want to change. Choose **Edit selection** or right-click the highlight to pick an edit, then review the result in the draft. **Manage recipes** lets you change or save the instructions behind those edits.
+Open **Writing → Rewrite text**. Paste some text and highlight a passage, or choose **Try sample** to start with a selection. Choose **Edit selection** to open the recipe menu. **Manage recipes** lets you change or save the instructions behind those edits. AI rewrites use a local model. Your Rewrite draft stays available while Draftr is open.
 
-![The Transforms editor with the Try sample, Edit selection, and Manage recipes controls.](docs/images/readme/transforms.png)
+![The Rewrite text tab with Edit selection active above a sample email.](docs/images/readme/transforms.png)
 
 ### Command Mode
 
@@ -67,15 +67,21 @@ Choose **Ask screen** on **Home** or use its own shortcut, then ask about what i
 
 #### Dictionary and snippets
 
-Add names, technical terms, or spelling replacements in **Dictionary & snippets**. Save a spoken trigger such as “my sign-off” to insert a longer phrase while dictating.
+Choose **Open Dictionary** on **Home** or open **Dictionary & voice snippets** in **Settings → Voice & AI**. **Dictation Only** has a direct **Dictionary** tab. Add names, technical terms, or spelling replacements, or save a spoken trigger such as “my sign-off” to insert a longer phrase while dictating.
 
 ![Dictionary and snippets with tabs for switching between saved words and voice snippets, and fields for a heard word and its preferred spelling.](docs/images/readme/dictionary.png)
 
 #### Dictation tone
 
-Open **Settings → Voice & AI → Dictation tone** to compare five presets and pick a default for each writing context. Expand **Compare your own text** to try all five with your selected local cleanup model. Review the generated wording for changes in meaning. **Writing samples** is where you can add examples of your own writing.
+Open **Settings → Voice & AI → Dictation tone** to compare five presets and pick a default for each writing context. Expand **Compare your own text** to try all five with your selected local cleanup model. Review the generated wording for changes in meaning.
 
 ![Dictation tone in Voice & AI settings with five tone examples and a control to compare your own text.](docs/images/readme/style.png)
+
+#### Writing preferences
+
+Open **Settings → Voice & AI → Writing preferences** to save examples of your writing, adjust formatting, and choose an automatic cleanup level. This section uses the same writing context as **Dictation tone**.
+
+![Writing preferences expanded in Voice & AI, showing the shared context, writing samples, formatting, and cleanup controls.](docs/images/readme/writing-preferences.png)
 
 #### Insights and history
 

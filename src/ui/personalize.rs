@@ -12,12 +12,12 @@ use crate::transforms::TransformRecipe;
 use crate::ui::scratchpad_tasks::{close_icon_btn, filter_chip, icon_toggle_btn, painter_checkbox};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{
-    DictionaryTab, DictionaryUiState, SettingsSection, StyleUiState, TransformsUiState, UiAction, UiView,
+    DictionaryTab, DictionaryUiState, StyleUiState, TransformsUiState, UiAction, UiView,
     DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID, TRANSFORMS_INPUT_ID,
 };
 use eframe::egui::{
     self, vec2, Align, Color32, CornerRadius, Frame, Id, Key, Label, Layout,
-    Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    Margin, RichText, Sense, Stroke, TextEdit, Ui,
 };
 
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
@@ -227,6 +227,43 @@ pub fn snippet_format_label(fmt: SnippetFormat) -> &'static str {
 // ===========================================================================
 // 1. Transforms & Polish Screen
 // ===========================================================================
+
+pub fn rewrite_model_label(
+    settings: &crate::storage::Settings,
+    builtin_status: &crate::local_llm::LocalLlmStatus,
+    installed_ids: &std::collections::HashSet<String>,
+    ollama_models: Option<&[String]>,
+) -> String {
+    use crate::{local_llm, storage::LocalAiBackend};
+
+    let backend = settings.local_ai_backend;
+    let ollama_model = ollama_models.and_then(|models| {
+        super::settings::find_installed_ollama_model(models, &settings.local_model)
+    });
+    let builtin_model = local_llm::active_builtin_model_entry(settings, installed_ids)
+        .filter(|_| builtin_status.runtime_installed);
+    if let Some(model) = builtin_model {
+        if builtin_status.running && builtin_status.model_id.as_deref() == Some(model.id) {
+            return format!("On this device · Built-in AI · {} (running)", model.name);
+        }
+        if builtin_status.last_error.is_none() {
+            return format!("On this device · Built-in AI · {} (starts on demand)", model.name);
+        }
+        if let Some(ollama_model) = ollama_model.filter(|_| backend == LocalAiBackend::Auto) {
+            return format!("Built-in AI couldn’t start · Ollama available on this device · {ollama_model}");
+        }
+        return "Built-in AI couldn’t start · Check Settings → Voice & AI".to_owned();
+    }
+    if backend == LocalAiBackend::BuiltIn {
+        return "Built-in AI unavailable · Check Settings → Voice & AI".to_owned();
+    }
+
+    if let Some(model) = ollama_model {
+        format!("On this device · Ollama · {model}")
+    } else {
+        "Ollama model unavailable · Check Settings → Voice & AI".to_owned()
+    }
+}
 
 /// Render the one-page Transforms editor and its recipe management controls.
 pub fn render_transforms(
@@ -653,7 +690,7 @@ fn render_dictionary_tab(
             ui.label(RichText::new(err).size(12.0).color(p.rec));
         }
     });
-    view.tour_registry.register("dictionary.add", add_rect);
+    view.tour_registry.track_rect("dictionary.add", ui, add_rect);
 
     ui.add_space(10.0);
 
@@ -971,7 +1008,7 @@ fn render_snippets_tab(
             }
         });
     });
-    view.tour_registry.register("dictionary.add", form_rect);
+    view.tour_registry.track_rect("dictionary.add", ui, form_rect);
 
     ui.add_space(10.0);
 
@@ -1100,209 +1137,66 @@ pub fn append_snippet_variable(expansion: &mut String, variable: &str) {
 }
 
 // ===========================================================================
-// 3. Style & Writing Samples Screen
+// 3. Writing preferences
 // ===========================================================================
 
-/// Render the per-app Style Profile, Auto Cleanup, and Writing Samples screen.
-pub fn render_style(
+pub(super) fn render_writing_preferences(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    category: StyleCategory,
     state: &mut StyleUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Header
-    widgets::page_title_with_help(
-        ui,
-        p,
-        "Style & writing samples",
-        Some("Set formatting preferences and add examples of how you write."),
-    );
-    ui.add_space(10.0);
-
-    // 5 App Category tabs
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for cat in StyleCategory::ALL {
-            let count = view.style_profile.samples_for(cat).len();
-            let count_opt = (count > 0).then_some(count);
-            if filter_chip(ui, p, cat.label(), count_opt, None, state.selected_category == cat)
-                .clicked()
-            {
-                state.selected_category = cat;
-                state.error = None;
-            }
-        }
-    });
-    ui.add_space(12.0);
-
-    let category = state.selected_category;
     let cfg = view.style_profile.config_for(category);
-
-    let formatting_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Formatting preferences").strong().color(p.fg));
-            if widgets::secondary_btn(ui, p, "Open Dictation tone settings", true).clicked() {
-                actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
-            }
-        });
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
-            let mut lower = cfg.lowercase_start;
-            let mut drop_dot = cfg.drop_trailing_period;
-            let mut keep_c = cfg.keep_contractions;
-            let mut changed = false;
-
-            ui.horizontal(|ui| {
-                if widgets::pill_toggle(ui, p, &mut lower).changed() {
-                    changed = true;
-                }
-                ui.label(RichText::new("Lowercase start").size(12.2).color(p.muted));
-            });
-            ui.horizontal(|ui| {
-                if widgets::pill_toggle(ui, p, &mut drop_dot).changed() {
-                    changed = true;
-                }
-                ui.label(
-                    RichText::new("Drop trailing period")
-                        .size(12.2)
-                        .color(p.muted),
-                );
-            });
-            ui.horizontal(|ui| {
-                if widgets::pill_toggle(ui, p, &mut keep_c).changed() {
-                    changed = true;
-                }
-                ui.label(RichText::new("Keep contractions").size(12.2).color(p.muted));
-            });
-
-            if changed {
-                actions.push(UiAction::StyleSetFlags {
-                    category,
-                    lowercase_start: lower,
-                    drop_trailing_period: drop_dot,
-                    keep_contractions: keep_c,
-                });
-            }
-        });
-    });
-    view.tour_registry.register("style.cards", formatting_rect);
-
-    ui.add_space(12.0);
-
-    // Auto Cleanup Level 3-card strip (None / Light / Medium)
-    widgets::frame_titled(ui, p, "Auto Cleanup Level", None, false, |ui| {
-        let avail = ui.available_width();
-        let cols = if avail >= 480.0 { 3 } else { 1 };
-        let gap = 8.0_f32;
-        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(130.0);
-
-        let cards: [(AutoCleanupLevel, &str, &str); 3] = [
-            (
-                AutoCleanupLevel::None,
-                "None",
-                "Keep raw transcription verbatim with no automatic filler cleanup.",
-            ),
-            (
-                AutoCleanupLevel::Light,
-                "Light",
-                "Strip vocal fillers (um, uh) while preserving your exact wording.",
-            ),
-            (
-                AutoCleanupLevel::Medium,
-                "Medium",
-                "Remove fillers and apply spoken self-corrections automatically.",
-            ),
-        ];
-
-        for row in cards.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &(lvl, title, desc) in row {
-                    let selected = cfg.auto_cleanup == lvl;
-                    if render_selectable_blueprint_card(ui, p, title, desc, selected, card_w)
-                        .clicked()
-                        && !selected
-                    {
-                        actions.push(UiAction::StyleSetAutoCleanup {
-                            category,
-                            level: lvl,
-                        });
-                    }
-                }
-            });
-            if cols == 1 {
+    let samples = view.style_profile.samples_for(category);
+    if let Some(error) = &state.error {
+        ui.add(Label::new(RichText::new(error).size(12.0).color(p.rec)).wrap());
+        ui.add_space(4.0);
+    }
+    if !samples.is_empty() {
+        for (idx, sample) in samples.iter().enumerate() {
+            if idx > 0 {
                 ui.add_space(6.0);
             }
-        }
-    });
-
-    ui.add_space(12.0);
-
-    // Writing Samples panel
-    let samples = view.style_profile.samples_for(category);
-    let sample_focused = ui.ctx().memory(|m| m.has_focus(Id::new(STYLE_SAMPLE_ID)));
-
-    widgets::frame_titled_badge_help(
-        ui,
-        p,
-        "Writing Samples",
-        &format!("{}/{}", samples.len(), MAX_SAMPLES_PER_CATEGORY),
-        Some(p.accent),
-        Some("Add up to 5 short, authentic examples of how you write in this category. Draftr uses them locally to match your cadence, casing, and punctuation — never copying their content."),
-        sample_focused,
-        |ui| {
-            if !samples.is_empty() {
-                for (idx, sample) in samples.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(6.0);
-                    }
-                    Frame::default()
-                        .fill(p.bg)
-                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_top(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                    if close_icon_btn(ui, p, "Delete writing sample").clicked() {
-                                        actions.push(UiAction::StyleRemoveSample(sample.id));
-                                    }
-                                    let text_w = (ui.available_width() - 6.0).max(100.0);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(text_w, 0.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(text_w);
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(&sample.text)
-                                                        .size(12.8)
-                                                        .color(p.fg),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} chars",
-                                                    sample.text.chars().count()
-                                                ))
-                                                .size(11.0)
-                                                .color(p.faint),
-                                            );
-                                        },
+            Frame::default()
+                .fill(p.bg)
+                .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if close_icon_btn(ui, p, "Delete writing sample").clicked() {
+                                actions.push(UiAction::StyleRemoveSample(sample.id));
+                            }
+                            let text_w = (ui.available_width() - 6.0).max(100.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(text_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(text_w);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&sample.text)
+                                                .size(12.8)
+                                                .color(p.fg),
+                                        )
+                                        .wrap(),
                                     );
-                                });
-                            });
+                                },
+                            );
                         });
-                }
-                ui.add_space(10.0);
-            }
+                    });
+                });
+        }
+    }
 
-            if samples.len() < MAX_SAMPLES_PER_CATEGORY {
+    if samples.len() < MAX_SAMPLES_PER_CATEGORY {
+        egui::CollapsingHeader::new("Add a writing sample")
+            .id_salt("writing_preferences_add_sample")
+            .show(ui, |ui| {
                 let char_count = state.new_sample_text.chars().count();
                 let over_limit = char_count > MAX_SAMPLE_CHARS;
                 let counter_col = if over_limit {
@@ -1361,22 +1255,74 @@ pub fn render_style(
                         }
                     });
                 }
-            } else {
-                ui.label(
-                    RichText::new(
-                        "You have reached the 5-sample limit for this category. Remove one above to add another.",
-                    )
-                    .size(12.2)
-                    .color(p.muted),
-                );
-            }
+            });
+    } else {
+        ui.add(Label::new(RichText::new(
+            "You have reached the 5-sample limit for this context. Remove one above to add another.",
+        ).size(12.2).color(p.muted)).wrap());
+    }
 
-            if let Some(err) = &state.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).size(12.0).color(p.rec));
+    ui.add_space(6.0);
+    ui.label(RichText::new("Formatting preferences").strong().color(p.fg));
+    let mut lower = cfg.lowercase_start;
+    let mut drop_dot = cfg.drop_trailing_period;
+    let mut keep_contractions = cfg.keep_contractions;
+    for (label, help, value) in [
+        ("Lowercase start", "Prefer a lowercase start. Very casual tone already does this.", &mut lower),
+        ("Drop trailing period", "Prefer omitting the final period on short, single-line replies.", &mut drop_dot),
+        ("Keep contractions", "Prefer forms like “don’t.” Formal tone can expand common contractions when this is off.", &mut keep_contractions),
+    ] {
+        ui.horizontal(|ui| {
+            let label = ui.label(RichText::new(label).color(p.fg)).on_hover_text(help);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::pill_toggle(ui, p, value).labelled_by(label.id).on_hover_text(help);
+            });
+        });
+    }
+    if (lower, drop_dot, keep_contractions)
+        != (cfg.lowercase_start, cfg.drop_trailing_period, cfg.keep_contractions)
+    {
+        actions.push(UiAction::StyleSetFlags {
+            category,
+            lowercase_start: lower,
+            drop_trailing_period: drop_dot,
+            keep_contractions,
+        });
+    }
+
+    widgets::hline_soft(ui, p);
+    let choices = [
+        (AutoCleanupLevel::None, "None"),
+        (AutoCleanupLevel::Light, "Light"),
+        (AutoCleanupLevel::Medium, "Medium"),
+    ];
+    let current = match cfg.auto_cleanup {
+        AutoCleanupLevel::None => "None",
+        AutoCleanupLevel::Light => "Light",
+        AutoCleanupLevel::Medium => "Medium",
+    };
+    let detail = "Applies during basic formatting. None skips this step. Light checks for fillers such as “um” and “uh.” Medium also checks for spoken corrections, which earlier cleanup may already handle.";
+    ui.horizontal(|ui| {
+        widgets::label_with_help(ui, p, "Auto Cleanup Level", 13.0, false, Some(detail));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut level = cfg.auto_cleanup;
+            let cleanup = widgets::bounded_combo(
+                ui, "writing_preferences_cleanup", current, None, 96.0, |ui| {
+                    for (choice, label) in choices {
+                        ui.selectable_value(&mut level, choice, label);
+                    }
+                },
+            );
+            cleanup.response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::ComboBox, ui.is_enabled(), format!("Auto Cleanup Level, {current}"),
+                )
+            });
+            if level != cfg.auto_cleanup {
+                actions.push(UiAction::StyleSetAutoCleanup { category, level });
             }
-        },
-    );
+        });
+    });
 }
 
 fn find_importable_history_sample(
@@ -1400,75 +1346,6 @@ fn find_importable_history_sample(
     })
 }
 
-fn render_selectable_blueprint_card(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    desc: &str,
-    selected: bool,
-    width: f32,
-) -> egui::Response {
-    let fill = if selected {
-        blend(p.surface, p.accent, if p.dark { 0.16 } else { 0.09 })
-    } else {
-        p.bg
-    };
-    let stroke = if selected {
-        Stroke::new(1.5_f32, p.accent)
-    } else {
-        Stroke::new(1.0_f32, p.line_soft())
-    };
-    let inner_w = (width - 22.0).max(100.0);
-
-    let frame_resp = widgets::vframe(
-        ui,
-        Frame::default()
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(11, 9)),
-        |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.set_min_height(66.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(title)
-                        .size(13.5)
-                        .strong()
-                        .color(if selected { p.accent } else { p.fg }),
-                );
-                if selected {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (cr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        widgets::draw_icon(ui.painter(), cr, Icon::Check, p.accent);
-                    });
-                }
-            });
-            ui.add_space(4.0);
-            ui.add(Label::new(RichText::new(desc).size(11.8).color(p.muted)).wrap());
-        },
-    )
-    .response;
-
-    let hit = ui
-        .interact(
-            frame_resp.rect,
-            Id::new(("cleanup_level_card", title)),
-            Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if hit.has_focus() {
-        ui.painter().rect_stroke(
-            frame_resp.rect.expand(2.0),
-            CornerRadius::same(12),
-            Stroke::new(2.0_f32, p.accent),
-            StrokeKind::Outside,
-        );
-    }
-    hit
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,6 +1366,43 @@ mod tests {
         } else {
             ((s + 0.055) / 1.055).powf(2.4)
         }
+    }
+
+    #[test]
+    fn rewrite_model_label_distinguishes_start_failure_from_running_and_idle() {
+        use crate::{local_llm::LOCAL_LLM_CATALOG, storage::LocalAiBackend};
+
+        let model = &LOCAL_LLM_CATALOG[0];
+        let installed = [model.id.to_owned()].into_iter().collect();
+        let ollama = ["qwen:test".to_owned()];
+        let mut settings = Settings {
+            local_ai_backend: LocalAiBackend::Auto,
+            local_ai_model_id: model.id.to_owned(),
+            local_model: ollama[0].clone(),
+            ..Default::default()
+        };
+        let mut status = test_stores().local_llm_status.clone();
+        status.runtime_installed = true;
+        status.last_error = Some("internal runtime error details".into());
+
+        let label = rewrite_model_label(&settings, &status, &installed, Some(&ollama));
+        assert!(label.contains("couldn’t start"), "{label}");
+        assert!(label.contains("Ollama available") && label.contains(&ollama[0]), "{label}");
+        assert!(!label.contains("internal runtime error details"), "{label}");
+        let label = rewrite_model_label(&settings, &status, &installed, None);
+        assert!(label.contains("couldn’t start") && !label.contains("Ollama available"), "{label}");
+
+        settings.local_ai_backend = LocalAiBackend::BuiltIn;
+        let label = rewrite_model_label(&settings, &status, &installed, Some(&ollama));
+        assert!(label.contains("couldn’t start") && !label.contains("Ollama"), "{label}");
+
+        status.last_error = None;
+        let label = rewrite_model_label(&settings, &status, &installed, None);
+        assert!(label.contains("starts on demand") && label.contains(model.name), "{label}");
+        status.running = true;
+        status.model_id = Some(model.id.to_owned());
+        let label = rewrite_model_label(&settings, &status, &installed, None);
+        assert!(label.contains("running") && label.contains(model.name), "{label}");
     }
 
     fn contrast(a: Color32, b: Color32) -> f64 {
@@ -1754,9 +1668,10 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
                         render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                         render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
-                        render_style(ui, &p, &view, &mut style_ui, &mut actions);
+                        render_writing_preferences(ui, &p, &view, StyleCategory::Other, &mut style_ui, &mut actions);
                     });
                 },
             );
@@ -1768,10 +1683,6 @@ mod tests {
             assert!(
                 tour_registry.rect_of("dictionary.add").is_some(),
                 "dictionary.add tour anchor missing at width={width}"
-            );
-            assert!(
-                tour_registry.rect_of("style.cards").is_some(),
-                "style.cards tour anchor missing at width={width}"
             );
         }
 
@@ -1844,6 +1755,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
                     render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                     render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
                 });

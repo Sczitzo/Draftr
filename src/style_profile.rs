@@ -10,7 +10,7 @@ use crate::storage::{self, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const STYLE_FILENAME: &str = "style.json";
+pub(crate) const STYLE_FILENAME: &str = "style.json";
 /// Maximum number of writing samples retained per [`StyleCategory`].
 pub const MAX_SAMPLES_PER_CATEGORY: usize = 5;
 /// Maximum length (in Unicode scalar values) of a single writing sample.

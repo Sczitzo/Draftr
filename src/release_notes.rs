@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.9.0",
+        date: "December 2026",
+        summary: "Rewrite text and Prompt Lab share the Writing workspace, and narrow windows widen when the sidebar opens",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Writing workspace",
+                detail: "Switch between Rewrite text and Prompt Lab while keeping both drafts. Try sample loads a selected passage so you can open the recipe menu.",
+            },
+            ReleaseHighlight {
+                title: "Writing preferences in Voice & AI",
+                detail: "Find saved writing samples, formatting, cleanup, and the Dictionary link in Settings. Dictation Only keeps its own Dictionary tab.",
+            },
+            ReleaseHighlight {
+                title: "Sidebar and Windows icons",
+                detail: "Expand the sidebar to widen a narrow window. The Classic Voice Ring and theme-colored icons are available in Appearance.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.8.0",
         date: "December 2026",
         summary: "Compare five dictation tones in Settings and preview your own text with your selected local model",

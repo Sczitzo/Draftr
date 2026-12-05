@@ -62,7 +62,7 @@ pub fn render_settings(
     let matching: Vec<SettingsSection> = visible_sections
         .iter()
         .copied()
-        .filter(|&sec| section_matches(sec, &query))
+        .filter(|&sec| section_matches(sec, &query, view.settings.dictation_only))
         .collect();
 
     if !query.is_empty() && !matching.is_empty() && !matching.contains(&state.section) {
@@ -157,11 +157,7 @@ pub fn render_settings(
 
     ui.add_space(10.0);
 
-    if state.section == SettingsSection::VoiceAi
-        && !view.settings.dictation_only
-        && (query.is_empty() || matching.contains(&SettingsSection::VoiceAi))
-    {
-        let ai = resolve_active_ai_summary(view);
+    if writing_settings_visible(state.section, view.settings.dictation_only, &query) {
         let tone_width = avail_w.min(680.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -169,7 +165,9 @@ pub fn render_settings(
             ui.allocate_ui_with_layout(vec2(tone_width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(tone_width);
                 ui.set_max_width(tone_width);
-                render_dictation_tone(ui, p, view, &ai, &mut state.tone_comparison, actions);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().interact_size.y = 24.0;
+                render_writing_settings(ui, p, view, state, actions);
             });
         });
         ui.add_space(12.0);
@@ -194,15 +192,26 @@ pub fn render_settings(
     ui.add_space(16.0);
 }
 
-fn section_matches(section: SettingsSection, query_lower: &str) -> bool {
+pub(crate) fn writing_settings_visible(section: SettingsSection, dictation_only: bool, query_lower: &str) -> bool {
+    section == SettingsSection::VoiceAi
+        && !dictation_only
+        && section_matches(section, query_lower, dictation_only)
+}
+
+fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: bool) -> bool {
     if query_lower.is_empty() {
         return true;
     }
     let label = section.label().to_ascii_lowercase();
     let keywords = section.keywords().to_ascii_lowercase();
+    let writing_keywords = if section == SettingsSection::VoiceAi && !dictation_only {
+        "writing preferences saved samples lowercase start drop trailing period keep contractions auto cleanup level"
+    } else {
+        ""
+    };
     query_lower
         .split_whitespace()
-        .all(|tok| label.contains(tok) || keywords.contains(tok))
+        .all(|tok| label.contains(tok) || keywords.contains(tok) || writing_keywords.contains(tok))
 }
 
 fn render_workbench_tab(
@@ -2884,6 +2893,122 @@ fn render_ollama_offline_callout(
         });
 }
 
+fn render_writing_settings(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.writing_preferences_open {
+        let category = state.tone_comparison.category;
+        let level = view.style_profile.config_for(category).level;
+        let summary = format!("{} · {}", category.label(), level.label());
+        let (rect, clicked) = writing_disclosure(ui, p, "Dictation tone", &summary, false);
+        view.tour_registry.register("settings.dictation_tone", rect);
+        if clicked {
+            state.writing_preferences_open = false;
+        }
+    } else {
+        let ai = resolve_active_ai_summary(view);
+        render_dictation_tone(ui, p, view, &ai, &mut state.tone_comparison, actions);
+    }
+
+    ui.add_space(4.0);
+    let (rect, clicked) = writing_disclosure(
+        ui, p, "Writing preferences", "Samples, formatting and automatic cleanup",
+        state.writing_preferences_open,
+    );
+    let target = "settings.writing_preferences";
+    if view.tour_registry.requested_reveal() == Some(target) && ui.clip_rect().contains_rect(rect) {
+        view.tour_registry.clear_reveal();
+    }
+    view.tour_registry.track_rect(target, ui, rect);
+    if clicked {
+        if state.writing_preferences_open {
+            state.writing_preferences_open = false;
+        } else {
+            actions.push(UiAction::OpenWritingPreferences);
+        }
+    }
+    if state.writing_preferences_open {
+        ui.add_space(4.0);
+        grouped_sheet_card(ui, p, |ui| {
+            ui.add_space(3.0);
+            render_writing_context(ui, p, "Saved writing samples", &mut state.tone_comparison, actions);
+            personalize::render_writing_preferences(
+                ui,
+                p,
+                view,
+                state.tone_comparison.category,
+                &mut state.writing_preferences,
+                actions,
+            );
+        });
+    }
+    ui.add_space(4.0);
+    render_dictionary_link(ui, p, view, actions);
+}
+
+fn writing_disclosure(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    detail: &str,
+    open: bool,
+) -> (egui::Rect, bool) {
+    let mut clicked = false;
+    let card = ui.scope(|ui| {
+        grouped_sheet_card(ui, p, |ui| {
+            let toggle = widgets::disclosure_btn(ui, p, title, open, 14.0, true, p.fg);
+            toggle.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), open, title)
+            });
+            if toggle.has_focus() {
+                ui.painter().rect_stroke(
+                    toggle.rect, CornerRadius::same(4), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside,
+                );
+            }
+            clicked = toggle.clicked();
+            ui.add(egui::Label::new(RichText::new(detail).size(11.8).color(p.muted)).wrap());
+        });
+    });
+    (card.response.rect, clicked)
+}
+
+fn render_writing_context(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    state: &mut ToneComparisonUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(16.0).strong().color(p.fg));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let context_label = state.category.label();
+            let context = widgets::bounded_combo(
+                ui, "dictation_tone_context", context_label, Some(context_label), 142.0, |ui| {
+                    let mut changed = false;
+                    for category in StyleCategory::ALL {
+                        changed |= ui.selectable_value(&mut state.category, category, category.label()).changed();
+                    }
+                    changed
+                },
+            );
+            context.response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::ComboBox, ui.is_enabled(), format!("Writing context, {}", state.category.label()),
+                )
+            });
+            if context.inner == Some(true) {
+                state.clear_results();
+                actions.push(UiAction::CancelToneComparison);
+            }
+        });
+    });
+}
+
 fn render_dictation_tone(
     ui: &mut Ui,
     p: &Palette,
@@ -2895,24 +3020,7 @@ fn render_dictation_tone(
     let card = ui.scope(|ui| {
         grouped_sheet_card(ui, p, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Dictation tone").size(16.0).strong().color(p.fg));
-                ui.add_space(8.0);
-                let contexts = StyleCategory::ALL.map(|cat| (cat, cat.label()));
-                let context_label = state.category.label();
-                if widgets::styled_combo(
-                    ui,
-                    "dictation_tone_context",
-                    &mut state.category,
-                    context_label,
-                    152.0,
-                    &contexts,
-                ) {
-                    state.clear_results();
-                    actions.push(UiAction::CancelToneComparison);
-                }
-            });
-            ui.label(RichText::new("Choose the default tone for this context.").size(11.8).color(p.muted));
+            render_writing_context(ui, p, "Dictation tone", state, actions);
             ui.add_space(4.0);
 
             let selected_level = view.style_profile.config_for(state.category).level;
@@ -3540,37 +3648,44 @@ fn render_voice_ai(
                 }
             }
 
-            ui.add_space(14.0);
-
-            // ===============================================================
-            // Section 3: Dictionary & voice snippets
-            // ===============================================================
-            let word_count = view.dictionary.entries.len();
-            let snip_count = view.settings.snippets.len();
-            let word_lbl = if word_count == 1 { "word" } else { "words" };
-            let snip_lbl = if snip_count == 1 { "snippet" } else { "snippets" };
-            let dict_desc = format!("{word_count} custom {word_lbl} · {snip_count} voice {snip_lbl}");
-            grouped_sheet_card(ui, p, |ui| {
-                grouped_pref_row(
-                    ui,
-                    p,
-                    "Dictionary & voice snippets",
-                    Some(&dict_desc),
-                    Some("Add custom names, spellings, and spoken snippet shortcuts."),
-                    p.muted,
-                    |ui| {
-                        if widgets::secondary_btn(ui, p, "Open", true).clicked() {
-                            actions.push(UiAction::GoPage(Page::Dictionary));
-                        }
-                    },
-                );
-            });
+            if view.settings.dictation_only {
+                ui.add_space(14.0);
+                render_dictionary_link(ui, p, view, actions);
+            }
         });
     });
 
     if state.voice_modal != 0 {
         render_voice_modals(ui.ctx(), p, view, state, actions);
     }
+}
+
+fn render_dictionary_link(ui: &mut Ui, p: &Palette, view: &UiView<'_>, actions: &mut Vec<UiAction>) {
+    let word_count = view.dictionary.entries.len();
+    let snip_count = view.settings.snippets.len();
+    let word_label = if word_count == 1 { "word" } else { "words" };
+    let snip_label = if snip_count == 1 { "snippet" } else { "snippets" };
+    let detail = format!("{word_count} custom {word_label} · {snip_count} voice {snip_label}");
+    grouped_sheet_card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                widgets::label_with_help(
+                    ui, p, "Dictionary & voice snippets", 13.5, true,
+                    Some("Add custom names, spellings, and spoken snippet shortcuts."),
+                );
+                ui.label(RichText::new(detail).size(11.8).color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let open = widgets::secondary_btn(ui, p, "Open", true);
+                open.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Open Dictionary & voice snippets")
+                });
+                if open.clicked() {
+                    actions.push(UiAction::GoPage(Page::Dictionary));
+                }
+            });
+        });
+    });
 }
 
 fn builtin_rec_tag(id: &str) -> Option<&'static str> {
@@ -4861,7 +4976,7 @@ fn render_appearance(
                 Some("Keep the left navigation rail in compact icon mode to maximize canvas width (toggle anytime with Ctrl+B)."),
                 &mut sidebar_collapsed,
             ) {
-                actions.push(UiAction::ToggleSidebarCollapsed);
+                actions.push(UiAction::SetSidebarCollapsed(sidebar_collapsed));
             }
         }
     });
@@ -6775,18 +6890,22 @@ mod tests {
             "call auto detect",
         ] {
             assert!(
-                section_matches(SettingsSection::Integrations, query),
+                section_matches(SettingsSection::Integrations, query, false),
                 "SettingsSection::Integrations must match search query {query:?}"
             );
         }
-        assert!(section_matches(SettingsSection::VoiceAi, "llama server"));
-        assert!(section_matches(SettingsSection::VoiceAi, "vram unload"));
-        assert!(section_matches(SettingsSection::VoiceAi, "dictation tone"));
-        assert!(section_matches(SettingsSection::VoiceAi, "compare your own text"));
-        assert!(section_matches(SettingsSection::General, "mouse button"));
-        assert!(section_matches(SettingsSection::General, "stacked messages"));
-        assert!(section_matches(SettingsSection::Appearance, "screen share"));
-        assert!(section_matches(SettingsSection::Appearance, "creator mode"));
+        assert!(section_matches(SettingsSection::VoiceAi, "llama server", false));
+        assert!(section_matches(SettingsSection::VoiceAi, "vram unload", false));
+        assert!(section_matches(SettingsSection::VoiceAi, "dictation tone", false));
+        assert!(section_matches(SettingsSection::VoiceAi, "compare your own text", false));
+        for query in ["writing preferences", "samples", "formatting", "auto cleanup level"] {
+            assert!(section_matches(SettingsSection::VoiceAi, query, false), "{query}");
+        }
+        assert!(!section_matches(SettingsSection::VoiceAi, "writing preferences", true));
+        assert!(section_matches(SettingsSection::General, "mouse button", false));
+        assert!(section_matches(SettingsSection::General, "stacked messages", false));
+        assert!(section_matches(SettingsSection::Appearance, "screen share", false));
+        assert!(section_matches(SettingsSection::Appearance, "creator mode", false));
     }
 
     #[test]
@@ -8832,6 +8951,8 @@ mod tests {
                         assert!(joined.contains("AI writing cleanup"));
                         assert!(joined.contains("AI model"));
                         assert!(joined.contains("Dictionary & voice snippets"));
+                        assert!(!joined.contains("Dictation tone"));
+                        assert!(!joined.contains("Writing preferences"));
                         assert!(!joined.contains("Auto-match by app"));
                     }
                     SettingsSection::Appearance => {

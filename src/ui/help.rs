@@ -37,8 +37,8 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
     FeatureJumpItem {
         group: "Core Workflow",
         title: "Prompt Lab",
-        body: "Dictate rough thoughts, right-drag any phrase to annotate, score prompt readiness, and compare revisions side-by-side.",
-        anchor_id: "lab.editor",
+        body: "Open Writing → Prompt Lab to draft, annotate, check readiness, and refine a prompt.",
+        anchor_id: "writing.tabs",
         icon: Icon::Lab,
     },
     FeatureJumpItem {
@@ -64,16 +64,23 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
     },
     FeatureJumpItem {
         group: "Personalization & Power Tools",
-        title: "Transforms & Style",
-        body: "Run one-click polish recipes (or auto-apply per app) and teach Draftr your authentic cadence with per-app Writing Samples.",
-        anchor_id: "nav.transforms",
+        title: "Rewrite text",
+        body: "Open Writing → Rewrite text, select a passage, and use a recipe or dictate an editing instruction.",
+        anchor_id: "transforms.grid",
         icon: Icon::Transforms,
+    },
+    FeatureJumpItem {
+        group: "Personalization & Power Tools",
+        title: "Writing preferences",
+        body: "In Voice & AI, add writing samples and set formatting and automatic cleanup for each context.",
+        anchor_id: "settings.writing_preferences",
+        icon: Icon::Style,
     },
     FeatureJumpItem {
         group: "Personalization & Power Tools",
         title: "Dictionary & Snippets",
         body: "Fix recurring names or jargon deterministically, approve auto-learned edit suggestions, and expand dynamic or rich HTML snippets.",
-        anchor_id: "nav.dictionary",
+        anchor_id: "dictionary.add",
         icon: Icon::Dictionary,
     },
     FeatureJumpItem {
@@ -632,7 +639,7 @@ mod tests {
 
     #[test]
     fn help_quick_jump_anchors_resolve_in_tour_and_deeplink_parser() {
-        assert_eq!(FEATURE_JUMP_DIRECTORY.len(), 9);
+        assert_eq!(FEATURE_JUMP_DIRECTORY.len(), 10);
         for item in FEATURE_JUMP_DIRECTORY {
             // Every anchor must pass the strict draftr://tour/spotlight/<id> allowlist parser
             let uri = format!("draftr://tour/spotlight/{}", item.anchor_id);
