@@ -357,6 +357,15 @@ enum FocusedDraftrField {
     MeetingsSearch,
 }
 
+struct ScratchpadTransform {
+    note_id: u64,
+    recipe_id: String,
+    recipe_prompt: String,
+    note_text: String,
+    draft_id: u64,
+    draft_text: String,
+}
+
 #[derive(Clone)]
 enum PCmd {
     Go(Page),
@@ -497,6 +506,8 @@ pub struct DraftrApp {
     lab_draft_save_error: Option<String>,
     pending_claude_model: Option<(String, DebouncedEdit)>,
     active_lab_job: Option<ActiveLabJob>,
+    #[cfg(test)]
+    lab_test_dispatches: Option<Vec<(storage::PromptProvider, StageKind, bool)>>,
     lab_app_context: Option<String>,
     lab_metrics: VecDeque<LabStageMetric>,
     storage_warnings: Vec<String>,
@@ -531,6 +542,7 @@ pub struct DraftrApp {
     tasks_store: TaskStore,
     unified_tasks: Vec<UnifiedTask>,
     transforms: TransformStore,
+    scratchpad_transform: Option<ScratchpadTransform>,
     transform_run: TransformRunState,
     last_transform_run_ver: u64,
     style_profile: StyleProfileStore,
@@ -945,6 +957,8 @@ impl DraftrApp {
             lab_draft_save_error: None,
             pending_claude_model: None,
             active_lab_job: None,
+            #[cfg(test)]
+            lab_test_dispatches: None,
             lab_app_context,
             lab_metrics: VecDeque::new(),
             storage_warnings,
@@ -985,6 +999,7 @@ impl DraftrApp {
             tasks_store,
             unified_tasks,
             transforms: transforms_store,
+            scratchpad_transform: None,
             transform_run: TransformRunState::default(),
             last_transform_run_ver: 0,
             style_profile,
@@ -1938,7 +1953,10 @@ impl DraftrApp {
         let (provider, model) = cleanup::prompt_route(&settings, checking);
         let model = model.to_owned();
         let id = request.id;
-        if self.preview() {
+        let skip_preview_request = self.preview();
+        #[cfg(test)]
+        let skip_preview_request = skip_preview_request && self.lab_test_dispatches.is_none();
+        if skip_preview_request {
             self.workspace.finish_local(
                 id,
                 Err("Sample mode skips AI model requests.".into()),
@@ -1976,6 +1994,11 @@ impl DraftrApp {
             stream_chars: stream_chars.clone(),
             json_output: request.json_output,
         });
+        #[cfg(test)]
+        if let Some(dispatches) = self.lab_test_dispatches.as_mut() {
+            dispatches.push((provider, request.stage, settings.cloud_enabled));
+            return true;
+        }
         let started = std::thread::Builder::new().name("prompt-lab".into()).spawn(move || {
             let mut last_repaint = Instant::now();
             let mut on_chunk = |chunk: &str| {
@@ -2132,13 +2155,17 @@ impl DraftrApp {
     }
 
     fn sync_selected_scratchpad_editor(&mut self) {
-        if let Some(id) = self.scratchpad_ui.selected_note_id {
-            if let Some(note) = self.scratchpad.get(id) {
-                self.scratchpad_ui.editor_title = note.title.clone();
-                self.scratchpad_ui.editor_body = note.body.clone();
-                self.scratchpad_ui.dirty = false;
-                return;
-            }
+        let selected = self.scratchpad_ui.selected_note_id.and_then(|id| self.scratchpad.get(id));
+        if self.scratchpad_transform.as_ref().is_some_and(|pending| {
+            selected.is_none_or(|note| note.id != pending.note_id)
+        }) {
+            self.scratchpad_transform = None;
+        }
+        if let Some(note) = selected {
+            self.scratchpad_ui.editor_title = note.title.clone();
+            self.scratchpad_ui.editor_body = note.body.clone();
+            self.scratchpad_ui.dirty = false;
+            return;
         }
         self.scratchpad_ui.selected_note_id = self.scratchpad.notes.first().map(|n| n.id);
         if let Some(note) = self.scratchpad.notes.first() {
@@ -2311,6 +2338,7 @@ impl DraftrApp {
         self.desk_more_open = false;
         self.compact_more_open = false;
         if self.page != next {
+            self.scratchpad_transform = None;
             self.settings_ui.voice_modal = 0;
             self.settings_ui.tone_error = None;
             self.settings_ui.tone_app_input.clear();
@@ -2435,6 +2463,97 @@ impl DraftrApp {
         self.transforms_ui.editor.start(target, completion);
         self.transform_run = self.core.transform_snapshot();
         ctx.request_repaint();
+    }
+
+    fn request_scratchpad_transform(&mut self, ctx: &egui::Context, note_id: u64, recipe_id: String) {
+        if self.page != Page::Scratchpad || self.settings.dictation_only || self.scratchpad_transform.is_some() {
+            return;
+        }
+        let Some(note) = self.scratchpad.get(note_id).filter(|note| !note.body.trim().is_empty()) else {
+            self.toast("The Scratchpad note is empty or missing.");
+            return;
+        };
+        let Some(recipe) = self.transforms.get(&recipe_id) else {
+            self.toast("Recipe not found. Choose another recipe.");
+            return;
+        };
+        ctx.memory_mut(|mem| mem.close_popup());
+        if self.transforms_ui.input_text.is_empty() {
+            self.launch_scratchpad_transform(ctx, recipe_id, note.body.clone());
+            return;
+        }
+        self.scratchpad_transform = Some(ScratchpadTransform {
+            note_id,
+            recipe_id,
+            recipe_prompt: recipe.prompt.clone(),
+            note_text: note.body.clone(),
+            draft_id: self.transforms_ui.editor.draft_id(),
+            draft_text: self.transforms_ui.input_text.clone(),
+        });
+        ctx.request_repaint();
+    }
+
+    fn launch_scratchpad_transform(&mut self, ctx: &egui::Context, recipe_id: String, text: String) {
+        use ui::transform_editor::{EditTarget, Rewrite};
+        self.transforms_ui.selected_recipe_id.clone_from(&recipe_id);
+        self.transforms_ui.editor.replace_draft();
+        self.transforms_ui.input_text.clone_from(&text);
+        self.switch_page(Page::Transforms);
+        let target = EditTarget { range: 0..text.len(), draft: text };
+        self.start_transform(ctx, target, Rewrite::Recipe(recipe_id));
+    }
+
+    fn confirm_scratchpad_transform(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.scratchpad_transform.take() else { return };
+        if self.page != Page::Scratchpad || self.settings.dictation_only {
+            return;
+        }
+        let same_note = self.scratchpad_ui.selected_note_id == Some(pending.note_id)
+            && self.scratchpad.get(pending.note_id)
+                .is_some_and(|note| note.body == pending.note_text);
+        let same_recipe = self.transforms.get(&pending.recipe_id)
+            .is_some_and(|recipe| recipe.prompt == pending.recipe_prompt);
+        if !same_note || !same_recipe
+            || self.transforms_ui.editor.draft_id() != pending.draft_id
+            || self.transforms_ui.input_text != pending.draft_text
+        {
+            self.toast("The note, recipe, or Rewrite draft changed. Choose Run Transform again.");
+            return;
+        }
+        self.launch_scratchpad_transform(ctx, pending.recipe_id, pending.note_text);
+    }
+
+    fn render_scratchpad_transform_confirmation(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.scratchpad_transform.is_none() {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::new("scratchpad-transform-confirm"))
+            .frame(
+                Frame::default()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .corner_radius(8)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((ctx.screen_rect().width() - 48.0).min(328.0));
+                ui.heading(RichText::new("Replace your Rewrite draft?").color(p.fg));
+                ui.label(RichText::new(
+                    "The recipe will run on a copy of this note. The original stays in Scratchpad.",
+                ).color(p.muted));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let keep = ui::widgets::secondary_btn(ui, p, "Keep draft", true).clicked();
+                    let replace = ui::widgets::danger_btn(ui, p, "Replace draft and run", true).clicked();
+                    (keep, replace)
+                }).inner
+            });
+        let (keep, replace) = modal.inner;
+        if keep || modal.should_close() {
+            self.scratchpad_transform = None;
+        } else if replace {
+            self.confirm_scratchpad_transform(ctx);
+        }
     }
 
     fn cancel_tone_comparison(&mut self) {
@@ -2724,7 +2843,7 @@ impl DraftrApp {
                         self.toast(msg);
                     } else {
                         self.file_import = self.core.file_import_snapshot();
-                        self.page = Page::Dictate;
+                        self.switch_page(Page::Dictate);
                     }
                 }
                 UiAction::CancelAudioFileImport => {
@@ -4250,14 +4369,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadRunTransform { note_id, recipe_id } => {
-                    if let Some(note) = self.scratchpad.get(note_id).cloned() {
-                        self.transforms_ui.selected_recipe_id = recipe_id.clone();
-                        self.transforms_ui.editor.replace_draft();
-                        self.transforms_ui.input_text = note.body.clone();
-                        self.switch_page(Page::Transforms);
-                        let target = ui::transform_editor::EditTarget { range: 0..note.body.len(), draft: note.body.clone() };
-                        self.start_transform(ctx, target, ui::transform_editor::Rewrite::Recipe(recipe_id));
-                    }
+                    self.request_scratchpad_transform(ctx, note_id, recipe_id);
                 }
                 UiAction::ScratchpadExportMarkdown(id) => {
                     if let Some(note) = self.scratchpad.get(id) {
@@ -5251,7 +5363,7 @@ impl DraftrApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.hotkey_modal.open || self.show_mode_picker || self.show_whats_new {
+        if self.hotkey_modal.open || self.show_mode_picker || self.show_whats_new || self.scratchpad_transform.is_some() {
             return;
         }
         let full_ws = !self.settings.dictation_only;
@@ -8795,6 +8907,7 @@ impl eframe::App for DraftrApp {
         self.tray_step(ctx);
 
         let p = self.settings.theme.palette();
+        self.render_scratchpad_transform_confirmation(ctx, &p);
         let mut actions = self.render_shell(ctx, &p);
         if let Some(rx) = &self.file_picker_rx {
             match rx.try_recv() {
@@ -10176,6 +10289,7 @@ mod close_policy_tests {
             lab_draft_save_error: None,
             pending_claude_model: None,
             active_lab_job: None,
+            lab_test_dispatches: None,
             lab_app_context: None,
             lab_metrics: std::collections::VecDeque::new(),
             storage_warnings: Vec::new(),
@@ -10208,6 +10322,7 @@ mod close_policy_tests {
             tasks_store: crate::tasks::TaskStore::default(),
             unified_tasks: Vec::new(),
             transforms: crate::transforms::TransformStore::default(),
+            scratchpad_transform: None,
             transform_run: crate::engine::TransformRunState::default(),
             last_transform_run_ver: 0,
             style_profile: crate::style_profile::StyleProfileStore::default(),
@@ -13638,6 +13753,333 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn writing_navigation_never_submits_a_provider_request() {
+        use super::{Page, UiAction};
+        use crate::storage::PromptProvider;
+        use crate::workspace::StageKind;
+        use crate::style_profile::{AutoCleanupLevel, StyleCategory};
+        use eframe::egui::{self, OutputCommand};
+        use std::fs;
+
+        let path = test_profile("writing-passive-provider");
+        let mut app = make_test_app_on_page(&path, Page::Lab);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        app.settings.prompt_engine = PromptProvider::OpenAi;
+        app.settings.prompt_judge = PromptProvider::OpenAi;
+        app.lab_test_dispatches = Some(Vec::new());
+        app.handle_actions(&ctx, vec![
+            UiAction::LabDraftChanged("Archived fixture".into()),
+            UiAction::LabNewDraft,
+            UiAction::LabDraftChanged("Active fixture".into()),
+        ]);
+        assert!(app.workspace.retain_text("Recovered fixture", "Test fixture"));
+        assert!(app.lab_draft_dirty.is_some());
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+        assert!(app.lab_draft_dirty.is_none(), "navigation flushes the existing pending Lab edit");
+        app.sync_lab_ui();
+        assert!(app.lab_ui.draft == "Active fixture");
+        assert_eq!(app.lab_ui.archived.len(), 1);
+        assert_eq!(app.workspace_retained.len(), 1);
+        app.transforms_ui.input_text = "Session Rewrite fixture".into();
+        app.transforms.add_custom("Fixture recipe", "Description", "Clarify this text").unwrap();
+        app.dictionary.add_entry("sample typo", "sample term", false, crate::dictionary::DictSource::Manual).unwrap();
+        app.settings.snippets.push(crate::snippets::Snippet {
+            trigger: "fixture phrase".into(),
+            expansion: "Fixture expansion".into(),
+            ..Default::default()
+        });
+        let style = &mut app.style_profile.categories[0];
+        style.lowercase_start = true;
+        style.drop_trailing_period = true;
+        style.keep_contractions = false;
+        style.auto_cleanup = AutoCleanupLevel::Medium;
+        app.style_profile.add_sample(StyleCategory::Email, "Fixture writing sample", 1).unwrap();
+        app.history.push(crate::storage::HistoryEntry { raw: "Fixture history".into(), ..Default::default() });
+        crate::transforms::save_transforms_to(&path.join("transforms.json"), &app.transforms).unwrap();
+        crate::dictionary::save_to(&path.join("dictionary.json"), &app.dictionary).unwrap();
+        crate::style_profile::save_style_profile_to(&path.join("style_profile.json"), &app.style_profile).unwrap();
+        fs::write(path.join("settings.json"), serde_json::to_vec(&app.settings).unwrap()).unwrap();
+        fs::write(path.join("history.jsonl"), serde_json::to_string(&app.history[0]).unwrap() + "\n").unwrap();
+        let read_fixture_files = || {
+            fs::read_dir(&path).unwrap().map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            }).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let session_data = |app: &super::DraftrApp| serde_json::to_value((
+            &app.transforms, &app.dictionary, &app.settings.snippets, &app.style_profile, &app.history,
+        )).unwrap();
+        let files = read_fixture_files();
+        let session = session_data(&app);
+        for cloud_enabled in [false, true] {
+            app.settings.cloud_enabled = cloud_enabled;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                app.handle_actions(ctx, vec![
+                    UiAction::OpenWriting,
+                    UiAction::GoPage(Page::Lab),
+                    UiAction::GoPage(Page::Transforms),
+                    UiAction::OpenSettingsSection(crate::ui::SettingsSection::VoiceAi),
+                    UiAction::OpenWritingPreferences,
+                    UiAction::SetDictationOnly(true),
+                    UiAction::OpenWriting,
+                    UiAction::SetDictationOnly(false),
+                    UiAction::OpenWriting,
+                ]);
+                app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page("lab".into()));
+                let palette = app.settings.theme.palette();
+                let actions = app.render_shell(ctx, &palette);
+                app.handle_actions(ctx, actions);
+            });
+            assert!(!out.platform_output.commands.iter().any(|command| {
+                matches!(command, OutputCommand::CopyText(_) | OutputCommand::CopyImage(_))
+            }));
+            assert!(!app.workspace.busy());
+            assert!(app.active_lab_job.is_none());
+            assert!(app.lab_test_dispatches.as_ref().unwrap().is_empty(), "passive navigation must not dispatch AI work");
+            assert_eq!(app.core.transform_snapshot().version, 0);
+            assert!(read_fixture_files() == files, "passive navigation must not write to the profile");
+            assert!(session_data(&app) == session, "passive navigation must preserve the fixture values");
+            assert!(app.transforms_ui.input_text == "Session Rewrite fixture");
+        }
+
+        app.handle_actions(&ctx, vec![UiAction::LabScoreDraft]);
+        assert_eq!(
+            app.lab_test_dispatches.as_deref(),
+            Some(&[(PromptProvider::OpenAi, StageKind::Assess, true)][..]),
+            "the explicit Check dispatches one request to the configured provider with cloud enabled",
+        );
+        let job = app.active_lab_job.as_ref().unwrap();
+        let (id, model) = (job.id, job.model.clone());
+        let assessment = json!({
+            "score": 8,
+            "criteria": {"clarity": 5, "context": 4, "task": 4, "constraints": 3, "success_criteria": 4, "format": 4},
+            "gaps": ["Add a verification step"]
+        });
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+        assert!(app.workspace.busy(), "leaving Lab keeps its pending Check");
+        app.core.emit(UiEvent::LocalSuggestion {
+            id, result: Ok(assessment.to_string()), model, draft_stamp: app.draft_change_stamp,
+        });
+        app.drain_events();
+        assert_eq!(app.lab_ui.assessment.as_ref().and_then(|score| score.score), Some(8.0));
+        assert!(app.lab_ui.draft == "Active fixture");
+        assert_eq!(app.lab_ui.archived.len(), 1);
+        assert_eq!(app.workspace_retained.len(), 1);
+        for name in files.keys().filter(|name| *name != "workspace.json") {
+            fs::remove_file(path.join(name)).unwrap();
+        }
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn writing_routes_preserve_drafts_on_late_results() {
+        use super::{FocusedDraftrField, Page, UiAction};
+        use crate::transforms::{TransformResult, TransformTier};
+        use crate::ui::transform_editor::{EditTarget, Rewrite};
+        use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, vec2};
+
+        let path = test_profile("writing-late-results");
+        let mut app = make_test_app_on_page(&path, Page::Lab);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        app.handle_actions(&ctx, vec![UiAction::LabDraftChanged("Lab draft".into()), UiAction::GoPage(Page::Transforms)]);
+        let original = "Début | old | fin";
+        app.transforms_ui.input_text = original.into();
+        let recipe_id = app.transforms.recipes.first().unwrap().id.clone();
+        let rewrite = |range| UiAction::TransformRewrite {
+            target: EditTarget { draft: original.into(), range },
+            rewrite: Rewrite::Recipe(recipe_id.clone()),
+        };
+        app.handle_actions(&ctx, vec![rewrite(2..5)]);
+        assert_eq!(app.core.transform_snapshot().version, 0, "a split UTF-8 character must never reach Rewrite");
+        let start = original.find("old").unwrap();
+        let range = start..start + 3;
+        app.handle_actions(&ctx, vec![rewrite(range.clone())]);
+        let mut result = app.core.transform_snapshot();
+        assert!(result.input == "old");
+        result.result = Some(Ok(TransformResult {
+            output: "new".into(),
+            tier: TransformTier::Tier1Llm,
+            note: None,
+        }));
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Lab)]);
+        app.transforms_ui.editor.complete(&ctx, &mut app.transforms_ui.input_text, &result, false);
+        assert!(app.transforms_ui.input_text == "Début | new | fin");
+        assert!(app.lab_ui.draft == "Lab draft");
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+        ctx.memory_mut(|mem| mem.request_focus(egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID)));
+        let palette = app.settings.theme.palette();
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+            modifiers: Modifiers::COMMAND,
+            events: vec![Event::Key {
+                key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            let _ = app.render_shell(ctx, &palette);
+        });
+        assert!(app.transforms_ui.input_text == original, "the real Undo action survives a tab switch");
+
+        app.handle_actions(&ctx, vec![rewrite(range.clone())]);
+        app.transforms_ui.editor.complete(&ctx, &mut app.transforms_ui.input_text, &result, false);
+        assert!(app.transforms_ui.input_text == original, "an older completion cannot apply to a newer run");
+        app.handle_actions(&ctx, vec![rewrite(range.clone())]);
+        result.version = app.core.transform_snapshot().version;
+        app.transforms_ui.input_text.push('!');
+        app.transforms_ui.editor.complete(&ctx, &mut app.transforms_ui.input_text, &result, false);
+        assert!(app.transforms_ui.input_text == "Début | old | fin!");
+        app.transforms_ui.input_text = original.into();
+        app.handle_actions(&ctx, vec![rewrite(range)]);
+        result.version = app.core.transform_snapshot().version;
+        app.transforms_ui.editor.replace_draft();
+        app.transforms_ui.editor.complete(&ctx, &mut app.transforms_ui.input_text, &result, false);
+        assert!(app.transforms_ui.input_text == original, "the previous draft's result cannot apply to its replacement");
+
+        app.focused_draftr_field = FocusedDraftrField::TransformDraft(app.transforms_ui.editor.draft_id());
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Captured text".into(), draft: None, app_label: None, target_is_ours: true,
+        });
+        app.drain_events();
+        assert!(app.transforms_ui.input_text.ends_with("Captured text"));
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Lab)]);
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Late capture".into(), draft: None, app_label: None, target_is_ours: true,
+        });
+        app.drain_events();
+        assert!(app.lab_ui.draft == "Lab draft");
+        assert!(app.retained.iter().any(|(text, _)| text == "Late capture"));
+        assert!(!app.transforms_ui.input_text.contains("Late capture"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn writing_transfer_requires_intent_before_replacing_an_occupied_draft() {
+        use super::{Page, UiAction};
+        use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+        let path = test_profile("writing-scratchpad-transfer");
+        let mut app = make_test_app_on_page(&path, Page::Scratchpad);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        let palette = app.settings.theme.palette();
+        let ctx = egui::Context::default();
+        app.transforms_ui.input_text = "Existing Rewrite draft".into();
+        let note_id = app.scratchpad.create_note("Sample", "Copied note ✓", None, "manual", 1).id;
+        let other_note = app.scratchpad.create_note("Another sample", "Another note", None, "manual", 1).id;
+        app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(note_id)]);
+        let recipe_id = app.transforms.recipes.first().unwrap().id.clone();
+        let open = |app: &mut super::DraftrApp| {
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadRunTransform {
+                note_id,
+                recipe_id: recipe_id.clone(),
+            }]);
+        };
+        let frame = |app: &mut super::DraftrApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                app.shortcuts(ctx);
+                app.render_scratchpad_transform_confirmation(ctx, &palette);
+            })
+        };
+        let click_dialog = |app: &mut super::DraftrApp, label| {
+            let _ = frame(app, vec![]);
+            let out = frame(app, vec![]);
+            let pos = out.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return None };
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                (text.galley.text() == label && shape.clip_rect.contains_rect(rect))
+                    .then(|| rect.center())
+            }).expect("the confirmation button is visible at Compact size");
+            for pressed in [true, false] {
+                let _ = frame(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+
+        open(&mut app);
+        assert!(app.transforms_ui.input_text == "Existing Rewrite draft", "opening the handoff changed the existing draft");
+        assert_eq!(app.page, Page::Scratchpad);
+        assert_eq!(app.core.transform_snapshot().version, 0);
+        click_dialog(&mut app, "Keep draft");
+        assert!(app.scratchpad_transform.is_none());
+        assert_eq!(app.core.transform_snapshot().version, 0);
+
+        ctx.memory_mut(|mem| mem.open_popup(egui::Id::new("originating-recipe-popup")));
+        open(&mut app);
+        assert!(!ctx.memory(|mem| mem.any_popup_open()));
+        let _ = frame(&mut app, vec![]);
+        let _ = frame(&mut app, vec![Event::Key {
+            key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        assert!(app.scratchpad_transform.is_none());
+
+        open(&mut app);
+        app.scratchpad.update_note(note_id, "Sample", "Changed after opening", None, 2);
+        app.confirm_scratchpad_transform(&ctx);
+        assert!(app.scratchpad.get(note_id).unwrap().body == "Changed after opening");
+        app.scratchpad.update_note(note_id, "Sample", "Copied note ✓", None, 3);
+
+        open(&mut app);
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Note(other_note.to_string()));
+        assert!(app.scratchpad_transform.is_none(), "opening another note dismisses the confirmation");
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Note(note_id.to_string()));
+        app.confirm_scratchpad_transform(&ctx);
+        assert_eq!(app.core.transform_snapshot().version, 0, "returning to the original note cannot resume the old handoff");
+
+        open(&mut app);
+        app.transforms_ui.editor.replace_draft();
+        app.confirm_scratchpad_transform(&ctx);
+        assert_eq!(app.core.transform_snapshot().version, 0, "even identical text in a new draft is stale");
+        open(&mut app);
+        app.transforms_ui.input_text.push('!');
+        app.confirm_scratchpad_transform(&ctx);
+        assert!(app.transforms_ui.input_text == "Existing Rewrite draft!");
+
+        open(&mut app);
+        app.transforms.recipes.first_mut().unwrap().prompt.push('!');
+        app.confirm_scratchpad_transform(&ctx);
+        assert_eq!(app.core.transform_snapshot().version, 0);
+
+        for action in [
+            UiAction::GoPage(Page::Lab),
+            UiAction::GoPage(Page::Dictate),
+            UiAction::SetDictationOnly(true),
+        ] {
+            open(&mut app);
+            app.handle_actions(&ctx, vec![action]);
+            app.confirm_scratchpad_transform(&ctx);
+            assert!(app.scratchpad_transform.is_none());
+            assert_eq!(app.core.transform_snapshot().version, 0);
+            app.set_dictation_only(false);
+            app.switch_page(Page::Scratchpad);
+        }
+
+        open(&mut app);
+        click_dialog(&mut app, "Replace draft and run");
+        app.confirm_scratchpad_transform(&ctx);
+        let run = app.core.transform_snapshot();
+        assert_eq!(run.version, 2, "only one recipe was started");
+        assert!(run.input == "Copied note ✓");
+        assert_eq!(run.recipe_id, recipe_id);
+        assert_eq!(app.page, Page::Transforms);
+        assert!(app.transforms_ui.input_text == "Copied note ✓");
+        assert!(app.scratchpad.get(note_id).unwrap().body == "Copied note ✓");
+
+        app.switch_page(Page::Scratchpad);
+        app.transforms_ui.input_text.clear();
+        open(&mut app);
+        assert!(app.scratchpad_transform.is_none());
+        assert_eq!(app.core.transform_snapshot().version, 4, "an empty draft can load the note directly");
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn writing_shell_opens_last_tool_but_direct_entries_open_exact_pages() {
         use super::{Page, UiAction};
 
@@ -13683,6 +14125,7 @@ mod close_policy_tests {
         app.settings.layout = crate::theme::LayoutId::Compact;
         let palette = app.settings.theme.palette();
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         super::install_fonts(&ctx);
         let frame = |app: &mut super::DraftrApp, events| {
             ctx.run(egui::RawInput {
@@ -13709,6 +14152,15 @@ mod close_policy_tests {
                 }]);
             }
         };
+        let assert_tabs = |out: &egui::FullOutput, rewrite_selected: bool| {
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            for (label, selected) in [("Rewrite text", rewrite_selected), ("Prompt Lab", !rewrite_selected)] {
+                let toggled = if selected { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False };
+                assert!(tree.nodes.iter().any(|(_, node)| {
+                    node.label() == Some(label) && node.toggled() == Some(toggled)
+                }), "the accessibility tree exposes the tab name and selected state");
+            }
+        };
 
         let _ = frame(&mut app, vec![]);
         let dock = app.tour_registry.rect_of("nav.writing").unwrap().center();
@@ -13716,6 +14168,7 @@ mod close_policy_tests {
         assert_eq!(app.page, Page::Transforms);
 
         let out = frame(&mut app, vec![]);
+        assert_tabs(&out, true);
         click(&mut app, label_at(&out, "Try sample").expect("Try sample is visible"));
         let out = frame(&mut app, vec![]);
         click(&mut app, label_at(&out, "Edit selection").expect("Edit selection is visible"));
@@ -13736,6 +14189,7 @@ mod close_policy_tests {
         click(&mut app, label_at(&out, "Prompt Lab").expect("Prompt Lab tab is visible"));
         assert_eq!(app.page, Page::Lab);
         let out = frame(&mut app, vec![]);
+        assert_tabs(&out, false);
         assert!(label_at(&out, "Engineer").is_some_and(|pos| pos.y > 600.0), "the Lab footer stays visible");
         app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Dictate)]);
         let _ = frame(&mut app, vec![]);
