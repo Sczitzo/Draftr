@@ -323,12 +323,12 @@ impl TourState {
                 "My Tasks",
                 "Every meeting action item, Scratchpad checklist, and standalone todo synced in one place.",
             ),
-            "nav.style" | "style" => (
-                Some("nav.style"),
+            "settings.writing_preferences" | "nav.style" | "style.cards" | "style" => (
+                Some("settings.writing_preferences"),
                 Some(Page::Style),
                 None,
-                "Writing samples",
-                "Add short examples of your own writing. Choose a tone in Settings → Voice & AI.",
+                "Writing preferences",
+                "In Settings → Voice & AI, add writing samples and choose formatting and cleanup for the selected context.",
             ),
             "sidebar.checklist" | "checklist" => (
                 Some("sidebar.checklist"),

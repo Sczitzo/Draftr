@@ -316,5 +316,13 @@ mod main_cli_tests {
             Some("draftr://settings/integrations")
         );
         assert!(automation::take_pending_deeplink().is_none());
+
+        let mut opts = LaunchOptions::default();
+        apply_cold_start_deeplink("draftr://page/style", &mut opts);
+        assert_eq!(opts.page, Some(Page::Style));
+        assert_eq!(
+            automation::take_pending_deeplink().as_deref(),
+            Some("draftr://page/style")
+        );
     }
 }

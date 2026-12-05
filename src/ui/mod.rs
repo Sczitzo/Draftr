@@ -278,7 +278,6 @@ pub struct DictionaryUiState {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct StyleUiState {
-    pub selected_category: StyleCategory,
     pub new_sample_text: String,
     pub error: Option<String>,
 }
@@ -482,6 +481,8 @@ pub struct SettingsUiState {
     pub voice_style_tab: usize,
     pub voice_ai_tab: u8,
     pub tone_comparison: ToneComparisonUiState,
+    pub writing_preferences_open: bool,
+    pub writing_preferences: StyleUiState,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -658,6 +659,7 @@ pub enum UiAction {
     GoInsightsTab(InsightsTab),
     GoDictionaryTab(DictionaryTab),
     OpenSettingsSection(SettingsSection),
+    OpenWritingPreferences,
     ToggleSidebarCollapsed,
     SetSidebarCollapsed(bool),
     JumpToMeeting {

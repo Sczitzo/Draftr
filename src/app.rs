@@ -34,7 +34,7 @@ use crate::ui::{
     self, ArchivedDraftItem, CallBannerState, DictateUiState, DictionaryUiState,
     HelpUiState, HistoryStatsView, HistoryUiState, HotkeyModalState, InsightsTab, InsightsUiState,
     LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, ScratchpadUiState,
-    SettingsSection, SettingsUiState, StyleUiState, TasksUiState, TransformsUiState, UiAction,
+    SettingsSection, SettingsUiState, TasksUiState, TransformsUiState, UiAction,
     UiView,
 };
 use crate::vibe_code::VibeIndexStats;
@@ -81,7 +81,7 @@ pub enum Page {
 
 impl Page {
     #[allow(dead_code)]
-    pub const ALL: [Page; 11] = [
+    pub const ALL: [Page; 10] = [
         Page::Dictate,
         Page::Lab,
         Page::Meetings,
@@ -90,23 +90,18 @@ impl Page {
         Page::Insights,
         Page::Transforms,
         Page::Dictionary,
-        Page::Style,
         Page::Settings,
         Page::Help,
     ];
 
     // Shell lists use Lab for the Writing entry. The editors keep their own Page routes.
-    pub const WORKSPACE_GROUP: [Page; 5] = [
+    pub const WORKSPACE_GROUP: [Page; 6] = [
         Page::Dictate,
         Page::Lab,
         Page::Meetings,
         Page::Scratchpad,
         Page::Tasks,
-    ];
-
-    pub const PERSONALIZE_GROUP: [Page; 2] = [
         Page::Insights,
-        Page::Style,
     ];
 
     pub const DESK_PRIMARY: [Page; 5] = [
@@ -117,10 +112,9 @@ impl Page {
         Page::Settings,
     ];
 
-    pub const DESK_MORE: [Page; 4] = [
+    pub const DESK_MORE: [Page; 3] = [
         Page::Scratchpad,
         Page::Tasks,
-        Page::Style,
         Page::Help,
     ];
 
@@ -131,10 +125,9 @@ impl Page {
         Page::Insights,
     ];
 
-    pub const COMPACT_MORE: [Page; 5] = [
+    pub const COMPACT_MORE: [Page; 4] = [
         Page::Scratchpad,
         Page::Tasks,
-        Page::Style,
         Page::Settings,
         Page::Help,
     ];
@@ -159,7 +152,7 @@ impl Page {
             Page::Insights => "Insights",
             Page::Transforms => "Transforms",
             Page::Dictionary => "Dictionary & Snippets",
-            Page::Style => "Writing samples",
+            Page::Style => "Writing preferences",
             Page::Settings => "Settings",
             Page::Help => "Help & Tour",
         }
@@ -541,6 +534,7 @@ pub struct DraftrApp {
     transform_run: TransformRunState,
     last_transform_run_ver: u64,
     style_profile: StyleProfileStore,
+    style_profile_path: Option<PathBuf>,
     insights_report: InsightsSnapshot,
     insights_dirty: bool,
     voice_profile: VoiceProfile,
@@ -558,7 +552,6 @@ pub struct DraftrApp {
     tasks_ui: TasksUiState,
     transforms_ui: TransformsUiState,
     dictionary_ui: DictionaryUiState,
-    style_ui: StyleUiState,
     help_ui: HelpUiState,
     call_banner: CallBannerState,
     desk_more_open: bool,
@@ -995,6 +988,7 @@ impl DraftrApp {
             transform_run: TransformRunState::default(),
             last_transform_run_ver: 0,
             style_profile,
+            style_profile_path: (!preview).then(|| profile.join(style_profile::STYLE_FILENAME)),
             insights_report: InsightsSnapshot::default(),
             insights_dirty: true,
             voice_profile: VoiceProfile::default(),
@@ -1012,7 +1006,6 @@ impl DraftrApp {
             tasks_ui: TasksUiState::default(),
             transforms_ui,
             dictionary_ui: DictionaryUiState::default(),
-            style_ui: StyleUiState::default(),
             help_ui: HelpUiState::default(),
             call_banner: CallBannerState::default(),
             desk_more_open: false,
@@ -1071,23 +1064,7 @@ impl DraftrApp {
             show_whats_new,
             pending_start_hidden,
         };
-        if opts
-            .settings_section
-            .as_deref()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("snippets"))
-            && (opts.page.is_none() || opts.page == Some(Page::Settings))
-        {
-            app.page = Page::Dictionary;
-            app.dictionary_ui.tab = ui::DictionaryTab::Snippets;
-        }
-        if app.settings.dictation_only {
-            if !app.page.is_allowed_in_dictation_only() {
-                app.page = Page::Dictate;
-            }
-            if !SettingsSection::DICTATION_ONLY.contains(&app.settings_ui.section) {
-                app.settings_ui.section = SettingsSection::General;
-            }
-        }
+        app.apply_launch_navigation(opts.page, opts.settings_section.as_deref());
         if app.page.is_writing_tool() {
             app.last_writing_page = app.page;
         }
@@ -1103,6 +1080,26 @@ impl DraftrApp {
             }
         }
         app
+    }
+
+    fn apply_launch_navigation(&mut self, page: Option<Page>, settings_section: Option<&str>) {
+        if settings_section.is_some_and(|s| s.trim().eq_ignore_ascii_case("snippets"))
+            && (page.is_none() || page == Some(Page::Settings))
+        {
+            self.page = Page::Dictionary;
+            self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+        }
+        if self.settings.dictation_only {
+            if !self.page.is_allowed_in_dictation_only() {
+                self.page = Page::Dictate;
+            }
+            if !SettingsSection::DICTATION_ONLY.contains(&self.settings_ui.section) {
+                self.settings_ui.section = SettingsSection::General;
+            }
+        }
+        if self.page == Page::Style {
+            self.open_writing_preferences();
+        }
     }
 
     fn seed_demo_score_tooltip(&mut self) {
@@ -2287,7 +2284,23 @@ impl DraftrApp {
         self.refresh_insights_cache();
     }
 
+    fn open_writing_preferences(&mut self) {
+        if self.settings.dictation_only {
+            return;
+        }
+        self.cancel_tone_comparison();
+        self.settings_ui.filter.clear();
+        self.settings_ui.section = SettingsSection::VoiceAi;
+        self.settings_ui.writing_preferences_open = true;
+        self.switch_page(Page::Settings);
+        self.tour_registry.request_reveal("settings.writing_preferences");
+    }
+
     fn switch_page(&mut self, next: Page) {
+        if next == Page::Style {
+            self.open_writing_preferences();
+            return;
+        }
         if self.settings.dictation_only && next.is_writing_tool() {
             return;
         }
@@ -2307,7 +2320,7 @@ impl DraftrApp {
                 self.lab_ui.draft_selection = None;
             }
             if self.page == Page::Settings {
-                if self.settings_ui.tone_comparison.running {
+                if self.tone_comparison_visible() {
                     self.cancel_tone_comparison();
                 }
                 if self.settings_ui.voice_preview_active.is_some() {
@@ -2349,6 +2362,7 @@ impl DraftrApp {
         self.settings.dictation_only = enabled;
         self.settings.mode_chosen = true;
         if enabled {
+            self.cancel_tone_comparison();
             self.tour_state.skip();
             self.tour_registry.clear_reveal();
             self.desk_more_open = false;
@@ -2433,11 +2447,35 @@ impl DraftrApp {
         }
     }
 
+    fn tone_comparison_visible(&self) -> bool {
+        self.page == Page::Settings
+            && self.settings_ui.section == SettingsSection::VoiceAi
+            && !self.settings.dictation_only
+            && !self.settings_ui.writing_preferences_open
+    }
+
+    fn edit_writing_preferences(
+        &mut self,
+        edit: impl FnOnce(&mut StyleProfileStore) -> Result<(), String>,
+    ) -> bool {
+        let mut candidate = self.style_profile.clone();
+        let result = edit(&mut candidate).and_then(|()| {
+            if let Some(path) = &self.style_profile_path {
+                style_profile::save_style_profile_to(path, &candidate)
+                    .map_err(|_| "Could not save writing preferences. Try again.".to_owned())?;
+            }
+            Ok(())
+        });
+        self.settings_ui.writing_preferences.error = result.err();
+        if self.settings_ui.writing_preferences.error.is_some() {
+            return false;
+        }
+        self.style_profile = candidate;
+        true
+    }
+
     fn start_tone_comparison(&mut self, ctx: &egui::Context, source: String) {
-        if self.page != Page::Settings
-            || self.settings_ui.section != SettingsSection::VoiceAi
-            || self.settings.dictation_only
-        {
+        if !self.tone_comparison_visible() {
             return;
         }
         if self.tone_comparison_job.is_some() {
@@ -2526,6 +2564,7 @@ impl DraftrApp {
             match action {
                 UiAction::GoPage(p) => self.switch_page(p),
                 UiAction::OpenWriting => self.switch_page(self.last_writing_page),
+                UiAction::OpenWritingPreferences => self.open_writing_preferences(),
                 UiAction::OpenSettingsSection(section) => {
                     self.settings_ui.section = section;
                     self.settings_ui.filter.clear();
@@ -4594,10 +4633,10 @@ impl DraftrApp {
                     }
                 }
                 UiAction::StyleSetAutoCleanup { category, level } => {
-                    self.style_profile.config_for_mut(category).auto_cleanup = level;
-                    if !self.preview() {
-                        let _ = style_profile::save_style_profile(&self.style_profile);
-                    }
+                    self.edit_writing_preferences(|store| {
+                        store.config_for_mut(category).auto_cleanup = level;
+                        Ok(())
+                    });
                 }
                 UiAction::StyleSetFlags {
                     category,
@@ -4605,32 +4644,34 @@ impl DraftrApp {
                     drop_trailing_period,
                     keep_contractions,
                 } => {
-                    let cfg = self.style_profile.config_for_mut(category);
-                    cfg.lowercase_start = lowercase_start;
-                    cfg.drop_trailing_period = drop_trailing_period;
-                    cfg.keep_contractions = keep_contractions;
-                    if !self.preview() {
-                        let _ = style_profile::save_style_profile(&self.style_profile);
-                    }
+                    self.edit_writing_preferences(|store| {
+                        let cfg = store.config_for_mut(category);
+                        cfg.lowercase_start = lowercase_start;
+                        cfg.drop_trailing_period = drop_trailing_period;
+                        cfg.keep_contractions = keep_contractions;
+                        Ok(())
+                    });
                 }
                 UiAction::StyleAddSample { category, text }
                 | UiAction::StyleImportSampleFromHistory { category, text } => {
                     let now_unix = storage::now_unix();
-                    match self.style_profile.add_sample(category, &text, now_unix) {
-                        Ok(_) => {
-                            if !self.preview() {
-                                let _ = style_profile::save_style_profile(&self.style_profile);
-                            }
-                            self.style_ui.new_sample_text.clear();
-                            self.style_ui.error = None;
-                            self.toast("Added writing sample");
+                    if self.edit_writing_preferences(|store| {
+                        store.add_sample(category, &text, now_unix)?;
+                        Ok(())
+                    }) {
+                        let draft = &mut self.settings_ui.writing_preferences.new_sample_text;
+                        if *draft == text {
+                            draft.clear();
                         }
-                        Err(e) => self.style_ui.error = Some(e),
+                        self.toast("Added writing sample");
                     }
                 }
                 UiAction::StyleRemoveSample(id) => {
-                    if self.style_profile.remove_sample(id) && !self.preview() {
-                        let _ = style_profile::save_style_profile(&self.style_profile);
+                    if self.style_profile.samples.iter().any(|sample| sample.id == id) {
+                        self.edit_writing_preferences(|store| {
+                            store.remove_sample(id);
+                            Ok(())
+                        });
                     }
                 }
 
@@ -5315,7 +5356,7 @@ impl DraftrApp {
             if p6 { self.switch_page(Page::Insights); }
             if p7 { self.switch_page(Page::Transforms); }
             if p8 { self.switch_page(Page::Dictionary); }
-            if p9 { self.switch_page(Page::Style); }
+            if p9 { self.open_writing_preferences(); }
         }
         if toggle_sidebar {
             self.toggle_sidebar(ctx);
@@ -6894,7 +6935,7 @@ impl DraftrApp {
                         let footer_h = if draw_collapsed { 118.0 } else { 114.0 };
                         let mid_h = (ui.available_height() - footer_h).max(110.0);
 
-                        // 2. Middle scrollable navigation groups (WORKSPACE + PERSONALIZE)
+                        // 2. Scrollable workspace navigation
                         egui::ScrollArea::vertical()
                             .id_salt("sidebar_nav_scroll")
                             .max_height(mid_h)
@@ -6926,30 +6967,6 @@ impl DraftrApp {
                                     );
                                 }
 
-                                ui.add_space(8.0);
-                                if draw_collapsed {
-                                    ui::widgets::hline_soft(ui, p);
-                                    ui.add_space(6.0);
-                                } else {
-                                    ui.label(
-                                        RichText::new("PERSONALIZE")
-                                            .size(10.5)
-                                            .strong()
-                                            .color(p.faint),
-                                    );
-                                    ui.add_space(2.0);
-                                }
-                                for pg in Page::PERSONALIZE_GROUP {
-                                    self.render_sidebar_nav_item(
-                                        ui,
-                                        p,
-                                        pg,
-                                        draw_collapsed,
-                                        open_tasks,
-                                        time_secs,
-                                        &mut actions,
-                                    );
-                                }
                             });
 
                         // 3. Pinned bottom utility region: Setup Checklist / Live Meeting + Settings + Help + Quit
@@ -7542,14 +7559,7 @@ impl DraftrApp {
                                     &mut self.dictionary_ui,
                                     actions,
                                 ),
-                                Page::Style => ui::personalize::render_style(
-                                    ui,
-                                    p,
-                                    &view,
-                                    &mut self.style_ui,
-                                    actions,
-                                ),
-                                Page::Settings => ui::settings::render_settings(
+                                Page::Settings | Page::Style => ui::settings::render_settings(
                                     ui, p, &view, &mut self.settings_ui, actions,
                                 ),
                                 Page::Help => ui::help::render_help(
@@ -7797,7 +7807,7 @@ impl DraftrApp {
         }
         cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
         if !dict_only {
-            cmds.push(("Go", "Writing samples".into(), PCmd::Go(Page::Style)));
+            cmds.push(("Go", "Writing preferences (samples, formatting, cleanup)".into(), PCmd::Go(Page::Style)));
         }
         cmds.push(("Go", "Settings".into(), PCmd::Go(Page::Settings)));
         if !dict_only {
@@ -8510,19 +8520,21 @@ impl DraftrApp {
 
     fn ui_check_step(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.ui_check.clone() else { return };
-        // Covers every page (all 11), Sidebar expanded & collapsed, Desk, Compact 480x760,
+        // Covers every page, Sidebar expanded & collapsed, Desk, Compact 480x760,
         // SettingsSection::Integrations, Spotlight tour overlay, and Dictation Only mode.
         let steps: &[(Page, SettingsSection, ThemeId, LayoutId, bool, bool, bool)] = &[
             (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false, false),
             (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true, false),
             (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false, false),
+            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Compact, false, false, false),
             (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk, false, false, false),
             (Page::Scratchpad, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Sidebar, false, false, false),
             (Page::Tasks, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Sidebar, false, false, false),
             (Page::Insights, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk, false, false, false),
             (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Sidebar, false, false, false),
+            (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Compact, false, false, false),
             (Page::Dictionary, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false, false),
-            (Page::Style, SettingsSection::General, ThemeId::Blossom, LayoutId::Sidebar, false, false, false),
+            (Page::Style, SettingsSection::VoiceAi, ThemeId::Blossom, LayoutId::Compact, false, false, false),
             (Page::Help, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false, false),
             (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, false),
             (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false, false),
@@ -8549,8 +8561,9 @@ impl DraftrApp {
         ctx.request_repaint();
         if self.ui_check_step_idx < steps.len() {
             let (pg, sec, th, lay, collapsed, tour_on, dict_only) = steps[self.ui_check_step_idx];
-            self.page = pg;
+            self.page = if pg == Page::Style { Page::Settings } else { pg };
             self.settings_ui.section = sec;
+            self.settings_ui.writing_preferences_open = pg == Page::Style;
             self.settings.theme = th;
             self.settings.layout = lay;
             self.settings.sidebar_collapsed = collapsed;
@@ -8644,6 +8657,7 @@ impl eframe::App for DraftrApp {
         }
 
         self.tour_registry.begin_frame();
+        let tone_comparison_was_visible = self.tone_comparison_visible();
         let now_t = ctx.input(|i| i.time);
         let dt_secs = self
             .last_frame_time
@@ -8801,14 +8815,11 @@ impl eframe::App for DraftrApp {
         }
         self.update_focused_draftr_field(ctx);
         self.handle_actions(ctx, actions);
-        if self.settings_ui.section != SettingsSection::VoiceAi
-            && self.settings_ui.tone_comparison.running
-        {
-            self.cancel_tone_comparison();
-        }
-
         if self.palette_open {
             self.command_palette(ctx, &p);
+        }
+        if tone_comparison_was_visible && !self.tone_comparison_visible() {
+            self.cancel_tone_comparison();
         }
         self.floating_card(ctx);
         self.apply_ready_update_step(ctx);
@@ -10196,6 +10207,7 @@ mod close_policy_tests {
             transform_run: crate::engine::TransformRunState::default(),
             last_transform_run_ver: 0,
             style_profile: crate::style_profile::StyleProfileStore::default(),
+            style_profile_path: None,
             insights_report: crate::insights::InsightsSnapshot::default(),
             insights_dirty: true,
             voice_profile: crate::voice_profile::VoiceProfile::default(),
@@ -10213,7 +10225,6 @@ mod close_policy_tests {
             tasks_ui: crate::ui::TasksUiState::default(),
             transforms_ui: crate::ui::TransformsUiState::default(),
             dictionary_ui: crate::ui::DictionaryUiState::default(),
-            style_ui: crate::ui::StyleUiState::default(),
             help_ui: crate::ui::HelpUiState::default(),
             call_banner: crate::ui::CallBannerState::default(),
             desk_more_open: false,
@@ -12521,6 +12532,219 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn legacy_style_opens_writing_preferences_from_cold_and_running_app() {
+        use super::Page;
+        use crate::{deeplink::parse_deeplink, ui::UiAction};
+        use eframe::egui::{self, Event, Key, Modifiers};
+
+        let profile = test_profile("legacy-style");
+        let style_link = "draftr://page/style";
+        for dictation_only in [false, true] {
+            for entry in ["Ctrl+9", "direct", "action", "running link", "--page style", "pending link"] {
+                let ctx = egui::Context::default();
+                let mut app = make_test_app_on_page(&profile, Page::Dictate);
+                app.settings.dictation_only = dictation_only;
+                app.settings_ui.filter = "unrelated settings".into();
+                match entry {
+                    "Ctrl+9" => {
+                        let _ = ctx.run(
+                            egui::RawInput {
+                                events: vec![Event::Key {
+                                    key: Key::Num9,
+                                    physical_key: None,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers: Modifiers::COMMAND,
+                                }],
+                                ..Default::default()
+                            },
+                            |ctx| app.shortcuts(ctx),
+                        );
+                    }
+                    "direct" => app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Style)]),
+                    "action" => app.handle_actions(&ctx, vec![UiAction::OpenWritingPreferences]),
+                    "running link" => app.handle_deeplink_target(parse_deeplink(style_link).unwrap()),
+                    "--page style" | "pending link" => {
+                        let page = Page::from_key("style").unwrap();
+                        app.page = page;
+                        app.apply_launch_navigation(Some(page), None);
+                        if entry == "pending link" {
+                            app.handle_deeplink_target(parse_deeplink(style_link).unwrap());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    app.page,
+                    if dictation_only { Page::Dictate } else { Page::Settings },
+                    "{entry}, Dictation Only = {dictation_only}",
+                );
+                assert_eq!(app.settings_ui.writing_preferences_open, !dictation_only, "{entry}");
+                if !dictation_only {
+                    assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi, "{entry}");
+                    assert!(app.settings_ui.filter.is_empty(), "{entry}");
+                }
+            }
+            let mut app = make_test_app_on_page(&profile, Page::Dictate);
+            app.settings.dictation_only = dictation_only;
+            app.handle_deeplink_target(parse_deeplink("draftr://settings/voice-ai").unwrap());
+            assert_eq!(app.page, Page::Settings);
+            assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
+            assert!(!app.settings_ui.writing_preferences_open);
+            app.handle_deeplink_target(parse_deeplink("draftr://settings/snippets").unwrap());
+            assert_eq!(app.page, Page::Dictionary);
+            assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+        }
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn writing_preferences_shares_context_and_fits_compact() {
+        use super::Page;
+        use crate::{style_profile::StyleCategory, ui::UiAction};
+        use eframe::egui::{self, Event, Pos2, Rect, vec2};
+
+        fn visible(output: &egui::FullOutput, label: &str) -> Vec<Rect> {
+            output.shapes.iter().filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                (clipped.clip_rect.contains_rect(bounds) && text.galley.text() == label).then_some(bounds)
+            }).collect()
+        }
+
+        let profile = test_profile("writing-preferences-compact");
+        let mut app = make_test_app_on_page(&profile, Page::Settings);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.settings_ui.section = SettingsSection::VoiceAi;
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let palette = app.settings.theme.palette();
+        crate::theme::apply(&ctx, &palette, 1.0);
+        let sample = "I’ll send the notes when the final check is complete.";
+        app.style_profile.add_sample(StyleCategory::Other, sample, 42).unwrap();
+        let frame = |app: &mut super::DraftrApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let actions = app.render_shell(ctx, &palette);
+                    assert!(!actions.iter().any(|a| matches!(a, UiAction::StartToneComparison { .. })));
+                    app.handle_actions(ctx, actions);
+                },
+            )
+        };
+        let click = |app: &mut super::DraftrApp, pos| {
+            frame(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            frame(app, vec![])
+        };
+        let at = |output: &egui::FullOutput, label| visible(output, label).first().unwrap_or_else(|| {
+            let positions: Vec<_> = output.shapes.iter().filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                Some((text.galley.text(), text.pos.y, clipped.clip_rect.bottom()))
+            }).collect();
+            panic!("{label} is outside the Compact view: {positions:?}")
+        }).center();
+        let output = frame(&mut app, vec![]);
+        assert_eq!(visible(&output, "Other").len(), 1);
+        for label in ["Very casual", "Casual", "Neutral", "Formal", "Excited", "Compare your own text"] {
+            at(&output, label);
+        }
+        let output = click(&mut app, at(&output, "Writing preferences"));
+        assert!(app.settings_ui.writing_preferences_open);
+        assert_eq!(visible(&output, "Other").len(), 1);
+        assert!(visible(&output, "Compare your own text").is_empty());
+        for label in [
+            "Saved writing samples",
+            sample,
+            "Formatting preferences",
+            "Lowercase start",
+            "Drop trailing period",
+            "Keep contractions",
+            "Auto Cleanup Level",
+            "Dictionary & voice snippets",
+        ] {
+            at(&output, label);
+        }
+        let output = click(&mut app, at(&output, "Other"));
+        let output = click(&mut app, at(&output, "Email"));
+        assert_eq!(app.settings_ui.tone_comparison.category, StyleCategory::Email);
+        assert_eq!(visible(&output, "Email").len(), 1);
+        let preferences = app.tour_registry.rect_of("settings.writing_preferences").unwrap();
+        let row = at(&output, "Lowercase start");
+        let old_other = app.style_profile.config_for(StyleCategory::Other);
+        let old_email = app.style_profile.config_for(StyleCategory::Email);
+        let output = click(&mut app, Pos2::new(preferences.right() - 34.0, row.y));
+        assert_eq!(app.style_profile.config_for(StyleCategory::Other), old_other);
+        assert_ne!(app.style_profile.config_for(StyleCategory::Email).lowercase_start, old_email.lowercase_start);
+
+        let unsaved = "Keep this unfinished sample";
+        app.settings_ui.writing_preferences.new_sample_text = unsaved.into();
+        let output = click(&mut app, at(&output, "Dictation tone"));
+        assert!(!app.settings_ui.writing_preferences_open);
+        assert_eq!(visible(&output, "Email").len(), 1);
+        assert_eq!(app.settings_ui.writing_preferences.new_sample_text, unsaved);
+        assert!(app.style_profile.samples_for(StyleCategory::Email).is_empty());
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn writing_preferences_failed_saves_preserve_settings_and_sample_for_retry() {
+        use crate::style_profile::{self, AutoCleanupLevel, StyleCategory};
+        use crate::ui::UiAction;
+
+        let profile = test_profile("writing-preferences-save");
+        let mut app = make_test_app(&profile);
+        let file = profile.join(style_profile::STYLE_FILENAME);
+        let previous_file = profile.join("previous-style.json");
+        app.style_profile_path = Some(file.clone());
+        let category = StyleCategory::Email;
+        let saved = app.style_profile.add_sample(category, "An existing sample.", 1).unwrap().id;
+        let previous = app.style_profile.clone();
+        style_profile::save_style_profile_to(&file, &previous).unwrap();
+        std::fs::rename(&file, &previous_file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let draft = "A sample to retry";
+        app.settings_ui.writing_preferences.new_sample_text = draft.into();
+        let ctx = eframe::egui::Context::default();
+        for action in [
+            UiAction::StyleSetFlags {
+                category, lowercase_start: true, drop_trailing_period: true, keep_contractions: false,
+            },
+            UiAction::StyleSetAutoCleanup { category, level: AutoCleanupLevel::None },
+            UiAction::StyleAddSample { category, text: draft.into() },
+            UiAction::StyleImportSampleFromHistory { category, text: "A recent entry".into() },
+            UiAction::StyleRemoveSample(saved),
+        ] {
+            app.handle_actions(&ctx, vec![action]);
+            assert_eq!(app.style_profile, previous);
+            assert_eq!(app.settings_ui.writing_preferences.new_sample_text, draft);
+            assert!(app.settings_ui.writing_preferences.error.as_deref().unwrap().contains("Could not save"));
+        }
+        assert_eq!(style_profile::load_style_profile_from(&previous_file), previous);
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&previous_file, &file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::StyleAddSample { category, text: draft.into() }]);
+        assert!(app.settings_ui.writing_preferences.new_sample_text.is_empty());
+        assert!(app.settings_ui.writing_preferences.error.is_none());
+        assert_eq!(app.style_profile.samples_for(category)[1].text, draft);
+        assert_eq!(style_profile::load_style_profile_from(&file), app.style_profile);
+        std::fs::remove_file(&file).unwrap();
+        remove_test_profile(&profile);
+    }
+
+    #[test]
     fn wave3_page_routing_history_compat_and_deeplinks_work() {
         let path = test_profile("wave3-deeplinks");
         let mut app = make_test_app(&path);
@@ -12572,10 +12796,17 @@ mod close_policy_tests {
             ("nav.dictionary", super::Page::Dictionary, "dictionary.add"),
             ("dictionary-snippets", super::Page::Dictionary, "dictionary.add"),
             ("lab.editor", super::Page::Lab, "lab.editor"),
+            ("nav.style", super::Page::Settings, "settings.writing_preferences"),
+            ("style.cards", super::Page::Settings, "settings.writing_preferences"),
+            ("settings.writing_preferences", super::Page::Settings, "settings.writing_preferences"),
         ] {
             app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::TourSpotlight(alias.into()));
             assert_eq!(app.page, page, "{alias}");
             assert_eq!(app.tour_registry.requested_reveal(), Some(target), "{alias}");
+            if target == "settings.writing_preferences" {
+                assert!(app.settings_ui.writing_preferences_open, "{alias}");
+                assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi, "{alias}");
+            }
         }
 
         remove_test_profile(&path);

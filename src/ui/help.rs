@@ -71,6 +71,13 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
     },
     FeatureJumpItem {
         group: "Personalization & Power Tools",
+        title: "Writing preferences",
+        body: "In Voice & AI, add writing samples and set formatting and automatic cleanup for each context.",
+        anchor_id: "settings.writing_preferences",
+        icon: Icon::Style,
+    },
+    FeatureJumpItem {
+        group: "Personalization & Power Tools",
         title: "Dictionary & Snippets",
         body: "Fix recurring names or jargon deterministically, approve auto-learned edit suggestions, and expand dynamic or rich HTML snippets.",
         anchor_id: "dictionary.add",
@@ -632,7 +639,7 @@ mod tests {
 
     #[test]
     fn help_quick_jump_anchors_resolve_in_tour_and_deeplink_parser() {
-        assert_eq!(FEATURE_JUMP_DIRECTORY.len(), 9);
+        assert_eq!(FEATURE_JUMP_DIRECTORY.len(), 10);
         for item in FEATURE_JUMP_DIRECTORY {
             // Every anchor must pass the strict draftr://tour/spotlight/<id> allowlist parser
             let uri = format!("draftr://tour/spotlight/{}", item.anchor_id);

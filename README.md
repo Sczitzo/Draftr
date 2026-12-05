@@ -73,7 +73,7 @@ Add names, technical terms, or spelling replacements in **Dictionary & snippets*
 
 #### Dictation tone
 
-Open **Settings → Voice & AI → Dictation tone** to compare five presets and pick a default for each writing context. Expand **Compare your own text** to try all five with your selected local cleanup model. Review the generated wording for changes in meaning. **Writing samples** is where you can add examples of your own writing.
+Open **Settings → Voice & AI → Dictation tone** to compare five presets and pick a default for each writing context. Expand **Compare your own text** to try all five with your selected local cleanup model. Review the generated wording for changes in meaning. Open **Writing preferences** in **Voice & AI** to add examples of your own writing and adjust formatting and automatic cleanup.
 
 ![Dictation tone in Voice & AI settings with five tone examples and a control to compare your own text.](docs/images/readme/style.png)
 
