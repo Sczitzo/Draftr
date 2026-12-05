@@ -11469,7 +11469,7 @@ mod close_policy_tests {
         );
         let neutral_quote = style_boxes
             .iter()
-            .filter(|(r, t)| t.contains("follow up after lunch") && r.left() > 500.0)
+            .filter(|(r, t)| t.contains("Review them when you have time") && r.left() > 500.0)
             .map(|(r, _)| *r)
             .next()
             .expect("Selected Neutral style preview must render");
@@ -11477,6 +11477,33 @@ mod close_policy_tests {
             neutral_quote.width() > 60.0,
             "Neutral style preview collapsed to 1-char column: width={}",
             neutral_quote.width()
+        );
+        use eframe::egui::{Event, Id, Key, Modifiers};
+        use crate::style_profile::{StyleCategory, StyleLevel};
+        let style_card_id = |level: StyleLevel| Id::new(("style_level_card", level.id()));
+        ctx.memory_mut(|memory| memory.request_focus(style_card_id(StyleLevel::Neutral)));
+        for key in [Key::Tab, Key::Enter] {
+            let _ = ctx.run(
+                eframe::egui::RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let actions = app.render_shell(ctx, &p_bp);
+                    app.handle_actions(ctx, actions);
+                },
+            );
+            assert!(ctx.memory(|memory| memory.has_focus(style_card_id(StyleLevel::Formal))));
+        }
+        assert_eq!(
+            app.style_profile.config_for(StyleCategory::Other).level,
+            StyleLevel::Formal,
         );
 
         // 4. Help feature cards wrap horizontally & search icon leads on the left.

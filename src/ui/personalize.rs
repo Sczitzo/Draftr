@@ -167,14 +167,51 @@ pub fn filter_snippets<'a>(snippets: &'a [Snippet], query: &str) -> Vec<(usize, 
         .collect()
 }
 
-/// Default live preview utterance for a [`StyleCategory`] when the user hasn't typed custom text.
-pub fn default_style_preview_input(category: StyleCategory) -> &'static str {
-    match category {
-        StyleCategory::PersonalMessages => "Hey, I'm running five minutes late, see you soon.",
-        StyleCategory::WorkMessages => "Um, I can't make the 3pm sync, let's move it to tomorrow.",
-        StyleCategory::Email => "We can't ship the update until it's verified.",
-        StyleCategory::CodeAndTechnical => "We shouldn't merge PR 42 until cargo test is green.",
-        StyleCategory::Other => "Sounds good, I'll follow up after lunch.",
+/// Illustrative wording for the same message across all levels of a context.
+fn style_level_example(category: StyleCategory, level: StyleLevel) -> &'static str {
+    let examples = match category {
+        StyleCategory::PersonalMessages => [
+            "hey, running five minutes late. grab us a table if you get there first",
+            "Hey, I'm five minutes late. Can you grab us a table if you're there first?",
+            "I'll be five minutes late. Please get us a table if you arrive first.",
+            "I expect to arrive five minutes late. Please request a table if you arrive before me.",
+            "See you soon! I'm five minutes behind. Grab us a table if you beat me there!",
+        ],
+        StyleCategory::WorkMessages => [
+            "can't make the 3 pm sync. can we do tomorrow instead?",
+            "I've got to miss the 3 pm sync. Would tomorrow work for you?",
+            "I can't attend the 3 pm sync. Could we move it to tomorrow?",
+            "I am unavailable for the 3 pm meeting. Could we reschedule for tomorrow?",
+            "I'd love to catch up tomorrow! I can't make the 3 pm sync. Does that work?",
+        ],
+        StyleCategory::Email => [
+            "let's hold off on shipping the update till we've checked it",
+            "Can we give the update a once-over before we send it out?",
+            "Please verify the update before we release it.",
+            "The update should be released only after verification is complete.",
+            "Let's get this update out! First, let's make sure it checks out.",
+        ],
+        StyleCategory::CodeAndTechnical => [
+            "hold PR 42 till cargo test passes. then we can merge",
+            "Let's wait for cargo test to go green before merging PR 42.",
+            "Run cargo test before merging PR 42. Merge only if it passes.",
+            "Merge PR 42 only after cargo test completes successfully.",
+            "Let's get PR 42 merged! First, make sure cargo test passes.",
+        ],
+        StyleCategory::Other => [
+            "yep, I'll send the notes after lunch. read them whenever",
+            "Sounds good. I'll send the notes after lunch. No rush to read them",
+            "I'll send the notes after lunch. Review them when you have time.",
+            "I will send the notes after lunch. Please review them at your convenience.",
+            "Great! I'll send the notes after lunch. Take a look when you get a chance!",
+        ],
+    };
+    match level {
+        StyleLevel::VeryCasual => examples[0],
+        StyleLevel::Casual => examples[1],
+        StyleLevel::Neutral => examples[2],
+        StyleLevel::Formal => examples[3],
+        StyleLevel::Excited => examples[4],
     }
 }
 
@@ -196,11 +233,10 @@ pub fn format_style_level_preview(
     base_cfg: &CategoryStyleConfig,
     custom_input: &str,
 ) -> String {
-    let sample = if custom_input.trim().is_empty() {
-        default_style_preview_input(category)
-    } else {
-        custom_input.trim()
-    };
+    let sample = custom_input.trim();
+    if sample.is_empty() {
+        return style_level_example(category, level).to_owned();
+    }
     let mut cfg = base_cfg.clone();
     cfg.category = category;
     cfg.level = level;
@@ -1171,10 +1207,15 @@ pub fn render_style(
                 ui.add(
                     TextEdit::singleline(&mut state.preview_input)
                         .desired_width((ui.available_width() - 8.0).clamp(150.0, 260.0))
-                        .hint_text("Type custom preview sentence…"),
+                        .hint_text("Type to preview formatting…"),
                 );
             });
         });
+        ui.label(
+            RichText::new("Examples show possible AI wording. Your text previews formatting.")
+                .size(12.0)
+                .color(p.muted),
+        );
         ui.add_space(10.0);
 
         let avail = ui.available_width();
@@ -1758,11 +1799,18 @@ mod tests {
         assert_eq!(style_level_card_title(StyleLevel::Formal), "Formal.");
         assert_eq!(style_level_card_title(StyleLevel::Excited), "Excited!");
 
-        // Empty custom input falls back to category default cleanly
-        let fallback =
-            format_style_level_preview(StyleCategory::Email, StyleLevel::Formal, &base, "   ");
-        assert!(fallback.contains("cannot"));
-        assert!(fallback.ends_with('.'));
+        // Clearing the field shows the wording examples again, for every context.
+        for category in StyleCategory::ALL {
+            let examples: std::collections::HashSet<_> = StyleLevel::ALL
+                .into_iter()
+                .map(|level| {
+                    format_style_level_preview(category, level, &base, "   ")
+                        .to_lowercase()
+                        .replace(|c: char| !c.is_alphanumeric(), "")
+                })
+                .collect();
+            assert_eq!(examples.len(), StyleLevel::ALL.len(), "{}", category.label());
+        }
     }
 
     #[test]
