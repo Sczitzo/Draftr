@@ -13,7 +13,9 @@
 
 use crate::cleanup;
 use crate::dictionary::{self, DictSource};
-use crate::insights::{self, FixesOverride, MeetingStats};
+use crate::insights::{
+    self, measure_local_model_storage_in_dirs, FixesOverride, InsightsComputeOptions, MeetingStats,
+};
 use crate::meeting::{self, MeetingNote};
 use crate::meeting_qa;
 use crate::scratchpad::{self, FolderStore, ScratchpadStore};
@@ -1353,6 +1355,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         None => all_history,
     };
 
+    let settings = load_settings_in(&ctx.data_dir);
     let meetings = load_meetings_in(&ctx.data_dir);
     let dict = load_dictionary_in(&ctx.data_dir);
     let total_dict_hits: u64 = dict.entries.iter().map(|e| u64::from(e.hits)).sum();
@@ -1361,12 +1364,70 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         total_dictionary_hits: total_dict_hits,
     };
 
-    let snap = insights::compute_insights(
+    let speech_dir = ctx.data_dir.join("models").join("speech");
+    let llm_dir = ctx.data_dir.join("models").join("llm");
+    let whisper_rt = ctx.data_dir.join("runtimes").join("whisper-cpp");
+    let is_live_data_dir = ctx.data_dir == storage::data_dir();
+    let llama_rt = if is_live_data_dir {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Draftr")
+            .join("runtimes")
+            .join("llama-cpp")
+    } else {
+        ctx.data_dir.join("runtimes").join("llama-cpp")
+    };
+    let active_speech_label = if settings.speech_engine == storage::SpeechChoice::WhisperCli {
+        let file = Path::new(&settings.whisper_model)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if file.is_empty() { "Whisper".into() } else { file.to_owned() }
+    } else {
+        "Parakeet Unified English 0.6B".into()
+    };
+    let active_local_ai_label = match settings.local_ai_backend {
+        LocalAiBackend::Ollama => {
+            let m = settings.local_model.trim();
+            (!m.is_empty()).then(|| m.to_owned())
+        }
+        LocalAiBackend::BuiltIn | LocalAiBackend::Auto => {
+            let id = settings.local_ai_model_id.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        }
+    };
+    let parakeet_file = if is_live_data_dir {
+        Some(storage::effective_speech_model(&settings.speech_model))
+    } else {
+        None
+    };
+    let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
+    if let Some(ref pf) = parakeet_file {
+        if pf.is_file() {
+            speech_paths.push(pf.as_path());
+        }
+    }
+    let model_storage = measure_local_model_storage_in_dirs(
+        &speech_paths,
+        &[llm_dir.as_path()],
+        &[whisper_rt.as_path(), llama_rt.as_path()],
+        active_speech_label,
+        active_local_ai_label,
+    );
+
+    let snap = insights::compute_insights_with_options(
         &scoped_history,
         MeetingStats::from_notes(&meetings),
         Some(&fixes_override),
         &now_when,
         now_unix,
+        InsightsComputeOptions {
+            category_filter: None,
+            dictionary: &dict.entries,
+            snippets: &settings.snippets,
+            model_storage,
+        },
     );
 
     let active_heatmap_days: Vec<Value> = snap
@@ -1402,6 +1463,13 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         "meeting_minutes": (snap.meeting_minutes * 10.0).round() / 10.0,
         "app_categories": snap.app_categories,
         "active_heatmap_days": active_heatmap_days,
+        "avg_processing_secs": snap.deltas.avg_processing_secs,
+        "clean_rate_pct": snap.deltas.clean_rate_pct,
+        "enabled_snippets_count": snap.enabled_snippets_count,
+        "model_storage": snap.model_storage,
+        "daily_30d": snap.daily_30d,
+        "deltas": snap.deltas,
+        "vocabulary": snap.vocabulary,
     });
 
     if include_profile {
@@ -1509,6 +1577,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                 .map_err(ToolError::InvalidParams)?;
             snippet.category = category;
             snippet.format = format;
+            snippet.created_unix = storage::now_stamp().1;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
             let mut settings = load_settings_in(&ctx.data_dir);

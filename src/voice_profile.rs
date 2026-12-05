@@ -167,7 +167,7 @@ fn is_stopword(word: &str) -> bool {
     formatting::is_english_stopword(word) || formatting::is_vocal_filler_word(word)
 }
 
-fn is_content_token(word: &str) -> bool {
+pub(crate) fn is_content_token(word: &str) -> bool {
     word.chars().count() >= 2
         && word.chars().any(char::is_alphabetic)
         && !is_stopword(word)

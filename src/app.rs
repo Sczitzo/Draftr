@@ -326,6 +326,7 @@ struct CachedDiskModels {
     installed_whisper_ids: HashSet<String>,
     parakeet_installed: bool,
     saved_benchmarks: SavedBenchmarks,
+    model_storage: models::ModelStorageSummary,
     was_busy: bool,
 }
 
@@ -549,6 +550,7 @@ pub struct DraftrApp {
     style_profile_path: Option<PathBuf>,
     insights_report: InsightsSnapshot,
     insights_dirty: bool,
+    insights_computed_date: Option<String>,
     voice_profile: VoiceProfile,
     voice_profile_cache: VoiceProfileCache,
     meeting_templates: Vec<MeetingTemplate>,
@@ -1019,6 +1021,7 @@ impl DraftrApp {
             style_profile_path: (!preview).then(|| profile.join(style_profile::STYLE_FILENAME)),
             insights_report: InsightsSnapshot::default(),
             insights_dirty: true,
+            insights_computed_date: Some(current_date_key()),
             voice_profile: VoiceProfile::default(),
             voice_profile_cache,
             meeting_templates,
@@ -1572,6 +1575,7 @@ impl DraftrApp {
         self.cached_disk_models = None;
         self.cached_model_status = None;
         self.cached_diagnostics_summary = None;
+        self.insights_dirty = true;
     }
 
     fn refresh_api_keys(&mut self) {
@@ -1712,7 +1716,9 @@ impl DraftrApp {
             return;
         }
         self.last_cleanup_install_run_id = run_id;
+        self.cached_disk_models = None;
         self.cached_model_status = None;
+        self.insights_dirty = true;
         match install["kind"].as_str() {
             Some("cleanup") => self.refresh_local_models_async(),
             Some("local_llm") => {
@@ -1765,11 +1771,20 @@ impl DraftrApp {
                     .map(|e| e.id.to_owned())
                     .collect()
             };
+            let model_storage = models::measure_local_model_storage(&self.settings, self.preview());
+            if self
+                .cached_disk_models
+                .as_ref()
+                .is_none_or(|prev| prev.model_storage != model_storage)
+            {
+                self.insights_dirty = true;
+            }
             self.cached_disk_models = Some(CachedDiskModels {
                 speech_dir,
                 installed_whisper_ids,
                 parakeet_installed: self.preview() || models::parakeet_installed(&self.settings),
                 saved_benchmarks: models::load_benchmarks(self.preview()),
+                model_storage,
                 was_busy: any_busy,
             });
             self.cached_model_status = None;
@@ -1889,11 +1904,15 @@ impl DraftrApp {
         if self.preview() {
             return;
         }
+        let prev_ver = self.last_meeting_notes_ver;
         sync_meeting_ui_from_core(
             &mut self.meeting_ui,
             &mut self.last_meeting_notes_ver,
             &self.core,
         );
+        if self.last_meeting_notes_ver != prev_ver {
+            self.insights_dirty = true;
+        }
     }
 
     fn build_history_stats(&self) -> HistoryStatsView {
@@ -2162,7 +2181,8 @@ impl DraftrApp {
     }
 
     fn refresh_insights_cache(&mut self) {
-        if !self.insights_dirty {
+        let today = current_date_key();
+        if !self.insights_dirty && self.insights_computed_date.as_deref() == Some(today.as_str()) {
             return;
         }
         let dict_hits: u64 = self.dictionary.entries.iter().map(|e| u64::from(e.hits)).sum();
@@ -2170,10 +2190,21 @@ impl DraftrApp {
             per_entry: Vec::new(),
             total_dictionary_hits: dict_hits,
         };
-        self.insights_report = insights::compute_insights_now(
+        let model_storage = self
+            .cached_disk_models
+            .as_ref()
+            .map(|d| d.model_storage.clone())
+            .unwrap_or_else(|| models::measure_local_model_storage(&self.settings, self.preview()));
+        self.insights_report = insights::compute_insights_now_with_options(
             &self.history,
             &self.meeting_ui.notes,
             Some(&fixes_override),
+            insights::InsightsComputeOptions {
+                category_filter: self.insights_ui.category_filter,
+                dictionary: &self.dictionary.entries,
+                snippets: &self.settings.snippets,
+                model_storage,
+            },
         );
         let dict_pairs: Vec<(String, String, u32)> = self
             .dictionary
@@ -2184,6 +2215,7 @@ impl DraftrApp {
             .collect();
         self.voice_profile = voice_profile::compute_voice_profile(&self.history, &dict_pairs);
         self.insights_dirty = false;
+        self.insights_computed_date = Some(today);
     }
 
     fn refresh_unified_tasks(&mut self) {
@@ -2197,11 +2229,15 @@ impl DraftrApp {
     fn refresh_local_llm_installed(&mut self) {
         self.local_llm_status = local_llm::supervisor().status();
         if !self.preview() {
-            self.installed_local_llm_ids = local_llm::LOCAL_LLM_CATALOG
+            let next: HashSet<String> = local_llm::LOCAL_LLM_CATALOG
                 .iter()
                 .filter(|e| local_llm::is_installed(e.id))
                 .map(|e| e.id.to_owned())
                 .collect();
+            if next != self.installed_local_llm_ids {
+                self.installed_local_llm_ids = next;
+                self.invalidate_model_cache();
+            }
         }
     }
 
@@ -3307,6 +3343,7 @@ impl DraftrApp {
                     if let Ok(num) = id.parse::<u64>() {
                         if self.preview() {
                             self.meeting_ui.notes.retain(|n| n.id != num);
+                            self.insights_dirty = true;
                         } else if self.core.delete_meeting(num) {
                             self.sync_meetings_ui();
                             self.toast("Deleted meeting note");
@@ -3559,7 +3596,7 @@ impl DraftrApp {
                         self.cancel_tone_comparison();
                     }
                     self.settings.local_model = m;
-                    self.cached_diagnostics_summary = None;
+                    self.invalidate_model_cache();
                 }
                 UiAction::RefreshModels => {
                     if !self.preview() {
@@ -3691,6 +3728,7 @@ impl DraftrApp {
                 UiAction::DeleteSnippet(idx) => {
                     if idx < self.settings.snippets.len() {
                         self.settings.snippets.remove(idx);
+                        self.insights_dirty = true;
                         if let Some(editing) = self.dictionary_ui.editing_snippet_idx {
                             if editing == idx {
                                 self.dictionary_ui.editing_snippet_idx = None;
@@ -4578,6 +4616,13 @@ impl DraftrApp {
                         }
                     }
                 }
+                UiAction::InsightsSetCategoryFilter(cat) => {
+                    if self.insights_ui.category_filter != cat {
+                        self.insights_ui.category_filter = cat;
+                        self.insights_ui.vocab_show_all = false;
+                        self.insights_dirty = true;
+                    }
+                }
 
                 // Transforms / Polish
                 UiAction::TransformRewrite { target, rewrite } => self.start_transform(ctx, target, rewrite),
@@ -4756,7 +4801,9 @@ impl DraftrApp {
                             snip.category = category.trim().to_owned();
                             snip.format = format;
                             snip.enabled = true;
+                            snip.created_unix = crate::storage::now_stamp().1;
                             self.settings.snippets.push(snip);
+                            self.insights_dirty = true;
                             self.dictionary_ui.snippet_trigger.clear();
                             self.dictionary_ui.snippet_expansion.clear();
                             self.dictionary_ui.snippet_error = None;
@@ -4781,6 +4828,7 @@ impl DraftrApp {
                             snip.format = format;
                             snip.enabled = enabled;
                         }
+                        self.insights_dirty = true;
                         self.dictionary_ui.editing_snippet_idx = None;
                         self.dictionary_ui.snippet_error = None;
                         self.toast("Snippet updated");
@@ -4865,7 +4913,7 @@ impl DraftrApp {
                         self.unload_running_local_ai();
                     }
                     self.refresh_local_llm_installed();
-                    self.cached_diagnostics_summary = None;
+                    self.invalidate_model_cache();
                     if !self.preview() && b != storage::LocalAiBackend::BuiltIn {
                         self.refresh_local_models_async();
                     }
@@ -4881,7 +4929,7 @@ impl DraftrApp {
                     }
                     self.settings.local_ai_model_id = id;
                     self.refresh_local_llm_installed();
-                    self.cached_diagnostics_summary = None;
+                    self.invalidate_model_cache();
                 }
                 UiAction::ActivateAiModel { backend, model_id } => {
                     let previous_model = if backend == storage::LocalAiBackend::Ollama {
@@ -4909,7 +4957,7 @@ impl DraftrApp {
                         self.settings.local_ai_model_id = model_id.clone();
                     }
                     self.refresh_local_llm_installed();
-                    self.cached_diagnostics_summary = None;
+                    self.invalidate_model_cache();
                     self.toast(format!("Active AI model: {model_id}"));
                 }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
@@ -9889,7 +9937,7 @@ pub(crate) fn update_snippet_at(
     if index >= snippets.len() {
         return Err("That snippet no longer exists.".into());
     }
-    let updated = crate::snippets::validate_snippet(trigger, expansion)?;
+    let mut updated = crate::snippets::validate_snippet(trigger, expansion)?;
     if snippets
         .iter()
         .enumerate()
@@ -9897,6 +9945,8 @@ pub(crate) fn update_snippet_at(
     {
         return Err(format!("A snippet named “{}” already exists.", updated.trigger));
     }
+    updated.created_unix = snippets[index].created_unix;
+    updated.use_count = snippets[index].use_count;
     snippets[index] = updated;
     Ok(())
 }
@@ -10405,6 +10455,7 @@ mod close_policy_tests {
             style_profile_path: None,
             insights_report: crate::insights::InsightsSnapshot::default(),
             insights_dirty: true,
+            insights_computed_date: Some(super::current_date_key()),
             voice_profile: crate::voice_profile::VoiceProfile::default(),
             voice_profile_cache: crate::voice_profile::VoiceProfileCache::default(),
             meeting_templates: crate::meeting_qa::builtin_templates(),
@@ -11490,6 +11541,8 @@ mod close_policy_tests {
             crate::snippets::Snippet {
                 trigger: "my email".into(),
                 expansion: "a@example.com".into(),
+                use_count: 7,
+                created_unix: 1_795_900_000,
                 ..Default::default()
             },
             crate::snippets::Snippet {
@@ -11498,15 +11551,72 @@ mod close_policy_tests {
                 ..Default::default()
             },
         ];
-        // Renaming index 0 in-place updates without duplicating.
+        // Renaming index 0 in-place updates without duplicating and preserves metadata.
         assert!(super::update_snippet_at(&mut snippets, 0, "work email", "cam@example.com").is_ok());
         assert_eq!(snippets.len(), 2);
         assert_eq!(snippets[0].trigger, "work email");
         assert_eq!(snippets[0].expansion, "cam@example.com");
+        assert_eq!(snippets[0].use_count, 7);
+        assert_eq!(snippets[0].created_unix, 1_795_900_000);
 
         // Rejects collision with index 1.
         assert!(super::update_snippet_at(&mut snippets, 0, "Sign Off", "dup").is_err());
         assert_eq!(snippets[0].trigger, "work email");
+    }
+
+    #[test]
+    fn insights_filter_action_recomputes_snapshot_and_meeting_delete_invalidates() {
+        let path = test_profile("insights-filter-action");
+        let mut app = make_test_app(&path);
+        app.history = vec![
+            crate::storage::HistoryEntry {
+                when: "2026-12-01 10:00".into(),
+                raw: "rust parser code".into(),
+                cleaned: "Rust parser code.".into(),
+                seconds: 3.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            },
+            crate::storage::HistoryEntry {
+                when: "2026-12-01 11:00".into(),
+                raw: "team lunch chat".into(),
+                cleaned: "Team lunch chat.".into(),
+                seconds: 3.0,
+                app_name: "Slack".into(),
+                ..Default::default()
+            },
+        ];
+        app.meeting_ui.notes = vec![crate::meeting::MeetingNote {
+            id: 42,
+            duration_secs: 600,
+            ..Default::default()
+        }];
+        app.insights_dirty = true;
+        app.refresh_insights_cache();
+        assert_eq!(app.insights_report.total_dictations, 2);
+        assert_eq!(app.insights_report.meeting_count, 1);
+
+        let ctx = eframe::egui::Context::default();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::InsightsSetCategoryFilter(Some(
+                crate::insights::AppCategory::CodeAndTerminal,
+            ))],
+        );
+        assert!(app.insights_dirty, "filter action must dirty insights cache");
+        app.refresh_insights_cache();
+        assert_eq!(
+            app.insights_report.active_filter,
+            Some(crate::insights::AppCategory::CodeAndTerminal)
+        );
+        assert_eq!(app.insights_report.total_dictations, 1);
+
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::MeetingDelete("42".into())]);
+        assert!(app.insights_dirty, "meeting delete must dirty insights cache");
+        app.refresh_insights_cache();
+        assert_eq!(app.insights_report.meeting_count, 0);
+
+        remove_test_profile(&path);
     }
 
     #[test]

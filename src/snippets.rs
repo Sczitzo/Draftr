@@ -32,6 +32,10 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 fn is_true(v: &bool) -> bool {
     *v
 }
@@ -50,6 +54,8 @@ pub struct Snippet {
     pub format: SnippetFormat,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_unix: u64,
 }
 
 impl Default for Snippet {
@@ -61,6 +67,7 @@ impl Default for Snippet {
             use_count: 0,
             format: SnippetFormat::Plain,
             enabled: true,
+            created_unix: 0,
         }
     }
 }
@@ -1093,5 +1100,22 @@ mod tests {
         let html = res.html.expect("RichHtml snippet must produce safe HTML");
         assert!(html.contains("<strong>Book a call:</strong>"));
         assert!(html.contains(r#"<a href="https://cal.example.com">Calendar</a>"#));
+    }
+
+    #[test]
+    fn snippet_created_unix_defaults_and_omits_zero_on_serialize() {
+        let legacy: Snippet = serde_json::from_str(
+            r#"{"trigger":"sig","expansion":"Best, Cam"}"#,
+        )
+        .expect("legacy snippet JSON must deserialize");
+        assert_eq!(legacy.created_unix, 0);
+        let serialized = serde_json::to_string(&legacy).expect("serialize");
+        assert!(!serialized.contains("created_unix"));
+
+        let mut stamped = legacy;
+        stamped.created_unix = 1_796_050_800;
+        let round_trip: Snippet =
+            serde_json::from_str(&serde_json::to_string(&stamped).unwrap()).unwrap();
+        assert_eq!(round_trip.created_unix, 1_796_050_800);
     }
 }

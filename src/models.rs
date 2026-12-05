@@ -237,6 +237,116 @@ pub fn parakeet_installed(settings: &Settings) -> bool {
         && storage::effective_speech_model(&settings.speech_model).is_file()
 }
 
+pub use crate::insights::{measure_local_model_storage_in_dirs, ModelStorageSummary};
+use crate::insights::file_or_dir_size_bounded;
+
+fn resolve_active_model_labels(settings: &Settings) -> (String, Option<String>) {
+    let speech_id = active_speech_id(settings);
+    let active_speech_label = find_speech_entry(&speech_id)
+        .map(|e| e.name.to_owned())
+        .unwrap_or_else(|| {
+            if settings.speech_engine == SpeechChoice::WhisperCli {
+                "Whisper".into()
+            } else {
+                "Parakeet 0.6B".into()
+            }
+        });
+
+    let active_local_ai_label = if matches!(
+        settings.local_ai_backend,
+        crate::storage::LocalAiBackend::Ollama
+    ) {
+        let m = settings.local_model.trim();
+        (!m.is_empty()).then(|| m.to_owned())
+    } else {
+        let installed: std::collections::HashSet<String> = local_llm::LOCAL_LLM_CATALOG
+            .iter()
+            .filter(|e| local_llm::is_installed(e.id))
+            .map(|e| e.id.to_owned())
+            .collect();
+        local_llm::active_builtin_model_entry(settings, &installed)
+            .map(|e| e.name.to_owned())
+            .or_else(|| {
+                if matches!(
+                    settings.local_ai_backend,
+                    crate::storage::LocalAiBackend::Auto
+                ) && !settings.local_model.trim().is_empty()
+                {
+                    Some(settings.local_model.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+    };
+
+    (active_speech_label, active_local_ai_label)
+}
+
+/// Measure local Speech, Local AI, and Runtime storage safely off the render loop.
+/// In `preview == true` (tests / `--ui-check`), returns labels with zero disk IO.
+pub fn measure_local_model_storage(settings: &Settings, preview: bool) -> ModelStorageSummary {
+    let (active_speech_label, active_local_ai_label) = if preview {
+        let speech_id = active_speech_id(settings);
+        let speech = find_speech_entry(&speech_id)
+            .map(|e| e.name.to_owned())
+            .unwrap_or_else(|| "Parakeet 0.6B".into());
+        (speech, None)
+    } else {
+        resolve_active_model_labels(settings)
+    };
+
+    if preview {
+        return ModelStorageSummary {
+            active_speech_label,
+            active_local_ai_label,
+            ..Default::default()
+        };
+    }
+
+    let speech_dir = speech_models_dir();
+    let parakeet_file = storage::effective_speech_model(&settings.speech_model);
+    let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
+    if parakeet_file.is_file() {
+        speech_paths.push(parakeet_file.as_path());
+    }
+
+    let llm_models = local_llm::models_dir();
+    let whisper_rt = whisper_runtime_dir();
+    let llama_rt = local_llm::runtime_dir();
+
+    // Also include transcribe.dll / ggml*.dll if present in effective_transcribe_dir
+    // without walking unrelated executable/workspace folders.
+    let transcribe_dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
+    let mut extra_runtime_bytes: u64 = 0;
+    if transcribe_dir != whisper_rt && transcribe_dir != llama_rt {
+        if let Ok(entries) = std::fs::read_dir(&transcribe_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name == "transcribe.dll"
+                    || (name.starts_with("ggml") && name.ends_with(".dll"))
+                {
+                    extra_runtime_bytes = extra_runtime_bytes
+                        .saturating_add(file_or_dir_size_bounded(&entry.path(), 1));
+                }
+            }
+        }
+    }
+
+    let mut summary = measure_local_model_storage_in_dirs(
+        &speech_paths,
+        &[llm_models.as_path()],
+        &[whisper_rt.as_path(), llama_rt.as_path()],
+        active_speech_label,
+        active_local_ai_label,
+    );
+    summary.runtime_bytes = summary.runtime_bytes.saturating_add(extra_runtime_bytes);
+    summary.total_bytes = summary
+        .speech_bytes
+        .saturating_add(summary.local_ai_bytes)
+        .saturating_add(summary.runtime_bytes);
+    summary
+}
+
 #[derive(Clone, Default)]
 pub struct InstallState {
     pub run_id: u64,
@@ -3128,5 +3238,48 @@ mod tests {
             )["ok"],
             false
         );
+    }
+
+    #[test]
+    fn measure_local_model_storage_sums_dirs_and_skips_preview() {
+        let base = std::env::temp_dir().join(format!(
+            "draftr-model-storage-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let speech_dir = base.join("speech");
+        let llm_dir = base.join("llm");
+        let rt_dir = base.join("runtime");
+        std::fs::create_dir_all(&speech_dir).unwrap();
+        std::fs::create_dir_all(&llm_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+
+        let parakeet = speech_dir.join("parakeet.bin");
+        std::fs::write(&parakeet, vec![1u8; 128]).unwrap();
+        std::fs::write(speech_dir.join("whisper.bin"), vec![2u8; 256]).unwrap();
+        std::fs::write(llm_dir.join("qwen.gguf"), vec![3u8; 512]).unwrap();
+        std::fs::write(rt_dir.join("llama-server.exe"), vec![4u8; 64]).unwrap();
+
+        // Passing both speech_dir and a file inside it must NOT double-count.
+        let summary = measure_local_model_storage_in_dirs(
+            &[speech_dir.as_path(), parakeet.as_path()],
+            &[llm_dir.as_path()],
+            &[rt_dir.as_path()],
+            "Parakeet Unified English 0.6B".into(),
+            Some("Qwen 2.5 1.5B".into()),
+        );
+        assert_eq!(summary.speech_bytes, 384);
+        assert_eq!(summary.local_ai_bytes, 512);
+        assert_eq!(summary.runtime_bytes, 64);
+        assert_eq!(summary.total_bytes, 960);
+        assert_eq!(summary.active_speech_label, "Parakeet Unified English 0.6B");
+        assert_eq!(summary.active_local_ai_label.as_deref(), Some("Qwen 2.5 1.5B"));
+
+        // Preview mode must never scan disk and returns 0 bytes.
+        let preview_summary = measure_local_model_storage(&Settings::default(), true);
+        assert_eq!(preview_summary.total_bytes, 0);
+        assert!(!preview_summary.active_speech_label.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

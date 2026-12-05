@@ -158,6 +158,16 @@ impl InsightsTab {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VocabSortColumn {
+    #[default]
+    Frequency,
+    Term,
+    Category,
+    FirstUsed,
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct InsightsUiState {
     pub tab: InsightsTab,
@@ -166,6 +176,10 @@ pub struct InsightsUiState {
     pub generating_narrative: bool,
     pub narrative_error: Option<String>,
     pub export_status: Option<String>,
+    pub category_filter: Option<crate::insights::AppCategory>,
+    pub vocab_sort: VocabSortColumn,
+    pub vocab_sort_asc: bool,
+    pub vocab_show_all: bool,
 }
 
 impl Default for InsightsUiState {
@@ -177,6 +191,10 @@ impl Default for InsightsUiState {
             generating_narrative: false,
             narrative_error: None,
             export_status: None,
+            category_filter: None,
+            vocab_sort: VocabSortColumn::Frequency,
+            vocab_sort_asc: false,
+            vocab_show_all: false,
         }
     }
 }
@@ -881,6 +899,7 @@ pub enum UiAction {
     ClearHistory,
     VoiceProfileGenerateNarrative,
     InsightsExportCardPng,
+    InsightsSetCategoryFilter(Option<crate::insights::AppCategory>),
 
     // Transforms / Polish
     TransformRewrite {
