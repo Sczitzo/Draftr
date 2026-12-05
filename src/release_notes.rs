@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.10.0",
+        date: "December 2026",
+        summary: "Unified Voice & AI writing preferences with live tone preview, AI comparison, fine-tune toggles, and app exceptions",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Live tone preview and AI comparison",
+                detail: "Pick a writing context in Settings → Voice & AI, inspect live formatting highlights as you switch or hover tones, or compare all five tones with your local AI.",
+            },
+            ReleaseHighlight {
+                title: "Fine-tune formatting and writing samples",
+                detail: "Expand Fine-tune to customize capitalization, trailing periods, contractions, and filler removal, and manage saved writing samples in the same view.",
+            },
+            ReleaseHighlight {
+                title: "AI rewording and per-app tone exceptions",
+                detail: "Switch between Keep words and Tighten in Voice & AI, manage custom app tone rules inline, and jump straight from History to the matching context.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.9.1",
         date: "December 2026",
         summary: "Cycle Lantern voice animations with prev/next buttons, preview click, or hover scroll wheel",

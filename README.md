@@ -71,17 +71,11 @@ Choose **Open Dictionary** on **Home** or open **Dictionary & voice snippets** i
 
 ![Dictionary and snippets with tabs for switching between saved words and voice snippets, and fields for a heard word and its preferred spelling.](docs/images/readme/dictionary.png)
 
-#### Dictation tone
-
-Open **Settings → Voice & AI → Dictation tone** to compare five presets and pick a default for each writing context. Expand **Compare your own text** to try all five with your selected local cleanup model. Review the generated wording for changes in meaning.
-
-![Dictation tone in Voice & AI settings with five tone examples and a control to compare your own text.](docs/images/readme/style.png)
-
 #### Writing preferences
 
-Open **Settings → Voice & AI → Writing preferences** to save examples of your writing, adjust formatting, and choose an automatic cleanup level. This section uses the same writing context as **Dictation tone**.
+Open **Settings → Voice & AI** to pick a tone for each writing context, inspect a live Proof preview with highlighted edits, or expand **Compare all 5 with AI** to test your own text with your selected local model. Use **Fine-tune** for capitalization, trailing period, contraction, and filler-word controls, manage **Writing samples**, set **AI rewording** (`Keep words` or `Tighten`), and configure per-app tone rules under **App exceptions**.
 
-![Writing preferences expanded in Voice & AI, showing the shared context, writing samples, formatting, and cleanup controls.](docs/images/readme/writing-preferences.png)
+![Voice & AI settings showing writing context selection, live tone preview with AI comparison, Fine-tune switches, and Writing samples.](docs/images/readme/writing-preferences.png)
 
 #### Insights and history
 
