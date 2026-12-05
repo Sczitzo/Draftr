@@ -1,20 +1,22 @@
 //! Pure-Rust native egui renderer for the Insights & Voice Profile dashboard.
 //!
 //! Three clean sub-tabs:
-//! - `Overview` ("Your usage"): App-context filter pills, 8 KPI metric cards with
-//!   30-day vertical mini bar histograms + 3-segment Model Storage bar, Desktop Usage
-//!   app-category bars, Daily Streak & 16-week Painter activity heatmap,
-//!   Across your Meetings summary, and a sortable unified Vocabulary table.
-//! - `Voice Profile` ("Your voice"): Word milestone progress + AI narrative trigger,
-//!   Voice Archetype hero card with custom geometric Blueprint Painter emblem,
-//!   catchphrases / top words / most-corrected words, and 24-hour speaking rhythm histogram.
+//! - `Overview`: App-context filter pills, `7d | 30d | All` window selector, 2-tier KPI
+//!   cockpit (4 primary KPIs + slim `System & Activity` strip + expandable 4 secondary KPIs)
+//!   with clickable drill-down histograms, half-width 1-at-a-time Vocabulary Triage card
+//!   paired beside the 16-week activity heatmap, Desktop Usage, and Meetings summary.
+//! - `Voice Profile`: Word milestone progress + AI narrative trigger, Voice Archetype hero
+//!   card with custom geometric Blueprint Painter emblem, catchphrases / top words /
+//!   most-corrected words, and 24-hour speaking rhythm histogram.
 //! - `History`: Delegates cleanly to `crate::ui::meetings_history::render_history`.
 
-use crate::insights::{AppCategory, HeatmapCell, InsightsSnapshot, VocabTermRow};
+use crate::insights::{AppCategory, HeatmapCell, InsightsSnapshot};
 use crate::models::ModelStorageSummary;
 use crate::theme::{blend, Palette};
 use crate::ui::widgets::{self, Icon};
-use crate::ui::{HistoryUiState, InsightsTab, InsightsUiState, UiAction, UiView, VocabSortColumn};
+use crate::ui::{
+    DictionaryTab, HistoryUiState, InsightsTab, InsightsUiState, SettingsSection, UiAction, UiView,
+};
 use crate::voice_profile::{VoiceArchetype, VoiceProfile, VOICE_MILESTONES};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Label,
@@ -78,32 +80,35 @@ pub fn render_insights(
     let avail_w = ui.available_width();
     let compact = avail_w < COMPACT_BREAKPOINT;
 
-    // Header: Unified editorial page title + 3 tabs + right-aligned Export PNG card button
+    // Header: Unified editorial page title + segmented 3 tabs + Export PNG (hidden on History)
+    let show_export = insights_ui.tab != InsightsTab::History;
     if !compact {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             widgets::page_title(ui, p, "Insights");
             ui.add_space(4.0);
-            render_tab_strip(ui, p, insights_ui, actions);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if export_png_button(ui, p).clicked() {
-                    actions.push(UiAction::InsightsExportCardPng);
-                }
-            });
+            render_tab_strip(ui, p, insights_ui, actions, false);
+            if show_export {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if export_png_button(ui, p).clicked() {
+                        actions.push(UiAction::InsightsExportCardPng);
+                    }
+                });
+            }
         });
     } else {
         ui.horizontal(|ui| {
             widgets::page_title(ui, p, "Insights");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if export_png_button(ui, p).clicked() {
-                    actions.push(UiAction::InsightsExportCardPng);
-                }
-            });
+            if show_export {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if export_png_button(ui, p).clicked() {
+                        actions.push(UiAction::InsightsExportCardPng);
+                    }
+                });
+            }
         });
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            render_tab_strip(ui, p, insights_ui, actions);
-        });
+        render_tab_strip(ui, p, insights_ui, actions, true);
     }
 
     if let Some(status) = insights_ui.export_status.clone() {
@@ -156,44 +161,40 @@ fn render_tab_strip(
     p: &Palette,
     insights_ui: &mut InsightsUiState,
     actions: &mut Vec<UiAction>,
+    full_width: bool,
 ) {
-    Frame::default()
-        .fill(p.surface2)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for tab in InsightsTab::ALL {
-                    let active = insights_ui.tab == tab;
-                    let fill = if active { p.surface } else { Color32::TRANSPARENT };
-                    let stroke = if active {
-                        Stroke::new(1.0_f32, blend(p.line, p.accent, 0.55))
-                    } else {
-                        Stroke::NONE
-                    };
-                    let txt = if active {
-                        RichText::new(tab.label()).size(12.5).strong().color(p.fg)
-                    } else {
-                        RichText::new(tab.label()).size(12.5).color(p.muted)
-                    };
-                    let btn = egui::Button::new(txt)
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(64.0, 26.0));
-                    if ui
-                        .add(btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        insights_ui.tab = tab;
-                        actions.push(UiAction::GoInsightsTab(tab));
-                    }
-                }
-            });
-        });
+    let selected = InsightsTab::ALL
+        .iter()
+        .position(|&t| t == insights_ui.tab)
+        .unwrap_or(0);
+    let labels = [
+        InsightsTab::Overview.label(),
+        InsightsTab::VoiceProfile.label(),
+        InsightsTab::History.label(),
+    ];
+    let tips = [
+        "Overview analytics & vocabulary (Alt+1)",
+        "Speaking archetype & rhythm (Alt+2)",
+        "Searchable dictation history (Alt+3)",
+    ];
+    let resp = widgets::segmented(
+        ui,
+        p,
+        "insights_tab_strip",
+        &labels,
+        Some(&tips),
+        selected,
+        full_width,
+        true,
+    );
+    if let Some(idx) = resp.clicked {
+        if let Some(&tab) = InsightsTab::ALL.get(idx) {
+            if insights_ui.tab != tab {
+                insights_ui.tab = tab;
+                actions.push(UiAction::GoInsightsTab(tab));
+            }
+        }
+    }
 }
 
 fn export_png_button(ui: &mut Ui, p: &Palette) -> Response {
@@ -206,6 +207,14 @@ fn export_png_button(ui: &mut Ui, p: &Palette) -> Response {
 // Overview ("Your usage") Tab
 // ---------------------------------------------------------------------------
 
+fn window_phrase(days: u32) -> &'static str {
+    match days {
+        7 => "in the last 7 days",
+        30 => "in the last 30 days",
+        _ => "across all time",
+    }
+}
+
 fn render_overview_tab(
     ui: &mut Ui,
     p: &Palette,
@@ -217,28 +226,35 @@ fn render_overview_tab(
     let avail_w = ui.available_width();
     let compact = avail_w < COMPACT_BREAKPOINT;
 
-    // Subtitle + App-context filter pills
+    // Subtitle + orthogonal filter axes (App pills left, 7d | 30d | All segmented right)
+    let win_note = window_phrase(insights_ui.range_days);
     let subtitle = if let Some(cat) = rep.active_filter {
         format!(
-            "Filtered to {} - {} words across {} dictations.",
+            "Filtered to {} ({win_note}) - {} words across {} dictations.",
             cat.label(),
             format_u64_commas(rep.total_words),
             format_u64_commas(rep.total_dictations)
         )
     } else {
         format!(
-            "View local writing and dictation analytics, pace trends, and vocabulary across {} words transcribed.",
+            "View local writing and dictation analytics {win_note} across {} words transcribed.",
             format_u64_commas(rep.total_words)
         )
     };
     ui.add(Label::new(RichText::new(subtitle).size(12.2).color(p.muted)).wrap());
     ui.add_space(8.0);
-    render_category_filter_pills(ui, p, rep, insights_ui, actions);
+    render_filter_bar(ui, p, rep, insights_ui, actions, compact);
     ui.add_space(10.0);
 
-    // 1. 8-Card KPI Grid (4x2 wide, 2x4 medium/compact, 1x8 ultra-narrow)
+    // 1. 2-Tier KPI Cockpit: 4 primary KPIs + slim System & Activity strip + optional 4 secondary KPIs
     let kpi_start_top = ui.cursor().min;
-    render_kpi_grid(ui, p, rep, avail_w);
+    render_primary_kpi_grid(ui, p, rep, insights_ui, actions, avail_w);
+    ui.add_space(8.0);
+    render_system_activity_strip(ui, p, rep, insights_ui, actions, compact);
+    if insights_ui.show_all_kpis {
+        ui.add_space(8.0);
+        render_secondary_kpi_grid(ui, p, rep, insights_ui, actions, avail_w);
+    }
     let kpi_bottom = ui.cursor().min.y;
     let overview_rect = Rect::from_min_max(
         kpi_start_top,
@@ -248,39 +264,107 @@ fn render_overview_tab(
 
     ui.add_space(12.0);
 
-    // 2. Unified sortable Vocabulary table
-    render_vocabulary_table_card(ui, p, rep, insights_ui, actions, compact);
-
-    ui.add_space(12.0);
-
-    // 3. Lower 2-column row: Desktop Usage (left) + Daily Streak & 16-Week Heatmap (right)
+    // 2. 2x2 Lower Bento Grid:
+    //    Row 1: Half-Width Vocabulary Triage (left) + 16-Week Streak Heatmap (right)
+    //    Row 2: Desktop Usage (left) + Across Your Meetings (right)
     if !compact {
         let gap = 12.0_f32;
-        let left_w = ((avail_w - gap) * 0.45).max(210.0);
-        let right_w = (avail_w - gap - left_w).max(240.0);
+        let col_w = ((avail_w - gap) * 0.5).max(220.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(left_w);
-                ui.set_max_width(left_w);
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
+                render_vocabulary_triage_card(ui, p, view, rep, insights_ui, actions);
+            });
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
+                render_streak_heatmap_card(ui, p, rep, insights_ui, actions);
+            });
+        });
+        ui.add_space(12.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
                 render_desktop_usage_card(ui, p, rep, insights_ui, actions);
             });
-            ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(right_w);
-                ui.set_max_width(right_w);
-                render_streak_heatmap_card(ui, p, rep, insights_ui);
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
+                render_meetings_summary_card(ui, p, rep, actions, true);
             });
         });
     } else {
+        render_vocabulary_triage_card(ui, p, view, rep, insights_ui, actions);
+        ui.add_space(10.0);
+        render_streak_heatmap_card(ui, p, rep, insights_ui, actions);
+        ui.add_space(10.0);
         render_desktop_usage_card(ui, p, rep, insights_ui, actions);
         ui.add_space(10.0);
-        render_streak_heatmap_card(ui, p, rep, insights_ui);
+        render_meetings_summary_card(ui, p, rep, actions, true);
     }
+}
 
-    ui.add_space(12.0);
+fn render_filter_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    rep: &InsightsSnapshot,
+    insights_ui: &mut InsightsUiState,
+    actions: &mut Vec<UiAction>,
+    compact: bool,
+) {
+    if !compact {
+        ui.horizontal(|ui| {
+            render_category_filter_pills(ui, p, rep, insights_ui, actions);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                render_window_segmented(ui, p, insights_ui, actions);
+            });
+        });
+    } else {
+        render_category_filter_pills(ui, p, rep, insights_ui, actions);
+        ui.add_space(6.0);
+        render_window_segmented(ui, p, insights_ui, actions);
+    }
+}
 
-    // 4. Across your Meetings summary card
-    render_meetings_summary_card(ui, p, rep, compact);
+fn render_window_segmented(
+    ui: &mut Ui,
+    p: &Palette,
+    insights_ui: &mut InsightsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let options = [(7u32, "7d"), (30u32, "30d"), (0u32, "All")];
+    let selected = options
+        .iter()
+        .position(|&(d, _)| d == insights_ui.range_days)
+        .unwrap_or(1);
+    let labels = ["7d", "30d", "All"];
+    let tips = [
+        "Show last 7 days",
+        "Show last 30 days",
+        "Show all recorded history",
+    ];
+    let resp = widgets::segmented(
+        ui,
+        p,
+        "insights_window_seg",
+        &labels,
+        Some(&tips),
+        selected,
+        false,
+        true,
+    );
+    if let Some(idx) = resp.clicked {
+        if let Some(&(days, _)) = options.get(idx) {
+            if insights_ui.range_days != days {
+                insights_ui.range_days = days;
+                actions.push(UiAction::InsightsSetWindowDays(days));
+            }
+        }
+    }
 }
 
 fn render_category_filter_pills(
@@ -308,7 +392,7 @@ fn render_category_filter_pills(
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        if paint_filter_pill(ui, p, "All Terms", insights_ui.category_filter.is_none()).clicked()
+        if paint_filter_pill(ui, p, "All Apps", insights_ui.category_filter.is_none()).clicked()
             && insights_ui.category_filter.is_some()
         {
             actions.push(UiAction::InsightsSetCategoryFilter(None));
@@ -375,14 +459,26 @@ fn paint_filter_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Res
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn render_kpi_grid(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, avail_w: f32) {
-    let cols = if avail_w >= WIDE_KPI_BREAKPOINT {
+fn kpi_grid_cols(avail_w: f32) -> usize {
+    if avail_w >= WIDE_KPI_BREAKPOINT {
         4
     } else if avail_w >= TWO_COL_KPI_BREAKPOINT {
         2
     } else {
         1
-    };
+    }
+}
+
+fn render_kpi_group(
+    ui: &mut Ui,
+    p: &Palette,
+    rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    actions: &mut Vec<UiAction>,
+    avail_w: f32,
+    card_indices: &[usize; 4],
+) {
+    let cols = kpi_grid_cols(avail_w);
     let gap = 10.0_f32;
     let col_w = if cols == 1 {
         avail_w.max(160.0)
@@ -391,20 +487,34 @@ fn render_kpi_grid(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, avail_w: f3
     };
     let row_mode = cols > 1;
     let filtered = rep.active_filter.is_some();
+    let series = if rep.window_series.is_empty() {
+        &rep.daily_30d
+    } else {
+        &rep.window_series
+    };
+    let dates: Vec<&str> = series.iter().map(|d| d.date.as_str()).collect();
 
-    let dates: Vec<&str> = rep.daily_30d.iter().map(|d| d.date.as_str()).collect();
-
-    for row in 0..(8 / cols) {
-        if row > 0 {
+    for (row_idx, chunk) in card_indices.chunks(cols).enumerate() {
+        if row_idx > 0 {
             ui.add_space(gap);
         }
         if cols == 1 {
-            render_kpi_card_by_index(ui, p, rep, &dates, row, false, filtered);
+            render_kpi_card_by_index(
+                ui,
+                p,
+                rep,
+                insights_ui,
+                series,
+                &dates,
+                chunk[0],
+                false,
+                filtered,
+                actions,
+            );
         } else {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for c in 0..cols {
-                    let card_idx = row * cols + c;
+                for &card_idx in chunk {
                     ui.allocate_ui_with_layout(
                         vec2(col_w, 0.0),
                         Layout::top_down(Align::Min),
@@ -415,10 +525,13 @@ fn render_kpi_grid(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, avail_w: f3
                                 ui,
                                 p,
                                 rep,
+                                insights_ui,
+                                series,
                                 &dates,
                                 card_idx,
                                 row_mode,
                                 filtered,
+                                actions,
                             );
                         },
                     );
@@ -428,24 +541,148 @@ fn render_kpi_grid(ui: &mut Ui, p: &Palette, rep: &InsightsSnapshot, avail_w: f3
     }
 }
 
+fn render_primary_kpi_grid(
+    ui: &mut Ui,
+    p: &Palette,
+    rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    actions: &mut Vec<UiAction>,
+    avail_w: f32,
+) {
+    render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &[0, 1, 6, 4]);
+}
+
+fn render_secondary_kpi_grid(
+    ui: &mut Ui,
+    p: &Palette,
+    rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    actions: &mut Vec<UiAction>,
+    avail_w: f32,
+) {
+    render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &[2, 3, 5, 7]);
+}
+
+fn render_system_activity_strip(
+    ui: &mut Ui,
+    p: &Palette,
+    rep: &InsightsSnapshot,
+    insights_ui: &mut InsightsUiState,
+    actions: &mut Vec<UiAction>,
+    compact: bool,
+) {
+    let proc_str = match rep.deltas.avg_processing_secs {
+        Some(s) if s.is_finite() && s > 0.0 => format!("{s:.1}s avg"),
+        _ => "--".to_owned(),
+    };
+    let models_txt = format!(
+        "Models: {} · {} runs",
+        format_bytes_human(rep.model_storage.total_bytes),
+        format_u64_commas(rep.total_dictations),
+    );
+    let turnaround_txt = format!("Turnaround: {proc_str}");
+    let active_txt = format!(
+        "Active: {}d ({}d streak)",
+        rep.active_days_in_window, rep.current_streak_days
+    );
+    let snippets_txt = format!("Snippets: {}", rep.enabled_snippets_count);
+
+    widgets::elevated_card(ui, p, false, Margin::symmetric(12, 8), |ui| {
+        ui.set_width(ui.available_width());
+        let render_snippets = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
+            if widgets::clickable_badge(ui, p, &snippets_txt, None)
+                .on_hover_text("Open Dictionary & Snippets")
+                .clicked()
+            {
+                actions.push(UiAction::GoDictionaryTab(DictionaryTab::Snippets));
+            }
+        };
+        let render_models = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
+            if widgets::clickable_badge(ui, p, "Models", None)
+                .on_hover_text("Open Settings › Voice & AI Models")
+                .clicked()
+            {
+                actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
+            }
+        };
+        let render_toggle = |ui: &mut Ui, insights_ui: &mut InsightsUiState| {
+            let toggle_resp = if insights_ui.show_all_kpis {
+                widgets::primary_btn(ui, p, "Hide 4 charts", true)
+            } else {
+                widgets::secondary_btn(ui, p, "All 8 charts", true)
+            };
+            if toggle_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Show or hide Snippets, Model Storage, Processing Speed, and Active Days")
+                .clicked()
+            {
+                insights_ui.show_all_kpis = !insights_ui.show_all_kpis;
+            }
+        };
+
+        if !compact {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new("SYSTEM & ACTIVITY")
+                        .font(FontId::new(10.4, FontFamily::Name("semibold".into())))
+                        .color(p.faint),
+                );
+                ui.label(RichText::new(&models_txt).size(11.8).color(p.muted));
+                ui.label(RichText::new(&turnaround_txt).size(11.8).color(p.muted));
+                ui.label(RichText::new(&active_txt).size(11.8).color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    render_toggle(ui, insights_ui);
+                    render_models(ui, actions);
+                    render_snippets(ui, actions);
+                });
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new("SYSTEM & ACTIVITY")
+                        .font(FontId::new(10.4, FontFamily::Name("semibold".into())))
+                        .color(p.faint),
+                );
+                ui.label(RichText::new(&models_txt).size(11.8).color(p.muted));
+                ui.label(RichText::new(&turnaround_txt).size(11.8).color(p.muted));
+                ui.label(RichText::new(&active_txt).size(11.8).color(p.muted));
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                render_snippets(ui, actions);
+                render_models(ui, actions);
+                render_toggle(ui, insights_ui);
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_kpi_card_by_index(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     idx: usize,
     row_mode: bool,
     filtered: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     match idx {
-        0 => render_total_words_kpi(ui, p, rep, dates, row_mode),
-        1 => render_speed_kpi(ui, p, rep, dates, row_mode),
-        2 => render_snippets_kpi(ui, p, rep, dates, row_mode, filtered),
-        3 => render_storage_kpi(ui, p, rep, row_mode, filtered),
-        4 => render_time_saved_kpi(ui, p, rep, dates, row_mode),
-        5 => render_processing_speed_kpi(ui, p, rep, dates, row_mode),
-        6 => render_clean_rate_kpi(ui, p, rep, dates, row_mode),
-        _ => render_active_days_kpi(ui, p, rep, dates, row_mode),
+        0 => render_total_words_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
+        1 => render_speed_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
+        2 => render_snippets_kpi(ui, p, rep, insights_ui, series, dates, row_mode, filtered, actions),
+        3 => render_storage_kpi(ui, p, rep, row_mode, filtered, actions),
+        4 => render_time_saved_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
+        5 => render_processing_speed_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
+        6 => render_clean_rate_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
+        _ => render_active_days_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
     }
 }
 
@@ -460,7 +697,7 @@ fn render_kpi_header(ui: &mut Ui, p: &Palette, title: &str, tooltip: &str) {
             .truncate(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            paint_info_icon(ui, p, tooltip);
+            widgets::help_tip_icon(ui, p, tooltip);
         });
     });
 }
@@ -490,12 +727,24 @@ fn render_kpi_delta_line(
     });
 }
 
+fn window_cmp_label(rep: &InsightsSnapshot) -> &'static str {
+    if rep.deltas.window_days == 7 {
+        "vs prior 7d"
+    } else {
+        "vs prior 30d"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_total_words_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
@@ -506,7 +755,7 @@ fn render_total_words_kpi(
             ui,
             p,
             "TOTAL WORDS",
-            "Total non-command dictated words transcribed across your history.",
+            "Total non-command dictated words transcribed in the selected window.",
         );
         ui.add_space(2.0);
         render_kpi_value(ui, p, &format_u64_commas(rep.total_words));
@@ -515,7 +764,7 @@ fn render_total_words_kpi(
             Some(pct) if pct.is_finite() => {
                 let sign = if pct >= 0.0 { "+" } else { "" };
                 let col = if pct >= 0.0 { p.green } else { p.rec };
-                (format!("{sign}{:.0}%", pct), Some(col), "vs prior 30d".to_owned())
+                (format!("{sign}{:.0}%", pct), Some(col), window_cmp_label(rep).to_owned())
             }
             _ => (
                 format!("{} dict", format_u64_commas(rep.total_dictations)),
@@ -525,19 +774,32 @@ fn render_total_words_kpi(
         };
         render_kpi_delta_line(ui, p, &badge_txt, tint, &ctx_txt);
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep.daily_30d.iter().map(|d| d.words as f32).collect();
-        paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
+        let vals: Vec<f32> = series.iter().map(|d| d.words as f32).collect();
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{} words", format_u64_commas(v.round() as u64))
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
+            }
+        }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_speed_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
@@ -579,20 +841,33 @@ fn render_speed_kpi(
             render_kpi_delta_line(ui, p, rep.wpm_tier.label(), Some(p.accent), "pace");
         }
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep.daily_30d.iter().map(|d| d.avg_wpm).collect();
-        paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
+        let vals: Vec<f32> = series.iter().map(|d| d.avg_wpm).collect();
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{} WPM", v.round() as u32)
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
+            }
+        }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_snippets_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
     filtered: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
@@ -611,11 +886,12 @@ fn render_snippets_kpi(
         ui.add_space(2.0);
         render_kpi_value(ui, p, &format_u64_commas(u64::from(rep.enabled_snippets_count)));
         ui.add_space(4.0);
+        let win_label = if rep.deltas.window_days == 7 { "last 7d" } else { "last 30d" };
         let (badge_txt, tint, ctx_txt) = if rep.deltas.snippets_added_7d > 0 && !filtered {
             (
                 format!("+{} new", rep.deltas.snippets_added_7d),
                 Some(p.green),
-                format!("{} uses", rep.deltas.snippet_uses_30d),
+                format!("{} uses", rep.deltas.window_snippet_uses),
             )
         } else if rep.deltas.snippet_uses_delta != 0 {
             let d = rep.deltas.snippet_uses_delta;
@@ -627,13 +903,13 @@ fn render_snippets_kpi(
                 if filtered {
                     "in filter".to_owned()
                 } else {
-                    "vs prior 30d".to_owned()
+                    window_cmp_label(rep).to_owned()
                 },
             )
         } else {
             (
-                format!("{} uses", rep.deltas.snippet_uses_30d),
-                if rep.deltas.snippet_uses_30d > 0 {
+                format!("{} uses", rep.deltas.window_snippet_uses),
+                if rep.deltas.window_snippet_uses > 0 {
                     Some(p.accent)
                 } else {
                     None
@@ -641,21 +917,39 @@ fn render_snippets_kpi(
                 if filtered {
                     "All apps".to_owned()
                 } else {
-                    "last 30d".to_owned()
+                    win_label.to_owned()
                 },
             )
         };
-        render_kpi_delta_line(ui, p, &badge_txt, tint, &ctx_txt);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::clickable_badge(ui, p, &badge_txt, tint)
+                .on_hover_text("Open Snippets")
+                .clicked()
+            {
+                actions.push(UiAction::GoDictionaryTab(DictionaryTab::Snippets));
+            }
+            ui.add(Label::new(RichText::new(&ctx_txt).size(11.3).color(p.muted)).truncate());
+        });
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep.daily_30d.iter().map(|d| d.snippet_uses as f32).collect();
-        paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
+        let vals: Vec<f32> = series.iter().map(|d| d.snippet_uses as f32).collect();
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             let n = v.round() as u32;
             if n == 1 {
                 "1 snippet use".to_owned()
             } else {
                 format!("{n} snippet uses")
             }
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
+            }
+        }
     });
 }
 
@@ -665,6 +959,7 @@ fn render_storage_kpi(
     rep: &InsightsSnapshot,
     row_mode: bool,
     filtered: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     let st = &rep.model_storage;
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
@@ -683,18 +978,31 @@ fn render_storage_kpi(
         ui.add_space(4.0);
         let speech_short = shorten_model_name(&st.active_speech_label);
         let scope_badge = if filtered { "All apps" } else { "Local" };
-        render_kpi_delta_line(ui, p, scope_badge, Some(p.green), &speech_short);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::clickable_badge(ui, p, scope_badge, Some(p.green))
+                .on_hover_text("Open Voice & AI model settings")
+                .clicked()
+            {
+                actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
+            }
+            ui.add(Label::new(RichText::new(&speech_short).size(11.3).color(p.muted)).truncate());
+        });
         ui.add_space(6.0);
         paint_storage_breakdown_bar(ui, p, st);
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_time_saved_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
@@ -717,33 +1025,47 @@ fn render_time_saved_kpi(
                 (format!("{sign}{dh:.1} hrs"), Some(col))
             }
             _ => (
-                format!("{:.1} hrs", rep.deltas.time_saved_hours_30d),
-                if rep.deltas.time_saved_hours_30d > 0.05 {
+                format!("{:.1} hrs", rep.deltas.window_time_saved_hours),
+                if rep.deltas.window_time_saved_hours > 0.05 {
                     Some(p.green)
                 } else {
                     None
                 },
             ),
         };
-        render_kpi_delta_line(ui, p, &badge_txt, tint, "vs typing");
+        let ctx_lbl = if rep.deltas.time_saved_hours_delta.is_some() {
+            window_cmp_label(rep)
+        } else {
+            "vs typing"
+        };
+        render_kpi_delta_line(ui, p, &badge_txt, tint, ctx_lbl);
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep
-            .daily_30d
-            .iter()
-            .map(|d| d.time_saved_minutes as f32)
-            .collect();
-        paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
+        let vals: Vec<f32> = series.iter().map(|d| d.time_saved_minutes as f32).collect();
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{} saved", format_minutes_human(f64::from(v)))
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
+            }
+        }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_processing_speed_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
@@ -770,24 +1092,37 @@ fn render_processing_speed_kpi(
                 let col = if d <= 0.05 { p.green } else { p.rec };
                 (format!("{sign}{d:.1}s"), Some(col))
             }
-            _ => ("0 MB idle".to_owned(), Some(p.accent)),
+            _ => (format!("{} runs", format_u64_commas(rep.total_dictations)), None),
         };
         render_kpi_delta_line(ui, p, &badge_txt, tint, "turnaround");
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep.daily_30d.iter().map(|d| d.avg_processing_secs).collect();
+        let vals: Vec<f32> = series.iter().map(|d| d.avg_processing_secs).collect();
         let bar_col = if slower { p.rec } else { p.accent };
-        paint_mini_histogram(ui, p, &vals, dates, bar_col, 34.0, |v| {
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, bar_col, 34.0, |v| {
             format!("{v:.2}s avg")
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
+            }
+        }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_clean_rate_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
@@ -807,62 +1142,104 @@ fn render_clean_rate_kpi(
         };
         render_kpi_value(ui, p, &headline);
         ui.add_space(4.0);
-        let (badge_txt, tint) = match rep.deltas.clean_rate_delta_pct {
-            Some(d) if d.is_finite() => {
-                let sign = if d >= 0.0 { "+" } else { "" };
-                let col = if d >= -0.05 { p.green } else { p.rec };
-                (format!("{sign}{d:.1}%"), Some(col))
-            }
-            _ => (
-                format!("{} fixes", format_u64_commas(rep.words_corrected)),
-                if rep.deltas.clean_rate_pct.is_some() {
-                    Some(p.green)
+        if rep.deltas.clean_rate_pct.is_none() || rep.total_words == 0 {
+            render_kpi_delta_line(ui, p, "No dictations yet", None, "accuracy");
+        } else {
+            let (badge_txt, tint) = match rep.deltas.clean_rate_delta_pct {
+                Some(d) if d.is_finite() => {
+                    let sign = if d >= 0.0 { "+" } else { "" };
+                    let col = if d >= -0.05 { p.green } else { p.rec };
+                    (format!("{sign}{d:.1}%"), Some(col))
+                }
+                _ => {
+                    let txt = if rep.total_quality_fixes == 0 {
+                        "0 edits needed".to_owned()
+                    } else if rep.total_quality_fixes == 1 {
+                        "1 fix".to_owned()
+                    } else {
+                        format!("{} fixes", format_u64_commas(rep.total_quality_fixes))
+                    };
+                    (txt, Some(p.green))
+                }
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if rep.total_quality_fixes > 0 {
+                    if widgets::clickable_badge(ui, p, &badge_txt, tint)
+                        .on_hover_text("View dictations with auto-fixes in History")
+                        .clicked()
+                    {
+                        actions.push(UiAction::InsightsDrillHistory {
+                            day: None,
+                            category: insights_ui.category_filter,
+                            fixes_only: true,
+                            query: None,
+                        });
+                    }
                 } else {
-                    None
-                },
-            ),
-        };
-        render_kpi_delta_line(ui, p, &badge_txt, tint, "accuracy");
+                    widgets::badge(ui, p, &badge_txt, tint);
+                }
+                ui.add(Label::new(RichText::new("accuracy").size(11.3).color(p.muted)).truncate());
+            });
+        }
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep
-            .daily_30d
+        let vals: Vec<f32> = series
             .iter()
             .map(|d| d.clean_rate_pct.unwrap_or(0.0))
             .collect();
-        paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{v:.1}% clean")
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                let fixes_only = pt.clean_rate_pct.is_some_and(|pct| pct < 99.95);
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only,
+                    query: None,
+                });
+            }
+        }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_active_days_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    insights_ui: &InsightsUiState,
+    series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     row_mode: bool,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
         if row_mode {
             ui.set_min_height(128.0);
         }
+        let win_desc = match rep.active_window_days {
+            Some(7) => "last 7 days",
+            Some(30) => "last 30 days",
+            _ => "all time",
+        };
         render_kpi_header(
             ui,
             p,
             "ACTIVE DAYS",
             &format!(
-                "Active dictation days in the last 30 days. Longest streak: {} days.",
+                "Active dictation days in {win_desc}. Longest streak: {} days.",
                 rep.longest_streak_days
             ),
         );
         ui.add_space(2.0);
-        let day_unit = if rep.active_days_last_30 == 1 {
+        let day_unit = if rep.active_days_in_window == 1 {
             "day"
         } else {
             "days"
         };
-        render_kpi_value(ui, p, &format!("{} {day_unit}", rep.active_days_last_30));
+        render_kpi_value(ui, p, &format!("{} {day_unit}", rep.active_days_in_window));
         ui.add_space(4.0);
         let streak_txt = format!("{}d streak", rep.current_streak_days);
         let streak_tint = if rep.current_streak_days > 0 {
@@ -870,34 +1247,27 @@ fn render_active_days_kpi(
         } else {
             None
         };
-        render_kpi_delta_line(ui, p, &streak_txt, streak_tint, "last 30d");
+        render_kpi_delta_line(ui, p, &streak_txt, streak_tint, win_desc);
         ui.add_space(6.0);
-        let vals: Vec<f32> = rep.daily_30d.iter().map(|d| d.dictations as f32).collect();
-        paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
+        let vals: Vec<f32> = series.iter().map(|d| d.dictations as f32).collect();
+        if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             let n = v.round() as u32;
             if n == 1 {
                 "1 dictation".to_owned()
             } else {
                 format!("{n} dictations")
             }
-        });
+        }) {
+            if let Some(pt) = series.get(idx) {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(pt.date.clone()),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
+            }
+        }
     });
-}
-
-fn paint_info_icon(ui: &mut Ui, p: &Palette, tooltip: &str) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
-    let hovered = resp.hovered();
-    let stroke_col = if hovered { p.accent } else { p.muted };
-    let painter = ui.painter();
-    painter.circle_stroke(rect.center(), 5.5, Stroke::new(1.0_f32, stroke_col));
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "i",
-        FontId::new(9.5, FontFamily::Name("semibold".into())),
-        if hovered { p.fg } else { p.muted },
-    );
-    resp.on_hover_text(tooltip);
 }
 
 fn paint_mini_histogram(
@@ -908,9 +1278,9 @@ fn paint_mini_histogram(
     bar_col: Color32,
     height: f32,
     fmt_val: impl Fn(f32) -> String,
-) {
+) -> Option<usize> {
     let avail_w = ui.available_width().max(60.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, height), Sense::hover());
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(avail_w, height), Sense::click());
     let painter = ui.painter();
 
     let baseline_y = rect.bottom() - 1.0;
@@ -920,7 +1290,7 @@ fn paint_mini_histogram(
     );
 
     if values.is_empty() {
-        return;
+        return None;
     }
 
     let n = values.len();
@@ -935,14 +1305,16 @@ fn paint_mini_histogram(
     let zero_tick_col = blend(p.surface2, p.line, 0.45);
     let rest_col = Color32::from_rgba_unmultiplied(bar_col.r(), bar_col.g(), bar_col.b(), 205);
 
-    let hovered_idx = resp.hover_pos().and_then(|pos| {
+    let bar_at_pos = |pos: Pos2| -> Option<usize> {
         if !rect.contains(pos) {
             return None;
         }
         let step = bar_w + gap;
         let idx = ((pos.x - rect.left()) / step).floor() as isize;
         (idx >= 0 && (idx as usize) < n).then_some(idx as usize)
-    });
+    };
+
+    let hovered_idx = resp.hover_pos().and_then(bar_at_pos);
 
     for (i, &val) in values.iter().enumerate() {
         let x0 = rect.left() + i as f32 * (bar_w + gap);
@@ -973,11 +1345,19 @@ fn paint_mini_histogram(
         let date = dates.get(idx).copied().unwrap_or("");
         let v = values[idx];
         let label = if v.is_finite() && v > 0.0 {
-            format!("{date} - {}", fmt_val(v))
+            format!("{date} - {} (click to view in History)", fmt_val(v))
         } else {
             format!("{date} - No activity")
         };
-        resp.on_hover_text(label);
+        resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label);
+    }
+
+    if resp.clicked() {
+        resp.interact_pointer_pos().and_then(bar_at_pos).or(hovered_idx)
+    } else {
+        None
     }
 }
 
@@ -1049,336 +1429,204 @@ fn paint_storage_breakdown_bar(ui: &mut Ui, p: &Palette, st: &ModelStorageSummar
     ));
 }
 
-fn render_vocabulary_table_card(
+fn render_vocabulary_triage_card(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     rep: &InsightsSnapshot,
-    insights_ui: &mut InsightsUiState,
+    insights_ui: &InsightsUiState,
     actions: &mut Vec<UiAction>,
-    compact: bool,
 ) {
-    widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Vocabulary").size(14.5).strong().color(p.fg));
-            ui.add_space(6.0);
-            widgets::badge(ui, p, &format!("{} terms", rep.vocabulary.len()), None);
-            if let Some(cat) = rep.active_filter {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{} (clear)", cat.short_label()))
-                                    .size(11.5)
-                                    .color(p.accent),
+    let total_rem = rep.triage_candidates.len();
+    let saved_count = view.dictionary.entries.len();
+    let dismissed_count = view.settings.vocab_dismissed.len();
+    let can_undo = insights_ui.vocab_undo.is_some();
+    let (badge_txt, badge_tint) = if total_rem > 0 {
+        (format!("{total_rem} to review"), Some(p.accent))
+    } else {
+        ("All caught up".to_owned(), Some(p.green))
+    };
+
+    widgets::frame_titled_badge(
+        ui,
+        p,
+        "Vocabulary",
+        &badge_txt,
+        badge_tint,
+        false,
+        |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(cand) = rep.triage_candidates.first() {
+                // Row 1: Hero term (or wrong -> right) + category badge + right-aligned 1/N
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(wrong) = cand.wrong.as_deref() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("{wrong} -> {}", cand.term))
+                                    .font(FontId::new(16.5, FontFamily::Name("semibold".into())))
+                                    .color(p.fg),
                             )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
+                            .truncate(),
+                        );
+                    } else {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&cand.term)
+                                    .font(FontId::new(17.0, FontFamily::Name("semibold".into())))
+                                    .color(p.fg),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    let tag = if cand.is_correction {
+                        "Correction"
+                    } else {
+                        cand.category.map_or("Spoken", |c| c.short_label())
+                    };
+                    widgets::badge(ui, p, tag, if cand.is_correction { Some(p.accent) } else { None });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("1/{total_rem}"))
+                                .font(FontId::monospace(11.5))
+                                .color(p.faint),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                // Row 2: Context caption + clickable See uses
+                let freq_word = if cand.is_correction { "Fixed" } else { "Heard" };
+                let where_note = cand
+                    .category
+                    .map(|c| format!(" in {}", c.short_label()))
+                    .unwrap_or_default();
+                let date_note = if cand.first_used != "--" {
+                    format!(" · {}", cand.first_used)
+                } else {
+                    String::new()
+                };
+                let ctx_line = format!("{freq_word} {}x{where_note}{date_note}", cand.frequency);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(ctx_line).size(12.0).color(p.muted));
+                    let see_resp = ui
+                        .add(
+                            Label::new(
+                                RichText::new("See uses")
+                                    .size(12.0)
+                                    .underline()
+                                    .color(p.fg),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Filter History to dictations containing this term");
+                    if see_resp.clicked() {
+                        actions.push(UiAction::InsightsDrillHistory {
+                            day: None,
+                            category: insights_ui.category_filter,
+                            fixes_only: false,
+                            query: Some(cand.term.clone()),
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Row 3: Compact Half-Width Action Row (Add, Ignore, Undo, N saved)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if widgets::primary_btn(ui, p, "Add", true)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Add to Dictionary (Y)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::VocabTriageAccept(cand.clone()));
+                    }
+                    if widgets::secondary_btn(ui, p, "Ignore", true)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Ignore this suggestion (N)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::VocabTriageDismiss(cand.clone()));
+                    }
+                    if can_undo
+                        && widgets::ghost_btn(ui, p, "Undo", true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Undo last vocabulary action (Z)")
+                            .clicked()
+                    {
+                        actions.push(UiAction::VocabTriageUndo);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let saved_resp = ui
+                            .add(
+                                Label::new(
+                                    RichText::new(format!("{saved_count} saved"))
+                                        .size(11.8)
+                                        .underline()
+                                        .color(p.muted),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Open Dictionary to browse or edit saved terms");
+                        if saved_resp.clicked() {
+                            actions.push(UiAction::GoDictionaryTab(DictionaryTab::Dictionary));
+                        }
+                    });
+                });
+            } else {
+                let empty_msg = match rep.active_filter {
+                    Some(cat) => format!(
+                        "All caught up in {} - {saved_count} terms active in Dictionary.",
+                        cat.short_label()
+                    ),
+                    None => format!(
+                        "All caught up - {saved_count} terms active in Dictionary."
+                    ),
+                };
+                ui.add(Label::new(RichText::new(empty_msg).size(12.2).color(p.muted)).wrap());
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    if widgets::secondary_btn(ui, p, "Open Dictionary", true)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.push(UiAction::GoDictionaryTab(DictionaryTab::Dictionary));
+                    }
+                    if dismissed_count > 0
+                        && widgets::ghost_btn(
+                            ui,
+                            p,
+                            &format!("Reset {dismissed_count} ignored"),
+                            true,
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
+                    {
+                        actions.push(UiAction::ClearDismissedVocab);
+                    }
+                    if can_undo
+                        && widgets::ghost_btn(ui, p, "Undo", true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        actions.push(UiAction::VocabTriageUndo);
+                    }
+                    if rep.active_filter.is_some()
+                        && widgets::ghost_btn(ui, p, "All Apps", true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
                     {
                         actions.push(UiAction::InsightsSetCategoryFilter(None));
                     }
                 });
             }
-        });
-        ui.add_space(8.0);
-
-        if rep.vocabulary.is_empty() {
-            let empty_msg = match rep.active_filter {
-                Some(cat) => {
-                    format!("No recurring vocabulary terms recorded in {} yet.", cat.label())
-                }
-                None => {
-                    "Dictate or add custom Dictionary terms to track your recurring vocabulary."
-                        .to_owned()
-                }
-            };
-            ui.label(RichText::new(empty_msg).size(12.2).color(p.muted));
-            if rep.active_filter.is_some() {
-                ui.add_space(6.0);
-                if widgets::secondary_btn(ui, p, "Show all categories", true)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    actions.push(UiAction::InsightsSetCategoryFilter(None));
-                }
-            }
-            return;
-        }
-
-        let mut rows: Vec<&VocabTermRow> = rep.vocabulary.iter().collect();
-        sort_vocab_rows(&mut rows, insights_ui.vocab_sort, insights_ui.vocab_sort_asc);
-
-        let table_w = ui.available_width().max(260.0);
-        let (term_w, cat_w, freq_w, date_w) = if !compact && table_w >= 520.0 {
-            let cw = 112.0_f32;
-            let fw = 86.0_f32;
-            let dw = 98.0_f32;
-            ((table_w - cw - fw - dw - 18.0).max(140.0), cw, fw, dw)
-        } else {
-            let cw = 84.0_f32;
-            let fw = 68.0_f32;
-            ((table_w - cw - fw - 12.0).max(110.0), cw, fw, 0.0)
-        };
-
-        // Column headers
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            render_vocab_sort_header(
-                ui,
-                p,
-                "VOCABULARY TERM",
-                VocabSortColumn::Term,
-                term_w,
-                Align::Min,
-                insights_ui,
-            );
-            render_vocab_sort_header(
-                ui,
-                p,
-                "CATEGORY",
-                VocabSortColumn::Category,
-                cat_w,
-                Align::Min,
-                insights_ui,
-            );
-            render_vocab_sort_header(
-                ui,
-                p,
-                "FREQUENCY",
-                VocabSortColumn::Frequency,
-                freq_w,
-                Align::Max,
-                insights_ui,
-            );
-            if date_w > 0.0 {
-                render_vocab_sort_header(
-                    ui,
-                    p,
-                    "FIRST USED",
-                    VocabSortColumn::FirstUsed,
-                    date_w,
-                    Align::Max,
-                    insights_ui,
-                );
-            }
-        });
-        ui.add_space(4.0);
-        widgets::hline_soft(ui, p);
-
-        let total_rows = rows.len();
-        let limit = if insights_ui.vocab_show_all {
-            total_rows
-        } else {
-            15.min(total_rows)
-        };
-        let mono_fill = p.proof_highlight_fill();
-
-        for (idx, row) in rows.into_iter().take(limit).enumerate() {
-            if idx > 0 {
-                widgets::hline_soft(ui, p);
-            }
-            let row_pad_y = 6.0;
-            ui.add_space(row_pad_y);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                // 1. Term + monogram
-                ui.allocate_ui_with_layout(
-                    vec2(term_w, 0.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_max_width(term_w);
-                        let (mr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                        ui.painter().rect_filled(mr, CornerRadius::same(5), mono_fill);
-                        ui.painter().rect_stroke(
-                            mr,
-                            CornerRadius::same(5),
-                            Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.35)),
-                            StrokeKind::Inside,
-                        );
-                        let initials = term_monogram(&row.term);
-                        ui.painter().text(
-                            mr.center(),
-                            Align2::CENTER_CENTER,
-                            initials,
-                            FontId::new(9.5, FontFamily::Name("semibold".into())),
-                            p.fg,
-                        );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let term_lbl = ui.add(
-                                Label::new(RichText::new(&row.term).size(12.5).color(p.fg))
-                                    .truncate(),
-                            );
-                            term_lbl
-                                .on_hover_text(format!("{} ({})", row.term, row.origin.label()));
-                            if date_w == 0.0 && row.first_used != "--" {
-                                ui.label(
-                                    RichText::new(format!("First used {}", row.first_used))
-                                        .size(10.5)
-                                        .color(p.faint),
-                                );
-                            }
-                        });
-                    },
-                );
-
-                // 2. Category pill
-                ui.allocate_ui_with_layout(
-                    vec2(cat_w, 0.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_max_width(cat_w);
-                        let (cat_lbl, dot_col) = match row.category {
-                            Some(cat) => (cat.short_label(), p.folder_dot(category_color_slot(cat))),
-                            None => ("Dictionary", p.accent),
-                        };
-                        paint_category_pill(ui, p, cat_lbl, dot_col);
-                    },
-                );
-
-                // 3. Frequency
-                ui.allocate_ui_with_layout(
-                    vec2(freq_w, 0.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        ui.set_max_width(freq_w);
-                        let unit = if row.frequency == 1 { "use" } else { "uses" };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {unit}",
-                                format_u64_commas(u64::from(row.frequency))
-                            ))
-                            .font(FontId::monospace(11.6))
-                            .color(p.fg),
-                        );
-                    },
-                );
-
-                // 4. First used (wide)
-                if date_w > 0.0 {
-                    ui.allocate_ui_with_layout(
-                        vec2(date_w, 0.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.set_max_width(date_w);
-                            ui.label(RichText::new(&row.first_used).size(11.8).color(p.muted));
-                        },
-                    );
-                }
-            });
-            ui.add_space(row_pad_y);
-        }
-
-        if total_rows > 15 {
-            widgets::hline_soft(ui, p);
-            ui.add_space(8.0);
-            let btn_lbl = if insights_ui.vocab_show_all {
-                "Show fewer".to_owned()
-            } else {
-                format!("Show all {total_rows} terms")
-            };
-            if widgets::secondary_btn(ui, p, &btn_lbl, true)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                insights_ui.vocab_show_all = !insights_ui.vocab_show_all;
-            }
-        }
-    });
-}
-
-fn render_vocab_sort_header(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    col: VocabSortColumn,
-    width: f32,
-    align: Align,
-    insights_ui: &mut InsightsUiState,
-) {
-    let active = insights_ui.vocab_sort == col;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click());
-    let text_col = if active || resp.hovered() { p.fg } else { p.muted };
-    let font = FontId::new(10.2, FontFamily::Name("semibold".into()));
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, text_col));
-    let chev_space = if active { 11.0 } else { 0.0 };
-    let text_x = match align {
-        Align::Max => (rect.right() - galley.size().x - chev_space).max(rect.left()),
-        _ => rect.left(),
-    };
-    let gw = galley.size().x;
-    let gy = rect.center().y - galley.size().y * 0.5;
-    ui.painter().galley(pos2(text_x, gy), galley, text_col);
-    if active {
-        let cx = (text_x + gw + 6.0).min(rect.right() - 4.0);
-        paint_sort_chevron(
-            ui.painter(),
-            pos2(cx, rect.center().y),
-            insights_ui.vocab_sort_asc,
-            p.accent,
-        );
-    }
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        if insights_ui.vocab_sort == col {
-            insights_ui.vocab_sort_asc = !insights_ui.vocab_sort_asc;
-        } else {
-            insights_ui.vocab_sort = col;
-            insights_ui.vocab_sort_asc =
-                matches!(col, VocabSortColumn::Term | VocabSortColumn::Category);
-        }
-    }
-}
-
-fn sort_vocab_rows(rows: &mut [&VocabTermRow], col: VocabSortColumn, asc: bool) {
-    rows.sort_by(|a, b| {
-        let ord = match col {
-            VocabSortColumn::Frequency => a
-                .frequency
-                .cmp(&b.frequency)
-                .then_with(|| b.term.to_ascii_lowercase().cmp(&a.term.to_ascii_lowercase())),
-            VocabSortColumn::Term => a
-                .term
-                .to_ascii_lowercase()
-                .cmp(&b.term.to_ascii_lowercase()),
-            VocabSortColumn::Category => {
-                let ca = a.category.map_or("Dictionary", |c| c.short_label());
-                let cb = b.category.map_or("Dictionary", |c| c.short_label());
-                ca.cmp(cb).then_with(|| b.frequency.cmp(&a.frequency))
-            }
-            VocabSortColumn::FirstUsed => a
-                .first_used_days
-                .cmp(&b.first_used_days)
-                .then_with(|| a.frequency.cmp(&b.frequency)),
-        };
-        if asc {
-            ord
-        } else {
-            ord.reverse()
-        }
-    });
-}
-
-fn paint_category_pill(ui: &mut Ui, p: &Palette, label: &str, dot_col: Color32) {
-    let font = FontId::new(11.0, FontFamily::Name("semibold".into()));
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, p.fg));
-    let desired = vec2(galley.size().x + 22.0, 20.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(99), p.surface2);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(99),
-        Stroke::new(1.0_f32, p.line_soft()),
-        StrokeKind::Inside,
-    );
-    painter.circle_filled(pos2(rect.left() + 9.0, rect.center().y), 2.8, dot_col);
-    painter.galley(
-        pos2(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        p.fg,
+        },
     );
 }
 
@@ -1391,55 +1639,6 @@ fn paint_checkmark(painter: &egui::Painter, center: Pos2, r: f32, color: Color32
     painter.line_segment([p1, p2], st);
 }
 
-fn paint_sort_chevron(painter: &egui::Painter, center: Pos2, asc: bool, color: Color32) {
-    let r = 3.2_f32;
-    let (p0, p1, p2) = if asc {
-        (
-            pos2(center.x - r, center.y + r * 0.5),
-            pos2(center.x, center.y - r * 0.5),
-            pos2(center.x + r, center.y + r * 0.5),
-        )
-    } else {
-        (
-            pos2(center.x - r, center.y - r * 0.5),
-            pos2(center.x, center.y + r * 0.5),
-            pos2(center.x + r, center.y - r * 0.5),
-        )
-    };
-    let st = Stroke::new(1.4_f32, color);
-    painter.line_segment([p0, p1], st);
-    painter.line_segment([p1, p2], st);
-}
-
-fn term_monogram(term: &str) -> String {
-    let words: Vec<&str> = term.split_whitespace().collect();
-    if words.len() >= 2 {
-        let a = words[0].chars().next().unwrap_or('?').to_ascii_uppercase();
-        let b = words[1].chars().next().unwrap_or('?').to_ascii_uppercase();
-        format!("{a}{b}")
-    } else {
-        let mut chars = term.chars().filter(|c| c.is_alphanumeric());
-        let a = chars.next().unwrap_or('?').to_ascii_uppercase();
-        let b = chars.next().map(|c| c.to_ascii_uppercase());
-        match b {
-            Some(c) => format!("{a}{c}"),
-            None => format!("{a}"),
-        }
-    }
-}
-
-fn category_color_slot(cat: AppCategory) -> u8 {
-    match cat {
-        AppCategory::AiPrompts => 0,
-        AppCategory::CodeAndTerminal => 1,
-        AppCategory::Email => 2,
-        AppCategory::WorkMessages => 3,
-        AppCategory::PersonalMessages => 4,
-        AppCategory::Documents => 0,
-        AppCategory::Other => 2,
-    }
-}
-
 fn render_desktop_usage_card(
     ui: &mut Ui,
     p: &Palette,
@@ -1447,6 +1646,11 @@ fn render_desktop_usage_card(
     insights_ui: &mut InsightsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    let apps_count = if rep.all_total_apps_used > 0 || rep.active_filter.is_some() {
+        rep.all_total_apps_used
+    } else {
+        rep.total_apps_used
+    };
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Desktop usage").size(14.5).strong().color(p.fg));
@@ -1454,7 +1658,7 @@ fn render_desktop_usage_card(
                 widgets::badge(
                     ui,
                     p,
-                    &format!("TOTAL APPS USED  {}", rep.total_apps_used),
+                    &format!("TOTAL APPS USED  {apps_count}"),
                     None,
                 );
             });
@@ -1566,6 +1770,7 @@ fn render_streak_heatmap_card(
     p: &Palette,
     rep: &InsightsSnapshot,
     insights_ui: &mut InsightsUiState,
+    actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
         let streak_lbl = if rep.current_streak_days == 1 {
@@ -1802,7 +2007,18 @@ fn render_streak_heatmap_card(
             if insights_ui.selected_day.as_deref() == Some(date.as_str()) {
                 insights_ui.selected_day = None;
             } else {
-                insights_ui.selected_day = Some(date);
+                insights_ui.selected_day = Some(date.clone());
+            }
+            if cells
+                .iter()
+                .any(|c| c.date == date && (c.words > 0 || c.dictations > 0))
+            {
+                actions.push(UiAction::InsightsDrillHistory {
+                    day: Some(date),
+                    category: insights_ui.category_filter,
+                    fixes_only: false,
+                    query: None,
+                });
             }
         }
 
@@ -1844,6 +2060,7 @@ fn render_meetings_summary_card(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
+    actions: &mut Vec<UiAction>,
     compact: bool,
 ) {
     let avg_mins = if rep.meeting_count > 0 {
@@ -1862,18 +2079,26 @@ fn render_meetings_summary_card(
                     .strong()
                     .color(p.fg),
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::clickable_badge(ui, p, "Open Meetings", None)
+                    .on_hover_text("Jump to Meetings workspace")
+                    .clicked()
+                {
+                    actions.push(UiAction::GoPage(crate::app::Page::Meetings));
+                }
+            });
         });
         ui.add_space(10.0);
 
         let metrics = [
-            ("MEETINGS RECORDED", format_u64_commas(rep.meeting_count)),
-            ("TOTAL DURATION", format_minutes_human(rep.meeting_minutes)),
-            ("AVERAGE LENGTH", format_minutes_human(avg_mins)),
+            ("MEETINGS", format_u64_commas(rep.meeting_count)),
+            ("DURATION", format_minutes_human(rep.meeting_minutes)),
+            ("AVERAGE", format_minutes_human(avg_mins)),
         ];
 
-        if !compact {
-            let gap = 10.0_f32;
-            let col_w = ((ui.available_width() - gap * 2.0) / 3.0).max(110.0);
+        let gap = 8.0_f32;
+        if ui.available_width() >= 270.0 {
+            let col_w = ((ui.available_width() - gap * 2.0) / 3.0).max(74.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (lbl, val) in &metrics {
@@ -1887,6 +2112,13 @@ fn render_meetings_summary_card(
                     );
                 }
             });
+        } else if !compact {
+            for (i, (lbl, val)) in metrics.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(6.0);
+                }
+                render_meeting_metric_tile(ui, p, lbl, val);
+            }
         } else {
             for (i, (lbl, val)) in metrics.iter().enumerate() {
                 if i > 0 {
@@ -2982,23 +3214,17 @@ mod tests {
                     for kpi in [
                         "TOTAL WORDS",
                         "DICTATION SPEED",
-                        "ACTIVE SNIPPETS",
-                        "MODEL STORAGE",
+                        "CLEAN RATE",
+                        "TIME SAVED",
                     ] {
                         assert!(
                             texts.iter().any(|t| t.contains(kpi)),
-                            "missing KPI heading {kpi} at {size:?}"
+                            "missing primary KPI heading {kpi} at {size:?}"
                         );
                     }
+                    assert!(texts.iter().any(|t| t.contains("SYSTEM & ACTIVITY")));
                     if check_bottom {
-                        for kpi in ["TIME SAVED", "PROCESSING SPEED", "CLEAN RATE", "ACTIVE DAYS"] {
-                            assert!(
-                                texts.iter().any(|t| t.contains(kpi)),
-                                "missing lower KPI heading {kpi} at {size:?}"
-                            );
-                        }
                         assert!(texts.iter().any(|t| t.contains("Vocabulary")));
-                        assert!(texts.iter().any(|t| t.contains("Ship faster")));
                         assert!(
                             texts.iter().any(|t| t.contains("Across your meetings")),
                             "missing 'Across your meetings' at {size:?}; texts tail={:?}",
@@ -3085,7 +3311,7 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            render_streak_heatmap_card(ui, &p, &snap, &mut ui_state);
+                            render_streak_heatmap_card(ui, &p, &snap, &mut ui_state, &mut Vec::new());
                         });
                     },
                 );
@@ -3103,33 +3329,7 @@ mod tests {
     }
 
     #[test]
-    fn insights_vocab_sort_and_light_dark_overview_render_cleanly() {
-        let mut rows = vec![
-            VocabTermRow {
-                term: "Zulu term".into(),
-                category: Some(AppCategory::WorkMessages),
-                frequency: 10,
-                first_used: "Nov 10, 2026".into(),
-                first_used_days: 20_767,
-                origin: crate::insights::VocabOrigin::Spoken,
-            },
-            VocabTermRow {
-                term: "Alpha term".into(),
-                category: Some(AppCategory::CodeAndTerminal),
-                frequency: 50,
-                first_used: "Nov 20, 2026".into(),
-                first_used_days: 20_777,
-                origin: crate::insights::VocabOrigin::Dictionary,
-            },
-        ];
-        let mut refs: Vec<&VocabTermRow> = rows.iter().collect();
-        sort_vocab_rows(&mut refs, VocabSortColumn::Term, true);
-        assert_eq!(refs[0].term, "Alpha term");
-        sort_vocab_rows(&mut refs, VocabSortColumn::Frequency, false);
-        assert_eq!(refs[0].term, "Alpha term");
-        sort_vocab_rows(&mut refs, VocabSortColumn::FirstUsed, true);
-        assert_eq!(refs[0].term, "Zulu term");
-
+    fn insights_vocab_triage_and_light_dark_overview_render_cleanly() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
@@ -3144,35 +3344,124 @@ mod tests {
         }
         ctx.set_fonts(fonts);
 
-        for theme in [ThemeId::ClassicBlueprint, ThemeId::BlueprintPaper] {
+        let entries = vec![
+            HistoryEntry {
+                when: "2026-11-30 10:00".into(),
+                unix: 1_796_032_800,
+                raw: "test GraphiteDesk and GraphiteDesk".into(),
+                cleaned: "Test GraphiteDesk and GraphiteDesk.".into(),
+                seconds: 3.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            },
+        ];
+        let stores = crate::ui::test_stores();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let vp = compute_voice_profile(&entries, &[]);
+        let vp_cache = crate::voice_profile::VoiceProfileCache::default();
+
+        for theme in ThemeId::ALL {
             let p = theme.palette();
             crate::theme::apply(&ctx, &p, 1.0);
-            let snap = crate::insights::compute_insights_with_options(
-                &[],
+            let snap_report = crate::insights::compute_insights_with_options(
+                &entries,
                 MeetingStats::default(),
                 None,
                 "2026-12-01 12:00",
-                0,
+                1_796_148_000,
                 crate::insights::InsightsComputeOptions {
-                    category_filter: Some(AppCategory::CodeAndTerminal),
+                    window_days: Some(30),
                     ..Default::default()
                 },
             );
+            assert!(snap_report.triage_candidates.iter().any(|c| c.term == "GraphiteDesk"));
+            let view = UiView {
+                page: crate::app::Page::Insights,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &entries,
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: false,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &stores.unified_tasks,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &snap_report,
+                voice_profile: &vp,
+                voice_profile_cache: &vp_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
             let mut ui_state = InsightsUiState {
-                category_filter: Some(AppCategory::CodeAndTerminal),
+                show_all_kpis: true,
                 ..Default::default()
             };
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 1100.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 1200.0))),
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_category_filter_pills(ui, &p, &snap, &mut ui_state, &mut actions);
-                        render_kpi_grid(ui, &p, &snap, ui.available_width());
-                        render_vocabulary_table_card(ui, &p, &snap, &mut ui_state, &mut actions, false);
+                        render_filter_bar(ui, &p, &snap_report, &mut ui_state, &mut actions, false);
+                        render_primary_kpi_grid(ui, &p, &snap_report, &ui_state, &mut actions, ui.available_width());
+                        render_system_activity_strip(ui, &p, &snap_report, &mut ui_state, &mut actions, false);
+                        render_secondary_kpi_grid(ui, &p, &snap_report, &ui_state, &mut actions, ui.available_width());
+                        render_vocabulary_triage_card(ui, &p, &view, &snap_report, &ui_state, &mut actions);
                     });
                 },
             );
@@ -3181,10 +3470,242 @@ mod tests {
                 collect_texts(&clipped.shape, &mut texts);
             }
             assert!(
-                texts.iter().any(|t| t.contains("No recurring vocabulary terms recorded")),
-                "empty filtered state should render cleanly for {theme:?}"
+                texts.iter().any(|t| t == "GraphiteDesk"),
+                "candidate term should render cleanly for {theme:?}"
             );
+            assert!(texts.iter().any(|t| t == "ACTIVE SNIPPETS"));
         }
-        let _ = rows.pop();
+    }
+
+    fn find_text_center(shape: &Shape, needle: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.text() == needle => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            Shape::Vec(v) => v.iter().find_map(|s| find_text_center(s, needle)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn insights_clickable_controls_and_empty_clean_rate_work() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let stores = crate::ui::test_stores();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        // 1. Empty history Clean Rate must show "--" and "No dictations yet", never "0 edits needed".
+        let empty_rep = crate::insights::compute_insights_with_options(
+            &[],
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            crate::insights::InsightsComputeOptions::default(),
+        );
+        let vp_empty = compute_voice_profile(&[], &[]);
+        let vp_cache = crate::voice_profile::VoiceProfileCache::default();
+        let empty_view = UiView {
+            page: crate::app::Page::Insights,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &empty_rep,
+            voice_profile: &vp_empty,
+            voice_profile_cache: &vp_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+        let mut ui_state = InsightsUiState::default();
+        let mut actions = Vec::new();
+        let empty_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_primary_kpi_grid(ui, &p, &empty_rep, &ui_state, &mut actions, ui.available_width());
+                });
+            },
+        );
+        let mut empty_texts = Vec::new();
+        for c in &empty_out.shapes {
+            collect_texts(&c.shape, &mut empty_texts);
+        }
+        assert!(empty_texts.iter().any(|t| t == "No dictations yet"));
+        assert!(!empty_texts.iter().any(|t| t == "0 edits needed"));
+
+        // 2. Click-simulation across Snippets, Models, All 8 charts, Open Meetings, Add, Ignore, Undo.
+        let entries = vec![
+            HistoryEntry {
+                when: "2026-12-05 10:00".into(),
+                unix: 1_796_464_800,
+                raw: "test GraphiteDesk and GraphiteDesk".into(),
+                cleaned: "Test GraphiteDesk and GraphiteDesk.".into(),
+                seconds: 4.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            },
+        ];
+        let rep = crate::insights::compute_insights_with_options(
+            &entries,
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            crate::insights::InsightsComputeOptions {
+                window_days: Some(30),
+                snippets: &[crate::snippets::Snippet {
+                    trigger: "sig".into(),
+                    expansion: "Best".into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let mut view = empty_view;
+        view.insights_report = &rep;
+        ui_state.vocab_undo = Some(crate::ui::VocabTriageUndoRecord::DismissedTerm("CUDA".into()));
+
+        let render_frame = |ui_state: &mut InsightsUiState, events: Vec<egui::Event>| {
+            let mut frame_actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 1400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_system_activity_strip(ui, &p, &rep, ui_state, &mut frame_actions, false);
+                        render_vocabulary_triage_card(ui, &p, &view, &rep, ui_state, &mut frame_actions);
+                        render_meetings_summary_card(ui, &p, &rep, &mut frame_actions, false);
+                    });
+                },
+            );
+            (out, frame_actions)
+        };
+
+        let click_label = |ui_state: &mut InsightsUiState, label: &str| -> Vec<UiAction> {
+            let (out, _) = render_frame(ui_state, Vec::new());
+            let center = out
+                .shapes
+                .iter()
+                .find_map(|c| find_text_center(&c.shape, label))
+                .unwrap_or_else(|| panic!("missing clickable label {label:?}"));
+            let events = vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let (_, emitted) = render_frame(ui_state, events);
+            emitted
+        };
+
+        assert!(click_label(&mut ui_state, "Snippets: 1")
+            .iter()
+            .any(|a| matches!(a, UiAction::GoDictionaryTab(DictionaryTab::Snippets))));
+        assert!(click_label(&mut ui_state, "Models")
+            .iter()
+            .any(|a| matches!(a, UiAction::GoSettingsSection(SettingsSection::VoiceAi))));
+        let _ = click_label(&mut ui_state, "All 8 charts");
+        assert!(ui_state.show_all_kpis, "All 8 charts click must toggle show_all_kpis");
+        assert!(click_label(&mut ui_state, "Open Meetings")
+            .iter()
+            .any(|a| matches!(a, UiAction::GoPage(crate::app::Page::Meetings))));
+        assert!(click_label(&mut ui_state, "Add")
+            .iter()
+            .any(|a| matches!(a, UiAction::VocabTriageAccept(c) if c.term == "GraphiteDesk")));
+        assert!(click_label(&mut ui_state, "Ignore")
+            .iter()
+            .any(|a| matches!(a, UiAction::VocabTriageDismiss(c) if c.term == "GraphiteDesk")));
+        assert!(click_label(&mut ui_state, "Undo")
+            .iter()
+            .any(|a| matches!(a, UiAction::VocabTriageUndo)));
     }
 }

@@ -1424,8 +1424,11 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         now_unix,
         InsightsComputeOptions {
             category_filter: None,
+            window_days: None,
             dictionary: &dict.entries,
             snippets: &settings.snippets,
+            dismissed_vocab: &settings.vocab_dismissed,
+            suggestions: &dict.suggestions,
             model_storage,
         },
     );

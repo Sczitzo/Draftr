@@ -1094,18 +1094,30 @@ fn badge_colors(p: &Palette, tint: Option<Color32>, hovered: bool) -> (Color32, 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadgeMode {
+    Static,
+    HoverHelp,
+    Clickable,
+}
+
 fn badge_inner(
     ui: &mut Ui,
     p: &Palette,
     text: &str,
     tint: Option<Color32>,
-    interactive: bool,
+    mode: BadgeMode,
 ) -> Response {
     let font = FontId::new(11.5, FontFamily::Name("semibold".into()));
     let probe_galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), p.muted));
     let desired = vec2(probe_galley.size().x + 18.0, (probe_galley.size().y + 6.0).max(20.0));
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::hover());
-    let hovered = interactive && resp.hovered();
+    let sense = if mode == BadgeMode::Clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = mode != BadgeMode::Static && resp.hovered();
     let (fg, fill, stroke) = badge_colors(p, tint, hovered);
     let galley = if fg == p.muted {
         probe_galley
@@ -1120,20 +1132,32 @@ fn badge_inner(
         galley,
         fg,
     );
-    if interactive {
-        resp = resp.on_hover_cursor(egui::CursorIcon::Help);
+    match mode {
+        BadgeMode::Static => {}
+        BadgeMode::HoverHelp => {
+            resp = resp.on_hover_cursor(egui::CursorIcon::Help);
+        }
+        BadgeMode::Clickable => {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
     }
     resp
 }
 
 pub fn badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
-    badge_inner(ui, p, text, tint, false)
+    badge_inner(ui, p, text, tint, BadgeMode::Static)
 }
 
 /// Pill badge with subtle hover affordance (`CursorIcon::Help` and accent-shifted border)
 /// for attaching `.on_hover_ui(...)` explanations without changing resting badge styling.
 pub fn hoverable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
-    badge_inner(ui, p, text, tint, true)
+    badge_inner(ui, p, text, tint, BadgeMode::HoverHelp)
+}
+
+/// Interactive pill badge (`Sense::click()`, `CursorIcon::PointingHand`) for clickable
+/// jump links and drill-down badges.
+pub fn clickable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
+    badge_inner(ui, p, text, tint, BadgeMode::Clickable)
 }
 
 /// Fixed width of Draftr's Studio LED Keycap toggle switch (`42 × 20 px` visual housing).
@@ -2428,6 +2452,7 @@ pub fn layout_tile(ui: &mut Ui, p: &Palette, layout: LayoutId, selected: bool, w
 }
 
 /// Miniature histogram + trend sparkline rendered natively via `egui::Painter` with hover tooltip.
+#[allow(dead_code)]
 pub fn sparkline(ui: &mut Ui, p: &Palette, values: &[Option<f64>], size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();

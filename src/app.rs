@@ -2563,14 +2563,18 @@ impl DraftrApp {
             .as_ref()
             .map(|d| d.model_storage.clone())
             .unwrap_or_else(|| models::measure_local_model_storage(&self.settings, self.preview()));
+        let window_days = (self.insights_ui.range_days > 0).then_some(self.insights_ui.range_days);
         self.insights_report = insights::compute_insights_now_with_options(
             &self.history,
             &self.meeting_ui.notes,
             Some(&fixes_override),
             insights::InsightsComputeOptions {
                 category_filter: self.insights_ui.category_filter,
+                window_days,
                 dictionary: &self.dictionary.entries,
                 snippets: &self.settings.snippets,
+                dismissed_vocab: &self.settings.vocab_dismissed,
+                suggestions: &self.dictionary.suggestions,
                 model_storage,
             },
         );
@@ -2809,6 +2813,9 @@ impl DraftrApp {
             self.settings_ui.style_ui.exception_error = None;
             self.settings_ui.style_ui.exception_app_input.clear();
             self.history_ui.confirm_clear = false;
+            if next != Page::Insights {
+                self.history_ui.clear_drill();
+            }
             self.flush_all_debounced();
             if self.page == Page::Lab {
                 self.lab_ui.floating_annotation = None;
@@ -3367,6 +3374,7 @@ impl DraftrApp {
                     match crate::settings_bridge::add_vocab_word(&mut self.settings, &word) {
                         Ok(true) => {
                             self.invalidate_vocab_cache();
+                            self.insights_dirty = true;
                             self.toast(format!("Added “{}” to vocabulary", word.trim()));
                         }
                         Ok(false) => {}
@@ -3378,11 +3386,13 @@ impl DraftrApp {
                         self.toast(msg);
                     } else {
                         self.invalidate_vocab_cache();
+                        self.insights_dirty = true;
                     }
                 }
                 UiAction::ClearDismissedVocab => {
                     self.settings.vocab_dismissed.clear();
                     self.invalidate_vocab_cache();
+                    self.insights_dirty = true;
                     self.toast("Cleared dismissed vocabulary suggestions");
                 }
 
@@ -3870,8 +3880,10 @@ impl DraftrApp {
                         }
                         self.history.clear();
                         self.history_ui.confirm_clear = false;
+                        self.history_ui.clear_drill();
                         self.invalidate_history_cache();
                         self.invalidate_vocab_cache();
+                        self.insights_dirty = true;
                         self.toast("History cleared");
                     }
                 }
@@ -4510,12 +4522,20 @@ impl DraftrApp {
 
                 // Wave 3/4 Navigation
                 UiAction::GoInsightsTab(tab) => {
+                    if tab != InsightsTab::History {
+                        self.history_ui.clear_drill();
+                    }
                     self.insights_ui.tab = tab;
                     self.switch_page(Page::Insights);
                 }
                 UiAction::GoDictionaryTab(tab) => {
                     self.dictionary_ui.tab = tab;
                     self.switch_page(Page::Dictionary);
+                }
+                UiAction::GoSettingsSection(section) => {
+                    self.settings_ui.section = section;
+                    self.settings_ui.filter.clear();
+                    self.switch_page(Page::Settings);
                 }
                 UiAction::ToggleSidebarCollapsed => self.toggle_sidebar(ctx),
                 UiAction::SetSidebarCollapsed(collapsed) => self.settings.sidebar_collapsed = collapsed,
@@ -5132,6 +5152,204 @@ impl DraftrApp {
                         self.insights_dirty = true;
                     }
                 }
+                UiAction::InsightsSetWindowDays(days) => {
+                    let norm = match days {
+                        7 => 7,
+                        0 => 0,
+                        _ => 30,
+                    };
+                    if self.insights_ui.range_days != norm {
+                        self.insights_ui.range_days = norm;
+                        self.insights_dirty = true;
+                    }
+                }
+                UiAction::InsightsDrillHistory {
+                    day,
+                    category,
+                    fixes_only,
+                    query,
+                } => {
+                    self.history_ui.day_filter = day;
+                    self.history_ui.category_filter = category;
+                    self.history_ui.fixes_only = fixes_only;
+                    if let Some(q) = query {
+                        self.history_ui.filter = q;
+                    }
+                    self.insights_ui.tab = InsightsTab::History;
+                    self.switch_page(Page::Insights);
+                }
+                UiAction::HistoryClearDrill => {
+                    self.history_ui.clear_drill();
+                }
+                UiAction::VocabTriageAccept(cand) => {
+                    if let Some(sugg_id) = cand.suggestion_id {
+                        let cloned = self
+                            .dictionary
+                            .suggestions
+                            .iter()
+                            .find(|s| s.id == sugg_id)
+                            .cloned();
+                        if let Some(entry_id) = self.dictionary.accept_suggestion(sugg_id) {
+                            if !self.preview() {
+                                let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = crate::dictionary::save(&self.dictionary);
+                            }
+                            let csv = self.dictionary.to_vocab_csv();
+                            if !csv.is_empty() {
+                                self.settings.vocab = csv;
+                            }
+                            self.settings
+                                .vocab_dismissed
+                                .retain(|w| !w.eq_ignore_ascii_case(&cand.term));
+                            self.insights_ui.vocab_undo = cloned.map(|suggestion| {
+                                crate::ui::VocabTriageUndoRecord::AcceptedSuggestion {
+                                    entry_id,
+                                    suggestion,
+                                }
+                            });
+                            self.checklist.mark_done("dict_or_snippet");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                            self.invalidate_vocab_cache();
+                            self.insights_dirty = true;
+                            self.toast(format!("Added “{}” to Dictionary", cand.term));
+                        } else {
+                            self.toast("Could not add learned suggestion to Dictionary.");
+                        }
+                    } else {
+                        match self.dictionary.add_entry("", &cand.term, false, DictSource::Manual) {
+                            Ok(entry_id) => {
+                                if !self.preview() {
+                                    let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = crate::dictionary::save(&self.dictionary);
+                                }
+                                let csv = self.dictionary.to_vocab_csv();
+                                if !csv.is_empty() {
+                                    self.settings.vocab = csv;
+                                }
+                                let before_len = self.settings.vocab_dismissed.len();
+                                self.settings
+                                    .vocab_dismissed
+                                    .retain(|w| !w.eq_ignore_ascii_case(&cand.term));
+                                let was_dismissed = self.settings.vocab_dismissed.len() < before_len;
+                                self.insights_ui.vocab_undo = Some(
+                                    crate::ui::VocabTriageUndoRecord::AddedTerm {
+                                        entry_id,
+                                        term: cand.term.clone(),
+                                        was_dismissed,
+                                    },
+                                );
+                                self.checklist.mark_done("dict_or_snippet");
+                                self.checklist.sync_to_settings(&mut self.settings);
+                                self.invalidate_vocab_cache();
+                                self.insights_dirty = true;
+                                self.toast(format!("Added “{}” to Dictionary", cand.term));
+                            }
+                            Err(msg) => self.toast(msg),
+                        }
+                    }
+                }
+                UiAction::VocabTriageDismiss(cand) => {
+                    if let Some(sugg_id) = cand.suggestion_id {
+                        let cloned = self
+                            .dictionary
+                            .suggestions
+                            .iter()
+                            .find(|s| s.id == sugg_id)
+                            .cloned();
+                        if self.dictionary.dismiss_suggestion(sugg_id) {
+                            if !self.preview() {
+                                let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = crate::dictionary::save(&self.dictionary);
+                            }
+                            self.insights_ui.vocab_undo =
+                                cloned.map(crate::ui::VocabTriageUndoRecord::DismissedSuggestion);
+                            self.insights_dirty = true;
+                        }
+                    } else {
+                        match crate::settings_bridge::dismiss_vocab_word(&mut self.settings, &cand.term) {
+                            Ok(_) => {
+                                self.insights_ui.vocab_undo =
+                                    Some(crate::ui::VocabTriageUndoRecord::DismissedTerm(cand.term));
+                                self.invalidate_vocab_cache();
+                                self.insights_dirty = true;
+                            }
+                            Err(msg) => self.toast(msg),
+                        }
+                    }
+                }
+                UiAction::VocabTriageUndo => {
+                    if let Some(rec) = self.insights_ui.vocab_undo.take() {
+                        match rec {
+                            crate::ui::VocabTriageUndoRecord::AddedTerm {
+                                entry_id,
+                                term,
+                                was_dismissed,
+                            } => {
+                                self.dictionary.remove_entry(entry_id);
+                                if !self.preview() {
+                                    let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = crate::dictionary::save(&self.dictionary);
+                                }
+                                self.settings.vocab = self.dictionary.to_vocab_csv();
+                                if was_dismissed {
+                                    let _ = crate::settings_bridge::dismiss_vocab_word(
+                                        &mut self.settings,
+                                        &term,
+                                    );
+                                }
+                                self.invalidate_vocab_cache();
+                                self.insights_dirty = true;
+                                self.toast(format!("Undid adding “{term}”"));
+                            }
+                            crate::ui::VocabTriageUndoRecord::AcceptedSuggestion {
+                                entry_id,
+                                suggestion,
+                            } => {
+                                self.dictionary.remove_entry(entry_id);
+                                if !self
+                                    .dictionary
+                                    .suggestions
+                                    .iter()
+                                    .any(|s| s.id == suggestion.id)
+                                {
+                                    self.dictionary.suggestions.push(suggestion);
+                                }
+                                if !self.preview() {
+                                    let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = crate::dictionary::save(&self.dictionary);
+                                }
+                                self.settings.vocab = self.dictionary.to_vocab_csv();
+                                self.invalidate_vocab_cache();
+                                self.insights_dirty = true;
+                                self.toast("Restored learned suggestion");
+                            }
+                            crate::ui::VocabTriageUndoRecord::DismissedTerm(term) => {
+                                self.settings
+                                    .vocab_dismissed
+                                    .retain(|w| !w.eq_ignore_ascii_case(&term));
+                                self.invalidate_vocab_cache();
+                                self.insights_dirty = true;
+                                self.toast(format!("Restored “{term}”"));
+                            }
+                            crate::ui::VocabTriageUndoRecord::DismissedSuggestion(suggestion) => {
+                                if !self
+                                    .dictionary
+                                    .suggestions
+                                    .iter()
+                                    .any(|s| s.id == suggestion.id)
+                                {
+                                    self.dictionary.suggestions.push(suggestion);
+                                    if !self.preview() {
+                                        let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                                        let _ = crate::dictionary::save(&self.dictionary);
+                                    }
+                                }
+                                self.insights_dirty = true;
+                                self.toast("Restored learned suggestion");
+                            }
+                        }
+                    }
+                }
 
                 // Transforms / Polish
                 UiAction::TransformRewrite { target, rewrite } => self.start_transform(ctx, target, rewrite),
@@ -5281,9 +5499,12 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DictDismissSuggestion(id) => {
-                    if self.dictionary.dismiss_suggestion(id) && !self.preview() {
-                        let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = crate::dictionary::save(&self.dictionary);
+                    if self.dictionary.dismiss_suggestion(id) {
+                        if !self.preview() {
+                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = crate::dictionary::save(&self.dictionary);
+                        }
+                        self.insights_dirty = true;
                     }
                 }
                 UiAction::AddRichSnippet {
@@ -6069,6 +6290,11 @@ impl DraftrApp {
             && matches!(self.page, Page::Insights | Page::Meetings);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let can_insights_tabs =
+            full_ws && self.page == Page::Insights && !self.palette_open && !voice_modal_open && !any_multiline_focused;
+        let can_vocab_triage = can_insights_tabs
+            && self.insights_ui.tab == InsightsTab::Overview
+            && !ctx.wants_keyboard_input();
         let (
             p1,
             p2,
@@ -6079,6 +6305,12 @@ impl DraftrApp {
             p7,
             p8,
             p9,
+            ins_tab_1,
+            ins_tab_2,
+            ins_tab_3,
+            vocab_yes,
+            vocab_no,
+            vocab_undo,
             toggle_sidebar,
             k,
             find,
@@ -6099,6 +6331,18 @@ impl DraftrApp {
                 nav_ok && full_ws && i.consume_key(c, Key::Num7),
                 nav_ok && full_ws && i.consume_key(c, Key::Num8),
                 nav_ok && full_ws && i.consume_key(c, Key::Num9),
+                can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num1),
+                can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num2),
+                can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num3),
+                can_vocab_triage
+                    && !self.insights_report.triage_candidates.is_empty()
+                    && i.consume_key(Modifiers::NONE, Key::Y),
+                can_vocab_triage
+                    && !self.insights_report.triage_candidates.is_empty()
+                    && i.consume_key(Modifiers::NONE, Key::N),
+                can_vocab_triage
+                    && self.insights_ui.vocab_undo.is_some()
+                    && i.consume_key(Modifiers::NONE, Key::Z),
                 full_ws
                     && !any_multiline_focused
                     && !self.palette_open
@@ -6128,6 +6372,26 @@ impl DraftrApp {
                 handles_esc && i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
+        if ins_tab_1 {
+            self.handle_actions(ctx, vec![UiAction::GoInsightsTab(InsightsTab::Overview)]);
+        }
+        if ins_tab_2 {
+            self.handle_actions(ctx, vec![UiAction::GoInsightsTab(InsightsTab::VoiceProfile)]);
+        }
+        if ins_tab_3 {
+            self.handle_actions(ctx, vec![UiAction::GoInsightsTab(InsightsTab::History)]);
+        }
+        if vocab_yes {
+            if let Some(cand) = self.insights_report.triage_candidates.first().cloned() {
+                self.handle_actions(ctx, vec![UiAction::VocabTriageAccept(cand)]);
+            }
+        } else if vocab_no {
+            if let Some(cand) = self.insights_report.triage_candidates.first().cloned() {
+                self.handle_actions(ctx, vec![UiAction::VocabTriageDismiss(cand)]);
+            }
+        } else if vocab_undo {
+            self.handle_actions(ctx, vec![UiAction::VocabTriageUndo]);
+        }
         if p1 { self.switch_page(Page::Dictate); }
         if p2 {
             self.switch_page(if full_ws { Page::Lab } else { Page::Dictionary });
@@ -12303,9 +12567,10 @@ mod close_policy_tests {
     fn insights_filter_action_recomputes_snapshot_and_meeting_delete_invalidates() {
         let path = test_profile("insights-filter-action");
         let mut app = make_test_app(&path);
+        let now_when = crate::storage::now_stamp().0;
         app.history = vec![
             crate::storage::HistoryEntry {
-                when: "2026-12-01 10:00".into(),
+                when: now_when.clone(),
                 raw: "rust parser code".into(),
                 cleaned: "Rust parser code.".into(),
                 seconds: 3.0,
@@ -12313,7 +12578,7 @@ mod close_policy_tests {
                 ..Default::default()
             },
             crate::storage::HistoryEntry {
-                when: "2026-12-01 11:00".into(),
+                when: now_when.clone(),
                 raw: "team lunch chat".into(),
                 cleaned: "Team lunch chat.".into(),
                 seconds: 3.0,
@@ -12323,6 +12588,7 @@ mod close_policy_tests {
         ];
         app.meeting_ui.notes = vec![crate::meeting::MeetingNote {
             id: 42,
+            ts: now_when,
             duration_secs: 600,
             ..Default::default()
         }];
@@ -16111,6 +16377,83 @@ mod close_policy_tests {
             }),
             "expanded sidebar header must paint the cached themed brand_mark texture: {expanded_meshes:?}"
         );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn vocab_triage_accept_dismiss_undo_and_drill_clear_round_trip() {
+        use crate::dictionary::AutoLearnSuggestion;
+        use crate::insights::VocabTriageCandidate;
+        use crate::ui::{InsightsTab, UiAction};
+
+        let path = test_profile("vocab-triage-round-trip");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.dictionary.record_suggestion("wisper", "Whisper", "Cursor", 1_796_551_200);
+        let sugg_id = app.dictionary.suggestions[0].id;
+
+        let sugg_cand = VocabTriageCandidate {
+            term: "Whisper".into(),
+            wrong: Some("wisper".into()),
+            suggestion_id: Some(sugg_id),
+            category: Some(crate::insights::AppCategory::CodeAndTerminal),
+            frequency: 1,
+            first_used: "Dec 6, 2026".into(),
+            is_correction: true,
+        };
+        app.insights_dirty = false;
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageAccept(sugg_cand)]);
+        assert!(app.dictionary.entries.iter().any(|e| e.right == "Whisper" && e.wrong == "wisper"));
+        assert!(app.dictionary.suggestions.is_empty());
+        assert!(app.insights_dirty);
+
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageUndo]);
+        assert!(!app.dictionary.entries.iter().any(|e| e.right == "Whisper"));
+        assert_eq!(app.dictionary.suggestions.len(), 1);
+        assert_eq!(app.dictionary.suggestions[0].right, "Whisper");
+
+        let spoken_cand = VocabTriageCandidate {
+            term: "GraphiteDesk".into(),
+            wrong: None,
+            suggestion_id: None,
+            category: Some(crate::insights::AppCategory::CodeAndTerminal),
+            frequency: 2,
+            first_used: "Dec 6, 2026".into(),
+            is_correction: false,
+        };
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageDismiss(spoken_cand)]);
+        assert!(app.settings.vocab_dismissed.iter().any(|w| w == "GraphiteDesk"));
+
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageUndo]);
+        assert!(!app.settings.vocab_dismissed.iter().any(|w| w == "GraphiteDesk"));
+
+        let extra_sugg = AutoLearnSuggestion {
+            id: 555,
+            wrong: "draftr".into(),
+            right: "Draftr".into(),
+            app_name: "Cursor".into(),
+            count: 2,
+            last_unix: 1_796_551_200,
+        };
+        app.dictionary.suggestions.push(extra_sugg);
+
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::InsightsDrillHistory {
+                day: Some("2026-12-01".into()),
+                category: Some(crate::insights::AppCategory::CodeAndTerminal),
+                fixes_only: true,
+                query: None,
+            }],
+        );
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.insights_ui.tab, InsightsTab::History);
+        assert!(app.history_ui.has_drill());
+
+        app.handle_actions(&ctx, vec![UiAction::GoInsightsTab(InsightsTab::Overview)]);
+        assert_eq!(app.insights_ui.tab, InsightsTab::Overview);
+        assert!(!app.history_ui.has_drill());
 
         remove_test_profile(&path);
     }

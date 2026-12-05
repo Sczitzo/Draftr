@@ -1862,11 +1862,47 @@ pub fn render_history(
     state: &mut HistoryUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Top 4-card KPI stats strip (4-column on >= 640px, 2x2 on narrow)
+    // Top compact KPI summary strip inside machined bezel frame
     render_kpi_strip(ui, p, view);
 
+    // Active drill-down filter banner (from Overview histogram bars, heatmap cells, Clean Rate, or Vocabulary)
+    if state.has_drill() {
+        ui.add_space(10.0);
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(day) = state.day_filter.as_deref() {
+            parts.push(format!("Day: {day}"));
+        }
+        if let Some(cat) = state.category_filter {
+            parts.push(format!("App: {}", cat.short_label()));
+        }
+        if state.fixes_only {
+            parts.push("Auto-fixes only".to_owned());
+        }
+        let summary = format!("Filtered from Insights ({})", parts.join(" · "));
+        Frame::default()
+            .fill(p.info_banner_fill())
+            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.35)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(RichText::new(summary).size(12.2).color(p.fg)).wrap());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::secondary_btn(ui, p, "Clear filter", true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.clear_drill();
+                            actions.push(UiAction::HistoryClearDrill);
+                        }
+                    });
+                });
+            });
+    }
+
     // Tools row: search box on left, Group by segmented control on right
-    ui.add_space(14.0);
+    ui.add_space(12.0);
     let prev_grouping = state.grouping;
     render_history_tools_row(ui, p, state);
     if state.display_limit == 0 || state.filter != state.last_filter || state.grouping != prev_grouping {
@@ -1884,7 +1920,17 @@ pub fn render_history(
         .history
         .iter()
         .rev()
-        .filter(|entry| entry_matches_query(entry, &query))
+        .filter(|entry| {
+            entry_matches_query(entry, &query)
+                && state
+                    .day_filter
+                    .as_deref()
+                    .is_none_or(|d| entry.when.starts_with(d))
+                && state
+                    .category_filter
+                    .is_none_or(|cat| crate::insights::classify_app(&entry.app_name) == cat)
+                && (!state.fixes_only || crate::insights::entry_has_quality_fix(entry))
+        })
         .collect();
     let total_matches = matched.len();
 
@@ -1917,16 +1963,24 @@ pub fn render_history(
         widgets::elevated_card(ui, p, false, Margin::symmetric(16, 14), |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(8.0);
+                let empty_title = if !state.filter.trim().is_empty() {
+                    format!("No matches for \"{}\"", state.filter.trim())
+                } else {
+                    "No dictations match the active Insights filter".to_owned()
+                };
                 ui.label(
-                    RichText::new(format!("No matches for \"{}\"", state.filter.trim()))
+                    RichText::new(empty_title)
                         .size(14.5)
                         .strong()
                         .color(p.fg),
                 );
                 ui.add_space(6.0);
-                if widgets::secondary_btn(ui, p, "Clear search", true).clicked() {
+                let clear_lbl = if state.has_drill() { "Clear filters" } else { "Clear search" };
+                if widgets::secondary_btn(ui, p, clear_lbl, true).clicked() {
                     state.filter.clear();
+                    state.clear_drill();
                     state.display_limit = HISTORY_PAGE_SIZE;
+                    actions.push(UiAction::HistoryClearDrill);
                 }
                 ui.add_space(8.0);
             });
@@ -2383,15 +2437,12 @@ fn render_history_groups_column(
 
 fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
     let stats = view.history_stats;
-    let trend_today: Vec<Option<f64>> = stats.trend_today.iter().map(|v| v.map(|n| n as f64)).collect();
-    let trend_words: Vec<Option<f64>> = stats.trend_words.iter().map(|v| v.map(|n| n as f64)).collect();
-    let trend_wpm: Vec<Option<f64>> = stats.trend_wpm.iter().map(|v| v.map(|n| n as f64)).collect();
 
     let today_value = format_count(stats.today);
     let today_sub = if stats.today == 1 {
-        "dictation".to_owned()
+        "1 dictation today".to_owned()
     } else {
-        "dictations".to_owned()
+        format!("{} dictations today", format_count(stats.today))
     };
 
     let week_value = format_count(stats.words_week);
@@ -2406,28 +2457,18 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
     } else {
         "—".to_owned()
     };
-    let pace_sub = if stats.wpm > 0 {
-        "speaking pace"
-    } else {
-        "no recent baseline"
-    };
 
     let speed_value = if stats.latency > 0.0 {
         format!("{:.1}s", stats.latency)
     } else {
         "—".to_owned()
     };
-    let speed_sub = if stats.latency > 0.0 {
-        "avg turnaround"
-    } else {
-        "no recent data"
-    };
 
-    let cards: [(&str, String, &str, &[Option<f64>]); 4] = [
-        ("Today", today_value, &today_sub, &trend_today),
-        ("This week", week_value, &week_sub, &trend_words),
-        ("Pace", pace_value, pace_sub, &trend_wpm),
-        ("Avg speed", speed_value, speed_sub, &stats.trend_latency),
+    let items: [(&str, String, &str); 4] = [
+        ("Today", today_value, &today_sub),
+        ("This week", week_value, &week_sub),
+        ("Pace", pace_value, "speaking pace"),
+        ("Avg speed", speed_value, "avg turnaround"),
     ];
 
     widgets::machined_bezel_frame(
@@ -2435,67 +2476,59 @@ fn render_kpi_strip(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
         p,
         false,
         true,
-        Margin::symmetric(16, 14),
+        Margin::symmetric(14, 9),
         |ui| {
-        let avail_w = ui.available_width();
-        let gap = 12.0;
-        let cols = if avail_w >= 540.0 { 4 } else { 2 };
-        let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(100.0);
+            let avail_w = ui.available_width();
+            let gap = 12.0;
+            let cols = if avail_w >= 540.0 { 4 } else { 2 };
+            let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(100.0);
 
-        for (row_idx, row) in cards.chunks(cols).enumerate() {
-            if row_idx > 0 {
-                ui.add_space(10.0);
-            }
-            let row_resp = ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (label, value, subtitle, trend) in row {
-                    render_kpi_card(ui, p, col_w, label, value, subtitle, trend);
+            for (row_idx, row) in items.chunks(cols).enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(6.0);
                 }
-            });
-            if cols == 4 {
-                let row_rect = row_resp.response.rect;
-                let top = row_rect.top() + 8.0;
-                let bot = row_rect.bottom() - 8.0;
-                if bot > top {
-                    for div_idx in 1..cols {
-                        let x = row_rect.left() + (div_idx as f32) * (col_w + gap) - gap * 0.5;
-                        ui.painter().line_segment(
-                            [pos2(x, top), pos2(x, bot)],
-                            Stroke::new(1.0_f32, p.line_faint()),
+                let row_resp = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value, tooltip) in row {
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(*label).size(11.8).color(p.muted))
+                                    .on_hover_text(*tooltip);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(value)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.fg),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(*tooltip);
+                            },
                         );
+                    }
+                });
+                if cols == 4 {
+                    let row_rect = row_resp.response.rect;
+                    let top = row_rect.top() + 2.0;
+                    let bot = row_rect.bottom() - 2.0;
+                    if bot > top {
+                        for div_idx in 1..cols {
+                            let x = row_rect.left() + (div_idx as f32) * (col_w + gap) - gap * 0.5;
+                            ui.painter().line_segment(
+                                [pos2(x, top), pos2(x, bot)],
+                                Stroke::new(1.0_f32, p.line_faint()),
+                            );
+                        }
                     }
                 }
             }
-        }
-    });
-}
-
-fn render_kpi_card(
-    ui: &mut Ui,
-    p: &Palette,
-    width: f32,
-    label: &str,
-    value: &str,
-    subtitle: &str,
-    trend: &[Option<f64>],
-) {
-    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Center), |ui| {
-        ui.set_width(width);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(label).size(12.5).strong().color(p.muted));
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(value)
-                    .font(widgets::serif_font(ui, 26.0))
-                    .color(p.fg),
-            );
-            ui.add_space(2.0);
-            ui.add(Label::new(RichText::new(subtitle).size(11.5).color(p.faint)).wrap());
-            ui.add_space(6.0);
-            let spark_w = (width - 24.0).clamp(64.0, 148.0);
-            widgets::sparkline(ui, p, trend, vec2(spark_w, 22.0));
-        });
-    });
+        },
+    );
 }
 
 fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState) {

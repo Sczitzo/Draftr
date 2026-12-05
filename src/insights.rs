@@ -5,7 +5,7 @@
 //! personal WPM percentile, and raw-vs-cleaned correction counts directly from
 //! `HistoryEntry` and `MeetingNote` records with 0 MB VRAM and zero network calls.
 
-use crate::dictionary::{DictSource, DictionaryEntry};
+use crate::dictionary::{AutoLearnSuggestion, DictSource, DictionaryEntry};
 use crate::formatting;
 use crate::meeting::MeetingNote;
 use crate::snippets::Snippet;
@@ -375,6 +375,32 @@ impl MeetingStats {
             meeting_minutes: total_secs as f64 / 60.0,
         }
     }
+
+    pub fn from_notes_in_window(
+        notes: &[MeetingNote],
+        today_days: i64,
+        window_days: Option<u32>,
+    ) -> Self {
+        let Some(days) = window_days.filter(|&d| d > 0) else {
+            return Self::from_notes(notes);
+        };
+        let min_day = today_days - (i64::from(days) - 1);
+        let mut count = 0u64;
+        let mut total_secs = 0u64;
+        for note in notes {
+            let Some(st) = parse_local_stamp(&note.ts, 0) else {
+                continue;
+            };
+            if st.days_since_epoch >= min_day && st.days_since_epoch <= today_days {
+                count = count.saturating_add(1);
+                total_secs = total_secs.saturating_add(note.duration_secs);
+            }
+        }
+        Self {
+            meeting_count: count,
+            meeting_minutes: total_secs as f64 / 60.0,
+        }
+    }
 }
 
 /// Single calendar day point inside the 30-day KPI mini histograms.
@@ -391,16 +417,19 @@ pub struct DailyMetricPoint {
     pub clean_rate_pct: Option<f32>,
 }
 
-/// 30-day vs. prior-30-day comparison deltas and window summaries for KPI badges.
+/// Period-over-period comparison deltas and window summaries for KPI badges.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeriodDeltas {
+    pub window_days: u32,
     pub words_pct: Option<f32>,
     pub wpm_delta: Option<f32>,
     pub wpm_baseline: Option<f32>,
+    pub window_snippet_uses: u32,
     pub snippet_uses_30d: u32,
     pub snippet_uses_delta: i32,
     pub snippets_added_7d: u32,
+    pub window_time_saved_hours: f64,
     pub time_saved_hours_30d: f64,
     pub time_saved_hours_delta: Option<f64>,
     pub avg_processing_secs: Option<f32>,
@@ -422,6 +451,7 @@ pub enum VocabOrigin {
 }
 
 impl VocabOrigin {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Spoken => "Spoken",
@@ -442,6 +472,19 @@ pub struct VocabTermRow {
     pub first_used: String,
     pub first_used_days: i64,
     pub origin: VocabOrigin,
+}
+
+/// High-signal candidate surfaced one at a time in the Overview Vocabulary Triage card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VocabTriageCandidate {
+    pub term: String,
+    pub wrong: Option<String>,
+    pub suggestion_id: Option<u64>,
+    pub category: Option<AppCategory>,
+    pub frequency: u32,
+    pub first_used: String,
+    pub is_correction: bool,
 }
 
 /// Cached disk footprint across Draftr's local speech, Local AI, and runtime directories.
@@ -524,8 +567,11 @@ pub fn measure_local_model_storage_in_dirs(
 #[derive(Clone, Debug, Default)]
 pub struct InsightsComputeOptions<'a> {
     pub category_filter: Option<AppCategory>,
+    pub window_days: Option<u32>,
     pub dictionary: &'a [DictionaryEntry],
     pub snippets: &'a [Snippet],
+    pub dismissed_vocab: &'a [String],
+    pub suggestions: &'a [AutoLearnSuggestion],
     pub model_storage: ModelStorageSummary,
 }
 
@@ -545,20 +591,26 @@ pub struct InsightsSnapshot {
     pub current_streak_days: u32,
     pub longest_streak_days: u32,
     pub active_days_last_30: u32,
+    pub active_days_in_window: u32,
     pub total_apps_used: u32,
+    pub all_total_apps_used: u32,
     pub app_categories: Vec<CategoryUsage>,
     pub heatmap_16w: Vec<HeatmapCell>,
     pub words_corrected: u64,
     pub dictionary_fixes: u64,
+    pub total_quality_fixes: u64,
     pub meeting_count: u64,
     pub meeting_minutes: f64,
     pub active_filter: Option<AppCategory>,
+    pub active_window_days: Option<u32>,
     pub all_app_categories: Vec<CategoryUsage>,
     pub enabled_snippets_count: u32,
     pub model_storage: ModelStorageSummary,
     pub daily_30d: Vec<DailyMetricPoint>,
+    pub window_series: Vec<DailyMetricPoint>,
     pub deltas: PeriodDeltas,
     pub vocabulary: Vec<VocabTermRow>,
+    pub triage_candidates: Vec<VocabTriageCandidate>,
 }
 
 /// Parsed local calendar timestamp from `HistoryEntry.when` (`"YYYY-MM-DD HH:MM"`).
@@ -772,6 +824,21 @@ fn estimate_non_filler_corrections(raw: &str, cleaned: &str) -> u32 {
     estimate_raw_clean_counts(raw, cleaned).1
 }
 
+/// Shared quality-fix count (corrections + dictionary fixes, excluding fillers and snippets)
+/// used identically by Insights Clean Rate and History's `Auto-fixes only` drill-down filter.
+pub fn entry_quality_fix_count(entry: &HistoryEntry) -> u64 {
+    if !entry.fixes.is_zero() {
+        u64::from(entry.fixes.corrections.saturating_add(entry.fixes.dictionary))
+    } else {
+        u64::from(estimate_non_filler_corrections(&entry.raw, &entry.cleaned))
+    }
+}
+
+/// Returns `true` when `entry` received at least one non-filler, non-snippet quality fix.
+pub fn entry_has_quality_fix(entry: &HistoryEntry) -> bool {
+    entry.kind != "command" && entry_quality_fix_count(entry) > 0
+}
+
 /// Compute Insights using the current system wall-clock timestamp.
 #[allow(dead_code)]
 pub fn compute_insights_now(
@@ -795,9 +862,13 @@ pub fn compute_insights_now_with_options(
     opts: InsightsComputeOptions<'_>,
 ) -> InsightsSnapshot {
     let (when, unix) = crate::storage::now_stamp();
+    let today_days = parse_local_stamp(&when, unix)
+        .map(|s| s.days_since_epoch)
+        .unwrap_or_else(|| (unix / 86_400) as i64);
+    let meeting_stats = MeetingStats::from_notes_in_window(meetings, today_days, opts.window_days);
     compute_insights_with_options(
         entries,
-        MeetingStats::from_notes(meetings),
+        meeting_stats,
         fixes_override,
         &when,
         unix,
@@ -1114,8 +1185,232 @@ fn build_unified_vocabulary(
     rows
 }
 
+fn is_triage_noise_word(lower: &str) -> bool {
+    if !is_content_token(lower) {
+        return true;
+    }
+    matches!(
+        lower,
+        "ok" | "okay" | "am" | "pm" | "hi" | "hey" | "hello" | "thanks" | "thank" | "please"
+            | "actually" | "already" | "also" | "always" | "another" | "anything" | "around"
+            | "away" | "back" | "because" | "before" | "being" | "better" | "button" | "check"
+            | "come" | "could" | "different" | "does" | "done" | "even" | "everything" | "find"
+            | "first" | "going" | "good" | "great" | "guess" | "have" | "here" | "just"
+            | "keep" | "know" | "last" | "like" | "little" | "look" | "make" | "maybe"
+            | "mean" | "more" | "morning" | "most" | "much" | "need" | "never" | "next"
+            | "nice" | "nothing" | "only" | "other" | "people" | "pretty" | "probably"
+            | "project" | "quick" | "quite" | "really" | "right" | "said" | "same"
+            | "screen" | "send" | "should" | "some" | "something" | "still" | "stuff"
+            | "sure" | "take" | "that" | "there" | "these" | "they" | "thing" | "things"
+            | "think" | "this" | "those" | "time" | "today" | "tomorrow" | "update"
+            | "very" | "want" | "well" | "what" | "when" | "where" | "which" | "while"
+            | "will" | "with" | "work" | "would" | "yeah" | "yesterday"
+            | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+            | "january" | "february" | "march" | "april" | "may" | "june" | "july"
+            | "august" | "september" | "october" | "november" | "december"
+    )
+}
+
+fn is_high_signal_triage_token(tok: &str, start_of_sentence: bool) -> bool {
+    let char_len = tok.chars().count();
+    if !(2..=48).contains(&char_len) {
+        return false;
+    }
+    let alpha_count = tok.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count == 0 {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if is_triage_noise_word(&lower) {
+        return false;
+    }
+    let first_upper = tok.chars().next().is_some_and(char::is_uppercase);
+    let all_alpha_upper = tok.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
+    let has_upper_inner = tok.chars().skip(1).any(char::is_uppercase);
+    let has_tech_sym = tok
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '/'));
+
+    let is_mid_proper = !start_of_sentence && first_upper && (!all_alpha_upper || alpha_count >= 3);
+    let is_acronym = all_alpha_upper && alpha_count >= 3;
+    let is_camel_or_pascal = has_upper_inner && tok.chars().any(char::is_lowercase);
+    let is_tech_ident = has_tech_sym && alpha_count >= 2;
+
+    is_mid_proper || is_acronym || is_camel_or_pascal || is_tech_ident
+}
+
+fn collect_triage_tokens(text: &str, out: &mut Vec<String>) {
+    let alpha_count = text.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count >= 4 && text.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) {
+        return;
+    }
+    let mut start_of_sentence = true;
+    let mut tok = String::new();
+    let mut flush = |tok: &mut String, sos: &mut bool| {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '\'' | '’' | '-' | '.' | '/'));
+        if !trimmed.is_empty() {
+            if is_high_signal_triage_token(trimmed, *sos) {
+                out.push(trimmed.to_owned());
+            }
+            *sos = false;
+        }
+        tok.clear();
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ok = if tok.is_empty() {
+            c.is_alphanumeric()
+        } else {
+            c.is_alphanumeric() || matches!(c, '\'' | '’' | '-' | '_' | '.' | '/')
+        };
+        if ok {
+            // Stop trailing sentence period from sticking to a token.
+            if c == '.' && !chars.peek().is_some_and(|n| n.is_alphanumeric()) {
+                flush(&mut tok, &mut start_of_sentence);
+                start_of_sentence = true;
+            } else {
+                tok.push(c);
+            }
+        } else {
+            flush(&mut tok, &mut start_of_sentence);
+            if c.is_numeric() {
+                start_of_sentence = false;
+            } else if matches!(c, '!' | '?' | '\n') {
+                start_of_sentence = true;
+            } else if c == '.' && !chars.peek().is_some_and(|n| n.is_alphanumeric()) {
+                start_of_sentence = true;
+            }
+        }
+    }
+    flush(&mut tok, &mut start_of_sentence);
+}
+
+fn build_triage_candidates(
+    spoken_acc: HashMap<String, (HashMap<String, u32>, HashMap<AppCategory, u32>, Option<i64>)>,
+    dictionary: &[DictionaryEntry],
+    dismissed_vocab: &[String],
+    suggestions: &[AutoLearnSuggestion],
+    category_filter: Option<AppCategory>,
+) -> Vec<VocabTriageCandidate> {
+    let mut known: HashSet<String> = HashSet::new();
+    for entry in dictionary {
+        let r = entry.right.trim();
+        if !r.is_empty() {
+            known.insert(r.to_ascii_lowercase());
+        }
+        let w = entry.wrong.trim();
+        if !w.is_empty() {
+            known.insert(w.to_ascii_lowercase());
+        }
+    }
+    for d in dismissed_vocab {
+        let t = d.trim();
+        if !t.is_empty() {
+            known.insert(t.to_ascii_lowercase());
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_terms: HashSet<String> = HashSet::new();
+
+    // Priority 1: Pending AutoLearnSuggestions (wrong -> right post-paste edits)
+    let mut sorted_suggestions: Vec<&AutoLearnSuggestion> = suggestions.iter().collect();
+    sorted_suggestions.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.last_unix.cmp(&a.last_unix))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for s in sorted_suggestions {
+        let right = s.right.trim();
+        let wrong = s.wrong.trim();
+        if right.is_empty() || wrong.is_empty() {
+            continue;
+        }
+        let cat = if s.app_name.trim().is_empty() {
+            None
+        } else {
+            Some(classify_app(&s.app_name))
+        };
+        if let Some(filter_cat) = category_filter {
+            if cat != Some(filter_cat) {
+                continue;
+            }
+        }
+        let r_lower = right.to_ascii_lowercase();
+        let already_rule = dictionary.iter().any(|e| {
+            !e.wrong.trim().is_empty()
+                && e.wrong.trim().eq_ignore_ascii_case(wrong)
+                && e.right.trim().eq_ignore_ascii_case(right)
+        });
+        if already_rule {
+            continue;
+        }
+        seen_terms.insert(r_lower);
+        let first_used = if s.last_unix > 0 {
+            parse_local_stamp("", s.last_unix)
+                .map(|st| format_short_date(st.days_since_epoch))
+                .unwrap_or_else(|| "--".into())
+        } else {
+            "--".into()
+        };
+        out.push(VocabTriageCandidate {
+            term: right.to_owned(),
+            wrong: Some(wrong.to_owned()),
+            suggestion_id: Some(s.id),
+            category: cat,
+            frequency: s.count.max(1),
+            first_used,
+            is_correction: true,
+        });
+    }
+
+    // Priority 2: Case-preserved high-signal spoken identifiers & proper nouns (count >= 2)
+    let mut spoken_candidates: Vec<VocabTriageCandidate> = Vec::new();
+    for (lower, (forms, per_cat, earliest)) in spoken_acc {
+        if known.contains(&lower) || seen_terms.contains(&lower) {
+            continue;
+        }
+        let total: u32 = forms.values().sum();
+        if total < 2 {
+            continue;
+        }
+        let Some((best_form, _)) = forms
+            .into_iter()
+            .max_by(|(af, ac), (bf, bc)| ac.cmp(bc).then_with(|| bf.cmp(af)))
+        else {
+            continue;
+        };
+        let cat = dominant_category(&per_cat);
+        if let Some(filter_cat) = category_filter {
+            if cat != Some(filter_cat) {
+                continue;
+            }
+        }
+        spoken_candidates.push(VocabTriageCandidate {
+            term: best_form,
+            wrong: None,
+            suggestion_id: None,
+            category: cat,
+            frequency: total,
+            first_used: earliest.map(format_short_date).unwrap_or_else(|| "--".into()),
+            is_correction: false,
+        });
+    }
+    spoken_candidates.sort_by(|a, b| {
+        b.frequency
+            .cmp(&a.frequency)
+            .then_with(|| a.term.to_ascii_lowercase().cmp(&b.term.to_ascii_lowercase()))
+            .then_with(|| a.term.cmp(&b.term))
+    });
+
+    out.extend(spoken_candidates);
+    out.truncate(25);
+    out
+}
+
 /// Compute a complete [`InsightsSnapshot`] in a single pass over `entries` with optional
-/// category filtering, dictionary/snippet telemetry, and cached local model storage.
+/// category filtering, window scoping, dictionary/snippet telemetry, and cached local model storage.
 pub fn compute_insights_with_options(
     entries: &[HistoryEntry],
     meeting_stats: MeetingStats,
@@ -1127,9 +1422,12 @@ pub fn compute_insights_with_options(
     let today_days = parse_local_stamp(now_when, now_unix)
         .map(|s| s.days_since_epoch)
         .unwrap_or_else(|| (now_unix / 86_400) as i64);
+    let win_days_opt = opts.window_days.filter(|&d| d > 0);
+    let cur_span: usize = if win_days_opt == Some(7) { 7 } else { SERIES_DAYS_30 };
+    let cur_win_start = today_days - (cur_span as i64 - 1);
+    let prev_win_end = cur_win_start - 1;
+    let prev_win_start = prev_win_end - (cur_span as i64 - 1);
     let cur30_start = today_days - (SERIES_DAYS_30 as i64 - 1);
-    let prev30_start = today_days - (SERIES_DAYS_30 as i64 * 2 - 1);
-    let prev30_end = cur30_start - 1;
 
     let mut total_words: u64 = 0;
     let mut total_dictations: u64 = 0;
@@ -1141,6 +1439,7 @@ pub fn compute_insights_with_options(
     let mut total_proc_count: u64 = 0;
 
     let mut unique_apps: HashSet<String> = HashSet::new();
+    let mut all_unique_apps: HashSet<String> = HashSet::new();
     let mut daily_counts: BTreeMap<i64, (u64, u32)> = BTreeMap::new();
     let mut cat_acc: HashMap<AppCategory, (u64, u64, f64)> = HashMap::new();
     let mut all_cat_acc: HashMap<AppCategory, (u64, u64, f64)> = HashMap::new();
@@ -1151,12 +1450,18 @@ pub fn compute_insights_with_options(
     let mut recent_7d_secs: f64 = 0.0;
 
     let mut cur30_buckets: Vec<WindowAcc> = vec![WindowAcc::default(); SERIES_DAYS_30];
+    let mut cur_win_buckets: Vec<WindowAcc> = vec![WindowAcc::default(); cur_span];
+    let mut cur_win_acc = WindowAcc::default();
+    let mut prev_win_acc = WindowAcc::default();
     let mut cur30_acc = WindowAcc::default();
-    let mut prev30_acc = WindowAcc::default();
 
     let mut word_vocab: HashMap<String, VocabAcc> = HashMap::new();
     let mut bigram_vocab: HashMap<String, VocabAcc> = HashMap::new();
     let mut trigram_vocab: HashMap<String, VocabAcc> = HashMap::new();
+    let mut triage_spoken_acc: HashMap<
+        String,
+        (HashMap<String, u32>, HashMap<AppCategory, u32>, Option<i64>),
+    > = HashMap::new();
 
     for (idx, entry) in entries.iter().enumerate() {
         let is_command = entry.kind == "command";
@@ -1170,11 +1475,19 @@ pub fn compute_insights_with_options(
             }
         }
 
+        let in_window = match win_days_opt {
+            Some(days) => {
+                let min_day = today_days - (i64::from(days) - 1);
+                stamp.is_some_and(|st| st.days_since_epoch >= min_day && st.days_since_epoch <= today_days)
+            }
+            None => true,
+        };
+
         let cat = classify_app(&entry.app_name);
         let matches_filter = opts.category_filter.is_none_or(|f| f == cat);
 
-        // Fixes / corrections accounting: explicit override > persisted HistoryEntry.fixes > raw/cleaned estimate.
-        if opts.category_filter.is_none() || matches_filter {
+        // Fixes / corrections accounting inside the active window.
+        if in_window && (opts.category_filter.is_none() || matches_filter) {
             if let Some(ov) = fixes_override.and_then(|f| f.per_entry.get(idx)) {
                 words_corrected = words_corrected.saturating_add(u64::from(ov.0));
                 dictionary_fixes_per_entry =
@@ -1201,37 +1514,59 @@ pub fn compute_insights_with_options(
             0.0
         };
 
-        // Always track unfiltered category totals so filter pills & Desktop Usage stay populated.
-        all_total_dictations = all_total_dictations.saturating_add(1);
-        all_total_words = all_total_words.saturating_add(word_count);
-        let all_cat_entry = all_cat_acc.entry(cat).or_insert((0, 0, 0.0));
-        all_cat_entry.0 = all_cat_entry.0.saturating_add(word_count);
-        all_cat_entry.1 = all_cat_entry.1.saturating_add(1);
-        all_cat_entry.2 += secs;
+        let app_key = normalize_app_key(&entry.app_name);
+        if in_window {
+            all_total_dictations = all_total_dictations.saturating_add(1);
+            all_total_words = all_total_words.saturating_add(word_count);
+            let all_cat_entry = all_cat_acc.entry(cat).or_insert((0, 0, 0.0));
+            all_cat_entry.0 = all_cat_entry.0.saturating_add(word_count);
+            all_cat_entry.1 = all_cat_entry.1.saturating_add(1);
+            all_cat_entry.2 += secs;
+            if !app_key.is_empty() {
+                all_unique_apps.insert(app_key.clone());
+            }
+        }
 
-        // Collect unified vocabulary over all dictations so each term's dominant context
-        // and true earliest seen date reflect full history before filtering.
-        let tokens = normalized_words(text);
         let day_opt = stamp.map(|s| s.days_since_epoch);
-        for tok in &tokens {
-            if tok.chars().count() >= 3 && is_content_token(tok) {
-                record_vocab_term(&mut word_vocab, tok.clone(), tok.clone(), cat, day_opt);
+        if in_window {
+            let tokens = normalized_words(text);
+            for tok in &tokens {
+                if tok.chars().count() >= 3 && is_content_token(tok) {
+                    record_vocab_term(&mut word_vocab, tok.clone(), tok.clone(), cat, day_opt);
+                }
             }
-        }
-        for win in tokens.windows(2) {
-            if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
-                let phrase = format!("{} {}", win[0], win[1]);
-                record_vocab_term(&mut bigram_vocab, phrase.clone(), phrase, cat, day_opt);
+            for win in tokens.windows(2) {
+                if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
+                    let phrase = format!("{} {}", win[0], win[1]);
+                    record_vocab_term(&mut bigram_vocab, phrase.clone(), phrase, cat, day_opt);
+                }
             }
-        }
-        for win in tokens.windows(3) {
-            if is_content_token(&win[0])
-                && is_content_token(&win[2])
-                && win[1].chars().any(char::is_alphabetic)
-                && !(win[0] == win[1] && win[1] == win[2])
-            {
-                let phrase = format!("{} {} {}", win[0], win[1], win[2]);
-                record_vocab_term(&mut trigram_vocab, phrase.clone(), phrase, cat, day_opt);
+            for win in tokens.windows(3) {
+                if is_content_token(&win[0])
+                    && is_content_token(&win[2])
+                    && win[1].chars().any(char::is_alphabetic)
+                    && !(win[0] == win[1] && win[1] == win[2])
+                {
+                    let phrase = format!("{} {} {}", win[0], win[1], win[2]);
+                    record_vocab_term(&mut trigram_vocab, phrase.clone(), phrase, cat, day_opt);
+                }
+            }
+
+            if matches_filter {
+                let mut triage_toks = Vec::new();
+                collect_triage_tokens(text, &mut triage_toks);
+                for tok in triage_toks {
+                    let lower = tok.to_ascii_lowercase();
+                    let slot = triage_spoken_acc.entry(lower).or_default();
+                    *slot.0.entry(tok).or_insert(0) += 1;
+                    *slot.1.entry(cat).or_insert(0) += 1;
+                    if let Some(d) = day_opt {
+                        slot.2 = Some(match slot.2 {
+                            Some(prev) => prev.min(d),
+                            None => d,
+                        });
+                    }
+                }
             }
         }
 
@@ -1239,45 +1574,43 @@ pub fn compute_insights_with_options(
             continue;
         }
 
-        total_dictations = total_dictations.saturating_add(1);
-        total_words = total_words.saturating_add(word_count);
-        total_seconds += secs;
-
-        let quality_fixes = if !entry.fixes.is_zero() {
-            u64::from(entry.fixes.corrections.saturating_add(entry.fixes.dictionary))
-        } else {
-            u64::from(estimate_non_filler_corrections(&entry.raw, &entry.cleaned))
-        };
-        total_quality_fixes = total_quality_fixes.saturating_add(quality_fixes);
-
+        let quality_fixes = entry_quality_fix_count(entry);
         let proc_secs = if entry.processing_secs.is_finite() && entry.processing_secs > 0.0 {
-            let p = f64::from(entry.processing_secs);
-            total_proc_secs += p;
-            total_proc_count = total_proc_count.saturating_add(1);
-            Some(p)
+            Some(f64::from(entry.processing_secs))
         } else {
             None
         };
 
-        // Track per-session WPM for qualifying dictation sessions (>= 3 words, >= 1.5s)
-        if word_count >= 3 && secs >= 1.5 {
-            let wpm = (word_count as f64) * 60.0 / secs;
-            if wpm.is_finite() && wpm > 0.0 && wpm <= 450.0 {
-                session_wpms.push(wpm);
+        if in_window {
+            total_dictations = total_dictations.saturating_add(1);
+            total_words = total_words.saturating_add(word_count);
+            total_seconds += secs;
+            total_quality_fixes = total_quality_fixes.saturating_add(quality_fixes);
+
+            if let Some(p) = proc_secs {
+                total_proc_secs += p;
+                total_proc_count = total_proc_count.saturating_add(1);
             }
-        }
 
-        let app_key = normalize_app_key(&entry.app_name);
-        if !app_key.is_empty() {
-            unique_apps.insert(app_key);
-        }
+            if word_count >= 3 && secs >= 1.5 {
+                let wpm = (word_count as f64) * 60.0 / secs;
+                if wpm.is_finite() && wpm > 0.0 && wpm <= 450.0 {
+                    session_wpms.push(wpm);
+                }
+            }
 
-        let cat_entry = cat_acc.entry(cat).or_insert((0, 0, 0.0));
-        cat_entry.0 = cat_entry.0.saturating_add(word_count);
-        cat_entry.1 = cat_entry.1.saturating_add(1);
-        cat_entry.2 += secs;
+            if !app_key.is_empty() {
+                unique_apps.insert(app_key);
+            }
+
+            let cat_entry = cat_acc.entry(cat).or_insert((0, 0, 0.0));
+            cat_entry.0 = cat_entry.0.saturating_add(word_count);
+            cat_entry.1 = cat_entry.1.saturating_add(1);
+            cat_entry.2 += secs;
+        }
 
         if let Some(st) = stamp {
+            // Keep daily_counts across all history matching category_filter so 16-week heatmap & streaks stay complete.
             let day_row = daily_counts.entry(st.days_since_epoch).or_insert((0, 0));
             day_row.0 = day_row.0.saturating_add(word_count);
             day_row.1 = day_row.1.saturating_add(1);
@@ -1303,8 +1636,26 @@ pub fn compute_insights_with_options(
                     proc_secs,
                     quality_fixes,
                 );
-            } else if st.days_since_epoch >= prev30_start && st.days_since_epoch <= prev30_end {
-                prev30_acc.add_entry(
+            }
+
+            if st.days_since_epoch >= cur_win_start && st.days_since_epoch <= today_days {
+                let offset = (st.days_since_epoch - cur_win_start) as usize;
+                cur_win_buckets[offset].add_entry(
+                    word_count,
+                    secs,
+                    entry.fixes.snippets,
+                    proc_secs,
+                    quality_fixes,
+                );
+                cur_win_acc.add_entry(
+                    word_count,
+                    secs,
+                    entry.fixes.snippets,
+                    proc_secs,
+                    quality_fixes,
+                );
+            } else if st.days_since_epoch >= prev_win_start && st.days_since_epoch <= prev_win_end {
+                prev_win_acc.add_entry(
                     word_count,
                     secs,
                     entry.fixes.snippets,
@@ -1317,7 +1668,7 @@ pub fn compute_insights_with_options(
 
     let dictionary_fixes = if dictionary_fixes_per_entry > 0 {
         dictionary_fixes_per_entry
-    } else if opts.category_filter.is_none() {
+    } else if opts.category_filter.is_none() && win_days_opt.is_none() {
         fixes_override.map_or(0, |f| f.total_dictionary_hits)
     } else {
         0
@@ -1335,8 +1686,6 @@ pub fn compute_insights_with_options(
     let time_saved_minutes = ((total_words as f64 / TYPING_BASELINE_WPM) - speaking_minutes).max(0.0);
     let wpm_tier = WpmTier::from_wpm(avg_wpm_f64);
 
-    // Honest local personal WPM percentile: compare recent 7-day pace (or overall avg)
-    // against the user's own historical session WPM distribution.
     let personal_wpm_percentile = if session_wpms.len() >= 2 {
         let target_wpm = if recent_7d_secs >= 3.0 && recent_7d_words > 0 {
             recent_7d_words as f64 * 60.0 / recent_7d_secs
@@ -1350,49 +1699,69 @@ pub fn compute_insights_with_options(
         None
     };
 
-    // Streaks and active days in last 30 vs prior 30 days
     let (current_streak_days, longest_streak_days) = compute_streaks(&daily_counts, today_days);
     let active_days_last_30 = daily_counts
         .range(cur30_start..=today_days)
         .filter(|(_, &(words, dicts))| words > 0 || dicts > 0)
         .count() as u32;
-    let active_days_prev_30 = daily_counts
-        .range(prev30_start..=prev30_end)
+    let active_days_in_window = match win_days_opt {
+        Some(_) => daily_counts
+            .range(cur_win_start..=today_days)
+            .filter(|(_, &(words, dicts))| words > 0 || dicts > 0)
+            .count() as u32,
+        None => daily_counts
+            .iter()
+            .filter(|(&day, &(words, dicts))| day <= today_days && (words > 0 || dicts > 0))
+            .count() as u32,
+    };
+    let active_days_cur_cmp = daily_counts
+        .range(cur_win_start..=today_days)
+        .filter(|(_, &(words, dicts))| words > 0 || dicts > 0)
+        .count() as u32;
+    let active_days_prev_cmp = daily_counts
+        .range(prev_win_start..=prev_win_end)
         .filter(|(_, &(words, dicts))| words > 0 || dicts > 0)
         .count() as u32;
 
-    // 16-week (112-day) heatmap with quantile levels 0..=4
     let heatmap_16w = build_heatmap_16w(&daily_counts, today_days);
 
-    // Build 30-day daily series for KPI mini histograms
-    let daily_30d: Vec<DailyMetricPoint> = cur30_buckets
-        .into_iter()
-        .enumerate()
-        .map(|(offset, b)| {
-            let day = cur30_start + offset as i64;
-            DailyMetricPoint {
-                date: format_civil_date(day),
-                words: b.words,
-                dictations: b.dictations,
-                avg_wpm: b.avg_wpm().unwrap_or(0.0) as f32,
-                time_saved_minutes: b.time_saved_minutes(),
-                snippet_uses: b.snippet_uses,
-                avg_processing_secs: b.avg_proc_secs().unwrap_or(0.0),
-                clean_rate_pct: compute_clean_rate_pct(b.words, b.quality_fixes),
-            }
-        })
-        .collect();
+    let buckets_to_series = |buckets: Vec<WindowAcc>, start_day: i64| -> Vec<DailyMetricPoint> {
+        buckets
+            .into_iter()
+            .enumerate()
+            .map(|(offset, b)| {
+                let day = start_day + offset as i64;
+                DailyMetricPoint {
+                    date: format_civil_date(day),
+                    words: b.words,
+                    dictations: b.dictations,
+                    avg_wpm: b.avg_wpm().unwrap_or(0.0) as f32,
+                    time_saved_minutes: b.time_saved_minutes(),
+                    snippet_uses: b.snippet_uses,
+                    avg_processing_secs: b.avg_proc_secs().unwrap_or(0.0),
+                    clean_rate_pct: compute_clean_rate_pct(b.words, b.quality_fixes),
+                }
+            })
+            .collect()
+    };
 
-    // Period deltas (30d vs prior 30d)
-    let words_pct = if prev30_acc.words > 0 {
-        Some(((cur30_acc.words as f64 - prev30_acc.words as f64) / prev30_acc.words as f64 * 100.0) as f32)
+    let daily_30d = buckets_to_series(cur30_buckets, cur30_start);
+    let window_series = if cur_span == SERIES_DAYS_30 {
+        daily_30d.clone()
+    } else {
+        buckets_to_series(cur_win_buckets, cur_win_start)
+    };
+
+    // Period deltas aligned to active window (7d vs prior 7d, or 30d vs prior 30d)
+    let words_pct = if prev_win_acc.words > 0 {
+        Some(((cur_win_acc.words as f64 - prev_win_acc.words as f64) / prev_win_acc.words as f64 * 100.0) as f32)
     } else {
         None
     };
     let (wpm_delta, wpm_baseline) = if total_dictations >= 5 {
-        if let (Some(cur_wpm), Some(prev_wpm)) = (cur30_acc.avg_wpm(), prev30_acc.avg_wpm()) {
+        if let (Some(cur_wpm), Some(prev_wpm)) = (cur_win_acc.avg_wpm(), prev_win_acc.avg_wpm()) {
             (Some((cur_wpm - prev_wpm) as f32), Some(prev_wpm as f32))
-        } else if recent_7d_secs >= 1.0 && recent_7d_words > 0 && avg_wpm_f64 > 0.0 {
+        } else if win_days_opt.is_none() && recent_7d_secs >= 1.0 && recent_7d_words > 0 && avg_wpm_f64 > 0.0 {
             let recent_wpm = (recent_7d_words as f64 * 60.0 / recent_7d_secs).min(450.0);
             (Some((recent_wpm - avg_wpm_f64) as f32), Some(avg_wpm_f64 as f32))
         } else {
@@ -1402,7 +1771,8 @@ pub fn compute_insights_with_options(
         (None, None)
     };
     let snippet_uses_30d = cur30_acc.snippet_uses;
-    let snippet_uses_delta = cur30_acc.snippet_uses as i32 - prev30_acc.snippet_uses as i32;
+    let window_snippet_uses = cur_win_acc.snippet_uses;
+    let snippet_uses_delta = cur_win_acc.snippet_uses as i32 - prev_win_acc.snippet_uses as i32;
     let snippets_added_7d = opts
         .snippets
         .iter()
@@ -1411,8 +1781,9 @@ pub fn compute_insights_with_options(
     let enabled_snippets_count = opts.snippets.iter().filter(|s| s.enabled).count() as u32;
 
     let time_saved_hours_30d = cur30_acc.time_saved_minutes() / 60.0;
-    let time_saved_hours_delta = if prev30_acc.words > 0 || prev30_acc.dictations > 0 {
-        Some(time_saved_hours_30d - (prev30_acc.time_saved_minutes() / 60.0))
+    let window_time_saved_hours = cur_win_acc.time_saved_minutes() / 60.0;
+    let time_saved_hours_delta = if prev_win_acc.words > 0 || prev_win_acc.dictations > 0 {
+        Some(window_time_saved_hours - (prev_win_acc.time_saved_minutes() / 60.0))
     } else {
         None
     };
@@ -1422,20 +1793,20 @@ pub fn compute_insights_with_options(
     } else {
         None
     };
-    let processing_secs_delta = match (cur30_acc.avg_proc_secs(), prev30_acc.avg_proc_secs()) {
+    let processing_secs_delta = match (cur_win_acc.avg_proc_secs(), prev_win_acc.avg_proc_secs()) {
         (Some(cur), Some(prev)) => Some(cur - prev),
         _ => None,
     };
 
     let clean_rate_pct = compute_clean_rate_pct(total_words, total_quality_fixes);
     let clean_rate_delta_pct = match (
-        compute_clean_rate_pct(cur30_acc.words, cur30_acc.quality_fixes),
-        compute_clean_rate_pct(prev30_acc.words, prev30_acc.quality_fixes),
+        compute_clean_rate_pct(cur_win_acc.words, cur_win_acc.quality_fixes),
+        compute_clean_rate_pct(prev_win_acc.words, prev_win_acc.quality_fixes),
     ) {
         (Some(cur), Some(prev)) => Some(cur - prev),
         _ => None,
     };
-    let active_days_delta = active_days_last_30 as i32 - active_days_prev_30 as i32;
+    let active_days_delta = active_days_cur_cmp as i32 - active_days_prev_cmp as i32;
 
     let app_categories = build_category_usage(cat_acc, total_words, total_dictations);
     let all_app_categories =
@@ -1445,6 +1816,13 @@ pub fn compute_insights_with_options(
         bigram_vocab,
         trigram_vocab,
         opts.dictionary,
+        opts.category_filter,
+    );
+    let triage_candidates = build_triage_candidates(
+        triage_spoken_acc,
+        opts.dictionary,
+        opts.dismissed_vocab,
+        opts.suggestions,
         opts.category_filter,
     );
 
@@ -1459,25 +1837,33 @@ pub fn compute_insights_with_options(
         current_streak_days,
         longest_streak_days,
         active_days_last_30,
+        active_days_in_window,
         total_apps_used: unique_apps.len() as u32,
+        all_total_apps_used: all_unique_apps.len() as u32,
         app_categories,
         heatmap_16w,
         words_corrected,
         dictionary_fixes,
+        total_quality_fixes,
         meeting_count: meeting_stats.meeting_count,
         meeting_minutes: meeting_stats.meeting_minutes,
         active_filter: opts.category_filter,
+        active_window_days: win_days_opt,
         all_app_categories,
         enabled_snippets_count,
         model_storage: opts.model_storage,
         daily_30d,
+        window_series,
         deltas: PeriodDeltas {
+            window_days: cur_span as u32,
             words_pct,
             wpm_delta,
             wpm_baseline,
+            window_snippet_uses,
             snippet_uses_30d,
             snippet_uses_delta,
             snippets_added_7d,
+            window_time_saved_hours,
             time_saved_hours_30d,
             time_saved_hours_delta,
             avg_processing_secs,
@@ -1487,6 +1873,7 @@ pub fn compute_insights_with_options(
             active_days_delta,
         },
         vocabulary,
+        triage_candidates,
     }
 }
 
@@ -2444,5 +2831,166 @@ mod tests {
         );
         assert!(filtered.vocabulary.iter().any(|r| r.term == "Transformer architecture"));
         assert!(!filtered.vocabulary.iter().any(|r| r.term == "Kubectl"));
+    }
+
+    #[test]
+    fn window_days_7d_and_30d_keep_headlines_series_deltas_and_meetings_consistent() {
+        let mut entries = vec![
+            // Inside 7d (2026-12-01..=2026-12-07)
+            make_entry("2026-12-06 10:00", "Cursor", "one two three four five", "One two three four five.", 3.0),
+            // Inside 30d, outside 7d
+            make_entry("2026-11-20 10:00", "Cursor", "older thirty day words", "Older thirty day words.", 3.0),
+            // Older than 30d
+            make_entry("2026-10-15 10:00", "Cursor", "ancient words outside thirty", "Ancient words outside thirty.", 3.0),
+            // Unparseable timestamp (must be excluded from finite windows)
+            make_entry("not-a-date", "Cursor", "bad date words", "Bad date words.", 3.0),
+        ];
+        entries[0].unix = 1_796_551_200; // 2026-12-06
+        let notes = vec![
+            MeetingNote {
+                id: 1,
+                ts: "2026-12-06 09:00".into(),
+                duration_secs: 600,
+                ..Default::default()
+            },
+            MeetingNote {
+                id: 2,
+                ts: "2026-11-20 09:00".into(),
+                duration_secs: 1800,
+                ..Default::default()
+            },
+        ];
+        let today_days = days_from_civil(2026, 12, 7);
+        let fixes = FixesOverride {
+            per_entry: Vec::new(),
+            total_dictionary_hits: 9,
+        };
+        let snap_7d = compute_insights_with_options(
+            &entries,
+            MeetingStats::from_notes_in_window(&notes, today_days, Some(7)),
+            Some(&fixes),
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(7),
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap_7d.window_series.len(), 7);
+        assert_eq!(snap_7d.deltas.window_days, 7);
+        assert_eq!(snap_7d.total_words, 5);
+        assert_eq!(snap_7d.meeting_count, 1);
+        assert!((snap_7d.meeting_minutes - 10.0).abs() < 0.01);
+        assert_eq!(snap_7d.dictionary_fixes, 0);
+        assert!(
+            (snap_7d.deltas.window_time_saved_hours * 60.0 - snap_7d.time_saved_minutes).abs()
+                < 0.01
+        );
+
+        let snap_30d = compute_insights_with_options(
+            &entries,
+            MeetingStats::from_notes_in_window(&notes, today_days, Some(30)),
+            Some(&fixes),
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(30),
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap_30d.window_series.len(), 30);
+        assert_eq!(snap_30d.deltas.window_days, 30);
+        assert_eq!(snap_30d.total_words, 9);
+        assert_eq!(snap_30d.meeting_count, 2);
+        assert_eq!(snap_30d.dictionary_fixes, 0);
+    }
+
+    #[test]
+    fn entry_has_quality_fix_matches_clean_rate_and_ignores_fillers_and_snippets() {
+        let mut filler_only = make_entry("2026-12-01 10:00", "Cursor", "um hello", "Hello.", 2.0);
+        filler_only.fixes = crate::storage::FixCounts {
+            fillers: 1,
+            corrections: 0,
+            dictionary: 0,
+            snippets: 2,
+        };
+        assert!(!entry_has_quality_fix(&filler_only));
+
+        let mut with_dict = filler_only.clone();
+        with_dict.fixes.dictionary = 1;
+        assert!(entry_has_quality_fix(&with_dict));
+
+        let legacy_edit = make_entry("2026-12-01 10:00", "Cursor", "um recieve file", "Receive file.", 2.0);
+        assert!(entry_has_quality_fix(&legacy_edit));
+
+        let legacy_filler = make_entry("2026-12-01 10:00", "Cursor", "um hello world", "Hello world.", 2.0);
+        assert!(!entry_has_quality_fix(&legacy_filler));
+    }
+
+    #[test]
+    fn triage_candidates_prioritize_corrections_and_filter_noise_and_dismissed() {
+        let entries = vec![
+            make_entry(
+                "2026-12-05 10:00",
+                "Cursor",
+                "test GraphiteDesk and Cargo.toml with CUDA make know update",
+                "Test GraphiteDesk and Cargo.toml with CUDA make know update.",
+                4.0,
+            ),
+            make_entry(
+                "2026-12-06 10:00",
+                "Cursor",
+                "update GraphiteDesk and Cargo.toml with CUDA Draftr Parakeet make know",
+                "Update GraphiteDesk and Cargo.toml with CUDA Draftr Parakeet make know.",
+                4.0,
+            ),
+            make_entry(
+                "2026-12-06 11:00",
+                "Cursor",
+                "make know update Draftr Parakeet",
+                "Make know update Draftr Parakeet.",
+                3.0,
+            ),
+        ];
+        let dict = vec![DictionaryEntry {
+            id: 10,
+            wrong: String::new(),
+            right: "Draftr".into(),
+            source: DictSource::Manual,
+            ..Default::default()
+        }];
+        let dismissed = vec!["Parakeet".to_owned()];
+        let suggestions = vec![AutoLearnSuggestion {
+            id: 99,
+            wrong: "wisper".into(),
+            right: "Whisper".into(),
+            app_name: "Cursor".into(),
+            count: 3,
+            last_unix: 1_796_551_200,
+        }];
+        let snap = compute_insights_with_options(
+            &entries,
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(30),
+                dictionary: &dict,
+                dismissed_vocab: &dismissed,
+                suggestions: &suggestions,
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap.triage_candidates[0].term, "Whisper");
+        assert_eq!(snap.triage_candidates[0].wrong.as_deref(), Some("wisper"));
+        assert!(snap.triage_candidates[0].is_correction);
+        let terms: Vec<&str> = snap.triage_candidates.iter().map(|c| c.term.as_str()).collect();
+        assert!(terms.contains(&"GraphiteDesk"));
+        assert!(terms.contains(&"Cargo.toml"));
+        assert!(terms.contains(&"CUDA"));
+        for excluded in ["make", "know", "update", "Draftr", "Parakeet"] {
+            assert!(!terms.contains(&excluded), "unexpected noise/known term {excluded}");
+        }
     }
 }

@@ -168,6 +168,22 @@ pub enum VocabSortColumn {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabTriageUndoRecord {
+    AddedTerm {
+        entry_id: u64,
+        term: String,
+        was_dismissed: bool,
+    },
+    AcceptedSuggestion {
+        entry_id: u64,
+        suggestion: crate::dictionary::AutoLearnSuggestion,
+    },
+    DismissedTerm(String),
+    DismissedSuggestion(crate::dictionary::AutoLearnSuggestion),
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct InsightsUiState {
     pub tab: InsightsTab,
@@ -177,6 +193,8 @@ pub struct InsightsUiState {
     pub narrative_error: Option<String>,
     pub export_status: Option<String>,
     pub category_filter: Option<crate::insights::AppCategory>,
+    pub show_all_kpis: bool,
+    pub vocab_undo: Option<VocabTriageUndoRecord>,
     pub vocab_sort: VocabSortColumn,
     pub vocab_sort_asc: bool,
     pub vocab_show_all: bool,
@@ -186,12 +204,14 @@ impl Default for InsightsUiState {
     fn default() -> Self {
         Self {
             tab: InsightsTab::Overview,
-            range_days: 112,
+            range_days: 30,
             selected_day: None,
             generating_narrative: false,
             narrative_error: None,
             export_status: None,
             category_filter: None,
+            show_all_kpis: false,
+            vocab_undo: None,
             vocab_sort: VocabSortColumn::Frequency,
             vocab_sort_asc: false,
             vocab_show_all: false,
@@ -460,6 +480,7 @@ pub struct MeetingUiState {
     pub renaming_speaker: Option<(u64, String, String)>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct HistoryStatsView {
     pub today: usize,
@@ -486,6 +507,21 @@ pub struct HistoryUiState {
     pub display_limit: usize,
     pub last_filter: String,
     pub confirm_clear: bool,
+    pub day_filter: Option<String>,
+    pub category_filter: Option<crate::insights::AppCategory>,
+    pub fixes_only: bool,
+}
+
+impl HistoryUiState {
+    pub fn has_drill(&self) -> bool {
+        self.day_filter.is_some() || self.category_filter.is_some() || self.fixes_only
+    }
+
+    pub fn clear_drill(&mut self) {
+        self.day_filter = None;
+        self.category_filter = None;
+        self.fixes_only = false;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -913,6 +949,18 @@ pub enum UiAction {
     VoiceProfileGenerateNarrative,
     InsightsExportCardPng,
     InsightsSetCategoryFilter(Option<crate::insights::AppCategory>),
+    InsightsSetWindowDays(u32),
+    InsightsDrillHistory {
+        day: Option<String>,
+        category: Option<crate::insights::AppCategory>,
+        fixes_only: bool,
+        query: Option<String>,
+    },
+    HistoryClearDrill,
+    GoSettingsSection(SettingsSection),
+    VocabTriageAccept(crate::insights::VocabTriageCandidate),
+    VocabTriageDismiss(crate::insights::VocabTriageCandidate),
+    VocabTriageUndo,
 
     // Transforms / Polish
     TransformRewrite {
