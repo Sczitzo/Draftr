@@ -423,6 +423,13 @@ pub struct LabUiState {
     pub gaps_signature: String,
     pub custom_annotations: Vec<String>,
     pub annotation_draft: String,
+    pub project_folder: Option<String>,
+    pub show_project_popover: bool,
+    pub show_project_context_preview: bool,
+    pub project_path_input: String,
+    pub project_scanning: bool,
+    pub project_error: Option<String>,
+    pub project_preview: Option<crate::project_context::ProjectContextPreview>,
 }
 
 #[allow(dead_code)]
@@ -797,6 +804,12 @@ pub enum UiAction {
     LabUndoDeleteFavorite,
     LabRestoreArchived(String),
     LabDeleteArchived(String),
+    LabBrowseProjectFolder,
+    LabSetProjectFolder(Option<String>),
+    LabRefreshProjectFolder,
+    LabToggleProjectContextPreview,
+    LabClearRecentFolders,
+    LabPreviewInputsChanged,
 
     // Meetings & Meeting Intelligence
     MeetingToggleSystemAudio(bool),

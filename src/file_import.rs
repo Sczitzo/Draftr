@@ -452,6 +452,16 @@ pub fn pick_audio_file() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    win_mf::pick_folder_sta(title)
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder(_title: &str) -> Option<PathBuf> {
+    None
+}
+
 /// Decode an audio file (e.g. `.mp3` voice preview sample) into 24 kHz mono signed 16-bit LE PCM,
 /// capped at 6 MB so remote preview downloads stay bounded.
 pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
@@ -510,8 +520,8 @@ mod win_mf {
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
-        SIGDN_FILESYSPATH,
+        FileOpenDialog, IFileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST,
+        FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
 
     const MF_MISSING_MSG: &str =
@@ -930,16 +940,39 @@ mod win_mf {
         Ok(total_samples_out / target_rate as u64)
     }
 
-    pub(super) fn pick_audio_file_sta() -> Option<PathBuf> {
+    fn show_open_dialog_sta(
+        extra_opts: FILEOPENDIALOGOPTIONS,
+        title: &str,
+        filters: &[COMDLG_FILTERSPEC],
+    ) -> Option<PathBuf> {
         let _com = ComGuard::init_sta().ok()?;
         let dialog: IFileOpenDialog =
             unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
         let opts = unsafe { dialog.GetOptions() }.ok()?;
         unsafe {
             dialog
-                .SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                .SetOptions(opts | extra_opts | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
                 .ok()?;
+            if !filters.is_empty() {
+                let _ = dialog.SetFileTypes(filters);
+                let _ = dialog.SetFileTypeIndex(1);
+            }
+            let _ = dialog.SetTitle(&HSTRING::from(title));
         }
+        if unsafe { dialog.Show(None) }.is_err() {
+            return None;
+        }
+        let item = unsafe { dialog.GetResult() }.ok()?;
+        let raw_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+        let _guard = CoTaskStr(raw_path);
+        let len = (0..32768)
+            .position(|i| unsafe { *raw_path.0.add(i) } == 0)
+            .unwrap_or(0);
+        let slice = unsafe { std::slice::from_raw_parts(raw_path.0, len) };
+        Some(PathBuf::from(String::from_utf16_lossy(slice)))
+    }
+
+    pub(super) fn pick_audio_file_sta() -> Option<PathBuf> {
         let name1: Vec<u16> = "Audio & Video files"
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -963,23 +996,11 @@ mod win_mf {
                 pszSpec: PCWSTR(spec2.as_ptr()),
             },
         ];
-        unsafe {
-            let _ = dialog.SetFileTypes(&filters);
-            let _ = dialog.SetFileTypeIndex(1);
-            let _ = dialog.SetTitle(&HSTRING::from("Open audio file to transcribe"));
-        }
-        if unsafe { dialog.Show(None) }.is_err() {
-            return None;
-        }
-        let item = unsafe { dialog.GetResult() }.ok()?;
-        let raw_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
-        let _guard = CoTaskStr(raw_path);
-        let len = (0..32768)
-            .position(|i| unsafe { *raw_path.0.add(i) } == 0)
-            .unwrap_or(0);
-        let slice = unsafe { std::slice::from_raw_parts(raw_path.0, len) };
-        let s = String::from_utf16_lossy(slice);
-        Some(PathBuf::from(s))
+        show_open_dialog_sta(FOS_FILEMUSTEXIST, "Open audio file to transcribe", &filters)
+    }
+
+    pub(super) fn pick_folder_sta(title: &str) -> Option<PathBuf> {
+        show_open_dialog_sta(FOS_PICKFOLDERS, title, &[])
     }
 }
 

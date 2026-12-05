@@ -22,7 +22,7 @@ fn sanitize_xml_tag(tag: &str) -> String {
 /// mangling) and wrap in `<tag>\n...\n</tag>` so user/dictation text cannot break out of its delimiter.
 pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
     static BOUNDARY_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)<\s*(/?\s*(?:draft|edit_request|annotations_to_apply|resolved_annotations|transcript|feedback|segment_summaries|question)\b[^>\n]*)(>?)")
+        Regex::new(r"(?i)<\s*(/?\s*(?:draft|edit_request|annotations_to_apply|resolved_annotations|project_context|transcript|feedback|segment_summaries|question)\b[^>\n]*)(>?)")
             .unwrap()
     });
     let tag = sanitize_xml_tag(tag);
@@ -42,6 +42,7 @@ pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
             | "edit_request"
             | "annotations_to_apply"
             | "resolved_annotations"
+            | "project_context"
             | "transcript"
             | "feedback"
             | "segment_summaries"

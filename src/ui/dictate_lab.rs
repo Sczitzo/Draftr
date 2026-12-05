@@ -26,6 +26,15 @@ pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
 pub const LAB_ANNOTATION_DRAFT_ID: &str = "lab_annotation_draft";
 pub const LAB_FLOATING_ANNOTATION_ID: &str = "lab_floating_annotation_note";
 pub const DICTATE_SANDBOX_ID: &str = "dictate_sandbox_editor";
+const LAB_BOTTOM_CTA_BELOW_FOLD_ID: &str = "lab_bottom_cta_below_fold";
+
+#[derive(Clone, Copy)]
+struct TopDraftCta {
+    has_draft: bool,
+    has_fresh_grade: bool,
+    is_paste_ready: bool,
+    has_actionable_input: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HomeInfoBanner {
@@ -2497,6 +2506,20 @@ pub fn render_lab_with_footer_mode(
         state.assessment.as_ref().and_then(|a| a.score).is_some() && !state.assessment_stale;
     let is_paste_ready = has_fresh_grade && is_paste_ready_assessment(state.assessment.as_ref());
     let has_actionable_input = has_actionable_refine_input(state);
+    let fold_id = egui::Id::new(LAB_BOTTOM_CTA_BELOW_FOLD_ID);
+    let top_cta = if pinned_footer {
+        ui.ctx().data_mut(|d| d.insert_temp(fold_id, false));
+        None
+    } else if ui.ctx().data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false) {
+        Some(TopDraftCta {
+            has_draft,
+            has_fresh_grade,
+            is_paste_ready,
+            has_actionable_input,
+        })
+    } else {
+        None
+    };
 
     // Top bar: quiet right-aligned "Models · {writing}" dropdown toggle + "New draft"
     render_lab_header(ui, p, view, state, busy, actions);
@@ -2507,14 +2530,23 @@ pub fn render_lab_with_footer_mode(
         render_models_popover(ui, p, view, state, busy, actions);
     }
 
+    // Slim Project context strip + optional expandable Project context popover
+    ui.add_space(6.0);
+    render_lab_project_strip(ui, p, view, state, busy, actions);
+    if state.show_project_popover {
+        ui.add_space(6.0);
+        render_lab_project_popover(ui, p, view, state, busy, actions);
+    }
+
     // Option B split Draft card (readiness pill on border, editor left + inline annotations margin right)
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     render_draft_card_with_tour(
         ui,
         p,
         state,
         busy,
         view.demo_score_tooltip,
+        top_cta,
         Some(view.tour_registry),
         actions,
     );
@@ -2524,14 +2556,18 @@ pub fn render_lab_with_footer_mode(
         // `TopBottomPanel::bottom` so `[Copy] [Refine] [···]` never scroll below the fold,
         // while open drawers render in an anchored bottom sheet right above the footer bar.
         ui.add_space(4.0);
+        let prev_floating_custom_len = state.custom_annotations.len();
         // Render floating annotation box at the end so Compact CTA already ran first.
         render_floating_annotation_box(ui, p, view, state, busy, pinned_footer);
+        if state.custom_annotations.len() != prev_floating_custom_len {
+            actions.push(UiAction::LabPreviewInputsChanged);
+        }
         return;
     }
 
     // Inline Desk / Sidebar / Focus CTA row + drawers + status bar:
     ui.add_space(10.0);
-    render_lab_cta_row(
+    let cta_rect = render_lab_cta_row(
         ui,
         p,
         state,
@@ -2543,6 +2579,12 @@ pub fn render_lab_with_footer_mode(
         Some(view.tour_registry),
         actions,
     );
+    let now_below_fold = cta_rect.bottom() > ui.clip_rect().bottom() + 2.0;
+    let prev_below_fold = ui.ctx().data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+    if now_below_fold != prev_below_fold {
+        ui.ctx().data_mut(|d| d.insert_temp(fold_id, now_below_fold));
+        ui.ctx().request_repaint();
+    }
 
     render_lab_drawers(ui, p, view, state, has_draft, busy, true, actions);
 
@@ -2559,8 +2601,12 @@ pub fn render_lab_with_footer_mode(
         actions,
     );
 
+    let prev_floating_custom_len = state.custom_annotations.len();
     // Render after CTA row so clicking Refine/Engineer directly on Desk/Sidebar reads the note before outside-click closes it.
     render_floating_annotation_box(ui, p, view, state, busy, pinned_footer);
+    if state.custom_annotations.len() != prev_floating_custom_len {
+        actions.push(UiAction::LabPreviewInputsChanged);
+    }
 }
 
 pub fn render_lab_compact_footer(
@@ -2652,7 +2698,7 @@ pub fn render_lab_compact_footer(
         ui.add_space(6.0);
     }
 
-    render_lab_cta_row(
+    let _ = render_lab_cta_row(
         ui,
         p,
         state,
@@ -2687,13 +2733,14 @@ fn render_lab_cta_row(
     has_actionable_input: bool,
     tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
-) {
+) -> Rect {
     // Primary action row:
     // - Before scoring (or edited/stale): [ Engineer ]  ...  [ ··· ]
     // - Once scored:
     //   - Needs detail / Keep refining with actionable items: [ Copy ] [ Refine (primary) ] ... [ ··· ]
     //   - Paste ready or 0 items selected: [ Copy (primary) ] [ Refine ] ... [ ··· ]
-    ui.horizontal(|ui| {
+    let mut cta_btn_rect: Option<Rect> = None;
+    let row_resp = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if has_fresh_grade {
             let refine_is_primary = !is_paste_ready && has_actionable_input;
@@ -2721,6 +2768,7 @@ fn render_lab_cta_row(
                 } else {
                     "Refine draft using checked annotations and notes"
                 });
+            cta_btn_rect = Some(refine_resp.rect);
             if let Some(reg) = tour_registry {
                 reg.track("lab.engineer", &refine_resp);
             }
@@ -2730,6 +2778,7 @@ fn render_lab_cta_row(
         } else {
             let eng_resp = widgets::primary_btn(ui, p, "Engineer", has_draft && !busy)
                 .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness");
+            cta_btn_rect = Some(eng_resp.rect);
             if let Some(reg) = tour_registry {
                 reg.track("lab.engineer", &eng_resp);
             }
@@ -2764,6 +2813,76 @@ fn render_lab_cta_row(
             }
         });
     });
+    cta_btn_rect.unwrap_or(row_resp.response.rect)
+}
+
+fn render_compact_top_cta_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    cta: TopDraftCta,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let (label, enabled, is_primary, hover_text, disabled_hover) = if cta.has_fresh_grade {
+        (
+            "Refine",
+            cta.has_draft && !busy && cta.has_actionable_input,
+            !cta.is_paste_ready && cta.has_actionable_input,
+            "Ctrl+Enter · Refine draft using checked annotations and notes",
+            if !cta.has_actionable_input {
+                "Check an annotation or add a note to refine"
+            } else {
+                "Refine draft using checked annotations and notes"
+            },
+        )
+    } else {
+        (
+            "Engineer",
+            cta.has_draft && !busy,
+            true,
+            "Ctrl+Enter · Engineer prompt and score readiness",
+            "Write a draft to engineer",
+        )
+    };
+    let (fg, fill, stroke) = if !enabled {
+        (
+            p.disabled_btn_fg(),
+            p.disabled_btn_fill(),
+            Stroke::new(1.0_f32, p.line_soft()),
+        )
+    } else if is_primary {
+        (p.accent_fg, p.accent, Stroke::NONE)
+    } else {
+        (p.fg, p.surface, Stroke::new(1.0_f32, p.line))
+    };
+    let mut rich = RichText::new(label).size(11.5).color(fg);
+    if is_primary {
+        rich = rich.strong();
+    }
+    let btn = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(0.0, 22.0));
+    let mut resp = ui.add_enabled(enabled, btn);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(1.5),
+            CornerRadius::same(7),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let resp = resp
+        .on_hover_text(hover_text)
+        .on_disabled_hover_text(disabled_hover);
+    if resp.clicked() {
+        actions.push(collect_lab_engineer_action(state));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2834,6 +2953,7 @@ fn render_lab_header(
             if widgets::secondary_btn(ui, p, "New draft", !busy).clicked() {
                 state.show_more_menu = false;
                 state.show_models_popover = false;
+                state.show_project_popover = false;
                 state.score_breakdown_pinned = false;
                 state.show_recovery = false;
                 actions.push(UiAction::LabNewDraft);
@@ -2846,6 +2966,9 @@ fn render_lab_header(
                 .clicked()
             {
                 state.show_models_popover = !state.show_models_popover;
+                if state.show_models_popover {
+                    state.show_project_popover = false;
+                }
             }
         });
     };
@@ -3352,6 +3475,527 @@ fn render_models_popover(
     });
 }
 
+fn folder_display_name(path: &str) -> &str {
+    std::path::Path::new(path.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project")
+}
+
+fn project_pill_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    attached: bool,
+    expanded: bool,
+) -> egui::Response {
+    let font_id = FontId::proportional(12.5);
+    let pad_l = 9.0_f32;
+    let icon_sz = 14.0_f32;
+    let gap_icon = 6.0_f32;
+    let gap_chev = if attached { 6.0_f32 } else { 0.0 };
+    let chev_w = if attached { 8.0_f32 } else { 0.0 };
+    let pad_r = 10.0_f32;
+    let max_btn_w = (ui.available_width() - 36.0).max(140.0);
+    let max_text_w = (max_btn_w - pad_l - icon_sz - gap_icon - gap_chev - chev_w - pad_r).max(40.0);
+    let base_col = if attached || expanded { p.fg } else { p.muted };
+    let probe_galley =
+        widgets::layout_clipped_legend(ui.painter(), label, font_id.clone(), base_col, max_text_w);
+    let btn_w = (pad_l + icon_sz + gap_icon + probe_galley.size().x + gap_chev + chev_w + pad_r)
+        .min(max_btn_w);
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hovered = resp.hovered();
+    let fill = if expanded {
+        blend(p.surface2, p.accent, if p.dark { 0.16 } else { 0.10 })
+    } else if attached {
+        blend(p.surface, p.accent, if p.dark { 0.11 } else { 0.07 })
+    } else if hovered {
+        p.surface2
+    } else {
+        p.surface
+    };
+    let stroke = if expanded || attached {
+        Stroke::new(1.0_f32, blend(p.line, p.accent, 0.50))
+    } else if hovered {
+        Stroke::new(1.0_f32, p.line)
+    } else {
+        Stroke::new(1.0_f32, p.line_soft())
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y),
+        vec2(icon_sz, icon_sz),
+    );
+    let icon_col = if attached || expanded { p.accent } else { p.muted };
+    widgets::draw_icon(ui.painter(), icon_rect, widgets::Icon::Folder, icon_col);
+
+    let draw_col = if attached || expanded || hovered {
+        p.fg
+    } else {
+        p.muted
+    };
+    let galley = if draw_col == base_col {
+        probe_galley
+    } else {
+        ui.painter()
+            .layout_no_wrap(probe_galley.text().to_owned(), font_id, draw_col)
+    };
+    let text_x = rect.left() + pad_l + icon_sz + gap_icon;
+    ui.painter().galley(
+        pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        draw_col,
+    );
+
+    if attached {
+        let chev_center = pos2(rect.right() - pad_r - chev_w * 0.5, rect.center().y);
+        paint_card_chevron(ui.painter(), chev_center, expanded, draw_col);
+    }
+
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_lab_project_strip(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let wide = ui.available_width() >= 540.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        if let Some(folder_path) = state.project_folder.clone() {
+            let name = state
+                .project_preview
+                .as_ref()
+                .map(|pr| pr.project_name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| folder_display_name(&folder_path));
+            let pill_label = format!("Project: {name}");
+            let pill_resp = project_pill_button(ui, p, &pill_label, true, state.show_project_popover)
+                .on_hover_text(format!(
+                    "{folder_path}\nClick to inspect, switch, or preview project context"
+                ));
+            if pill_resp.clicked() {
+                state.show_project_popover = !state.show_project_popover;
+                if state.show_project_popover {
+                    state.show_models_popover = false;
+                    actions.push(UiAction::LabPreviewInputsChanged);
+                }
+            }
+
+            if !busy {
+                let (x_rect, x_resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                x_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Detach project folder",
+                    )
+                });
+                if x_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(x_rect, CornerRadius::same(6), p.surface2);
+                }
+                widgets::draw_close_x(
+                    ui.painter(),
+                    x_rect,
+                    if x_resp.hovered() { p.fg } else { p.muted },
+                );
+                if x_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Detach project folder from this draft")
+                    .clicked()
+                {
+                    state.show_project_popover = false;
+                    actions.push(UiAction::LabSetProjectFolder(None));
+                }
+            }
+
+            if state.project_scanning {
+                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                ui.label(RichText::new("Scanning folder…").size(12.0).color(p.muted));
+            } else if let Some(ref err) = state.project_error {
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+            } else if let Some(ref preview) = state.project_preview {
+                let mut meta_parts = Vec::new();
+                if !preview.stack_tags.is_empty() {
+                    let top_stack: Vec<&str> =
+                        preview.stack_tags.iter().map(String::as_str).take(2).collect();
+                    meta_parts.push(top_stack.join(", "));
+                }
+                meta_parts.push(format!("{} files", preview.files_count));
+                if !preview.matched_files.is_empty() {
+                    meta_parts.push(format!("{} matched", preview.matched_files.len()));
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(meta_parts.join(" · "))
+                            .size(12.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        } else {
+            let pill_resp = project_pill_button(
+                ui,
+                p,
+                "Add project folder",
+                false,
+                state.show_project_popover,
+            )
+            .on_hover_text(
+                "Point Prompt Lab at a local project folder for file paths, stack, and commands",
+            );
+            if pill_resp.clicked() {
+                state.show_project_popover = !state.show_project_popover;
+                if state.show_project_popover {
+                    state.show_models_popover = false;
+                    actions.push(UiAction::LabPreviewInputsChanged);
+                }
+            }
+            if !state.show_project_popover && wide {
+                let hint = if !view.settings.lab_recent_folders.is_empty()
+                    || !view.settings.vibe_coding_roots.is_empty()
+                {
+                    "Ground prompts in a repo's files, stack, and commands (or pick a recent folder)"
+                } else {
+                    "Ground prompts in a repo's files, stack, and commands"
+                };
+                ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.faint)).wrap());
+            }
+        }
+    });
+}
+
+fn render_lab_project_popover(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let attached_path = state.project_folder.clone();
+    let badge_text = state
+        .project_preview
+        .as_ref()
+        .map(|pr| format!("{} files", pr.files_count));
+    widgets::frame_titled(
+        ui,
+        p,
+        "Project context",
+        badge_text.as_deref(),
+        false,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let browse_lbl = if attached_path.is_some() {
+                    "Change folder…"
+                } else {
+                    "Browse folder…"
+                };
+                if widgets::primary_btn(ui, p, browse_lbl, !busy).clicked() {
+                    actions.push(UiAction::LabBrowseProjectFolder);
+                }
+                if attached_path.is_some() {
+                    if widgets::secondary_btn(
+                        ui,
+                        p,
+                        "Refresh",
+                        !busy && !state.project_scanning,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::LabRefreshProjectFolder);
+                    }
+                    if widgets::ghost_btn(ui, p, "Detach", !busy).clicked() {
+                        state.show_project_popover = false;
+                        actions.push(UiAction::LabSetProjectFolder(None));
+                    }
+                }
+                if widgets::ghost_btn(ui, p, "Close", true)
+                    .on_hover_text("Close (Esc)")
+                    .clicked()
+                {
+                    state.show_project_popover = false;
+                }
+            });
+
+            ui.add_space(8.0);
+            let avail_w = ui.available_width().max(180.0);
+            let input_w = (avail_w - 86.0).max(110.0);
+            let mut submit_path = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let edit_resp = ui.add_enabled(
+                    !busy,
+                    TextEdit::singleline(&mut state.project_path_input)
+                        .hint_text(r"Paste folder path (e.g. C:\dev\my-project)")
+                        .desired_width(input_w),
+                );
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_path = true;
+                }
+                let can_attach = !busy && !state.project_path_input.trim().is_empty();
+                if widgets::secondary_btn(ui, p, "Attach", can_attach).clicked() {
+                    submit_path = true;
+                }
+            });
+            if submit_path && !state.project_path_input.trim().is_empty() {
+                actions.push(UiAction::LabSetProjectFolder(Some(
+                    state.project_path_input.clone(),
+                )));
+            }
+
+            if let Some(ref err) = state.project_error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+            }
+
+            // Separate Recent folders (clearable) and Workspace folders (managed in Settings)
+            let mut recent_folders: Vec<String> = Vec::new();
+            for candidate in &view.settings.lab_recent_folders {
+                let trimmed = candidate.trim();
+                if trimmed.is_empty()
+                    || attached_path
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(trimmed))
+                {
+                    continue;
+                }
+                if !recent_folders
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    recent_folders.push(trimmed.to_owned());
+                }
+                if recent_folders.len() >= 5 {
+                    break;
+                }
+            }
+            if !view.settings.lab_recent_folders.is_empty() {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Recent folders").size(11.5).color(p.muted));
+                    ui.add_space(6.0);
+                    if widgets::ghost_btn(ui, p, "Clear recent", !busy)
+                        .on_hover_text(
+                            "Clear recent Prompt Lab folders (workspace roots are managed in Settings)",
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::LabClearRecentFolders);
+                    }
+                });
+                if !recent_folders.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for path in &recent_folders {
+                            let lbl = folder_display_name(path);
+                            if widgets::secondary_btn(ui, p, lbl, !busy)
+                                .on_hover_text(path)
+                                .clicked()
+                            {
+                                actions.push(UiAction::LabSetProjectFolder(Some(path.clone())));
+                            }
+                        }
+                    });
+                }
+            }
+
+            let mut workspace_folders: Vec<String> = Vec::new();
+            for candidate in &view.settings.vibe_coding_roots {
+                let trimmed = candidate.trim();
+                if trimmed.is_empty()
+                    || attached_path
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(trimmed))
+                    || view
+                        .settings
+                        .lab_recent_folders
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(trimmed))
+                {
+                    continue;
+                }
+                if !workspace_folders
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    workspace_folders.push(trimmed.to_owned());
+                }
+                if workspace_folders.len() >= 5 {
+                    break;
+                }
+            }
+            if !workspace_folders.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Workspace folders")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for path in &workspace_folders {
+                        let lbl = folder_display_name(path);
+                        if widgets::secondary_btn(ui, p, lbl, !busy)
+                            .on_hover_text(path)
+                            .clicked()
+                        {
+                            actions.push(UiAction::LabSetProjectFolder(Some(path.clone())));
+                        }
+                    }
+                });
+            }
+
+            if attached_path.is_some() {
+                ui.add_space(8.0);
+                widgets::hline_soft(ui, p);
+                ui.add_space(8.0);
+                if state.project_scanning {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                        ui.label(
+                            RichText::new("Scanning project files, stack, and symbols…")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                    });
+                } else if let Some(ref preview) = state.project_preview {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Sent to {} · .env/key files skipped; common secret patterns redacted (best effort)",
+                                preview.budget_label
+                            ))
+                            .size(12.0)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    if !preview.stack_tags.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Stack: {}", preview.stack_tags.join(", ")))
+                                    .size(12.0)
+                                    .color(p.fg),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !preview.commands.is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Commands: {}",
+                                    preview.commands.join(" | ")
+                                ))
+                                .size(12.0)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    let empty_for_budget =
+                        preview.preview_body.trim().is_empty() && preview.files_count > 0;
+                    let matched_line = if empty_for_budget {
+                        "Draft fills the local context window; project context will be omitted (shorten draft or switch to cloud)".to_owned()
+                    } else if !preview.matched_files.is_empty() {
+                        format!(
+                            "Matched for this draft: {}",
+                            preview.matched_files.join(", ")
+                        )
+                    } else if preview.files_count > 0 {
+                        format!(
+                            "Using project overview & layout ({} files indexed)",
+                            preview.files_count
+                        )
+                    } else {
+                        "Empty folder (no non-secret files indexed)".to_owned()
+                    };
+                    let matched_color = if empty_for_budget { p.muted } else { p.accent };
+                    ui.add(
+                        egui::Label::new(RichText::new(matched_line).size(12.0).color(matched_color))
+                            .wrap(),
+                    );
+
+                    if !preview.preview_body.trim().is_empty() {
+                        ui.add_space(6.0);
+                        let toggle_lbl = if state.show_project_context_preview {
+                            "Hide context preview"
+                        } else {
+                            "Preview sent context"
+                        };
+                        if widgets::ghost_btn(ui, p, toggle_lbl, true).clicked() {
+                            actions.push(UiAction::LabToggleProjectContextPreview);
+                        }
+                        if state.show_project_context_preview {
+                            ui.add_space(4.0);
+                            Frame::default()
+                                .fill(p.surface2)
+                                .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ScrollArea::vertical()
+                                        .id_salt("lab_project_ctx_preview_scroll")
+                                        .max_height(150.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&preview.preview_body)
+                                                        .size(11.5)
+                                                        .color(p.fg),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        });
+                                });
+                        }
+                    }
+                }
+            } else {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Tip: drag & drop any project folder onto Prompt Lab. Files stay local until you run Engineer, Refine, or Check.",
+                        )
+                        .size(11.5)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        },
+    );
+}
+
 fn render_more_actions_bar(
     ui: &mut Ui,
     p: &Palette,
@@ -3577,6 +4221,7 @@ fn render_favorites_panel(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn render_draft_card(
     ui: &mut Ui,
     p: &Palette,
@@ -3585,15 +4230,17 @@ fn render_draft_card(
     force_tooltip_open: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    render_draft_card_with_tour(ui, p, state, busy, force_tooltip_open, None, actions);
+    render_draft_card_with_tour(ui, p, state, busy, force_tooltip_open, None, None, actions);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_draft_card_with_tour(
     ui: &mut Ui,
     p: &Palette,
     state: &mut LabUiState,
     busy: bool,
     force_tooltip_open: bool,
+    top_cta: Option<TopDraftCta>,
     tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -3642,6 +4289,7 @@ fn render_draft_card_with_tour(
                             has_diff,
                             &readiness_label,
                             readiness_tint,
+                            top_cta,
                             tour_registry,
                             actions,
                         ));
@@ -3683,6 +4331,7 @@ fn render_draft_card_with_tour(
                 has_diff,
                 &readiness_label,
                 readiness_tint,
+                top_cta,
                 tour_registry,
                 actions,
             ));
@@ -3725,11 +4374,15 @@ fn render_draft_deck_body(
     has_diff: bool,
     readiness_label: &str,
     readiness_tint: Option<Color32>,
+    top_cta: Option<TopDraftCta>,
     tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) -> Response {
     let mut score_resp_out: Option<Response> = None;
-    let narrow_header = ui.available_width() < 520.0;
+    let inner_w = ui.available_width();
+    let narrow_header = inner_w < 520.0;
+    let versions_on_row2 =
+        narrow_header || (top_cta.is_some() && state.revisions.len() > 1 && inner_w < 610.0);
     let has_version_controls =
         state.revisions.len() > 1 || has_diff || !state.version_label.trim().is_empty();
 
@@ -3805,6 +4458,7 @@ fn render_draft_deck_body(
         }
     };
 
+    let mut top_cta_rendered = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
@@ -3841,18 +4495,35 @@ fn render_draft_deck_body(
 
         ui.label(RichText::new(format!("{words} words")).size(12.0).color(p.faint));
 
-        if !narrow_header {
+        if !versions_on_row2 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(cta) = top_cta {
+                    render_compact_top_cta_btn(ui, p, state, cta, busy, actions);
+                    top_cta_rendered = true;
+                }
                 render_version_controls(ui, state, actions);
+            });
+        } else if let Some(cta) = top_cta.filter(|_| ui.available_width() >= 76.0) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                render_compact_top_cta_btn(ui, p, state, cta, busy, actions);
+                top_cta_rendered = true;
             });
         }
     });
 
-    if narrow_header && has_version_controls {
+    if versions_on_row2 && (has_version_controls || (top_cta.is_some() && !top_cta_rendered)) {
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-            render_version_controls(ui, state, actions);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if has_version_controls {
+                render_version_controls(ui, state, actions);
+            }
+            if let Some(cta) = top_cta.filter(|_| !top_cta_rendered) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    render_compact_top_cta_btn(ui, p, state, cta, busy, actions);
+                });
+            }
         });
     }
 
@@ -4847,6 +5518,8 @@ fn render_annotations_margin(
 
             ui.add_space(6.0);
             let mut remove_custom: Option<usize> = None;
+            let prev_gaps = state.selected_gaps.clone();
+            let prev_custom_len = state.custom_annotations.len();
 
             if total_count == 0 {
                 let empty_msg = if !has_draft {
@@ -4919,6 +5592,9 @@ fn render_annotations_margin(
                 state.annotation_draft.clear();
             }
             ui.add_space(4.0);
+            if state.selected_gaps != prev_gaps || state.custom_annotations.len() != prev_custom_len {
+                actions.push(UiAction::LabPreviewInputsChanged);
+            }
             let target_btn = if has_fresh_grade { "Refine" } else { "Engineer" };
             ui.label(
                 RichText::new(format!("Checked items & typed notes apply on {target_btn}"))
@@ -9728,5 +10404,497 @@ mod tests {
         }
         let no_ret_texts = assert_painted_texts_clean(&no_ret_out, 480.0, "error without retained");
         assert!(!no_ret_texts.iter().any(|(t, _)| t == "View recovery"));
+
+        // 6. Project context strip + popover render cleanly at Desk (840 px) and Compact (480x760).
+        let mut proj_fx = LabViewFixture::new();
+        let mut proj_settings = cloud_settings.clone();
+        proj_settings.lab_recent_folders = vec![r"C:\dev\recent-one".into()];
+        proj_settings.vibe_coding_roots = vec![r"C:\dev\workspace-two".into()];
+        let proj_models = vec!["qwen3:4b".to_owned()];
+
+        for (width, layout) in [
+            (840.0_f32, crate::theme::LayoutId::Sidebar),
+            (480.0_f32, crate::theme::LayoutId::Compact),
+        ] {
+            let mut s = proj_settings.clone();
+            s.layout = layout;
+            let proj_view = proj_fx.view(&s, &proj_models, true, (false, false, false));
+            let (ctx_p, p_p) = test_egui_ctx(ThemeId::ClassicBlueprint);
+
+            // Unattached state
+            let mut st_unattached = LabUiState {
+                draft: "Improve router error messages".into(),
+                ..Default::default()
+            };
+            let mut p_actions = Vec::new();
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx_p.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let pinned = use_pinned_lab_footer(layout, width);
+                        if pinned {
+                            egui::TopBottomPanel::bottom("proj_unattached_footer")
+                                .min_height(compact_footer_min_height(&st_unattached, &proj_view))
+                                .show(ctx, |ui| {
+                                    render_lab_compact_footer(ui, &p_p, &proj_view, &mut st_unattached, &mut p_actions);
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_lab_with_footer_mode(ui, &p_p, &proj_view, &mut st_unattached, pinned, &mut p_actions);
+                        });
+                    },
+                );
+            }
+            let texts = assert_painted_texts_clean(&out, width, &format!("proj unattached w={width}"));
+            assert!(texts.iter().any(|(t, _)| t == "Add project folder"));
+            assert!(texts.iter().any(|(t, _)| t == "Engineer"));
+
+            // Attached + popover open + preview expanded (including long dual-route label)
+            let mut st_attached = LabUiState {
+                draft: "Update route_prompt in src/router.rs".into(),
+                project_folder: Some(r"C:\dev\my-rust-app".into()),
+                show_project_popover: true,
+                show_project_context_preview: true,
+                project_preview: Some(crate::project_context::ProjectContextPreview {
+                    project_name: "my-rust-app".into(),
+                    stack_tags: vec!["Rust".into(), "egui".into()],
+                    commands: vec!["cargo test".into()],
+                    files_count: 42,
+                    truncated: false,
+                    is_code_project: true,
+                    matched_files: vec!["src/router.rs".into()],
+                    preview_body: "Project: my-rust-app\nStack: Rust, egui\nMatched files & symbols:\n- src/router.rs".into(),
+                    estimated_tokens: 4800,
+                    budget_label: "Write: Cloud · OpenAI · Check: Cloud · Claude (~4800 tokens)".into(),
+                }),
+                ..Default::default()
+            };
+            let att_h = if use_pinned_lab_footer(layout, width) {
+                760.0
+            } else {
+                1080.0
+            };
+            let mut out_att = egui::FullOutput::default();
+            for _ in 0..2 {
+                out_att = ctx_p.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, att_h))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let pinned = use_pinned_lab_footer(layout, width);
+                        if pinned {
+                            egui::TopBottomPanel::bottom("proj_attached_footer")
+                                .min_height(compact_footer_min_height(&st_attached, &proj_view))
+                                .show(ctx, |ui| {
+                                    render_lab_compact_footer(ui, &p_p, &proj_view, &mut st_attached, &mut p_actions);
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if pinned {
+                                render_lab_with_footer_mode(ui, &p_p, &proj_view, &mut st_attached, pinned, &mut p_actions);
+                            } else {
+                                ScrollArea::vertical().show(ui, |ui| {
+                                    render_lab_with_footer_mode(ui, &p_p, &proj_view, &mut st_attached, pinned, &mut p_actions);
+                                });
+                            }
+                        });
+                    },
+                );
+            }
+            let att_texts = assert_painted_texts_clean(&out_att, width, &format!("proj attached w={width}"));
+            assert!(att_texts.iter().any(|(t, _)| t == "Project: my-rust-app"));
+            assert!(att_texts.iter().any(|(t, _)| t == "Project context"));
+            assert!(att_texts.iter().any(|(t, _)| t == "Recent folders"));
+            assert!(att_texts.iter().any(|(t, _)| t == "Clear recent"));
+            assert!(att_texts.iter().any(|(t, _)| t == "Workspace folders"));
+            assert!(att_texts.iter().any(|(t, _)| t == "Hide context preview"));
+            if use_pinned_lab_footer(layout, width) {
+                if let Some((_, eng_rect)) = att_texts.iter().find(|(t, _)| t == "Engineer") {
+                    assert!(
+                        eng_rect.bottom() <= 760.0,
+                        "Engineer CTA pushed below fold at Compact w={width}: {eng_rect:?}"
+                    );
+                } else {
+                    panic!("Engineer CTA missing at Compact w={width}");
+                }
+            } else {
+                assert!(
+                    att_texts.iter().any(|(t, _)| t == "Engineer"),
+                    "Engineer CTA missing at w={width}"
+                );
+            }
+        }
+
+        // Zero-budget state honestly warns that project context will be omitted.
+        let zero_view = proj_fx.view(&proj_settings, &proj_models, true, (false, false, false));
+        let (ctx_z, p_z) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut st_zero = LabUiState {
+            draft: "Huge draft".into(),
+            project_folder: Some(r"C:\dev\my-rust-app".into()),
+            show_project_popover: true,
+            project_preview: Some(crate::project_context::ProjectContextPreview {
+                project_name: "my-rust-app".into(),
+                stack_tags: vec!["Rust".into()],
+                commands: vec![],
+                files_count: 42,
+                truncated: false,
+                is_code_project: true,
+                matched_files: vec![],
+                preview_body: String::new(),
+                estimated_tokens: 0,
+                budget_label: "On-device (~0 tokens)".into(),
+            }),
+            ..Default::default()
+        };
+        let mut z_actions = Vec::new();
+        let mut z_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            z_out = ctx_z.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_lab_project_popover(ui, &p_z, &zero_view, &mut st_zero, false, &mut z_actions);
+                    });
+                },
+            );
+        }
+        let z_texts = assert_painted_texts_clean(&z_out, 840.0, "proj zero budget");
+        assert!(z_texts.iter().any(|(t, _)| t.contains("project context will be omitted")));
+        assert!(!z_texts.iter().any(|(t, _)| t.contains("Using project overview & layout")));
+        let _ = &mut proj_fx;
+    }
+
+    #[test]
+    fn lab_top_cta_shows_only_when_bottom_cta_below_fold() {
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let local_models = vec!["qwen3:4b".to_owned()];
+
+        macro_rules! make_view {
+            ($settings:expr) => {
+                UiView {
+                    page: Page::Lab,
+                    settings: $settings,
+                    snap: &snap,
+                    levels: &levels,
+                    history: &[],
+                    history_stats: &history_stats,
+                    favorites: &[],
+                    vocab_suggestions: &[],
+                    models: &local_models,
+                    ollama_available: true,
+                    mics: &[],
+                    model_status: &model_status,
+                    update_status: &update_status,
+                    api_keys_present: (true, true, true),
+                    elevenlabs_key_present: false,
+                    hotkey_display: "Ctrl + Space",
+                    hotkey_parts: &[],
+                    demo_recording: false,
+                    demo_score_tooltip: false,
+                    retained: &[],
+                    clipboard_recovery: false,
+                    assistant_reply: None,
+                    assistant_speaking: false,
+                    meeting_active: false,
+                    file_import: &file_import,
+                    toast: None,
+                    time_secs: 0.0,
+                    dictionary: &crate::ui::test_stores().dictionary,
+                    folders: &crate::ui::test_stores().folders,
+                    scratchpad: &crate::ui::test_stores().scratchpad,
+                    tasks_store: &crate::ui::test_stores().tasks_store,
+                    unified_tasks: &crate::ui::test_stores().unified_tasks,
+                    transforms: &crate::ui::test_stores().transforms,
+                    transform_run: &crate::ui::test_stores().transform_run,
+                    style_profile: &crate::ui::test_stores().style_profile,
+                    insights_report: &crate::ui::test_stores().insights_report,
+                    voice_profile: &crate::ui::test_stores().voice_profile,
+                    voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
+                    meeting_templates: &crate::ui::test_stores().meeting_templates,
+                    meeting_skills: &crate::ui::test_stores().meeting_skills,
+                    meeting_qa: &crate::ui::test_stores().meeting_qa,
+                    local_llm_status: &crate::ui::test_stores().local_llm_status,
+                    installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
+                    vibe_stats: &crate::ui::test_stores().vibe_stats,
+                    active_call: None,
+                    tour_registry: &crate::ui::test_stores().tour_registry,
+                    checklist: &crate::ui::test_stores().checklist,
+                    mic_quiz: &crate::ui::test_stores().mic_quiz,
+                    stacked_in_flight: 0,
+                    deeplink_os_registered: false,
+                }
+            };
+        }
+
+        let run_lab_frames = |ctx: &egui::Context,
+                              p: &Palette,
+                              view: &UiView<'_>,
+                              state: &mut LabUiState,
+                              layout: crate::theme::LayoutId,
+                              w: f32,
+                              h: f32,
+                              frames: usize,
+                              events: Vec<egui::Event>,
+                              actions: &mut Vec<UiAction>|
+         -> egui::FullOutput {
+            let mut out = egui::FullOutput::default();
+            for i in 0..frames {
+                let frame_events = if i + 1 == frames {
+                    events.clone()
+                } else {
+                    Vec::new()
+                };
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                        events: frame_events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let pinned = use_pinned_lab_footer(layout, w);
+                        if pinned {
+                            egui::TopBottomPanel::bottom("lab_top_cta_compact_footer")
+                                .min_height(compact_footer_min_height(state, view))
+                                .show(ctx, |ui| {
+                                    render_lab_compact_footer(ui, p, view, state, actions);
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ScrollArea::vertical().show(ui, |ui| {
+                                render_lab_with_footer_mode(ui, p, view, state, pinned, actions);
+                            });
+                        });
+                    },
+                );
+            }
+            out
+        };
+
+        let collect_clean = |out: &egui::FullOutput, width: f32, label: &str| -> Vec<(String, Rect)> {
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_rects(&clipped.shape, &mut texts);
+            }
+            assert!(!texts.is_empty(), "{label}: expected painted texts");
+            for (txt, rect) in &texts {
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= width + 1.0,
+                    "{label}: `{txt}` ({rect:?}) overflowed width {width}"
+                );
+            }
+            texts
+        };
+
+        // 1. Short draft (840x760, Sidebar, pinned_footer = false): only bottom Engineer button appears.
+        let mut sidebar_settings = crate::storage::Settings::default();
+        sidebar_settings.layout = crate::theme::LayoutId::Sidebar;
+        let view_sidebar = make_view!(&sidebar_settings);
+        let (ctx1, p1) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut st_short = LabUiState {
+            draft: "Write a short prompt for code review.".into(),
+            ..Default::default()
+        };
+        let mut a1 = Vec::new();
+        let out_short = run_lab_frames(
+            &ctx1,
+            &p1,
+            &view_sidebar,
+            &mut st_short,
+            crate::theme::LayoutId::Sidebar,
+            840.0,
+            760.0,
+            3,
+            Vec::new(),
+            &mut a1,
+        );
+        let short_texts = collect_clean(&out_short, 840.0, "short draft");
+        let short_eng: Vec<Rect> = short_texts
+            .iter()
+            .filter(|(t, _)| t == "Engineer")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(short_eng.len(), 1, "expected only 1 Engineer CTA for short draft: {short_eng:?}");
+        assert!(short_eng[0].top() > 300.0, "expected bottom Engineer CTA, got {:?}", short_eng[0]);
+
+        // 2. Long draft (840x560, Sidebar, pinned_footer = false): small top Engineer appears in Draft header & clicking emits LabEngineer.
+        let long_draft = (1..=35)
+            .map(|i| format!("{i}. Verify requirement #{i} across desktop and compact layouts."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (ctx2, p2) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut st_long = LabUiState {
+            draft: long_draft.clone(),
+            ..Default::default()
+        };
+        let mut a2 = Vec::new();
+        let out_long = run_lab_frames(
+            &ctx2,
+            &p2,
+            &view_sidebar,
+            &mut st_long,
+            crate::theme::LayoutId::Sidebar,
+            840.0,
+            560.0,
+            3,
+            Vec::new(),
+            &mut a2,
+        );
+        let long_texts = collect_clean(&out_long, 840.0, "long draft");
+        let top_eng_rect = long_texts
+            .iter()
+            .filter(|(t, r)| t == "Engineer" && r.top() < 220.0)
+            .map(|(_, r)| *r)
+            .next()
+            .expect("expected compact top Engineer CTA in Draft header for long draft");
+        assert!(top_eng_rect.height() <= 26.0, "top CTA text height unexpected: {top_eng_rect:?}");
+        assert!(top_eng_rect.right() <= 840.0);
+
+        let click_pos = top_eng_rect.center();
+        let _ = run_lab_frames(
+            &ctx2,
+            &p2,
+            &view_sidebar,
+            &mut st_long,
+            crate::theme::LayoutId::Sidebar,
+            840.0,
+            560.0,
+            1,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut a2,
+        );
+        assert!(
+            a2.iter().any(|a| matches!(a, UiAction::LabEngineer { .. })),
+            "clicking top Engineer CTA must emit UiAction::LabEngineer, got {a2:?}"
+        );
+
+        // 3. Long scored draft (has_fresh_grade = true, is_paste_ready = false, checked gap): shows small top Refine CTA & clicking emits LabEngineer.
+        let (ctx3, p3) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut st_scored = LabUiState {
+            draft: long_draft.clone(),
+            assessment: Some(sample_assessment(Some(7.0))),
+            assessment_stale: false,
+            selected_gaps: [0usize].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut a3 = Vec::new();
+        let out_scored = run_lab_frames(
+            &ctx3,
+            &p3,
+            &view_sidebar,
+            &mut st_scored,
+            crate::theme::LayoutId::Sidebar,
+            840.0,
+            560.0,
+            3,
+            Vec::new(),
+            &mut a3,
+        );
+        let scored_texts = collect_clean(&out_scored, 840.0, "long scored draft");
+        let top_refine_rect = scored_texts
+            .iter()
+            .filter(|(t, r)| t == "Refine" && r.top() < 220.0)
+            .map(|(_, r)| *r)
+            .next()
+            .expect("expected compact top Refine CTA in Draft header for long scored draft");
+        let refine_pos = top_refine_rect.center();
+        let _ = run_lab_frames(
+            &ctx3,
+            &p3,
+            &view_sidebar,
+            &mut st_scored,
+            crate::theme::LayoutId::Sidebar,
+            840.0,
+            560.0,
+            1,
+            vec![
+                egui::Event::PointerMoved(refine_pos),
+                egui::Event::PointerButton {
+                    pos: refine_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: refine_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut a3,
+        );
+        assert!(
+            a3.iter().any(|a| matches!(a, UiAction::LabEngineer { .. })),
+            "clicking top Refine CTA must emit UiAction::LabEngineer, got {a3:?}"
+        );
+
+        // 4. Compact (480x760, Compact, pinned_footer = true) with long draft: only 1 Engineer CTA in pinned footer, none in top header.
+        let mut compact_settings = crate::storage::Settings::default();
+        compact_settings.layout = crate::theme::LayoutId::Compact;
+        let view_compact = make_view!(&compact_settings);
+        let (ctx4, p4) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut st_compact = LabUiState {
+            draft: long_draft,
+            ..Default::default()
+        };
+        let mut a4 = Vec::new();
+        let out_compact = run_lab_frames(
+            &ctx4,
+            &p4,
+            &view_compact,
+            &mut st_compact,
+            crate::theme::LayoutId::Compact,
+            480.0,
+            760.0,
+            3,
+            Vec::new(),
+            &mut a4,
+        );
+        let compact_texts = collect_clean(&out_compact, 480.0, "compact long draft");
+        let compact_eng: Vec<Rect> = compact_texts
+            .iter()
+            .filter(|(t, _)| t == "Engineer")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(compact_eng.len(), 1, "expected only 1 Engineer CTA in Compact: {compact_eng:?}");
+        assert!(compact_eng[0].top() > 600.0, "expected Engineer CTA in pinned Compact footer: {:?}", compact_eng[0]);
     }
 }

@@ -672,15 +672,22 @@ pub fn info_banner_card(
     resp
 }
 
-/// Paint the embedded Draftr Option B brand icon (cached on GPU) in header / dock slots.
-pub fn brand_mark(ui: &mut Ui, _p: &Palette, size: f32) {
+/// Paint the theme-tinted Draftr brand icon (cached on GPU per accent) in header / dock slots.
+pub fn brand_mark(ui: &mut Ui, p: &Palette, size: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let [red, green, blue, _] = p.accent.to_srgba_unmultiplied();
+    let accent = [red, green, blue];
     let cache_id = Id::new("draftr_brand_mark_tex");
-    let tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(cache_id)).unwrap_or_else(|| {
-        let rgba = crate::mark::icon_rgba(128);
+    let cached = ui
+        .ctx()
+        .data(|d| d.get_temp::<([u8; 3], TextureHandle)>(cache_id))
+        .filter(|(cached_accent, _)| *cached_accent == accent)
+        .map(|(_, handle)| handle);
+    let tex = cached.unwrap_or_else(|| {
+        let rgba = crate::mark::rgba(128, accent, None);
         let ci = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
         let handle = ui.ctx().load_texture("draftr_brand_mark", ci, TextureOptions::LINEAR);
-        ui.ctx().data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, (accent, handle.clone())));
         handle
     });
     egui::Image::from_texture((tex.id(), r.size())).paint_at(ui, r);
@@ -4916,5 +4923,46 @@ mod tests {
         );
         assert_eq!(dis_pill_clk2, None, "compact disabled pill must suppress clicks");
         assert_eq!(dis_pill_hov2, None, "compact disabled pill must suppress hover");
+    }
+
+    #[test]
+    fn brand_mark_caches_per_accent_and_updates_when_theme_changes() {
+        let ctx = egui::Context::default();
+        let cache_id = Id::new("draftr_brand_mark_tex");
+        let run_brand_mark = |p: &Palette| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120.0, 80.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        brand_mark(ui, p, 26.0);
+                    });
+                },
+            );
+            ctx.data(|d| d.get_temp::<([u8; 3], TextureHandle)>(cache_id))
+                .expect("brand_mark should cache (accent, TextureHandle)")
+        };
+
+        let blue_p = ThemeId::ClassicBlueprint.palette();
+        let (acc1, tex1) = run_brand_mark(&blue_p);
+        let (acc2, tex2) = run_brand_mark(&blue_p);
+        assert_eq!(acc1, [0x52, 0xa5, 0xff]);
+        assert_eq!(acc2, acc1);
+        assert_eq!(tex2.id(), tex1.id(), "same accent should reuse cached texture");
+
+        let graphite_p = ThemeId::GraphiteDesk.palette();
+        let (acc3, tex3) = run_brand_mark(&graphite_p);
+        let (acc4, tex4) = run_brand_mark(&graphite_p);
+        assert_eq!(acc3, [0xf4, 0x83, 0x3b]);
+        assert_eq!(acc4, acc3);
+        assert_ne!(tex3.id(), tex1.id(), "theme change should regenerate cached texture");
+        assert_eq!(tex4.id(), tex3.id(), "second frame on new theme should reuse cached texture");
+        assert_ne!(
+            crate::mark::rgba(128, acc3, None),
+            crate::mark::icon_rgba(128),
+            "themed brand mark pixels must differ from untinted base icon"
+        );
     }
 }

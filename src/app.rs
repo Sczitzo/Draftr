@@ -19,6 +19,7 @@ use crate::local_llm::{self, LocalLlmStatus};
 use crate::meeting::MeetingNote;
 use crate::meeting_qa::{self, MeetingSkill, MeetingTemplate};
 use crate::models::SavedBenchmarks;
+use crate::project_context::{self, ProjectContextPreview, ProjectFolderIndex};
 use crate::scratchpad::{self, FolderStore, ScratchpadStore};
 use crate::storage::{
     self, Destination, Favorite, HistoryEntry, PromptProvider, Settings,
@@ -47,7 +48,7 @@ use eframe::egui::{
 };
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -390,6 +391,8 @@ enum PCmd {
     StopAssistantSpeech,
     PasteDraft,
     NewLabDraft,
+    AttachLabProject,
+    DetachLabProject,
     ToggleMeeting,
     ReloadEngine,
     CheckUpdates,
@@ -527,6 +530,9 @@ pub struct DraftrApp {
     diagnostics_disk_dirty: bool,
     file_import: FileImportSnapshot,
     file_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    lab_folder_picker_rx: Option<(u64, Option<String>, Receiver<Option<PathBuf>>)>,
+    lab_project_index: Option<ProjectFolderIndex>,
+    lab_project_scan_gen: u64,
     meeting_ui: MeetingUiState,
     last_meeting_notes_ver: Option<u64>,
     history_ui: HistoryUiState,
@@ -1000,6 +1006,9 @@ impl DraftrApp {
             diagnostics_disk_dirty: !preview,
             file_import: FileImportSnapshot::default(),
             file_picker_rx: None,
+            lab_folder_picker_rx: None,
+            lab_project_index: None,
+            lab_project_scan_gen: 0,
             meeting_ui,
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
@@ -1408,6 +1417,35 @@ impl DraftrApp {
             self.lab_ui.stream_chars = 0;
         }
 
+        let next_folder = snap
+            .get("project_folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.lab_ui.project_folder != next_folder {
+            self.lab_ui.project_folder = next_folder.clone();
+            self.lab_ui.project_error = None;
+            self.lab_ui.show_project_context_preview = false;
+            if let Some(ref folder_path) = next_folder {
+                let already_indexed = self
+                    .lab_project_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.matches_folder_path(folder_path));
+                if !already_indexed {
+                    self.lab_project_index = None;
+                    self.lab_ui.project_preview = None;
+                    self.start_lab_project_scan(folder_path);
+                }
+            } else {
+                self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
+                self.lab_project_index = None;
+                self.lab_ui.project_preview = None;
+                self.lab_ui.project_scanning = false;
+            }
+        }
+        self.refresh_lab_project_preview(true);
+
         // Workspace retained recovery entries
         self.workspace_retained.clear();
         if let Some(Value::Array(rows)) = self.workspace.call("get_retained", &[]) {
@@ -1442,6 +1480,319 @@ impl DraftrApp {
                 }
             }
         }
+    }
+
+    fn start_lab_project_scan(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
+        let gen = self.lab_project_scan_gen;
+        let p_buf = PathBuf::from(trimmed);
+        if !p_buf.is_dir() {
+            self.lab_project_index = None;
+            self.lab_ui.project_preview = None;
+            self.lab_ui.project_scanning = false;
+            self.lab_ui.project_error = Some("That folder could not be found.".into());
+            return;
+        }
+        self.lab_ui.project_scanning = true;
+        self.lab_ui.project_error = None;
+        let path_owned = trimmed.to_owned();
+        let core = self.core.clone();
+        let started = std::thread::Builder::new()
+            .name("lab-project-scan".into())
+            .spawn(move || {
+                let result = ProjectFolderIndex::scan_folder(&p_buf);
+                core.emit(UiEvent::LabProjectScanned {
+                    path: path_owned,
+                    generation: gen,
+                    result,
+                });
+            });
+        if started.is_err() {
+            self.lab_ui.project_scanning = false;
+            self.lab_ui.project_error = Some("Could not start folder scan.".into());
+        }
+    }
+
+    fn collect_lab_preview_inputs(&self) -> (Vec<String>, String) {
+        let mut gaps = Vec::new();
+        if let Some(ref assess) = self.lab_ui.assessment {
+            for (idx, g) in assess.gaps.iter().enumerate() {
+                if self.lab_ui.selected_gaps.contains(&idx) {
+                    gaps.push(g.clone());
+                }
+            }
+        }
+        let mut note_parts = self.lab_ui.custom_annotations.clone();
+        let inline = self.lab_ui.annotation_draft.trim();
+        if !inline.is_empty() {
+            note_parts.push(inline.to_owned());
+        }
+        if let Some(ref floating) = self.lab_ui.floating_annotation {
+            let formatted =
+                crate::ui::dictate_lab::format_selection_annotation(&floating.quote, &floating.note);
+            if !formatted.is_empty() {
+                note_parts.push(formatted);
+            }
+        }
+        (gaps, note_parts.join("\n"))
+    }
+
+    fn refresh_lab_project_preview(&mut self, read_fresh_excerpts: bool) {
+        let Some(ref folder) = self.lab_ui.project_folder else {
+            self.lab_ui.project_preview = None;
+            return;
+        };
+        let Some(ref idx) = self.lab_project_index else {
+            return;
+        };
+        if !idx.matches_folder_path(folder) {
+            return;
+        }
+        let (gaps, note) = self.collect_lab_preview_inputs();
+        let target = cleanup::resolve_prompt_target_with_project(
+            self.settings.prompt_target,
+            &self.lab_ui.draft,
+            self.lab_app_context.as_deref(),
+            idx.is_code_project,
+        );
+        let base_sys = cleanup::engineer_system_with_project_context(
+            target,
+            &self.settings.vocab,
+            self.lab_app_context.as_deref(),
+            true,
+        );
+        let base_overhead = gaps.iter().map(String::len).sum::<usize>() + note.len() + 800;
+        let write_budget = cleanup::prompt_lab_context_char_budget(
+            self.settings.prompt_engine,
+            false,
+            &base_sys,
+            &self.lab_ui.draft,
+            base_overhead,
+        );
+        let budget = if self.settings.prompt_engine == PromptProvider::Local
+            && self.settings.prompt_judge != PromptProvider::Local
+            && self.settings.cloud_enabled
+        {
+            let check_sys = cleanup::assess_system_with_project_context(
+                target,
+                &self.settings.vocab,
+                self.lab_app_context.as_deref(),
+                true,
+            );
+            let check_budget = cleanup::prompt_lab_context_char_budget(
+                self.settings.prompt_judge,
+                true,
+                &check_sys,
+                &self.lab_ui.draft,
+                0,
+            );
+            write_budget.max(check_budget)
+        } else {
+            write_budget
+        };
+        let render = idx.build_for_draft(
+            &self.lab_ui.draft,
+            &gaps,
+            &note,
+            budget,
+            read_fresh_excerpts && self.lab_ui.show_project_context_preview,
+        );
+        self.lab_ui.project_preview = Some(Self::make_project_preview(
+            idx,
+            &render,
+            &self.settings,
+        ));
+    }
+
+    fn effective_stage_dest(provider: PromptProvider, cloud_enabled: bool) -> String {
+        if provider == PromptProvider::Local {
+            "On-device".to_owned()
+        } else if cloud_enabled {
+            format!("Cloud · {}", provider.label())
+        } else {
+            format!("Cloud · {} (cloud off)", provider.label())
+        }
+    }
+
+    fn make_project_preview(
+        idx: &ProjectFolderIndex,
+        render: &crate::project_context::ProjectContextRender,
+        settings: &Settings,
+    ) -> ProjectContextPreview {
+        let write_dest = Self::effective_stage_dest(settings.prompt_engine, settings.cloud_enabled);
+        let check_dest = Self::effective_stage_dest(settings.prompt_judge, settings.cloud_enabled);
+        let budget_label = if write_dest == check_dest {
+            format!("{write_dest} (~{} tokens)", render.estimated_tokens)
+        } else {
+            format!(
+                "Write: {write_dest} · Check: {check_dest} (~{} tokens)",
+                render.estimated_tokens
+            )
+        };
+        ProjectContextPreview {
+            project_name: idx.project_name.clone(),
+            stack_tags: idx.stack_tags.clone(),
+            commands: idx.commands.clone(),
+            files_count: idx.files.len(),
+            truncated: idx.truncated,
+            is_code_project: idx.is_code_project,
+            matched_files: render.matched_files.clone(),
+            preview_body: render.body.clone(),
+            estimated_tokens: render.estimated_tokens,
+            budget_label,
+        }
+    }
+
+    fn poll_lab_folder_picker(&mut self, actions: &mut Vec<UiAction>) {
+        if let Some((origin_draft_id, origin_folder, rx)) = &self.lab_folder_picker_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    let origin_draft_id = *origin_draft_id;
+                    let origin_folder = origin_folder.clone();
+                    self.lab_folder_picker_rx = None;
+                    if self.workspace.active_draft_id() != origin_draft_id {
+                        self.toast("Ignored folder selection because you switched drafts.");
+                    } else if self.lab_ui.project_folder != origin_folder {
+                        self.toast("Ignored folder selection because the project folder already changed.");
+                    } else if self.workspace.busy() || self.active_lab_job.is_some() {
+                        self.toast("Wait for the active Prompt Lab pass to finish before changing the project folder.");
+                    } else {
+                        actions.push(UiAction::LabSetProjectFolder(Some(
+                            path.to_string_lossy().into_owned(),
+                        )));
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.lab_folder_picker_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn cancel_lab_job_if_busy(&mut self) {
+        if self.workspace.busy() || self.active_lab_job.is_some() {
+            self.cancel_active_lab_job();
+            self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+            self.lab_ui.busy_label.clear();
+            self.lab_ui.stream_chars = 0;
+        }
+    }
+
+    fn build_lab_project_context_input(
+        &mut self,
+        draft: &str,
+        gaps: &[String],
+        note: &str,
+        settings: &Settings,
+        checking_only: bool,
+    ) -> Result<Option<crate::workspace::ProjectContextInput>, String> {
+        let Some(folder) = self.lab_ui.project_folder.clone() else {
+            return Ok(None);
+        };
+        if self.lab_ui.project_scanning {
+            return Err("Still scanning the attached project folder. Wait a moment or detach it before running.".into());
+        }
+        if let Some(err) = self.lab_ui.project_error.as_deref() {
+            return Err(format!(
+                "Attached project folder could not be read: {err} Refresh or detach it to continue."
+            ));
+        }
+        let index_matches = self
+            .lab_project_index
+            .as_ref()
+            .is_some_and(|idx| idx.matches_folder_path(&folder));
+        if !index_matches {
+            self.start_lab_project_scan(&folder);
+            if let Some(err) = self.lab_ui.project_error.as_deref() {
+                return Err(format!(
+                    "Attached project folder could not be read: {err} Refresh or detach it to continue."
+                ));
+            }
+            return Err("Scanning the attached project folder… try again once scanning finishes, or detach it.".into());
+        }
+        let Some(idx) = self.lab_project_index.as_ref() else {
+            return Ok(None);
+        };
+        let target = cleanup::resolve_prompt_target_with_project(
+            settings.prompt_target,
+            draft,
+            self.lab_app_context.as_deref(),
+            idx.is_code_project,
+        );
+        let base_overhead = gaps.iter().map(String::len).sum::<usize>() + note.len() + 800;
+
+        let writing_render = if checking_only {
+            crate::project_context::ProjectContextRender::default()
+        } else {
+            let base_writing_sys = cleanup::engineer_system_with_project_context(
+                target,
+                &settings.vocab,
+                self.lab_app_context.as_deref(),
+                true,
+            );
+            let writing_budget = cleanup::prompt_lab_context_char_budget(
+                settings.prompt_engine,
+                false,
+                &base_writing_sys,
+                draft,
+                base_overhead,
+            );
+            idx.build_for_draft(draft, gaps, note, writing_budget, true)
+        };
+
+        let base_checking_sys = cleanup::assess_system_with_project_context(
+            target,
+            &settings.vocab,
+            self.lab_app_context.as_deref(),
+            true,
+        );
+        let checking_budget = cleanup::prompt_lab_context_char_budget(
+            settings.prompt_judge,
+            true,
+            &base_checking_sys,
+            draft,
+            0,
+        );
+        let checking_render = if !checking_only
+            && !writing_render.body.is_empty()
+            && checking_budget >= writing_render.body.chars().count()
+        {
+            writing_render.clone()
+        } else if checking_budget >= 250 {
+            idx.build_for_draft(draft, gaps, note, checking_budget, true)
+        } else {
+            crate::project_context::ProjectContextRender {
+                is_code_project: idx.is_code_project,
+                ..Default::default()
+            }
+        };
+
+        let preview_render = if checking_only
+            || (settings.prompt_engine == PromptProvider::Local
+                && settings.prompt_judge != PromptProvider::Local
+                && settings.cloud_enabled
+                && checking_render.estimated_tokens > writing_render.estimated_tokens)
+        {
+            &checking_render
+        } else {
+            &writing_render
+        };
+        self.lab_ui.project_preview = Some(Self::make_project_preview(
+            idx,
+            preview_render,
+            settings,
+        ));
+
+        Ok(Some(crate::workspace::ProjectContextInput {
+            writing_context: (!writing_render.body.is_empty()).then_some(writing_render.body),
+            checking_context: (!checking_render.body.is_empty()).then_some(checking_render.body),
+            is_code_project: idx.is_code_project,
+        }))
     }
 
     fn lab_save_failure_message(&mut self, text: &str) -> String {
@@ -2144,13 +2495,26 @@ impl DraftrApp {
         let settings = self.settings.clone();
         let checking = name == "feedback";
         let (_, model) = cleanup::prompt_route(&settings, checking);
-        let Some(request) = self.workspace.begin_local_with_context(
+        let draft_text = args
+            .get(1)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.lab_ui.draft.clone());
+        let project_ctx = match self.build_lab_project_context_input(&draft_text, &[], "", &settings, checking) {
+            Ok(ctx) => ctx,
+            Err(msg) => {
+                self.lab_ui.error = Some(msg);
+                return;
+            }
+        };
+        let Some(request) = self.workspace.begin_local_with_project_context(
             name,
             args,
             model,
             settings.prompt_target,
             &settings.vocab,
             self.lab_app_context.as_deref(),
+            project_ctx.as_ref(),
         ) else {
             self.lab_ui.error = Some(
                 self.lab_stage_blocked_error()
@@ -2158,6 +2522,10 @@ impl DraftrApp {
             );
             return;
         };
+        if name == "rebuild" {
+            self.lab_ui.floating_annotation = None;
+            self.lab_ui.draft_selection = None;
+        }
         if name != "feedback" {
             self.lab_ui.status_note.clear();
             self.lab_ui.status_kind.clear();
@@ -3037,6 +3405,9 @@ impl DraftrApp {
                     }
                     self.core.shared.lock().unwrap().active_draft =
                         Some((self.workspace.context(), self.draft_change_stamp));
+                    if !self.lab_ui.show_project_context_preview {
+                        self.refresh_lab_project_preview(false);
+                    }
                 }
                 UiAction::LabDraftBlurred => {
                     self.flush_lab_draft();
@@ -3059,6 +3430,7 @@ impl DraftrApp {
                     self.lab_ui.expanded_annotations.clear();
                     self.lab_ui.floating_annotation = None;
                     self.lab_ui.draft_selection = None;
+                    self.lab_ui.show_project_popover = false;
                     self.sync_lab_ui();
                 }
                 UiAction::LabEngineer {
@@ -3086,9 +3458,22 @@ impl DraftrApp {
                             Some("Check an annotation or add a note to refine.".into());
                         continue;
                     }
-                    let app_ctx = self.lab_app_context.as_deref();
+                    let app_ctx = self.lab_app_context.clone();
+                    let project_ctx = match self.build_lab_project_context_input(
+                        &text,
+                        &selected_gaps,
+                        &note,
+                        &settings,
+                        false,
+                    ) {
+                        Ok(ctx) => ctx,
+                        Err(msg) => {
+                            self.lab_ui.error = Some(msg);
+                            continue;
+                        }
+                    };
                     let mut start_pass = |refine: bool| {
-                        self.workspace.begin_local_with_context(
+                        self.workspace.begin_local_with_project_context(
                             "draft_pass",
                             &[
                                 json!(ctx_id),
@@ -3100,7 +3485,8 @@ impl DraftrApp {
                             &model_name,
                             settings.prompt_target,
                             &settings.vocab,
-                            app_ctx,
+                            app_ctx.as_deref(),
+                            project_ctx.as_ref(),
                         )
                     };
                     let req = if try_refine {
@@ -3125,8 +3511,6 @@ impl DraftrApp {
                 }
                 UiAction::LabRewriteScratch => {
                     self.flush_lab_edits();
-                    self.lab_ui.floating_annotation = None;
-                    self.lab_ui.draft_selection = None;
                     let ctx_id = self.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("rebuild", &[json!(ctx_id), json!(text)]);
@@ -3275,6 +3659,114 @@ impl DraftrApp {
                     let _ = self.workspace.call("delete_draft", &[json!(id), json!("DELETE")]);
                     self.sync_lab_ui();
                     self.toast("Deleted archived draft");
+                }
+                UiAction::LabBrowseProjectFolder => {
+                    if self.preview() {
+                        self.toast("Folder picker disabled in preview mode");
+                    } else if self.workspace.busy() || self.active_lab_job.is_some() {
+                        self.toast("Wait for the active Prompt Lab pass to finish or cancel it first.");
+                    } else if self.lab_folder_picker_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let origin_draft_id = self.workspace.active_draft_id();
+                        let origin_folder = self.lab_ui.project_folder.clone();
+                        let repaint_ctx = ctx.clone();
+                        match std::thread::Builder::new()
+                            .name("lab-folder-picker".into())
+                            .spawn(move || {
+                                let picked = file_import::pick_folder(
+                                    "Select project folder for Prompt Lab",
+                                );
+                                let _ = tx.send(picked);
+                                repaint_ctx.request_repaint();
+                            })
+                        {
+                            Ok(_) => {
+                                self.lab_folder_picker_rx =
+                                    Some((origin_draft_id, origin_folder, rx))
+                            }
+                            Err(e) => self.toast(format!("Could not open folder picker: {e}")),
+                        }
+                    }
+                }
+                UiAction::LabSetProjectFolder(opt_path) => {
+                    let clean = opt_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(ref raw_path) = clean {
+                        let p = Path::new(raw_path);
+                        if !p.is_dir() {
+                            self.lab_ui.project_error =
+                                Some("Folder not found on this computer.".into());
+                            continue;
+                        }
+                        self.cancel_lab_job_if_busy();
+                        let display_path = std::fs::canonicalize(p)
+                            .map(|c| project_context::normalize_display_path(&c))
+                            .unwrap_or_else(|_| raw_path.clone());
+                        if self.workspace.call("set_project_folder", &[json!(display_path)])
+                            == Some(json!(true))
+                        {
+                            self.settings.lab_recent_folders.retain(|existing| {
+                                !existing.eq_ignore_ascii_case(&display_path)
+                            });
+                            self.settings.lab_recent_folders.insert(0, display_path.clone());
+                            self.settings.lab_recent_folders.truncate(6);
+                            if !self.preview() {
+                                self.persist();
+                            }
+                            self.lab_ui.project_path_input.clear();
+                            self.lab_ui.project_error = None;
+                            self.lab_ui.show_project_popover = false;
+                            self.sync_lab_ui();
+                            let already_indexed = self
+                                .lab_project_index
+                                .as_ref()
+                                .is_some_and(|idx| idx.matches_folder_path(&display_path));
+                            if !self.lab_ui.project_scanning && !already_indexed {
+                                self.start_lab_project_scan(&display_path);
+                            }
+                        } else {
+                            self.lab_ui.project_error =
+                                Some("Could not save project folder to this draft.".into());
+                        }
+                    } else if self.workspace.call("set_project_folder", &[Value::Null])
+                        == Some(json!(true))
+                    {
+                        self.cancel_lab_job_if_busy();
+                        self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
+                        self.lab_project_index = None;
+                        self.lab_ui.project_folder = None;
+                        self.lab_ui.project_preview = None;
+                        self.lab_ui.project_error = None;
+                        self.lab_ui.project_scanning = false;
+                        self.lab_ui.show_project_context_preview = false;
+                        self.sync_lab_ui();
+                    } else {
+                        self.lab_ui.project_error =
+                            Some("Could not detach project folder from this draft.".into());
+                        self.sync_lab_ui();
+                    }
+                }
+                UiAction::LabRefreshProjectFolder => {
+                    if let Some(path) = self.lab_ui.project_folder.clone() {
+                        self.start_lab_project_scan(&path);
+                    }
+                }
+                UiAction::LabToggleProjectContextPreview => {
+                    self.lab_ui.show_project_context_preview =
+                        !self.lab_ui.show_project_context_preview;
+                    self.refresh_lab_project_preview(true);
+                }
+                UiAction::LabClearRecentFolders => {
+                    self.settings.lab_recent_folders.clear();
+                    if !self.preview() {
+                        self.persist();
+                    }
+                }
+                UiAction::LabPreviewInputsChanged => {
+                    self.refresh_lab_project_preview(true);
                 }
 
                 // Meetings
@@ -3752,9 +4244,18 @@ impl DraftrApp {
                     self.settings.lantern_style = style;
                     self.lantern.set_style(style);
                 }
-                UiAction::SetPromptTarget(t) => self.settings.prompt_target = t,
-                UiAction::SetPromptEngine(p) => self.settings.prompt_engine = p,
-                UiAction::SetPromptJudge(p) => self.settings.prompt_judge = p,
+                UiAction::SetPromptTarget(t) => {
+                    self.settings.prompt_target = t;
+                    self.refresh_lab_project_preview(true);
+                }
+                UiAction::SetPromptEngine(p) => {
+                    self.settings.prompt_engine = p;
+                    self.refresh_lab_project_preview(true);
+                }
+                UiAction::SetPromptJudge(p) => {
+                    self.settings.prompt_judge = p;
+                    self.refresh_lab_project_preview(true);
+                }
                 UiAction::SetEngineLocalModel(m) => self.settings.engine_local_model = m,
                 UiAction::SetJudgeLocalModel(m) => self.settings.judge_local_model = m,
                 UiAction::SetCloudEnabled(v) => {
@@ -3766,6 +4267,7 @@ impl DraftrApp {
                     } else {
                         self.settings_ui.elevenlabs_voices_error = None;
                     }
+                    self.refresh_lab_project_preview(true);
                 }
                 UiAction::SetClaudeModel(m) => {
                     self.settings_ui.claude_model_input = m.clone();
@@ -3820,6 +4322,12 @@ impl DraftrApp {
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
                     let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
+                    if res.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true) {
+                        self.settings.lab_recent_folders.clear();
+                        if !self.preview() {
+                            self.persist();
+                        }
+                    }
                     self.lab_ui.draft.clear();
                     self.lab_ui.gaps_signature.clear();
                     self.lab_ui.custom_annotations.clear();
@@ -3827,6 +4335,7 @@ impl DraftrApp {
                     self.lab_ui.expanded_annotations.clear();
                     self.lab_ui.floating_annotation = None;
                     self.lab_ui.draft_selection = None;
+                    self.lab_ui.show_project_popover = false;
                     self.sync_lab_ui();
                     self.settings_ui.confirm_clear_drafts = false;
                     let msg = res
@@ -5323,9 +5832,15 @@ impl DraftrApp {
                         }
                     }
                     let prev_ctx = self.workspace.context();
-                    if let Some(request) = self.workspace.finish_local(id, result, &model) {
+                    if let Some(mut request) = self.workspace.finish_local(id, result, &model) {
                         self.flush_claude_model();
                         let live_settings = self.settings.clone();
+                        if live_settings.prompt_judge == PromptProvider::Local {
+                            cleanup::fit_local_assess_request(
+                                &mut request.system,
+                                &mut request.user_prompt,
+                            );
+                        }
                         self.run_workspace_stage(request, live_settings, true, true);
                     } else if self.workspace.context() != prev_ctx {
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
@@ -5365,6 +5880,36 @@ impl DraftrApp {
                         }
                         Err(err) => {
                             self.settings_ui.elevenlabs_voices_error = Some(err);
+                        }
+                    }
+                }
+                UiEvent::LabProjectScanned {
+                    path,
+                    generation,
+                    result,
+                } => {
+                    if generation == self.lab_project_scan_gen
+                        && self.lab_ui.project_folder.as_deref() == Some(path.as_str())
+                    {
+                        self.lab_ui.project_scanning = false;
+                        match result {
+                            Ok(idx) => {
+                                self.lab_project_index = Some(idx);
+                                self.lab_ui.project_error = None;
+                                if self.lab_ui.error.as_deref().is_some_and(|e| {
+                                    e.starts_with("Still scanning the attached project folder")
+                                        || e.starts_with("Scanning the attached project folder")
+                                        || e.starts_with("Attached project folder could not be read")
+                                }) {
+                                    self.lab_ui.error = None;
+                                }
+                                self.refresh_lab_project_preview(true);
+                            }
+                            Err(err) => {
+                                self.lab_project_index = None;
+                                self.lab_ui.project_preview = None;
+                                self.lab_ui.project_error = Some(err);
+                            }
                         }
                     }
                 }
@@ -5500,6 +6045,7 @@ impl DraftrApp {
                 || self.lab_ui.show_recovery
                 || self.lab_ui.show_more_menu
                 || self.lab_ui.show_models_popover
+                || self.lab_ui.show_project_popover
                 || self.lab_ui.score_breakdown_pinned);
         let voice_modal_open = self.page == Page::Settings
             && self.settings_ui.section == SettingsSection::VoiceAi
@@ -5672,6 +6218,7 @@ impl DraftrApp {
                     self.lab_ui.show_recovery = false;
                     self.lab_ui.show_more_menu = false;
                     self.lab_ui.show_models_popover = false;
+                    self.lab_ui.show_project_popover = false;
                     self.lab_ui.score_breakdown_pinned = false;
                 }
             } else if confirm_clear_open {
@@ -7043,12 +7590,15 @@ impl DraftrApp {
                 } else {
                     SIDEBAR_EXPANDED_W
                 };
-                let anim_secs = if self.lantern_animation { 0.14 } else { 0.0 };
-                let rail_w = ctx.animate_value_with_time(
-                    egui::Id::new("draftr_sidebar_width"),
-                    target_w,
-                    anim_secs,
-                );
+                let rail_w = if self.lantern_animation {
+                    ctx.animate_value_with_time(
+                        egui::Id::new("draftr_sidebar_width"),
+                        target_w,
+                        0.14,
+                    )
+                } else {
+                    target_w
+                };
                 let draw_collapsed = rail_w < 120.0;
                 let pad_x: i8 = if draw_collapsed { 8 } else { 12 };
                 let open_tasks = self.open_tasks_count();
@@ -7068,34 +7618,35 @@ impl DraftrApp {
                             Stroke::new(1.0_f32, p.line_soft()),
                         );
 
-                        // 1. Header (Draftr mark + wordmark + Collapse/Expand button)
-                        ui.horizontal(|ui| {
-                            ui.set_height(36.0);
-                            if draw_collapsed {
-                                ui::widgets::brand_mark(ui, p, 22.0);
-                                let (btn_r, btn_resp) =
-                                    ui.allocate_exact_size(vec2(20.0, 24.0), Sense::click());
-                                if btn_resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        btn_r,
-                                        CornerRadius::same(6),
-                                        if p.dark { p.surface } else { p.surface2 },
-                                    );
-                                }
-                                ui::widgets::draw_icon(
-                                    ui.painter(),
-                                    btn_r.shrink(3.0),
-                                    ui::widgets::Icon::CollapseRight,
-                                    if btn_resp.hovered() { p.fg } else { p.muted },
+                        // 1. Header (Collapsed: centered Expand button; Expanded: Draftr mark + wordmark + Collapse button)
+                        if draw_collapsed {
+                            let (row_rect, btn_resp) =
+                                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                            let tile_rect =
+                                egui::Rect::from_center_size(row_rect.center(), vec2(36.0, 36.0));
+                            if btn_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    tile_rect,
+                                    CornerRadius::same(8),
+                                    if p.dark { p.surface } else { p.surface2 },
                                 );
-                                if btn_resp
-                                    .on_hover_text("Expand sidebar (Ctrl+B)")
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::ToggleSidebarCollapsed);
-                                }
-                            } else {
+                            }
+                            ui::widgets::draw_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(tile_rect.center(), vec2(16.0, 16.0)),
+                                ui::widgets::Icon::CollapseRight,
+                                if btn_resp.hovered() { p.fg } else { p.muted },
+                            );
+                            if btn_resp
+                                .on_hover_text("Expand sidebar (Ctrl+B)")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleSidebarCollapsed);
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.set_height(36.0);
                                 ui::widgets::brand_mark(ui, p, 26.0);
                                 ui.add_space(4.0);
                                 ui::widgets::brand_wordmark(ui, p, 18.5);
@@ -7123,8 +7674,8 @@ impl DraftrApp {
                                         actions.push(UiAction::ToggleSidebarCollapsed);
                                     }
                                 });
-                            }
-                        });
+                            });
+                        }
 
                         ui.add_space(8.0);
                         ui::widgets::hline_soft(ui, p);
@@ -8074,6 +8625,18 @@ impl DraftrApp {
             cmds.push(("Action", "New Prompt Lab draft".into(), PCmd::NewLabDraft));
             cmds.push((
                 "Action",
+                "Attach project folder in Prompt Lab".into(),
+                PCmd::AttachLabProject,
+            ));
+            if self.lab_ui.project_folder.is_some() {
+                cmds.push((
+                    "Action",
+                    "Detach project folder in Prompt Lab".into(),
+                    PCmd::DetachLabProject,
+                ));
+            }
+            cmds.push((
+                "Action",
                 if self.meeting_ui.active {
                     "Stop & summarize meeting".into()
                 } else {
@@ -8334,6 +8897,15 @@ impl DraftrApp {
                 PCmd::NewLabDraft => {
                     self.switch_page(Page::Lab);
                     self.handle_actions(ctx, vec![UiAction::LabNewDraft]);
+                }
+                PCmd::AttachLabProject => {
+                    self.switch_page(Page::Lab);
+                    self.lab_ui.show_models_popover = false;
+                    self.lab_ui.show_project_popover = true;
+                }
+                PCmd::DetachLabProject => {
+                    self.switch_page(Page::Lab);
+                    self.handle_actions(ctx, vec![UiAction::LabSetProjectFolder(None)]);
                 }
                 PCmd::ToggleMeeting => {
                     let act = if self.meeting_ui.active {
@@ -9043,9 +9615,14 @@ impl eframe::App for DraftrApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_lab_folder_picker(&mut actions);
         if !self.settings.dictation_only {
             if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-                if file_import::is_supported_audio_path(&path) {
+                if self.page == Page::Lab && path.is_dir() {
+                    actions.push(UiAction::LabSetProjectFolder(Some(
+                        path.to_string_lossy().into_owned(),
+                    )));
+                } else if file_import::is_supported_audio_path(&path) {
                     actions.push(UiAction::ImportAudioFile(path));
                 } else {
                     self.toast("Drop a supported audio file (.wav, .mp3, .m4a, .mp4, .flac, .wma, .aac).");
@@ -9072,6 +9649,8 @@ impl eframe::App for DraftrApp {
             || self.meeting_ui.summarizing
             || self.file_import.active
             || self.file_picker_rx.is_some()
+            || self.lab_folder_picker_rx.is_some()
+            || self.lab_ui.project_scanning
             || self.installer.is_active()
             || self.benchmarker.is_active()
             || self.updater.is_busy()
@@ -10434,6 +11013,9 @@ mod close_policy_tests {
             diagnostics_disk_dirty: false,
             file_import: crate::engine::FileImportSnapshot::default(),
             file_picker_rx: None,
+            lab_folder_picker_rx: None,
+            lab_project_index: None,
+            lab_project_scan_gen: 0,
             meeting_ui: MeetingUiState::default(),
             last_meeting_notes_ver: None,
             history_ui: crate::ui::HistoryUiState::default(),
@@ -11305,6 +11887,7 @@ mod close_policy_tests {
         app.lab_ui.show_archived = true;
         app.lab_ui.show_more_menu = true;
         app.lab_ui.show_models_popover = true;
+        app.lab_ui.show_project_popover = true;
         app.lab_ui.score_breakdown_pinned = true;
         let _ = ctx.run(
             eframe::egui::RawInput {
@@ -11326,7 +11909,159 @@ mod close_policy_tests {
         assert!(!app.lab_ui.show_archived);
         assert!(!app.lab_ui.show_more_menu);
         assert!(!app.lab_ui.show_models_popover);
+        assert!(!app.lab_ui.show_project_popover);
         assert!(!app.lab_ui.score_breakdown_pinned);
+
+        // 3b. Attaching a real project folder updates draft state, recent folders, preview, and survives detach.
+        let proj_dir = std::env::temp_dir().join(format!("draftr_app_proj_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+        std::fs::write(
+            proj_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-proj\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("src/router.rs"),
+            "pub fn route_prompt() {}\n",
+        )
+        .unwrap();
+
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::LabDraftChanged("Update route_prompt in src/router.rs".into()),
+                crate::ui::UiAction::LabSetProjectFolder(Some(
+                    proj_dir.to_string_lossy().into_owned(),
+                )),
+            ],
+        );
+        assert!(app.lab_ui.project_folder.is_some());
+        assert!(!app.settings.lab_recent_folders.is_empty());
+        assert!(app.lab_ui.project_error.is_none());
+
+        // While scan is still running, build_lab_project_context_input fails closed (no UI-thread scan).
+        app.lab_ui.project_scanning = true;
+        assert!(app
+            .build_lab_project_context_input(
+                "Update route_prompt in src/router.rs",
+                &[],
+                "",
+                &app.settings.clone(),
+                false,
+            )
+            .is_err());
+
+        // Once the background scan lands, preview populates and build_lab_project_context_input succeeds.
+        let scanned_idx =
+            crate::project_context::ProjectFolderIndex::scan_folder(&proj_dir).unwrap();
+        let scanned_gen = app.lab_project_scan_gen;
+        let scanned_path = app.lab_ui.project_folder.clone().unwrap();
+        app.core.emit(crate::engine::UiEvent::LabProjectScanned {
+            path: scanned_path,
+            generation: scanned_gen,
+            result: Ok(scanned_idx),
+        });
+        app.drain_events();
+        assert!(!app.lab_ui.project_scanning);
+
+        // First-click preview toggle immediately loads excerpts.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabToggleProjectContextPreview]);
+        assert!(app.lab_ui.show_project_context_preview);
+        assert!(app
+            .lab_ui
+            .project_preview
+            .as_ref()
+            .is_some_and(|pr| pr.preview_body.contains("Excerpt:") && pr.preview_body.contains("route_prompt")));
+
+        // Mixed Local-write + Cloud-check surfaces both destinations accurately.
+        app.settings.cloud_enabled = true;
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::SetPromptEngine(crate::storage::PromptProvider::Local),
+                crate::ui::UiAction::SetPromptJudge(crate::storage::PromptProvider::Anthropic),
+            ],
+        );
+        assert!(app
+            .lab_ui
+            .project_preview
+            .as_ref()
+            .is_some_and(|pr| pr.budget_label.starts_with("Write: On-device · Check: Cloud · ")));
+
+        // Delayed picker return for a different draft is ignored without replacing the attached folder.
+        let (tx_stale, rx_stale) = std::sync::mpsc::sync_channel(1);
+        tx_stale.send(Some(proj_dir.join("src"))).unwrap();
+        app.lab_folder_picker_rx =
+            Some((app.workspace.active_draft_id().wrapping_add(99), app.lab_ui.project_folder.clone(), rx_stale));
+        let mut stale_actions = Vec::new();
+        app.poll_lab_folder_picker(&mut stale_actions);
+        assert!(stale_actions.is_empty());
+        assert!(app.lab_folder_picker_rx.is_none());
+
+        // Clear recent clears lab_recent_folders explicitly.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabClearRecentFolders]);
+        assert!(app.settings.lab_recent_folders.is_empty());
+
+        // Build project context input for Engineer/Assess while folder is cleanly scanned.
+        let built_ctx = app
+            .build_lab_project_context_input(
+                "Update route_prompt in src/router.rs",
+                &[],
+                "",
+                &app.settings.clone(),
+                false,
+            )
+            .expect("no blocking scan/error")
+            .expect("project context builds");
+
+        // Missing folder surfaces a clean error without detaching and blocks silent ungrounded runs.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabSetProjectFolder(Some(
+                r"Z:\definitely_missing_draftr_proj_999".into(),
+            ))],
+        );
+        assert!(app.lab_ui.project_error.is_some());
+        assert!(app
+            .build_lab_project_context_input(
+                "Update route_prompt in src/router.rs",
+                &[],
+                "",
+                &app.settings.clone(),
+                false,
+            )
+            .is_err());
+        assert!(built_ctx.is_code_project);
+        assert!(built_ctx
+            .writing_context
+            .as_deref()
+            .is_some_and(|s| s.contains("src/router.rs")));
+        assert!(built_ctx
+            .checking_context
+            .as_deref()
+            .is_some_and(|s| s.contains("src/router.rs")));
+
+        // Detaching mid-job cancels active_lab_job and bumps draft_change_stamp.
+        let detach_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.active_lab_job = Some(super::ActiveLabJob {
+            id: 4242,
+            stage: crate::workspace::StageKind::Engineer,
+            provider: crate::storage::PromptProvider::Local,
+            model: "qwen3:4b".into(),
+            started_at: std::time::Instant::now(),
+            cancel: detach_cancel.clone(),
+            stream_chars: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            json_output: false,
+        });
+        let stamp_before_detach = app.draft_change_stamp;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabSetProjectFolder(None)]);
+        assert!(detach_cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert_ne!(app.draft_change_stamp, stamp_before_detach);
+        assert!(app.active_lab_job.is_none());
+        assert!(app.lab_ui.project_folder.is_none());
+        assert!(app.lab_ui.project_preview.is_none());
+        let _ = std::fs::remove_dir_all(&proj_dir);
 
         // 4. Ctrl+Enter in Draft triggers Engineer (preview mode safely records preview error instead of pasting).
         app.handle_actions(
@@ -15233,6 +15968,149 @@ mod close_policy_tests {
             }],
         );
         assert!(!app.settings_ui.style_ui.paste_open);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn collapsed_sidebar_header_omits_brand_mark_and_centers_expand_button() {
+        fn collect_textured_meshes(
+            shape: &eframe::egui::Shape,
+            out: &mut Vec<(eframe::egui::TextureId, eframe::egui::Rect)>,
+        ) {
+            match shape {
+                eframe::egui::Shape::Mesh(m) => {
+                    out.push((m.texture_id, m.calc_bounds()));
+                }
+                eframe::egui::Shape::Rect(r) => {
+                    if let Some(brush) = r.brush.as_ref() {
+                        out.push((brush.fill_texture_id, r.rect));
+                    }
+                }
+                eframe::egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_textured_meshes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("collapsed-sidebar-header");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        app.tour_state.skip();
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        app.settings.sidebar_collapsed = true;
+        app.lantern_animation = false;
+        app.settings.theme = crate::theme::ThemeId::GraphiteDesk;
+        let p = app.settings.theme.palette();
+
+        let out_collapsed = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(920.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+
+        let mut collapsed_meshes = Vec::new();
+        for c in &out_collapsed.shapes {
+            collect_textured_meshes(&c.shape, &mut collapsed_meshes);
+        }
+        assert!(
+            !collapsed_meshes.iter().any(|(_, r)| r.left() < super::SIDEBAR_COLLAPSED_W),
+            "collapsed sidebar must not paint a textured brand_mark inside the rail: {collapsed_meshes:?}"
+        );
+
+        // Click the centered 36x36 header expand button at (30, 30) and assert ToggleSidebarCollapsed.
+        let center = eframe::egui::pos2(30.0, 30.0);
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(920.0, 720.0),
+                )),
+                events: vec![
+                    eframe::egui::Event::PointerMoved(center),
+                    eframe::egui::Event::PointerButton {
+                        pos: center,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    },
+                    eframe::egui::Event::PointerButton {
+                        pos: center,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                actions = app.render_shell(ctx, &p);
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, super::UiAction::ToggleSidebarCollapsed)),
+            "clicking centered collapsed header expand tile must emit ToggleSidebarCollapsed; got {actions:?}"
+        );
+
+        // Expand sidebar and confirm brand_mark renders inside header with GraphiteDesk accent cached.
+        app.settings.sidebar_collapsed = false;
+        let out_expanded = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(920.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        let (cached_accent, cached_tex) = ctx
+            .data(|d| {
+                d.get_temp::<([u8; 3], eframe::egui::TextureHandle)>(eframe::egui::Id::new(
+                    "draftr_brand_mark_tex",
+                ))
+            })
+            .expect("expanded sidebar should cache theme-tinted draftr_brand_mark_tex");
+        assert_eq!(cached_accent, [0xf4, 0x83, 0x3b]);
+
+        let mut expanded_meshes = Vec::new();
+        for c in &out_expanded.shapes {
+            collect_textured_meshes(&c.shape, &mut expanded_meshes);
+        }
+        assert!(
+            expanded_meshes.iter().any(|(tid, r)| {
+                *tid == cached_tex.id() && r.left() < super::SIDEBAR_EXPANDED_W && r.top() < 60.0
+            }),
+            "expanded sidebar header must paint the cached themed brand_mark texture: {expanded_meshes:?}"
+        );
 
         remove_test_profile(&path);
     }

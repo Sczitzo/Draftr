@@ -120,7 +120,7 @@ pub struct VibeIndexStats {
 }
 
 #[derive(Clone, Debug)]
-struct IgnoreRule {
+pub(crate) struct IgnoreRule {
     pattern: String,
     dir_only: bool,
     anchored: bool,
@@ -128,7 +128,7 @@ struct IgnoreRule {
 }
 
 impl IgnoreRule {
-    fn parse(raw_line: &str) -> Option<Self> {
+    pub(crate) fn parse(raw_line: &str) -> Option<Self> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
             return None;
@@ -151,7 +151,7 @@ impl IgnoreRule {
         })
     }
 
-    fn matches(&self, rel_path: &str, name: &str, is_dir: bool) -> bool {
+    pub(crate) fn matches(&self, rel_path: &str, name: &str, is_dir: bool) -> bool {
         if self.dir_only && !is_dir {
             return false;
         }
@@ -212,31 +212,31 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn load_gitignore_rules(dir: &Path) -> Vec<IgnoreRule> {
+pub(crate) fn load_gitignore_rules(dir: &Path) -> Vec<IgnoreRule> {
     let path = dir.join(".gitignore");
-    let Ok(meta) = fs::metadata(&path) else {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
         return Vec::new();
     };
-    if !meta.is_file() || meta.len() > MAX_SOURCE_FILE_BYTES {
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SOURCE_FILE_BYTES {
         return Vec::new();
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Some(raw) = read_source_bounded(&path, MAX_SOURCE_FILE_BYTES) else {
         return Vec::new();
     };
     raw.lines().filter_map(IgnoreRule::parse).collect()
 }
 
-fn is_skipped_dir_name(name: &str) -> bool {
+pub(crate) fn is_skipped_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SKIP_DIRS.iter().any(|&skip| lower == skip)
 }
 
-fn is_binary_extension(ext: &str) -> bool {
+pub(crate) fn is_binary_extension(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
     BINARY_EXTENSIONS.contains(&lower.as_str())
 }
 
-fn extract_symbols_for_extension(ext: &str, content: &str, out: &mut HashSet<String>) {
+pub(crate) fn extract_symbols_for_extension(ext: &str, content: &str, out: &mut HashSet<String>) {
     let re: Option<&Regex> = match ext {
         "rs" => Some(&RUST_SYM_RE),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(&TS_JS_SYM_RE),
@@ -298,7 +298,7 @@ fn is_all_function_stopwords(words: &[String]) -> bool {
             .all(|w| FUNCTION_STOPWORDS.contains(&w.as_str()))
 }
 
-fn read_source_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_source_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let limit = max_bytes.min(MAX_SOURCE_FILE_BYTES) as usize;
     let mut buf = Vec::with_capacity(limit.min(8192));

@@ -237,6 +237,8 @@ struct Draft {
     pending: Option<LegacyPending>,
     #[serde(default)]
     auto_target: Option<ResolvedTarget>,
+    #[serde(default)]
+    project_folder: Option<String>,
 }
 
 impl Draft {
@@ -249,6 +251,7 @@ impl Draft {
             favorite: None,
             pending: None,
             auto_target: None,
+            project_folder: None,
         }
     }
 
@@ -435,6 +438,7 @@ impl State {
                 draft.id > 0
                     && draft.id <= self.sequence
                     && draft.composer.len() <= MAX_TEXT_BYTES
+                    && draft.project_folder.as_ref().is_none_or(|p| p.len() <= 4096)
                     && draft.revisions.iter().all(|r| r.text.len() <= MAX_TEXT_BYTES)
                     && draft.selected.is_none_or(|i| i < draft.revisions.len())
                     && draft.pending.as_ref().is_none_or(|candidate| {
@@ -454,6 +458,13 @@ impl State {
                 r.id > 0 && r.id <= self.sequence && r.text.len() <= MAX_TEXT_BYTES
             })
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProjectContextInput {
+    pub writing_context: Option<String>,
+    pub checking_context: Option<String>,
+    pub is_code_project: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -586,6 +597,7 @@ struct LocalOperation {
     used_auto_target: Option<ResolvedTarget>,
     vocab: String,
     app_context: Option<String>,
+    checking_project_context: Option<String>,
     context: u64,
     edit: i64,
     model: String,
@@ -747,6 +759,20 @@ impl Workspace {
         vocab: &str,
         app_context: Option<&str>,
     ) -> Option<LocalRequest> {
+        self.begin_local_with_project_context(name, args, model, prompt_target, vocab, app_context, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_local_with_project_context(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        model: &str,
+        prompt_target: PromptTarget,
+        vocab: &str,
+        app_context: Option<&str>,
+        project_ctx: Option<&ProjectContextInput>,
+    ) -> Option<LocalRequest> {
         if self.read_only || self.busy() || model.trim().is_empty() {
             return None;
         }
@@ -761,6 +787,17 @@ impl Workspace {
             return None;
         }
         let clean_app_ctx = app_context.map(str::trim).filter(|s| !s.is_empty());
+        let writing_project_ctx = project_ctx
+            .and_then(|p| p.writing_context.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let checking_project_ctx = project_ctx
+            .and_then(|p| p.checking_context.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(writing_project_ctx);
+        let has_code_project = project_ctx.is_some_and(|p| p.is_code_project);
+
         let selected_rev = draft.selected.and_then(|i| draft.revisions.get(i));
         let active_has_score = selected_rev.is_some_and(|r| r.score.is_some());
         let reuse_auto_target = match name {
@@ -771,30 +808,64 @@ impl Workspace {
         let target = if prompt_target == PromptTarget::Auto {
             if reuse_auto_target {
                 draft.auto_target.unwrap_or_else(|| {
-                    cleanup::resolve_prompt_target_with_context(
+                    cleanup::resolve_prompt_target_with_project(
                         PromptTarget::Auto,
                         text,
                         clean_app_ctx,
+                        has_code_project,
                     )
                 })
             } else {
-                cleanup::resolve_prompt_target_with_context(PromptTarget::Auto, text, clean_app_ctx)
+                cleanup::resolve_prompt_target_with_project(
+                    PromptTarget::Auto,
+                    text,
+                    clean_app_ctx,
+                    has_code_project,
+                )
             }
         } else {
-            cleanup::resolve_prompt_target_with_context(prompt_target, text, clean_app_ctx)
+            cleanup::resolve_prompt_target_with_project(
+                prompt_target,
+                text,
+                clean_app_ctx,
+                has_code_project,
+            )
         };
         let used_auto_target = (prompt_target == PromptTarget::Auto).then_some(target);
         let mut applied_items = Vec::new();
         let mut selected_gap_count = 0usize;
         let mut note_item_count = 0usize;
+        let append_project_xml = |prompt: &mut String, ctx_opt: Option<&str>| -> bool {
+            let Some(ctx_text) = ctx_opt else {
+                return true;
+            };
+            let block = cleanup::wrap_untrusted_xml("project_context", ctx_text);
+            if prompt.len().saturating_add(1).saturating_add(block.len()) > MAX_TEXT_BYTES {
+                return false;
+            }
+            prompt.push('\n');
+            prompt.push_str(&block);
+            true
+        };
         let (kind, stage, system, user_prompt, json_output) = match name {
-            "feedback" => (
-                LocalKind::Feedback,
-                StageKind::Assess,
-                cleanup::assess_system_with_context(target, vocab, clean_app_ctx),
-                wrap_draft(text),
-                true,
-            ),
+            "feedback" => {
+                let mut prompt = wrap_draft(text);
+                if !append_project_xml(&mut prompt, checking_project_ctx) {
+                    return None;
+                }
+                (
+                    LocalKind::Feedback,
+                    StageKind::Assess,
+                    cleanup::assess_system_with_project_context(
+                        target,
+                        vocab,
+                        clean_app_ctx,
+                        checking_project_ctx.is_some(),
+                    ),
+                    prompt,
+                    true,
+                )
+            }
             "draft_pass" => {
                 let refine = args.get(2)?.as_bool()?;
                 let explicit_gaps = args.get(3).and_then(Value::as_array).is_some();
@@ -892,6 +963,10 @@ impl Workspace {
                     if let Some(summary) = note_summary {
                         applied_items.push(summary);
                     }
+                    let mut prompt = prompt_parts.join("\n");
+                    if !append_project_xml(&mut prompt, writing_project_ctx) {
+                        return None;
+                    }
                     let allow_same_score =
                         !note.is_empty() || (explicit_gaps && !selected_gaps.is_empty());
                     (
@@ -901,8 +976,13 @@ impl Workspace {
                             kind_label: "refine",
                         },
                         StageKind::Refine,
-                        cleanup::refine_system_with_context(target, vocab, clean_app_ctx),
-                        prompt_parts.join("\n"),
+                        cleanup::refine_system_with_project_context(
+                            target,
+                            vocab,
+                            clean_app_ctx,
+                            writing_project_ctx.is_some(),
+                        ),
+                        prompt,
                         false,
                     )
                 } else {
@@ -928,6 +1008,10 @@ impl Workspace {
                     if let Some(summary) = note_summary {
                         applied_items.push(summary);
                     }
+                    let mut prompt = prompt_parts.join("\n");
+                    if !append_project_xml(&mut prompt, writing_project_ctx) {
+                        return None;
+                    }
                     (
                         LocalKind::Pass {
                             refine: false,
@@ -935,14 +1019,23 @@ impl Workspace {
                             kind_label: "engineer",
                         },
                         StageKind::Engineer,
-                        cleanup::engineer_system_with_context(target, vocab, clean_app_ctx),
-                        prompt_parts.join("\n"),
+                        cleanup::engineer_system_with_project_context(
+                            target,
+                            vocab,
+                            clean_app_ctx,
+                            writing_project_ctx.is_some(),
+                        ),
+                        prompt,
                         false,
                     )
                 }
             }
             "rebuild" => {
                 let has_fresh_score = selected_rev.is_some_and(|r| r.score.is_some() && !r.stale);
+                let mut prompt = wrap_draft(text);
+                if !append_project_xml(&mut prompt, writing_project_ctx) {
+                    return None;
+                }
                 (
                     LocalKind::Pass {
                         refine: has_fresh_score,
@@ -950,8 +1043,13 @@ impl Workspace {
                         kind_label: "rebuild",
                     },
                     StageKind::Rebuild,
-                    cleanup::rebuild_system_with_context(target, vocab, clean_app_ctx),
-                    wrap_draft(text),
+                    cleanup::rebuild_system_with_project_context(
+                        target,
+                        vocab,
+                        clean_app_ctx,
+                        writing_project_ctx.is_some(),
+                    ),
+                    prompt,
                     false,
                 )
             }
@@ -966,6 +1064,7 @@ impl Workspace {
             used_auto_target,
             vocab: vocab.to_owned(),
             app_context: clean_app_ctx.map(str::to_owned),
+            checking_project_context: checking_project_ctx.map(str::to_owned),
             context: self.context(),
             edit: self.state.edit_id,
             model: model.to_owned(),
@@ -1198,12 +1297,7 @@ impl Workspace {
                     }
                     if text != revision.text.trim() {
                         let target = op.target;
-                        let system = cleanup::assess_system_with_context(
-                            target,
-                            &op.vocab,
-                            op.app_context.as_deref(),
-                        );
-                        let user_prompt = if op.applied_items.is_empty() {
+                        let mut user_prompt = if op.applied_items.is_empty() {
                             wrap_draft(&text)
                         } else {
                             let resolved_list = op
@@ -1223,6 +1317,23 @@ impl Workspace {
                                 wrap_draft(&text)
                             }
                         };
+                        let mut attached_proj = false;
+                        if let Some(proj_ctx) = op.checking_project_context.as_deref() {
+                            let block = cleanup::wrap_untrusted_xml("project_context", proj_ctx);
+                            if user_prompt.len().saturating_add(1).saturating_add(block.len())
+                                <= MAX_TEXT_BYTES
+                            {
+                                user_prompt.push('\n');
+                                user_prompt.push_str(&block);
+                                attached_proj = true;
+                            }
+                        }
+                        let system = cleanup::assess_system_with_project_context(
+                            target,
+                            &op.vocab,
+                            op.app_context.as_deref(),
+                            attached_proj,
+                        );
                         op.proposal = Some(text.clone());
                         self.local = Some(op);
                         return Some(LocalRequest {
@@ -1408,6 +1519,7 @@ impl Workspace {
             "text": state.active.text(), "prev_text": prev_text, "revs": revisions,
             "cur": state.active.selected.map_or(-1, |i| i as i64),
             "composer": state.active.composer, "fav": state.active.favorite,
+            "project_folder": state.active.project_folder,
             "saved": self.save_error.is_empty(), "save_error": self.save_error,
             "score": current.and_then(|r| r.score.as_ref()), "prev_score": prev_score,
             "stale": current.is_some_and(|r| r.stale), "by": current.and_then(|r| r.by.as_deref()),
@@ -1484,12 +1596,44 @@ impl Workspace {
         committed
     }
 
+    pub fn active_draft_id(&self) -> u64 {
+        self.state.active.id
+    }
+
     pub fn call(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let string = |i| args.get(i).and_then(Value::as_str);
         let number = |i| args.get(i).and_then(Value::as_u64);
         Some(match name {
             "get_lab" => self.snapshot(),
             "set_text" => json!(self.save_edit(args)),
+            "set_project_folder" => {
+                let raw = args.first().and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                if let Some(p) = raw {
+                    if p.len() > 1024 {
+                        return Some(json!(false));
+                    }
+                }
+                let next_folder = raw.map(str::to_owned);
+                if self.state.active.project_folder == next_folder {
+                    return Some(json!(true));
+                }
+                let mut next = self.state.clone();
+                next.active.project_folder = next_folder;
+                next.active.auto_target = None;
+                for rev in &mut next.active.revisions {
+                    if rev.score.is_some() {
+                        rev.stale = true;
+                    }
+                }
+                next.change_context();
+                if self.read_only {
+                    self.state = next;
+                    self.version += 1;
+                    json!(true)
+                } else {
+                    json!(self.commit(next))
+                }
+            }
             "select_rev" => {
                 let Some(index) = number(0)
                     .and_then(|n| usize::try_from(n).ok())
@@ -3104,6 +3248,101 @@ mod tests {
             "got: {ro_err}"
         );
         assert!(w.has_unsaved_recovery());
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn project_folder_persists_per_draft_and_flows_into_step1_and_step2() {
+        let path = profile("project_folder");
+        // Legacy workspace.json without `project_folder` still loads cleanly.
+        let mut w = Workspace::load(&path);
+        assert!(w.snapshot()["project_folder"].is_null());
+
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!("Improve the prompt router"), json!(ctx0), json!(0)]));
+
+        // Score first so we can verify set_project_folder marks existing score stale.
+        let fb0 = w
+            .begin_local("feedback", &[json!(w.context()), json!("Improve the prompt router")], "Checker", PromptTarget::Auto)
+            .unwrap();
+        let score_json = r#"{"score":8.5,"criteria":{"clarity":4.5,"context":4,"task":4.5,"constraints":4,"success_criteria":4.5,"format":4},"gaps":[]}"#;
+        assert!(w.finish_local(fb0.id, Ok(score_json.into()), "Checker").is_none());
+        assert_eq!(w.snapshot()["stale"], false);
+
+        assert_eq!(w.call("set_project_folder", &[json!(r"C:\dev\sample-repo")]), Some(json!(true)));
+        assert_eq!(w.snapshot()["project_folder"], r"C:\dev\sample-repo");
+        assert_eq!(w.snapshot()["stale"], true);
+        let id_before = w.active_draft_id();
+
+        // Reloading from disk preserves project_folder.
+        let mut reloaded = Workspace::load(&path);
+        assert_eq!(reloaded.snapshot()["project_folder"], r"C:\dev\sample-repo");
+        assert_eq!(reloaded.active_draft_id(), id_before);
+
+        let proj_ctx = ProjectContextInput {
+            writing_context: Some("Project: sample-repo\nStack: Rust\nRelevant files:\n- src/router.rs".into()),
+            checking_context: Some("Project: sample-repo\nStack: Rust\nRelevant files:\n- src/router.rs (compact)".into()),
+            is_code_project: true,
+        };
+        let req1 = reloaded
+            .begin_local_with_project_context(
+                "draft_pass",
+                &[json!(reloaded.context()), json!("Improve the prompt router"), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                None,
+                Some(&proj_ctx),
+            )
+            .expect("step 1 starts");
+        assert!(req1.system.contains("AI coding agent"));
+        assert!(req1.system.contains("<project_context>"));
+        assert!(req1.user_prompt.contains("<project_context>"));
+        assert!(req1.user_prompt.contains("src/router.rs"));
+
+        let req2 = reloaded
+            .finish_local(req1.id, Ok("Goal: Update src/router.rs.".into()), "Writer")
+            .expect("step 2 starts");
+        assert_eq!(req2.stage, StageKind::Assess);
+        assert!(req2.system.contains("Verify that file paths"));
+        assert!(req2.user_prompt.contains("<project_context>"));
+        assert!(req2.user_prompt.contains("src/router.rs (compact)"));
+        assert!(reloaded.finish_local(req2.id, Ok(score_json.into()), "Checker").is_none());
+        assert_eq!(reloaded.snapshot()["stale"], false);
+
+        // Changing folders marks ALL scored revisions stale, including earlier revisions (v1 & v2).
+        assert_eq!(reloaded.call("set_project_folder", &[json!(r"C:\dev\other-repo")]), Some(json!(true)));
+        assert_eq!(reloaded.snapshot()["stale"], true);
+        assert_eq!(reloaded.call("select_rev", &[json!(0)]), Some(json!(true)));
+        assert_eq!(reloaded.snapshot()["stale"], true);
+        assert_eq!(reloaded.call("select_rev", &[json!(1)]), Some(json!(true)));
+        assert_eq!(reloaded.snapshot()["stale"], true);
+        assert_eq!(reloaded.call("set_project_folder", &[json!(r"C:\dev\sample-repo")]), Some(json!(true)));
+
+        // Switching to a new draft clears project_folder; restoring archived draft restores it.
+        assert_eq!(reloaded.call("new_draft", &[]), Some(json!(true)));
+        assert!(reloaded.snapshot()["project_folder"].is_null());
+        let archived = reloaded.call("list_drafts", &[]).unwrap();
+        let archived_id = archived[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(reloaded.call("restore_draft", &[json!(archived_id)]), Some(json!(true)));
+        assert_eq!(reloaded.snapshot()["project_folder"], r"C:\dev\sample-repo");
+
+        // Standalone feedback also receives checking_context.
+        let fb_proj = reloaded
+            .begin_local_with_project_context(
+                "feedback",
+                &[json!(reloaded.context()), json!("Goal: Update src/router.rs.")],
+                "Checker",
+                PromptTarget::Auto,
+                "",
+                None,
+                Some(&proj_ctx),
+            )
+            .expect("feedback with project");
+        assert!(fb_proj.system.contains("<project_context>"));
+        assert!(fb_proj.user_prompt.contains("src/router.rs (compact)"));
+        reloaded.cancel_local(fb_proj.id);
 
         clean_profile(&path);
     }

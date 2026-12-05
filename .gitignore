@@ -19,6 +19,7 @@
 # AI / editor / OS scratch files
 /.ai-context/
 /.impeccable/
+/.claude/
 /.vscode/
 /.idea/
 /_refs/

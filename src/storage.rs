@@ -472,6 +472,8 @@ pub struct Settings {
     pub start_minimized_to_tray: bool,
     #[serde(default)]
     pub last_seen_version: String,
+    #[serde(default)]
+    pub lab_recent_folders: Vec<String>,
 }
 
 impl Settings {
@@ -671,6 +673,7 @@ impl Default for Settings {
             mode_chosen: false,
             start_minimized_to_tray: false,
             last_seen_version: String::new(),
+            lab_recent_folders: Vec::new(),
         }
     }
 }

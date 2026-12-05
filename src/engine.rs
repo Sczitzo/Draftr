@@ -139,6 +139,11 @@ pub enum UiEvent {
     Models { models: Vec<String>, available: bool },
     AssistantReply(AssistantReply),
     ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
+    LabProjectScanned {
+        path: String,
+        generation: u64,
+        result: Result<crate::project_context::ProjectFolderIndex, String>,
+    },
 }
 
 pub struct Shared {

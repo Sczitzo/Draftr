@@ -32,6 +32,7 @@ mod media_duck;
 mod meeting;
 mod meeting_qa;
 mod models;
+mod project_context;
 mod release_notes;
 mod scratchpad;
 mod screen_capture;
