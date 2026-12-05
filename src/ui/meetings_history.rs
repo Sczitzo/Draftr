@@ -2712,8 +2712,7 @@ fn render_history_entry_card(
                         .position(|r| crate::app_tone::same_app_rule(&r.app, app));
                     let explicit_tone = rule_idx.map(|i| view.settings.app_tone_rules[i].tone);
                     let current_label = match explicit_tone {
-                        Some(crate::app_tone::TonePreset::Default) => "Neutral",
-                        Some(t) => t.label(),
+                        Some(t) => super::tone_preset_ui_label(t),
                         None => "Auto",
                     };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2724,13 +2723,14 @@ fn render_history_entry_card(
                             ui.spacing_mut().icon_spacing = 3.0;
                             ComboBox::from_id_salt(("hist_tone", entry.unix, id_key))
                                 .width(72.0_f32.min(ui.available_width().max(64.0)))
+                                .height(260.0)
                                 .truncate()
                                 .selected_text(
                                     RichText::new(current_label).size(10.5).color(p.muted),
                                 )
                                 .show_ui(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!("Future AI tone · {app}"))
+                                        RichText::new(format!("Tone for {app}"))
                                             .size(11.0)
                                             .color(p.faint),
                                     );
@@ -2756,22 +2756,31 @@ fn render_history_entry_card(
                                         crate::app_tone::TonePreset::Technical,
                                         crate::app_tone::TonePreset::Default,
                                     ] {
-                                        let lbl = match preset {
-                                            crate::app_tone::TonePreset::Default => "Neutral",
-                                            other => other.label(),
-                                        };
+                                        let lbl = super::tone_preset_ui_label(preset);
                                         let active = explicit_tone == Some(preset);
                                         if ui.selectable_label(active, lbl).clicked() && !active {
                                             actions.push(UiAction::AddAppToneRule {
                                                 app: app.to_owned(),
                                                 tone: preset,
+                                                source: super::ToneRuleSource::History,
                                             });
+                                        }
+                                    }
+                                    if !view.settings.dictation_only {
+                                        ui.separator();
+                                        if ui.selectable_label(false, "Manage in Voice & AI").clicked()
+                                        {
+                                            actions.push(UiAction::OpenStyleCategory(
+                                                crate::style_profile::StyleCategory::from_app(
+                                                    app, None,
+                                                ),
+                                            ));
                                         }
                                     }
                                 })
                                 .response
                                 .on_hover_text(format!(
-                                    "Future AI tone for {app} (applies when AI Cleanup is on)"
+                                    "AI tone for {app}. Applies when AI cleanup is on."
                                 ));
                         });
                     });
@@ -3686,6 +3695,166 @@ mod tests {
             );
         }
         assert!(text_rect.height() <= 16.0);
+
+        // Open the History tone popup and check "Tone for Discord" + conditional "Manage in Voice & AI".
+        let click_pos = text_rect.center();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ScrollArea::vertical().show(ui, |ui| {
+                            render_history(ui, &p, &view, &mut hstate, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        let popup_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_history(ui, &p, &view, &mut hstate, &mut actions);
+                    });
+                });
+            },
+        );
+        fn collect_hist_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((
+                        t.galley.text().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_hist_texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut popup_texts = Vec::new();
+        popup_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_hist_texts(&c.shape, &mut popup_texts));
+        assert!(
+            popup_texts.iter().any(|(t, _)| t == "Tone for Discord"),
+            "History tone menu must show 'Tone for Discord'"
+        );
+        let manage_pos = popup_texts
+            .iter()
+            .find(|(t, _)| t == "Manage in Voice & AI")
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| {
+                panic!(
+                    "History tone menu must show 'Manage in Voice & AI' when !dictation_only; texts={:?}",
+                    popup_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+                )
+            });
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(manage_pos),
+                        egui::Event::PointerButton {
+                            pos: manage_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ScrollArea::vertical().show(ui, |ui| {
+                            render_history(ui, &p, &view, &mut hstate, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::OpenStyleCategory(crate::style_profile::StyleCategory::PersonalMessages)
+            )),
+            "Clicking Manage in Voice & AI must emit OpenStyleCategory(PersonalMessages), got {actions:?}"
+        );
+
+        // When dictation_only == true, reopen popup and verify "Manage in Voice & AI" is hidden.
+        let mut dict_only_settings = settings.clone();
+        dict_only_settings.dictation_only = true;
+        let dict_view = UiView {
+            settings: &dict_only_settings,
+            ..view
+        };
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ScrollArea::vertical().show(ui, |ui| {
+                            render_history(ui, &p, &dict_view, &mut hstate, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        let dict_popup_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        render_history(ui, &p, &dict_view, &mut hstate, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut dict_popup_texts = Vec::new();
+        dict_popup_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_hist_texts(&c.shape, &mut dict_popup_texts));
+        assert!(dict_popup_texts.iter().any(|(t, _)| t == "Tone for Discord"));
+        assert!(
+            !dict_popup_texts
+                .iter()
+                .any(|(t, _)| t == "Manage in Voice & AI"),
+            "Manage in Voice & AI must be hidden when dictation_only == true"
+        );
     }
 
     #[test]

@@ -328,7 +328,7 @@ impl TourState {
                 Some(Page::Style),
                 None,
                 "Writing preferences",
-                "In Settings → Voice & AI, add writing samples and choose formatting and cleanup for the selected context.",
+                "In Settings → Voice & AI, pick a context, choose a tone level, see live preview changes or compare all five with AI, and adjust Fine-tune switches, app exceptions, and writing samples.",
             ),
             "sidebar.checklist" | "checklist" => (
                 Some("sidebar.checklist"),

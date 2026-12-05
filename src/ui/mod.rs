@@ -121,7 +121,7 @@ impl SettingsSection {
     pub fn keywords(self) -> &'static str {
         match self {
             Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray",
-            Self::VoiceAi => "voice ai speech engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama formatting style benchmark app tone dictation tone compare your own text generate all five presets casual polished technical rules auto learn edits snippets voice triggers expansion templates cleanup gpu memory writing mode",
+            Self::VoiceAi => "voice ai speech recognition engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama benchmark auto learn edits snippets voice triggers expansion templates cleanup gpu memory ai rewording keep words tighten",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
@@ -275,11 +275,50 @@ pub struct DictionaryUiState {
     pub snippet_error: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToneRuleSource {
+    Style,
+    History,
+}
+
+pub fn tone_preset_ui_label(tone: TonePreset) -> &'static str {
+    match tone {
+        TonePreset::Default => "Neutral",
+        other => other.label(),
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct StyleUiState {
+    pub selected_category: StyleCategory,
     pub new_sample_text: String,
     pub error: Option<String>,
+    pub preview_input: String,
+    pub fine_tune_open: bool,
+    pub samples_open: bool,
+    pub preview_edit_open: bool,
+    pub paste_open: bool,
+    pub exception_app_input: String,
+    pub exception_tone: TonePreset,
+    pub exception_error: Option<String>,
+    pub tone_comparison: ToneComparisonUiState,
+}
+
+impl StyleUiState {
+    pub fn select_category(&mut self, cat: StyleCategory) -> bool {
+        if self.selected_category == cat {
+            return false;
+        }
+        self.selected_category = cat;
+        self.error = None;
+        self.paste_open = false;
+        self.new_sample_text.clear();
+        self.preview_edit_open = false;
+        self.preview_input.clear();
+        self.tone_comparison.clear_results();
+        true
+    }
 }
 
 #[allow(dead_code)]
@@ -440,9 +479,6 @@ pub struct HotkeyModalState {
 pub struct SettingsUiState {
     pub section: SettingsSection,
     pub filter: String,
-    pub tone_app_input: String,
-    pub tone_preset_input: TonePreset,
-    pub tone_error: Option<String>,
     pub claude_model_input: String,
     pub claude_model_error: Option<String>,
     pub claude_custom_open: bool,
@@ -481,17 +517,14 @@ pub struct SettingsUiState {
     pub lantern_page_scroll_until: f64,
     pub lantern_wheel_suppress_until: f64,
     pub voice_modal: u8,
-    pub voice_style_tab: usize,
     pub voice_ai_tab: u8,
-    pub tone_comparison: ToneComparisonUiState,
-    pub writing_preferences_open: bool,
-    pub writing_preferences: StyleUiState,
+    pub style_ui: StyleUiState,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ToneComparisonUiState {
+    pub open: bool,
     pub source: String,
-    pub category: StyleCategory,
     pub rows: [Option<Result<crate::engine::TonePreview, String>>; StyleLevel::ALL.len()],
     pub running: bool,
     pub status: Option<String>,
@@ -904,6 +937,8 @@ pub enum UiAction {
     },
 
     // Style & Writing Samples
+    OpenStyleCategory(StyleCategory),
+    RefreshStyleAiStatus,
     StyleSetLevel {
         category: StyleCategory,
         level: StyleLevel,
@@ -987,7 +1022,11 @@ pub enum UiAction {
     StartOllamaBenchmark(String),
     CancelBenchmark,
     SetAutoAppTone(bool),
-    AddAppToneRule { app: String, tone: TonePreset },
+    AddAppToneRule {
+        app: String,
+        tone: TonePreset,
+        source: ToneRuleSource,
+    },
     UpdateAppToneRule { index: usize, tone: TonePreset },
     DeleteAppToneRule(usize),
     DeleteSnippet(usize),

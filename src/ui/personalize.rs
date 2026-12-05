@@ -1,23 +1,26 @@
 //! Pure-Rust native egui renderers for Transforms & Polish, Dictionary & Rich Snippets,
-//! and Style & Writing Samples.
+//! and Style.
 
+use crate::app_tone::{is_browser_app, TonePreset};
 use crate::dictionary::{DictSource, DictionaryEntry};
 use crate::snippets::{Snippet, SnippetFormat};
+use crate::storage::Style;
 use crate::style_profile::{
-    AutoCleanupLevel, StyleCategory, StyleLevel,
-    MAX_SAMPLES_PER_CATEGORY, MAX_SAMPLE_CHARS,
+    apply_deterministic_style, level_preset, AutoCleanupLevel, CategoryStyleConfig, StyleCategory,
+    StyleLevel, MAX_SAMPLES_PER_CATEGORY, MAX_SAMPLE_CHARS,
 };
 use crate::theme::{blend, Palette};
 use crate::transforms::TransformRecipe;
 use crate::ui::scratchpad_tasks::{close_icon_btn, filter_chip, icon_toggle_btn, painter_checkbox};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{
-    DictionaryTab, DictionaryUiState, StyleUiState, TransformsUiState, UiAction, UiView,
-    DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID, TRANSFORMS_INPUT_ID,
+    tone_preset_ui_label, DictionaryTab, DictionaryUiState, StyleUiState, ToneRuleSource,
+    TransformsUiState, UiAction, UiView, DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID,
+    TONE_COMPARISON_INPUT_ID, TRANSFORMS_INPUT_ID,
 };
 use eframe::egui::{
     self, vec2, Align, Color32, CornerRadius, Frame, Id, Key, Label, Layout,
-    Margin, RichText, Sense, Stroke, TextEdit, Ui,
+    Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
@@ -167,51 +170,117 @@ pub fn filter_snippets<'a>(snippets: &'a [Snippet], query: &str) -> Vec<(usize, 
         .collect()
 }
 
-/// Illustrative wording for the same message across all levels of a context.
-pub(super) fn style_level_example(category: StyleCategory, level: StyleLevel) -> &'static str {
-    let examples = match category {
-        StyleCategory::PersonalMessages => [
-            "hey, running five minutes late. grab us a table if you get there first",
-            "Hey, I'm five minutes late. Can you grab us a table if you're there first?",
-            "I'll be five minutes late. Please get us a table if you arrive first.",
-            "I expect to arrive five minutes late. Please request a table if you arrive before me.",
-            "See you soon! I'm five minutes behind. Grab us a table if you beat me there!",
-        ],
-        StyleCategory::WorkMessages => [
-            "can't make the 3 pm sync. can we do tomorrow instead?",
-            "I've got to miss the 3 pm sync. Would tomorrow work for you?",
-            "I can't attend the 3 pm sync. Could we move it to tomorrow?",
-            "I am unavailable for the 3 pm meeting. Could we reschedule for tomorrow?",
-            "I'd love to catch up tomorrow! I can't make the 3 pm sync. Does that work?",
-        ],
-        StyleCategory::Email => [
-            "let's hold off on shipping the update till we've checked it",
-            "Can we give the update a once-over before we send it out?",
-            "Please verify the update before we release it.",
-            "The update should be released only after verification is complete.",
-            "Let's get this update out! First, let's make sure it checks out.",
-        ],
-        StyleCategory::CodeAndTechnical => [
-            "hold PR 42 till cargo test passes. then we can merge",
-            "Let's wait for cargo test to go green before merging PR 42.",
-            "Run cargo test before merging PR 42. Merge only if it passes.",
-            "Merge PR 42 only after cargo test completes successfully.",
-            "Let's get PR 42 merged! First, make sure cargo test passes.",
-        ],
-        StyleCategory::Other => [
-            "yep, I'll send the notes after lunch. read them whenever",
-            "Sounds good. I'll send the notes after lunch. No rush to read them",
-            "I'll send the notes after lunch. Review them when you have time.",
-            "I will send the notes after lunch. Please review them at your convenience.",
-            "Great! I'll send the notes after lunch. Take a look when you get a chance!",
-        ],
+/// Default live preview sentence for each [`StyleCategory`] on Style's Proof sheet.
+pub fn default_style_preview_input(category: StyleCategory) -> &'static str {
+    match category {
+        StyleCategory::PersonalMessages => "Hey, we're running um five minutes late, see you soon.",
+        StyleCategory::WorkMessages => "Sounds like we can't make the um 3pm sync, let's move it.",
+        StyleCategory::Email => "We can't ship the um update until it's verified.",
+        StyleCategory::CodeAndTechnical => "We shouldn't merge um PR 42 until cargo test is green.",
+        StyleCategory::Other => "Sounds good, I'll follow up um after lunch.",
+    }
+}
+
+/// Example apps mapped to each [`StyleCategory`] for Style's `"Used in: …"` caption.
+pub fn style_category_example_apps(category: StyleCategory) -> &'static [&'static str] {
+    match category {
+        StyleCategory::PersonalMessages => &["WhatsApp", "Discord", "Signal"],
+        StyleCategory::WorkMessages => &["Slack", "Microsoft Teams"],
+        StyleCategory::Email => &["Outlook", "Gmail", "Thunderbird"],
+        StyleCategory::CodeAndTechnical => &["VS Code", "Cursor", "Windows Terminal"],
+        StyleCategory::Other => &["Word", "Notion"],
+    }
+}
+
+/// Word-level diff between the spoken preview input and its formatted Proof sheet output.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProofDiff {
+    pub words: Vec<(String, bool)>,
+    pub pairs: Vec<(String, String)>,
+    pub extra_count: usize,
+}
+
+/// Compare original and formatted words using word-by-word LCS alignment and coalesce
+/// adjacent changed runs into up to 3 `(before, after)` pairs plus `extra_count`.
+pub fn compute_proof_diff(before: &str, after: &str) -> ProofDiff {
+    let before_words: Vec<&str> = before.split_whitespace().collect();
+    let after_words: Vec<&str> = after.split_whitespace().collect();
+    let m = before_words.len();
+    let n = after_words.len();
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if before_words[i] == after_words[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut words = Vec::with_capacity(n);
+    let mut all_pairs: Vec<(String, String)> = Vec::new();
+    let mut cur_before: Vec<&str> = Vec::new();
+    let mut cur_after: Vec<&str> = Vec::new();
+
+    let flush_run = |cur_before: &mut Vec<&str>,
+                     cur_after: &mut Vec<&str>,
+                     words: &mut Vec<(String, bool)>,
+                     all_pairs: &mut Vec<(String, String)>| {
+        if cur_before.is_empty() && cur_after.is_empty() {
+            return;
+        }
+        let b = if cur_before.is_empty() {
+            "(added)".to_owned()
+        } else {
+            cur_before.join(" ")
+        };
+        let a = if cur_after.is_empty() {
+            "(removed)".to_owned()
+        } else {
+            cur_after.join(" ")
+        };
+        all_pairs.push((b, a));
+        for &w in cur_after.iter() {
+            words.push((w.to_owned(), true));
+        }
+        cur_before.clear();
+        cur_after.clear();
     };
-    match level {
-        StyleLevel::VeryCasual => examples[0],
-        StyleLevel::Casual => examples[1],
-        StyleLevel::Neutral => examples[2],
-        StyleLevel::Formal => examples[3],
-        StyleLevel::Excited => examples[4],
+
+    let mut i = 0;
+    let mut j = 0;
+    while i < m && j < n {
+        if before_words[i] == after_words[j] {
+            flush_run(&mut cur_before, &mut cur_after, &mut words, &mut all_pairs);
+            words.push((after_words[j].to_owned(), false));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            cur_before.push(before_words[i]);
+            i += 1;
+        } else {
+            cur_after.push(after_words[j]);
+            j += 1;
+        }
+    }
+    while i < m {
+        cur_before.push(before_words[i]);
+        i += 1;
+    }
+    while j < n {
+        cur_after.push(after_words[j]);
+        j += 1;
+    }
+    flush_run(&mut cur_before, &mut cur_after, &mut words, &mut all_pairs);
+
+    let extra_count = all_pairs.len().saturating_sub(3);
+    all_pairs.truncate(3);
+    ProofDiff {
+        words,
+        pairs: all_pairs,
+        extra_count,
     }
 }
 
@@ -1137,192 +1206,1245 @@ pub fn append_snippet_variable(expansion: &mut String, variable: &str) {
 }
 
 // ===========================================================================
-// 3. Writing preferences
+// 3. Style & Writing Preferences
 // ===========================================================================
 
-pub(super) fn render_writing_preferences(
+pub(crate) fn app_tone_conflicts_with_level(tone: TonePreset, level: StyleLevel) -> bool {
+    matches!(
+        (tone, level),
+        (TonePreset::Casual, StyleLevel::Formal)
+            | (
+                TonePreset::Polished,
+                StyleLevel::VeryCasual | StyleLevel::Casual | StyleLevel::Excited
+            )
+            | (
+                TonePreset::Technical,
+                StyleLevel::VeryCasual | StyleLevel::Excited
+            )
+    )
+}
+
+fn recent_apps_without_rule(view: &UiView<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in view.history.iter().rev() {
+        let app = entry.app_name.trim();
+        if app.is_empty() {
+            continue;
+        }
+        let has_rule = view
+            .settings
+            .app_tone_rules
+            .iter()
+            .any(|r| crate::app_tone::same_app_rule(&r.app, app));
+        let already = out
+            .iter()
+            .any(|s: &String| crate::app_tone::same_app_rule(s, app));
+        if !has_rule && !already {
+            out.push(app.to_owned());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn remove_icon_btn_28(
+    ui: &mut Ui,
+    p: &Palette,
+    id: Id,
+    tooltip: &str,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(vec2(28.0, 28.0));
+    let resp = ui.interact(rect, id, Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.surface2);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
+    widgets::draw_close_x(
+        ui.painter(),
+        rect.shrink(2.0),
+        if resp.hovered() { p.fg } else { p.muted },
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    resp
+}
+
+pub(super) fn render_ai_rewording_row(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
-    category: StyleCategory,
+    seg_id: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    let sub = if view.settings.cleanup {
+        "All apps · uses AI cleanup"
+    } else {
+        "AI cleanup is off"
+    };
+    widgets::grouped_pref_row(
+        ui,
+        p,
+        "AI rewording",
+        Some(sub),
+        None,
+        p.muted,
+        |ui| {
+            if !view.settings.cleanup {
+                if widgets::secondary_btn(ui, p, "Turn on", true).clicked() {
+                    actions.push(UiAction::SetCleanup(true));
+                }
+                return;
+            }
+            let sel = usize::from(view.settings.style == Style::Tighten);
+            let res = widgets::segmented(
+                ui,
+                p,
+                seg_id,
+                &["Keep words", "Tighten"],
+                None,
+                sel,
+                false,
+                true,
+            );
+            if let Some(idx) = res.clicked.filter(|&i| i != sel) {
+                actions.push(UiAction::SetStyle(if idx == 1 {
+                    Style::Tighten
+                } else {
+                    Style::Clean
+                }));
+            }
+        },
+    );
+}
+
+/// Render Context selector, live Proof sheet + AI compare drawer, Level selector,
+/// Fine-tune disclosure, and Writing samples card inside Settings › Voice & AI.
+pub(super) fn render_style_tone_and_preferences(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
     state: &mut StyleUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let cfg = view.style_profile.config_for(category);
-    let samples = view.style_profile.samples_for(category);
-    if let Some(error) = &state.error {
-        ui.add(Label::new(RichText::new(error).size(12.0).color(p.rec)).wrap());
-        ui.add_space(4.0);
-    }
-    if !samples.is_empty() {
-        for (idx, sample) in samples.iter().enumerate() {
-            if idx > 0 {
-                ui.add_space(6.0);
-            }
-            Frame::default()
-                .fill(p.bg)
-                .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_top(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            if close_icon_btn(ui, p, "Delete writing sample").clicked() {
-                                actions.push(UiAction::StyleRemoveSample(sample.id));
-                            }
-                            let text_w = (ui.available_width() - 6.0).max(100.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(text_w, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(text_w);
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&sample.text)
-                                                .size(12.8)
-                                                .color(p.fg),
-                                        )
-                                        .wrap(),
-                                    );
-                                },
-                            );
-                        });
-                    });
-                });
+    // 1. Context segmented control + "Used in: ..." caption (D2)
+    let ctx_labels = StyleCategory::ALL.map(StyleCategory::short_label);
+    let selected_cat_idx = StyleCategory::ALL
+        .iter()
+        .position(|&c| c == state.selected_category)
+        .unwrap_or(4);
+    let ctx_res = widgets::segmented(
+        ui,
+        p,
+        "style_context_seg",
+        &ctx_labels,
+        None,
+        selected_cat_idx,
+        true,
+        true,
+    );
+    if let Some(idx) = ctx_res.clicked {
+        let next_cat = StyleCategory::ALL[idx];
+        if state.select_category(next_cat) {
+            actions.push(UiAction::CancelToneComparison);
         }
     }
+    ui.add_space(6.0);
 
-    if samples.len() < MAX_SAMPLES_PER_CATEGORY {
-        egui::CollapsingHeader::new("Add a writing sample")
-            .id_salt("writing_preferences_add_sample")
-            .show(ui, |ui| {
-                let char_count = state.new_sample_text.chars().count();
-                let over_limit = char_count > MAX_SAMPLE_CHARS;
-                let counter_col = if over_limit {
-                    p.rec
-                } else if char_count > 360 {
-                    p.amber
-                } else {
-                    p.muted
-                };
+    let category = state.selected_category;
+    let used_in = if category == StyleCategory::Other {
+        "Used in: Word, Notion, and any app not listed elsewhere".to_owned()
+    } else {
+        format!(
+            "Used in: {}, and other apps",
+            style_category_example_apps(category).join(", ")
+        )
+    };
+    ui.add(Label::new(RichText::new(used_in).size(12.5).color(p.muted)).wrap());
+    ui.add_space(10.0);
 
-                ui.add(
-                    TextEdit::multiline(&mut state.new_sample_text)
-                        .id(Id::new(STYLE_SAMPLE_ID))
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3)
-                        .hint_text("Paste a short message, email, or reply you wrote (<= 400 chars)…"),
+    let cfg = view.style_profile.config_for(category);
+    let switches_custom = (
+        cfg.lowercase_start,
+        cfg.drop_trailing_period,
+        cfg.keep_contractions,
+    ) != level_preset(cfg.level);
+
+    // 2. Proof sheet + Level control wrapped in tour anchors "style.cards" and "settings.dictation_tone"
+    let cards_scope = ui.scope(|ui| {
+        let hover_id = ui.make_persistent_id("style_level_hovered");
+        let prev_hovered = ui.ctx().data(|d| d.get_temp::<Option<StyleLevel>>(hover_id).flatten());
+        let preview_hover_level = prev_hovered.filter(|&hl| hl != cfg.level);
+        let active_level = preview_hover_level.unwrap_or(cfg.level);
+
+        let mut cfg_preview = cfg.clone();
+        if let Some(hl) = preview_hover_level {
+            let (low, drop, keep) = level_preset(hl);
+            cfg_preview.level = hl;
+            cfg_preview.lowercase_start = low;
+            cfg_preview.drop_trailing_period = drop;
+            cfg_preview.keep_contractions = keep;
+        }
+        if view.settings.cleanup {
+            cfg_preview.auto_cleanup = AutoCleanupLevel::Light;
+        }
+
+        let input = {
+            let t = state.preview_input.trim();
+            if t.is_empty() {
+                default_style_preview_input(category)
+            } else {
+                t
+            }
+        };
+        let output = apply_deterministic_style(input, &cfg_preview);
+        let diff = compute_proof_diff(input, &output);
+        let compact = ui.available_width() < 540.0;
+
+        widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+            // Row 1: Eyebrow + Edit sentence toggle
+            let level_upper = active_level.display_label().to_ascii_uppercase();
+            let eyebrow = if preview_hover_level.is_some() {
+                format!("PREVIEWING · {level_upper} (CLICK TO APPLY)")
+            } else {
+                format!("PREVIEW · {level_upper}")
+            };
+            ui.horizontal(|ui| {
+                let left_w = (ui.available_width() - 110.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.add(Label::new(RichText::new(eyebrow).size(12.0).color(p.faint)).wrap());
+                    },
                 );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::ghost_btn(ui, p, "Edit sentence", true).clicked() {
+                        state.preview_edit_open = !state.preview_edit_open;
+                    }
+                });
+            });
+
+            if state.preview_edit_open {
                 ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let has_custom = !state.preview_input.trim().is_empty();
+                    let edit_w = if has_custom {
+                        (ui.available_width() - 68.0).max(120.0)
+                    } else {
+                        ui.available_width()
+                    };
+                    ui.add(
+                        TextEdit::singleline(&mut state.preview_input)
+                            .char_limit(240)
+                            .desired_width(edit_w)
+                            .hint_text("Type a sentence to preview"),
+                    );
+                    if has_custom && widgets::ghost_btn(ui, p, "Reset", true).clicked() {
+                        state.preview_input.clear();
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+
+            // Row 2: Styled sentence with accent highlight on changed words
+            let font_id = widgets::brand_font(ui, if compact { 16.0 } else { 19.0 });
+            let normal_fmt = egui::TextFormat::simple(font_id, p.fg);
+            let highlight_fmt = egui::TextFormat {
+                background: p.proof_highlight_fill(),
+                ..normal_fmt.clone()
+            };
+            let mut job = egui::text::LayoutJob::default();
+            if diff.words.is_empty() {
+                job.append(&output, 0.0, normal_fmt);
+            } else {
+                for (idx, (word, changed)) in diff.words.iter().enumerate() {
+                    if idx > 0 {
+                        job.append(" ", 0.0, normal_fmt.clone());
+                    }
+                    job.append(
+                        word,
+                        0.0,
+                        if *changed {
+                            highlight_fmt.clone()
+                        } else {
+                            normal_fmt.clone()
+                        },
+                    );
+                }
+            }
+            ui.add(Label::new(job).wrap());
+
+            ui.add_space(8.0);
+
+            // Row 3: Coalesced diff summary
+            let diff_summary = if diff.pairs.is_empty() {
+                "No changes at this level.".to_owned()
+            } else {
+                let joined = diff
+                    .pairs
+                    .iter()
+                    .map(|(before, after)| format!("{before} → {after}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if diff.extra_count > 0 {
+                    format!(
+                        "Changed from what you said: {joined} (+{} more)",
+                        diff.extra_count
+                    )
+                } else {
+                    format!("Changed from what you said: {joined}")
+                }
+            };
+            ui.add(Label::new(RichText::new(diff_summary).size(12.5).color(p.muted)).wrap());
+
+            // Row 4: AI cleanup ON scope footnote
+            if view.settings.cleanup {
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Previews instant local formatting; AI rewording also applies when dictating.",
+                        )
+                        .size(12.0)
+                        .color(p.faint),
+                    )
+                    .wrap(),
+                );
+            }
+
+            // Row 5: Collapsed on-demand live AI comparison drawer (D11)
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(4.0);
+
+            let toggle_w = ui.available_width().max(120.0);
+            let (toggle_rect, toggle_resp) =
+                ui.allocate_exact_size(vec2(toggle_w, 28.0), Sense::click());
+            let toggle_resp = toggle_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            toggle_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    "Compare all 5 with AI",
+                )
+            });
+            let toggle_hovered = toggle_resp.hovered();
+            {
+                let painter = ui.painter();
+                let cx = toggle_rect.left() + 6.5;
+                let cy = toggle_rect.center().y;
+                let tri_col = if toggle_hovered { p.accent } else { p.muted };
+                let pts = if state.tone_comparison.open {
+                    vec![
+                        egui::pos2(cx - 4.0, cy - 2.0),
+                        egui::pos2(cx + 4.0, cy - 2.0),
+                        egui::pos2(cx, cy + 3.0),
+                    ]
+                } else {
+                    vec![
+                        egui::pos2(cx - 2.5, cy - 4.0),
+                        egui::pos2(cx + 3.0, cy),
+                        egui::pos2(cx - 2.5, cy + 4.0),
+                    ]
+                };
+                painter.add(egui::Shape::convex_polygon(pts, tri_col, Stroke::NONE));
+                let text_col = if toggle_hovered { p.accent } else { p.fg };
+                let galley = ui.fonts(|f| {
+                    f.layout_no_wrap(
+                        "Compare all 5 with AI".to_owned(),
+                        egui::FontId::proportional(13.0),
+                        text_col,
+                    )
+                });
+                painter.galley(
+                    egui::pos2(toggle_rect.left() + 18.0, cy - galley.size().y * 0.5),
+                    galley,
+                    text_col,
+                );
+                if toggle_resp.has_focus() {
+                    painter.rect_stroke(
+                        toggle_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(2.0_f32, p.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            if toggle_resp.clicked() {
+                state.tone_comparison.open = !state.tone_comparison.open;
+                if state.tone_comparison.open {
+                    actions.push(UiAction::RefreshStyleAiStatus);
+                } else {
+                    actions.push(UiAction::CancelToneComparison);
+                }
+            }
+
+            if state.tone_comparison.open {
+                ui.add_space(6.0);
+                let edit = ui.add(
+                    TextEdit::multiline(&mut state.tone_comparison.source)
+                        .id(Id::new(TONE_COMPARISON_INPUT_ID))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2)
+                        .hint_text("Paste a short message to compare all five tones"),
+                );
+                if edit.changed() {
+                    state.tone_comparison.clear_results();
+                    actions.push(UiAction::CancelToneComparison);
+                }
+
+                if !view.settings.cleanup {
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "AI cleanup is off — previews show how AI would rewrite if turned on.",
+                            )
+                            .size(12.0)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add_space(6.0);
+                let limit = crate::engine::TONE_COMPARISON_MAX_CHARS;
+                let trimmed_owned = state.tone_comparison.source.trim().to_owned();
+                let over_limit = trimmed_owned.chars().count() > limit;
+                let can_generate =
+                    !state.tone_comparison.running && !trimmed_owned.is_empty() && !over_limit;
+                let has_results = state.tone_comparison.rows.iter().any(Option::is_some);
+                let mut use_sample = false;
+                let mut reset_compare = false;
+
                 ui.horizontal_wrapped(|ui| {
-                    let can_add = !state.new_sample_text.trim().is_empty() && !over_limit;
-                    if widgets::primary_btn(ui, p, "Add Sample", can_add).clicked() {
-                        actions.push(UiAction::StyleAddSample {
-                            category,
-                            text: state.new_sample_text.clone(),
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    use_sample =
+                        widgets::ghost_btn(ui, p, "Use test sample", trimmed_owned.is_empty())
+                            .clicked();
+                    if widgets::primary_btn(ui, p, "Generate all five", can_generate).clicked() {
+                        actions.push(UiAction::StartToneComparison {
+                            source: trimmed_owned.clone(),
                         });
                     }
-                    ui.label(
-                        RichText::new(format!("{char_count}/{MAX_SAMPLE_CHARS} chars"))
-                            .size(12.0)
-                            .color(counter_col),
-                    );
+                    if state.tone_comparison.running {
+                        if widgets::secondary_btn(ui, p, "Cancel", true).clicked() {
+                            reset_compare = true;
+                        }
+                    } else if has_results
+                        && widgets::ghost_btn(ui, p, "Restore examples", true).clicked()
+                    {
+                        reset_compare = true;
+                    }
                 });
 
-                // Optional 1-click import from recent matching History dictation
-                if let Some(recent_text) = find_importable_history_sample(view, category, &samples) {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("From recent history:")
-                                .size(11.5)
-                                .color(p.faint),
-                        );
-                        let preview = if recent_text.chars().count() > 48 {
-                            format!(
-                                "“{}…”",
-                                recent_text.chars().take(47).collect::<String>()
-                            )
+                if use_sample || reset_compare {
+                    state.tone_comparison.clear_results();
+                    actions.push(UiAction::CancelToneComparison);
+                    if use_sample {
+                        state.tone_comparison.source =
+                            "I'll send the notes after lunch. Please take a look when you have time."
+                                .into();
+                        edit.request_focus();
+                    }
+                }
+
+                ui.add_space(4.0);
+                let hint = if over_limit {
+                    format!("Keep your sample to {limit} characters or fewer.")
+                } else if let Some(status) = &state.tone_comparison.status {
+                    status.clone()
+                } else {
+                    let ai = super::settings::resolve_active_ai_summary(view);
+                    format!("{} · {} · {}", ai.model_label, ai.backend_tag, ai.status_label)
+                };
+                ui.add(Label::new(RichText::new(hint).size(12.0).color(p.muted)).wrap());
+
+                ui.add_space(6.0);
+                let drawer_source = {
+                    let t = state.tone_comparison.source.trim();
+                    if t.is_empty() {
+                        default_style_preview_input(category)
+                    } else {
+                        t
+                    }
+                };
+
+                for (idx, level) in StyleLevel::ALL.into_iter().enumerate() {
+                    widgets::hline_soft(ui, p);
+                    let selected = cfg.level == level;
+                    let level_lbl = level.display_label();
+                    let (low, drop, keep) = level_preset(level);
+                    let preset_cfg = CategoryStyleConfig {
+                        category,
+                        level,
+                        auto_cleanup: if view.settings.cleanup {
+                            AutoCleanupLevel::Light
                         } else {
-                            format!("“{recent_text}”")
-                        };
-                        if widgets::ghost_btn(ui, p, &format!("Use {preview}"), true).clicked() {
+                            cfg.auto_cleanup
+                        },
+                        lowercase_start: low,
+                        drop_trailing_period: drop,
+                        keep_contractions: keep,
+                    };
+                    let det_preview = apply_deterministic_style(drawer_source, &preset_cfg);
+
+                    let row = Frame::default()
+                        .fill(if selected {
+                            blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.10 })
+                        } else {
+                            p.surface
+                        })
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (mark, _) =
+                                    ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+                                ui.painter().circle_stroke(
+                                    mark.center(),
+                                    5.5,
+                                    Stroke::new(1.0_f32, p.muted),
+                                );
+                                if selected {
+                                    ui.painter().circle_filled(mark.center(), 3.4, p.accent);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    vec2(82.0, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(82.0);
+                                        ui.label(
+                                            RichText::new(level_lbl)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.fg),
+                                        );
+                                    },
+                                );
+                                let sample_width = ui.available_width().max(0.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(sample_width, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(sample_width);
+                                        ui.set_max_width(sample_width);
+                                        let (text, warning, color): (&str, Option<&str>, Color32) =
+                                            match &state.tone_comparison.rows[idx] {
+                                                Some(Ok(result)) => (
+                                                    result.text.as_str(),
+                                                    result.warning.as_deref(),
+                                                    p.fg,
+                                                ),
+                                                Some(Err(err)) => (err.as_str(), None, p.muted),
+                                                None if state.tone_comparison.running => {
+                                                    ("Waiting for result…", None, p.muted)
+                                                }
+                                                None => (det_preview.as_str(), None, p.fg),
+                                            };
+                                        ui.add(
+                                            Label::new(RichText::new(text).size(12.5).color(color))
+                                                .wrap(),
+                                        );
+                                        if let Some(warning) = warning {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(warning)
+                                                        .size(12.0)
+                                                        .color(p.amber),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                    let hit = ui
+                        .interact(
+                            row.response.rect,
+                            Id::new(("tone_comparison_row", level.id())),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    hit.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::RadioButton,
+                            ui.is_enabled(),
+                            selected,
+                            level_lbl,
+                        )
+                    });
+                    if hit.has_focus() {
+                        ui.painter().rect_stroke(
+                            row.response.rect,
+                            CornerRadius::same(4),
+                            Stroke::new(2.0_f32, p.accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if hit.clicked() && (!selected || switches_custom) {
+                        actions.push(UiAction::StyleSetLevel { category, level });
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Level segmented bar (D3, D9)
+        let level_labels = StyleLevel::ALL.map(StyleLevel::display_label);
+        let level_tips_owned = StyleLevel::ALL.map(|lvl| {
+            if lvl == cfg.level && switches_custom {
+                format!(
+                    "{} · Click again to reset Fine-tune switches",
+                    lvl.instruction()
+                )
+            } else {
+                lvl.instruction().to_owned()
+            }
+        });
+        let level_tips = level_tips_owned.each_ref().map(String::as_str);
+        let sel_level_idx = StyleLevel::ALL
+            .iter()
+            .position(|&l| l == cfg.level)
+            .unwrap_or(2);
+        let level_res = widgets::segmented(
+            ui,
+            p,
+            "style_level_seg",
+            &level_labels,
+            Some(&level_tips),
+            sel_level_idx,
+            true,
+            true,
+        );
+        let next_hovered = level_res.hovered.map(|i| StyleLevel::ALL[i]);
+        if next_hovered != prev_hovered {
+            ui.ctx().data_mut(|d| d.insert_temp(hover_id, next_hovered));
+            ui.ctx().request_repaint();
+        }
+        if let Some(idx) = level_res.clicked {
+            let level = StyleLevel::ALL[idx];
+            if level != cfg.level || switches_custom {
+                actions.push(UiAction::StyleSetLevel { category, level });
+            }
+        }
+    });
+    view.tour_registry
+        .register("style.cards", cards_scope.response.rect);
+    view.tour_registry
+        .register("settings.dictation_tone", cards_scope.response.rect);
+
+    ui.add_space(12.0);
+
+    // 3. Fine-tune disclosure (D4, D5)
+    let mut fine_tune_body_toggled = false;
+    widgets::frame_titled_disclosure(
+        ui,
+        p,
+        "style_fine_tune",
+        "Fine-tune",
+        None,
+        &mut state.fine_tune_open,
+        |ui, open| {
+            if !open {
+                let summary_resp = ui
+                    .add(
+                        Label::new(
+                            RichText::new("Casing, punctuation, contractions, and filler words")
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .wrap()
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if summary_resp.clicked() {
+                    fine_tune_body_toggled = true;
+                }
+                return;
+            }
+
+            let lower_locked = cfg.level == StyleLevel::VeryCasual;
+            let drop_locked_ex = cfg.level == StyleLevel::Excited;
+            let drop_locked = lower_locked || drop_locked_ex;
+
+            let mut lower = if lower_locked { true } else { cfg.lowercase_start };
+            let mut drop_dot = if lower_locked {
+                true
+            } else if drop_locked_ex {
+                false
+            } else {
+                cfg.drop_trailing_period
+            };
+            let mut keep_c = cfg.keep_contractions;
+            let mut flags_changed = false;
+
+            widgets::grouped_pref_row(
+                ui,
+                p,
+                "Lowercase first letter",
+                Some(if lower_locked {
+                    "Set by Very casual"
+                } else {
+                    "\"sounds good\" instead of \"Sounds good\""
+                }),
+                None,
+                if lower_locked { p.amber } else { p.muted },
+                |ui| {
+                    let resp = ui
+                        .add_enabled_ui(!lower_locked, |ui| widgets::pill_toggle(ui, p, &mut lower))
+                        .inner;
+                    if !lower_locked && resp.changed() {
+                        flags_changed = true;
+                    }
+                },
+            );
+
+            widgets::hline_soft(ui, p);
+
+            widgets::grouped_pref_row(
+                ui,
+                p,
+                "Drop final period",
+                Some(if lower_locked {
+                    "Set by Very casual"
+                } else if drop_locked_ex {
+                    "Replaced with ! by Excited"
+                } else {
+                    "On short one-line messages"
+                }),
+                None,
+                if drop_locked { p.amber } else { p.muted },
+                |ui| {
+                    let resp = ui
+                        .add_enabled_ui(!drop_locked, |ui| {
+                            widgets::pill_toggle(ui, p, &mut drop_dot)
+                        })
+                        .inner;
+                    if !drop_locked && resp.changed() {
+                        flags_changed = true;
+                    }
+                },
+            );
+
+            widgets::hline_soft(ui, p);
+
+            widgets::grouped_pref_row(
+                ui,
+                p,
+                "Keep contractions",
+                Some("I'll, can't, we're"),
+                None,
+                p.muted,
+                |ui| {
+                    if widgets::pill_toggle(ui, p, &mut keep_c).changed() {
+                        flags_changed = true;
+                    }
+                },
+            );
+
+            if flags_changed {
+                actions.push(UiAction::StyleSetFlags {
+                    category,
+                    lowercase_start: lower,
+                    drop_trailing_period: drop_dot,
+                    keep_contractions: keep_c,
+                });
+            }
+
+            widgets::hline_soft(ui, p);
+
+            let (filler_sub, filler_col, filler_sel, filler_enabled) = if view.settings.cleanup {
+                ("Handled by AI cleanup", p.amber, 1usize, false)
+            } else {
+                (
+                    "Only applies when AI cleanup is off",
+                    p.muted,
+                    usize::from(cfg.auto_cleanup != AutoCleanupLevel::None),
+                    true,
+                )
+            };
+            widgets::grouped_pref_row(
+                ui,
+                p,
+                "Filler words (um, uh)",
+                Some(filler_sub),
+                None,
+                filler_col,
+                |ui| {
+                    let res = widgets::segmented(
+                        ui,
+                        p,
+                        "style_filler_words",
+                        &["Keep", "Remove"],
+                        None,
+                        filler_sel,
+                        false,
+                        filler_enabled,
+                    );
+                    if let Some(idx) = res.clicked.filter(|&i| filler_enabled && i != filler_sel) {
+                        actions.push(UiAction::StyleSetAutoCleanup {
+                            category,
+                            level: if idx == 0 {
+                                AutoCleanupLevel::None
+                            } else {
+                                AutoCleanupLevel::Light
+                            },
+                        });
+                    }
+                },
+            );
+        },
+    );
+    if fine_tune_body_toggled {
+        state.fine_tune_open = !state.fine_tune_open;
+    }
+
+    ui.add_space(12.0);
+
+    // 4. Writing samples (D6, collapsed behind disclosure for 480x760 Compact fit)
+    let samples = view.style_profile.samples_for(category);
+    let samples_badge = format!("{} of {}", samples.len(), MAX_SAMPLES_PER_CATEGORY);
+    let mut samples_body_toggled = false;
+
+    widgets::frame_titled_disclosure(
+        ui,
+        p,
+        "style_writing_samples",
+        "Writing samples",
+        Some(&samples_badge),
+        &mut state.samples_open,
+        |ui, open| {
+            if !open {
+                let summary = match samples.len() {
+                    0 => "Add short examples of how you write in this context".to_owned(),
+                    1 => "1 saved sample".to_owned(),
+                    n => format!("{n} saved samples"),
+                };
+                let summary_resp = ui
+                    .add(
+                        Label::new(RichText::new(summary).size(12.0).color(p.muted))
+                            .wrap()
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if summary_resp.clicked() {
+                    samples_body_toggled = true;
+                }
+                return;
+            }
+
+            if samples.is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Add a few messages you wrote yourself. Draftr matches their casing and punctuation, never their content.",
+                        )
+                        .size(12.5)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+            } else {
+                for (idx, sample) in samples.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    Frame::default()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    if close_icon_btn(ui, p, "Delete writing sample").clicked() {
+                                        actions.push(UiAction::StyleRemoveSample(sample.id));
+                                    }
+                                    let text_w = (ui.available_width() - 6.0).max(100.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(text_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(text_w);
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&sample.text)
+                                                        .size(12.8)
+                                                        .color(p.fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} chars",
+                                                    sample.text.chars().count()
+                                                ))
+                                                .size(12.0)
+                                                .color(p.faint),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        });
+                }
+                ui.add_space(10.0);
+            }
+
+            if samples.len() < MAX_SAMPLES_PER_CATEGORY {
+                let recent_sample = find_importable_history_sample(view, category, &samples);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    let import_btn = widgets::primary_btn(
+                        ui,
+                        p,
+                        "Use a recent dictation",
+                        recent_sample.is_some(),
+                    )
+                    .on_disabled_hover_text("No recent dictation from this kind of app yet");
+                    if let Some(recent_text) = recent_sample {
+                        if import_btn.clicked() {
                             actions.push(UiAction::StyleImportSampleFromHistory {
                                 category,
                                 text: recent_text,
                             });
                         }
+                    }
+                    if widgets::secondary_btn(ui, p, "Paste your own", true).clicked() {
+                        state.paste_open = !state.paste_open;
+                    }
+                });
+
+                if state.paste_open {
+                    ui.add_space(8.0);
+                    let char_count = state.new_sample_text.chars().count();
+                    let over_limit = char_count > MAX_SAMPLE_CHARS;
+                    let counter_col = if over_limit {
+                        p.rec
+                    } else if char_count > 360 {
+                        p.amber
+                    } else {
+                        p.muted
+                    };
+
+                    ui.add(
+                        TextEdit::multiline(&mut state.new_sample_text)
+                            .id(Id::new(STYLE_SAMPLE_ID))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .hint_text(
+                                "Paste a short message, email, or reply you wrote (<= 400 chars)…",
+                            ),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        let can_add = !state.new_sample_text.trim().is_empty() && !over_limit;
+                        if widgets::primary_btn(ui, p, "Add sample", can_add).clicked() {
+                            actions.push(UiAction::StyleAddSample {
+                                category,
+                                text: state.new_sample_text.clone(),
+                            });
+                        }
+                        ui.label(
+                            RichText::new(format!("{char_count}/{MAX_SAMPLE_CHARS} chars"))
+                                .size(12.0)
+                                .color(counter_col),
+                        );
                     });
                 }
-            });
-    } else {
-        ui.add(Label::new(RichText::new(
-            "You have reached the 5-sample limit for this context. Remove one above to add another.",
-        ).size(12.2).color(p.muted)).wrap());
+            } else {
+                ui.add(
+                    Label::new(
+                        RichText::new("5 of 5. Remove one to add another.")
+                            .size(12.2)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        },
+    );
+    if samples_body_toggled {
+        state.samples_open = !state.samples_open;
     }
+    if let Some(err) = &state.error {
+        ui.add_space(6.0);
+        ui.add(Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+    }
+}
 
-    ui.add_space(6.0);
-    ui.label(RichText::new("Formatting preferences").strong().color(p.fg));
-    let mut lower = cfg.lowercase_start;
-    let mut drop_dot = cfg.drop_trailing_period;
-    let mut keep_contractions = cfg.keep_contractions;
-    for (label, help, value) in [
-        ("Lowercase start", "Prefer a lowercase start. Very casual tone already does this.", &mut lower),
-        ("Drop trailing period", "Prefer omitting the final period on short, single-line replies.", &mut drop_dot),
-        ("Keep contractions", "Prefer forms like “don’t.” Formal tone can expand common contractions when this is off.", &mut keep_contractions),
-    ] {
-        ui.horizontal(|ui| {
-            let label = ui.label(RichText::new(label).color(p.fg)).on_hover_text(help);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::pill_toggle(ui, p, value).labelled_by(label.id).on_hover_text(help);
-            });
-        });
-    }
-    if (lower, drop_dot, keep_contractions)
-        != (cfg.lowercase_start, cfg.drop_trailing_period, cfg.keep_contractions)
-    {
-        actions.push(UiAction::StyleSetFlags {
-            category,
-            lowercase_start: lower,
-            drop_trailing_period: drop_dot,
-            keep_contractions,
-        });
-    }
+/// Render App exceptions card inside Settings › Voice & AI Section 2 (D1, D8).
+pub(super) fn render_app_exceptions_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut StyleUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    widgets::frame_titled_help(
+        ui,
+        p,
+        "App exceptions",
+        None,
+        Some("Give one app its own AI tone. Applies when AI cleanup is on."),
+        false,
+        |ui| {
+            if !view.settings.cleanup {
+                ui.add(
+                    Label::new(
+                        RichText::new("Paused while AI cleanup is off")
+                            .size(12.0)
+                            .color(p.amber),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                widgets::hline_soft(ui, p);
+            }
 
-    widgets::hline_soft(ui, p);
-    let choices = [
-        (AutoCleanupLevel::None, "None"),
-        (AutoCleanupLevel::Light, "Light"),
-        (AutoCleanupLevel::Medium, "Medium"),
-    ];
-    let current = match cfg.auto_cleanup {
-        AutoCleanupLevel::None => "None",
-        AutoCleanupLevel::Light => "Light",
-        AutoCleanupLevel::Medium => "Medium",
-    };
-    let detail = "Applies during basic formatting. None skips this step. Light checks for fillers such as “um” and “uh.” Medium also checks for spoken corrections, which earlier cleanup may already handle.";
-    ui.horizontal(|ui| {
-        widgets::label_with_help(ui, p, "Auto Cleanup Level", 13.0, false, Some(detail));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut level = cfg.auto_cleanup;
-            let cleanup = widgets::bounded_combo(
-                ui, "writing_preferences_cleanup", current, None, 96.0, |ui| {
-                    for (choice, label) in choices {
-                        ui.selectable_value(&mut level, choice, label);
+            let mut auto_tone = view.settings.auto_app_tone;
+            widgets::grouped_pref_row(
+                ui,
+                p,
+                "Auto-match by app",
+                Some("Auto-detect tone for apps without a custom rule below (custom rules always apply)"),
+                None,
+                p.muted,
+                |ui| {
+                    if widgets::pill_toggle(ui, p, &mut auto_tone).changed() {
+                        actions.push(UiAction::SetAutoAppTone(auto_tone));
                     }
                 },
             );
-            cleanup.response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::ComboBox, ui.is_enabled(), format!("Auto Cleanup Level, {current}"),
-                )
-            });
-            if level != cfg.auto_cleanup {
-                actions.push(UiAction::StyleSetAutoCleanup { category, level });
+
+            let rules = &view.settings.app_tone_rules;
+            if rules.is_empty() {
+                widgets::hline_soft(ui, p);
+                ui.add_space(6.0);
+                let empty_msg = if view.settings.auto_app_tone {
+                    "No custom app rules. Built-in app matching also picks an AI tone for recognized apps (Slack, Outlook, VS Code…); all apps still use their context above."
+                } else {
+                    "No custom app rules. Every app follows its context above."
+                };
+                ui.add(Label::new(RichText::new(empty_msg).size(12.2).color(p.muted)).wrap());
+                ui.add_space(6.0);
+            } else {
+                for (idx, rule) in rules.iter().enumerate() {
+                    widgets::hline_soft(ui, p);
+                    let ctx_cat = StyleCategory::from_app(&rule.app, None);
+                    let ctx_level = view.style_profile.config_for(ctx_cat).level;
+                    let (sub, sub_col) = if is_browser_app(&rule.app) {
+                        (
+                            "Browser-wide rule (overrides web apps across contexts)".to_owned(),
+                            p.muted,
+                        )
+                    } else if view.settings.cleanup
+                        && app_tone_conflicts_with_level(rule.tone, ctx_level)
+                    {
+                        (
+                            format!(
+                                "{} context · {} — AI tone and context level disagree; the AI gets both.",
+                                ctx_cat.short_label(),
+                                ctx_level.display_label()
+                            ),
+                            p.amber,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "{} context · {}",
+                                ctx_cat.short_label(),
+                                ctx_level.display_label()
+                            ),
+                            p.muted,
+                        )
+                    };
+                    let app_name = &rule.app;
+                    widgets::grouped_pref_row(
+                        ui,
+                        p,
+                        app_name,
+                        Some(&sub),
+                        None,
+                        sub_col,
+                        |ui| {
+                            let row_w = 186.0_f32.min(ui.available_width().max(116.0));
+                            ui.allocate_ui_with_layout(
+                                vec2(row_w, 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let combo_w = (row_w - 36.0).max(80.0);
+                                    let mut selected_tone = rule.tone;
+                                    let cur_lbl = tone_preset_ui_label(selected_tone);
+                                    let mut changed = false;
+                                    widgets::bounded_combo(
+                                        ui,
+                                        ("app_tone_row", idx),
+                                        cur_lbl,
+                                        Some(cur_lbl),
+                                        combo_w,
+                                        |ui| {
+                                            for &preset in &TonePreset::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut selected_tone,
+                                                        preset,
+                                                        tone_preset_ui_label(preset),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        },
+                                    );
+                                    if changed && selected_tone != rule.tone {
+                                        actions.push(UiAction::UpdateAppToneRule {
+                                            index: idx,
+                                            tone: selected_tone,
+                                        });
+                                    }
+                                    if remove_icon_btn_28(
+                                        ui,
+                                        p,
+                                        Id::new(("app_tone_remove", idx)),
+                                        &format!("Remove {app_name}"),
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::DeleteAppToneRule(idx));
+                                    }
+                                },
+                            );
+                        },
+                    );
+                }
             }
-        });
-    });
+
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+
+            // Inline Add row
+            let mut submit_add = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let avail = ui.available_width();
+                let input_w = if avail >= 380.0 {
+                    (avail - 206.0).clamp(130.0, 260.0)
+                } else {
+                    avail.max(120.0)
+                };
+                let app_resp = ui.add(
+                    TextEdit::singleline(&mut state.exception_app_input)
+                        .desired_width(input_w)
+                        .hint_text("App name, e.g. Slack"),
+                );
+                if app_resp.changed() {
+                    state.exception_error = None;
+                }
+                if app_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !state.exception_app_input.trim().is_empty()
+                {
+                    submit_add = true;
+                }
+
+                let tone_lbl = tone_preset_ui_label(state.exception_tone);
+                widgets::bounded_combo(
+                    ui,
+                    "style_exception_tone_add",
+                    tone_lbl,
+                    Some(tone_lbl),
+                    120.0,
+                    |ui| {
+                        for &preset in &TonePreset::ALL {
+                            ui.selectable_value(
+                                &mut state.exception_tone,
+                                preset,
+                                tone_preset_ui_label(preset),
+                            );
+                        }
+                    },
+                );
+
+                if widgets::primary_btn(
+                    ui,
+                    p,
+                    "Add",
+                    !state.exception_app_input.trim().is_empty(),
+                )
+                .clicked()
+                {
+                    submit_add = true;
+                }
+            });
+
+            if submit_add {
+                actions.push(UiAction::AddAppToneRule {
+                    app: state.exception_app_input.clone(),
+                    tone: state.exception_tone,
+                    source: ToneRuleSource::Style,
+                });
+            }
+
+            if is_browser_app(&state.exception_app_input) {
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Applies to all websites inside this browser.")
+                            .size(12.0)
+                            .color(p.amber),
+                    )
+                    .wrap(),
+                );
+            }
+
+            let recent = recent_apps_without_rule(view);
+            if !recent.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.label(RichText::new("Recent apps").size(12.0).color(p.muted));
+                    for app_name in &recent {
+                        let active = state.exception_app_input.eq_ignore_ascii_case(app_name);
+                        if filter_chip(ui, p, app_name, None, None, active).clicked() {
+                            state.exception_app_input = app_name.clone();
+                            state.exception_error = None;
+                        }
+                    }
+                });
+            }
+
+            if let Some(err) = state.exception_error.as_deref().filter(|s| !s.is_empty()) {
+                ui.add_space(6.0);
+                ui.add(Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+            }
+        },
+    );
 }
 
 fn find_importable_history_sample(
@@ -1493,18 +2615,126 @@ mod tests {
     }
 
     #[test]
-    fn tone_examples_use_distinct_wording_in_each_context() {
+    fn style_preview_inputs_proof_diff_and_example_apps_are_honest() {
+        use crate::style_profile::{apply_deterministic_style, level_preset, AutoCleanupLevel, CategoryStyleConfig};
+
+        // 1. All 13 example apps map back to their own StyleCategory via StyleCategory::from_app.
+        let mut total_apps = 0usize;
         for category in StyleCategory::ALL {
-            let examples: std::collections::HashSet<_> = StyleLevel::ALL
-                .into_iter()
-                .map(|level| {
-                    style_level_example(category, level)
-                        .to_lowercase()
-                        .replace(|c: char| !c.is_alphanumeric(), "")
-                })
-                .collect();
-            assert_eq!(examples.len(), StyleLevel::ALL.len(), "{}", category.label());
+            let apps = style_category_example_apps(category);
+            assert!(!apps.is_empty(), "{} must list example apps", category.label());
+            total_apps += apps.len();
+            for &app in apps {
+                assert_eq!(
+                    StyleCategory::from_app(app, None),
+                    category,
+                    "example app {app:?} did not map back to {:?}",
+                    category
+                );
+            }
         }
+        assert_eq!(total_apps, 13, "expected 13 total example apps across 5 categories");
+
+        // 2. All 5 default_style_preview_input strings strip " um " cleanly without mangling commas
+        //    and change visibly across levels and switches.
+        for category in StyleCategory::ALL {
+            let input = default_style_preview_input(category);
+            assert!(input.contains(" um "), "{:?} input must contain bare ' um ': {input}", category);
+
+            let make_cfg = |level: StyleLevel, auto_cleanup: AutoCleanupLevel| {
+                let (lowercase_start, drop_trailing_period, keep_contractions) = level_preset(level);
+                CategoryStyleConfig {
+                    category,
+                    level,
+                    auto_cleanup,
+                    lowercase_start,
+                    drop_trailing_period,
+                    keep_contractions,
+                }
+            };
+
+            let neutral_keep_um = apply_deterministic_style(input, &make_cfg(StyleLevel::Neutral, AutoCleanupLevel::None));
+            let neutral_strip_um = apply_deterministic_style(input, &make_cfg(StyleLevel::Neutral, AutoCleanupLevel::Light));
+            assert!(neutral_keep_um.contains("um"), "{:?} None must keep 'um'", category);
+            assert!(!neutral_strip_um.to_ascii_lowercase().contains(" um "), "{:?} Light must strip ' um '", category);
+            assert!(!neutral_strip_um.contains(",,"), "{:?} must not mangle commas: {neutral_strip_um}", category);
+            assert!(!neutral_strip_um.contains(" ,"), "{:?} must not leave stray comma spacing: {neutral_strip_um}", category);
+
+            let vc = apply_deterministic_style(input, &make_cfg(StyleLevel::VeryCasual, AutoCleanupLevel::Light));
+            let casual = apply_deterministic_style(input, &make_cfg(StyleLevel::Casual, AutoCleanupLevel::Light));
+            let formal = apply_deterministic_style(input, &make_cfg(StyleLevel::Formal, AutoCleanupLevel::Light));
+            let excited = apply_deterministic_style(input, &make_cfg(StyleLevel::Excited, AutoCleanupLevel::Light));
+
+            assert_ne!(vc, casual, "{:?}: VeryCasual vs Casual must differ", category);
+            assert_ne!(casual, neutral_strip_um, "{:?}: Casual vs Neutral must differ", category);
+            assert_ne!(neutral_strip_um, formal, "{:?}: Neutral vs Formal must differ", category);
+            assert_ne!(neutral_strip_um, excited, "{:?}: Neutral vs Excited must differ", category);
+            assert!(excited.ends_with('!'), "{:?}: Excited must end with '!': {excited}", category);
+
+            // lowercase_start = true at Neutral produces lowercase preview.
+            let mut neutral_lower = make_cfg(StyleLevel::Neutral, AutoCleanupLevel::Light);
+            neutral_lower.lowercase_start = true;
+            let lower_out = apply_deterministic_style(input, &neutral_lower);
+            assert!(
+                lower_out.chars().next().is_some_and(char::is_lowercase),
+                "{:?}: lowercase_start at Neutral must lowercase start: {lower_out}",
+                category
+            );
+        }
+
+        // 3. compute_proof_diff coalesces "I'll" -> "I will", detects bare "um" -> "(removed)",
+        //    casing and period changes, and populates extra_count past 3 pairs.
+        let other_input = default_style_preview_input(StyleCategory::Other);
+        let formal_other = apply_deterministic_style(
+            other_input,
+            &CategoryStyleConfig {
+                category: StyleCategory::Other,
+                level: StyleLevel::Formal,
+                auto_cleanup: AutoCleanupLevel::Light,
+                lowercase_start: false,
+                drop_trailing_period: false,
+                keep_contractions: false,
+            },
+        );
+        let diff = compute_proof_diff(other_input, &formal_other);
+        assert_eq!(
+            diff.pairs,
+            vec![
+                ("I'll".to_owned(), "I will".to_owned()),
+                ("um".to_owned(), "(removed)".to_owned()),
+            ]
+        );
+        assert_eq!(diff.extra_count, 0);
+        assert!(diff.words.iter().any(|(w, c)| w == "I" && *c));
+        assert!(diff.words.iter().any(|(w, c)| w == "will" && *c));
+        assert!(diff.words.iter().any(|(w, c)| w == "Sounds" && !*c));
+
+        // Four distinct changes: casing ("Sounds"->"sounds"), contraction ("I'll"->"I will"),
+        // filler ("um"->"(removed)"), and period drop ("lunch."->"lunch") -> 3 pairs + extra_count == 1.
+        let four_changes = apply_deterministic_style(
+            other_input,
+            &CategoryStyleConfig {
+                category: StyleCategory::Other,
+                level: StyleLevel::VeryCasual,
+                auto_cleanup: AutoCleanupLevel::Light,
+                lowercase_start: true,
+                drop_trailing_period: true,
+                keep_contractions: false,
+            },
+        );
+        let diff4 = compute_proof_diff(other_input, &four_changes);
+        assert_eq!(diff4.pairs.len(), 3);
+        assert_eq!(diff4.extra_count, 1);
+        assert_eq!(diff4.pairs[0], ("Sounds".to_owned(), "sounds".to_owned()));
+        assert_eq!(diff4.pairs[1], ("I'll".to_owned(), "I will".to_owned()));
+        assert_eq!(diff4.pairs[2], ("um".to_owned(), "(removed)".to_owned()));
+        assert!(diff4.words.iter().any(|(w, c)| w == "lunch" && *c));
+
+        // Unchanged text yields zero pairs and zero highlighted words.
+        let unchanged = compute_proof_diff("Hello world.", "Hello world.");
+        assert!(unchanged.pairs.is_empty());
+        assert_eq!(unchanged.extra_count, 0);
+        assert!(unchanged.words.iter().all(|(_, c)| !*c));
     }
 
     #[test]
@@ -1530,6 +2760,18 @@ mod tests {
                 "{}: diff removed fg vs fill = {cr_rem:.2} (< 4.5)",
                 theme.label()
             );
+            for (bg_name, bg) in [
+                ("bg", p.bg),
+                ("surface", p.surface),
+                ("card_composite_bg", p.card_composite_bg()),
+            ] {
+                let cr_amber = contrast(p.amber, bg);
+                assert!(
+                    cr_amber >= 4.5,
+                    "{}: p.amber on {bg_name} = {cr_amber:.2} (< 4.5)",
+                    theme.label()
+                );
+            }
         }
     }
 
@@ -1671,7 +2913,8 @@ mod tests {
                         tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
                         render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                         render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
-                        render_writing_preferences(ui, &p, &view, StyleCategory::Other, &mut style_ui, &mut actions);
+                        render_style_tone_and_preferences(ui, &p, &view, &mut style_ui, &mut actions);
+                        render_app_exceptions_card(ui, &p, &view, &mut style_ui, &mut actions);
                     });
                 },
             );
@@ -1683,6 +2926,14 @@ mod tests {
             assert!(
                 tour_registry.rect_of("dictionary.add").is_some(),
                 "dictionary.add tour anchor missing at width={width}"
+            );
+            assert!(
+                tour_registry.rect_of("style.cards").is_some(),
+                "style.cards tour anchor missing at width={width}"
+            );
+            assert!(
+                tour_registry.rect_of("settings.dictation_tone").is_some(),
+                "settings.dictation_tone tour anchor missing at width={width}"
             );
         }
 
@@ -1763,5 +3014,450 @@ mod tests {
         );
         assert!(tour_registry.rect_of("transforms.grid").is_some());
         assert!(tour_registry.rect_of("dictionary.add").is_some());
+    }
+
+    fn render_style_for_test(
+        ui: &mut Ui,
+        p: &Palette,
+        view: &UiView<'_>,
+        state: &mut StyleUiState,
+        actions: &mut Vec<UiAction>,
+    ) {
+        widgets::frame_titled(ui, p, "AI rewording", None, false, |ui| {
+            render_ai_rewording_row(ui, p, view, "style_ai_rewording", actions);
+        });
+        ui.add_space(12.0);
+        render_style_tone_and_preferences(ui, p, view, state, actions);
+        ui.add_space(12.0);
+        render_app_exceptions_card(ui, p, view, state, actions);
+    }
+
+    #[test]
+    fn style_screen_honesty_locks_compare_drawer_and_app_exceptions_work_across_widths() {
+        use crate::app_tone::AppToneRule;
+        use crate::style_profile::StyleProfileStore;
+        use eframe::egui::{pos2, Event, Modifiers};
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let snap = Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: "Ready".into(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        // Test helper to run render_style_for_test and collect texts + actions.
+        let run_style = |settings: &Settings,
+                         style_profile: &StyleProfileStore,
+                         state: &mut StyleUiState,
+                         width: f32,
+                         events: Vec<Event>| {
+            tour_registry.begin_frame();
+            let mut actions = Vec::new();
+            let view = UiView {
+                page: Page::Settings,
+                settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: false,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 1.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &stores.unified_tasks,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(width, 1600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_style_for_test(ui, &p, &view, state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes
+                .iter()
+                .for_each(|c| collect_texts(&c.shape, &mut texts));
+            (texts, actions)
+        };
+
+        let click_at = |settings: &Settings,
+                        style_profile: &StyleProfileStore,
+                        state: &mut StyleUiState,
+                        width: f32,
+                        pos: egui::Pos2| {
+            let _ = run_style(
+                settings,
+                style_profile,
+                state,
+                width,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            run_style(
+                settings,
+                style_profile,
+                state,
+                width,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            )
+            .1
+        };
+
+        // 1. Wide & Compact layout checks, missing-glyph guard, AI-cleanup-ON footnote, and [Tone ▾] [×] order.
+        let mut settings_on = Settings {
+            cleanup: true,
+            app_tone_rules: vec![AppToneRule {
+                app: "Slack".into(),
+                tone: TonePreset::Polished,
+            }],
+            ..Settings::default()
+        };
+        let mut profile = StyleProfileStore::default();
+        profile.config_for_mut(StyleCategory::WorkMessages).level = StyleLevel::Casual;
+        let mut state = StyleUiState {
+            fine_tune_open: true,
+            ..Default::default()
+        };
+
+        for width in [900.0_f32, 480.0_f32] {
+            let (texts, _) = run_style(&settings_on, &profile, &mut state, width, Vec::new());
+            let joined: String = texts
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(tour_registry.rect_of("style.cards").is_some());
+            assert!(tour_registry.rect_of("settings.dictation_tone").is_some());
+            assert!(!joined.contains("Auto Cleanup Level"));
+            assert!(joined.contains("Fine-tune"));
+            assert!(joined.contains("Previews instant local formatting; AI rewording also applies when dictating."));
+            assert!(joined.contains("Handled by AI cleanup"));
+            assert!(joined.contains("AI tone and context level disagree; the AI gets both."));
+            for (t, _) in &texts {
+                assert!(
+                    !t.contains('\u{25b8}') && !t.contains('\u{25be}') && !t.contains('\u{2713}'),
+                    "Unexpected missing-glyph unicode at width={width}: {t:?}"
+                );
+            }
+
+            // App exception row keeps [Tone ▾] [×] left-to-right order (combo left of remove button).
+            let tone_rect = texts
+                .iter()
+                .find(|(t, _)| t == "Polished")
+                .map(|(_, r)| *r)
+                .expect("App exception tone combo must render");
+            let remove_rect = ctx
+                .read_response(Id::new(("app_tone_remove", 0usize)))
+                .map(|r| r.rect)
+                .expect("App exception remove button response must exist");
+            assert!(
+                tone_rect.right() < remove_rect.left(),
+                "App exception row must keep [Tone ▾] left of [×] at width={width}: tone={tone_rect:?}, remove={remove_rect:?}"
+            );
+        }
+
+        // 2. Compare all 5 with AI drawer open/close lifecycle, deterministic preview, running disable, and click select.
+        let (texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let drawer_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Compare all 5 with AI")
+            .map(|(_, r)| r.center())
+            .expect("Drawer header must render");
+        let open_actions = click_at(&settings_on, &profile, &mut state, 900.0, drawer_pos);
+        assert!(state.tone_comparison.open);
+        assert!(open_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::RefreshStyleAiStatus)));
+
+        // Deterministic preview appears before AI runs.
+        let (open_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let open_joined: String = open_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(open_joined.contains("sounds good, I'll follow up after lunch"));
+        assert!(open_joined.contains("Sounds good, I will follow up after lunch."));
+
+        // Clicking a drawer row selects that level.
+        let formal_pos = open_texts
+            .iter()
+            .find(|(t, _)| t == "Formal")
+            .map(|(_, r)| r.center())
+            .expect("Formal drawer row must render");
+        let pick_actions = click_at(&settings_on, &profile, &mut state, 900.0, formal_pos);
+        assert!(pick_actions.iter().any(|a| matches!(
+            a,
+            UiAction::StyleSetLevel {
+                category: StyleCategory::Other,
+                level: StyleLevel::Formal
+            }
+        )));
+
+        // While running, Generate all five is disabled.
+        state.tone_comparison.source = "Please check this update.".into();
+        state.tone_comparison.running = true;
+        let (running_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let gen_pos = running_texts
+            .iter()
+            .find(|(t, _)| t == "Generate all five")
+            .map(|(_, r)| r.center())
+            .expect("Generate all five must render while running");
+        let gen_actions = click_at(&settings_on, &profile, &mut state, 900.0, gen_pos);
+        assert!(
+            !gen_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::StartToneComparison { .. })),
+            "Generate all five must be disabled while running"
+        );
+        state.tone_comparison.running = false;
+
+        // Closing drawer emits CancelToneComparison.
+        let (open_texts2, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let drawer_pos2 = open_texts2
+            .iter()
+            .find(|(t, _)| t == "Compare all 5 with AI")
+            .map(|(_, r)| r.center())
+            .unwrap();
+        let close_actions = click_at(&settings_on, &profile, &mut state, 900.0, drawer_pos2);
+        assert!(!state.tone_comparison.open);
+        assert!(close_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::CancelToneComparison)));
+
+        // 3. Forced locks at VeryCasual and Excited suppress StyleSetFlags on toggle click.
+        state.tone_comparison.open = false;
+        for forced_level in [StyleLevel::VeryCasual, StyleLevel::Excited] {
+            profile.config_for_mut(StyleCategory::Other).level = forced_level;
+            profile.config_for_mut(StyleCategory::Other).normalize_forced_flags();
+            let (l_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+            let lock_lbl = if forced_level == StyleLevel::VeryCasual {
+                "Set by Very casual"
+            } else {
+                "Replaced with ! by Excited"
+            };
+            let lock_y = l_texts
+                .iter()
+                .find(|(t, _)| t == lock_lbl)
+                .map(|(_, r)| r.center().y)
+                .expect("Forced switch lock subtitle must render");
+            let toggle_pos = pos2(850.0, lock_y);
+            let lock_actions = click_at(&settings_on, &profile, &mut state, 900.0, toggle_pos);
+            assert!(
+                !lock_actions
+                    .iter()
+                    .any(|a| matches!(a, UiAction::StyleSetFlags { .. })),
+                "Locked switch at {forced_level:?} must not emit StyleSetFlags"
+            );
+        }
+
+        // 4. AI cleanup OFF pauses App exceptions, suppresses conflicts, and preserves saved Medium until toggled.
+        settings_on.cleanup = false;
+        profile.config_for_mut(StyleCategory::Other).level = StyleLevel::Neutral;
+        profile.config_for_mut(StyleCategory::Other).auto_cleanup = AutoCleanupLevel::Medium;
+        let (off_texts, off_actions) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let off_joined: String = off_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(off_joined.contains("Paused while AI cleanup is off"));
+        assert!(!off_joined.contains("AI tone and context level disagree"));
+        assert!(
+            !off_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::StyleSetAutoCleanup { .. })),
+            "Rendering saved Medium must not mutate or emit StyleSetAutoCleanup"
+        );
+
+        // 5. All 6 conflict pairs trigger conflict detection, non-conflicting pairs do not.
+        let conflicts = [
+            (TonePreset::Casual, StyleLevel::Formal),
+            (TonePreset::Polished, StyleLevel::VeryCasual),
+            (TonePreset::Polished, StyleLevel::Casual),
+            (TonePreset::Polished, StyleLevel::Excited),
+            (TonePreset::Technical, StyleLevel::VeryCasual),
+            (TonePreset::Technical, StyleLevel::Excited),
+        ];
+        for tone in TonePreset::ALL {
+            for level in StyleLevel::ALL {
+                let expected = conflicts.contains(&(tone, level));
+                assert_eq!(
+                    app_tone_conflicts_with_level(tone, level),
+                    expected,
+                    "Mismatch for ({tone:?}, {level:?})"
+                );
+            }
+        }
+
+        // 6. Writing samples disclosure + save-rollback error visibility while collapsed,
+        //    empty state, disabled/enabled import, Paste your own toggle, and 5-of-5 cap.
+        state.error = Some("Could not save writing preferences. Try again.".into());
+        let (collapsed_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        assert!(!state.samples_open);
+        assert!(
+            collapsed_texts.iter().any(|(t, _)| t == "Could not save writing preferences. Try again."),
+            "Save-rollback error must stay visible even while Writing samples is collapsed"
+        );
+        state.error = None;
+        let samples_pos = collapsed_texts
+            .iter()
+            .find(|(t, _)| t == "Writing samples")
+            .map(|(_, r)| r.center())
+            .expect("Writing samples disclosure header must render");
+        let _ = click_at(&settings_on, &profile, &mut state, 900.0, samples_pos);
+        assert!(state.samples_open, "Clicking Writing samples must expand disclosure");
+
+        let (ws_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let ws_joined: String = ws_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ws_joined.contains("Add a few messages you wrote yourself. Draftr matches their casing and punctuation, never their content."));
+        let use_recent_pos = ws_texts
+            .iter()
+            .find(|(t, _)| t == "Use a recent dictation")
+            .map(|(_, r)| r.center())
+            .expect("Use a recent dictation button must render");
+        let disabled_import_actions = click_at(&settings_on, &profile, &mut state, 900.0, use_recent_pos);
+        assert!(
+            !disabled_import_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::StyleImportSampleFromHistory { .. })),
+            "Use a recent dictation must be disabled with no matching history"
+        );
+        let paste_pos = ws_texts
+            .iter()
+            .find(|(t, _)| t == "Paste your own")
+            .map(|(_, r)| r.center())
+            .expect("Paste your own button must render");
+        let _ = click_at(&settings_on, &profile, &mut state, 900.0, paste_pos);
+        assert!(state.paste_open, "Clicking Paste your own must open paste composer");
+        let (paste_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        assert!(paste_texts.iter().any(|(t, _)| t == "Add sample"));
+
+        // 5-of-5 limit hides composer and displays cap message.
+        for n in 1..=5 {
+            profile
+                .add_sample(
+                    StyleCategory::Other,
+                    &format!("Sample writing note number {n} for testing."),
+                    100 + n,
+                )
+                .unwrap();
+        }
+        let (full_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let full_joined: String = full_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_joined.contains("5 of 5"));
+        assert!(full_joined.contains("5 of 5. Remove one to add another."));
     }
 }

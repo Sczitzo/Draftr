@@ -1169,6 +1169,42 @@ impl DraftrApp {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
+    fn apply_style_level(
+        &mut self,
+        category: style_profile::StyleCategory,
+        level: style_profile::StyleLevel,
+        persist: bool,
+        save: impl FnOnce(&style_profile::StyleProfileStore) -> std::io::Result<()>,
+    ) {
+        let preset = style_profile::level_preset(level);
+        let config = self.style_profile.config_for_mut(category);
+        if config.level == level
+            && (config.lowercase_start, config.drop_trailing_period, config.keep_contractions)
+                == preset
+        {
+            return;
+        }
+        let previous = config.clone();
+        let had_custom_switches = (
+            previous.lowercase_start,
+            previous.drop_trailing_period,
+            previous.keep_contractions,
+        ) != style_profile::level_preset(previous.level);
+        config.level = level;
+        (config.lowercase_start, config.drop_trailing_period, config.keep_contractions) = preset;
+        if persist && save(&self.style_profile).is_err() {
+            *self.style_profile.config_for_mut(category) = previous;
+            self.toast("Could not save your dictation tone.");
+            return;
+        }
+        if had_custom_switches {
+            self.toast(format!(
+                "{} preset applied — Fine-tune switches updated",
+                level.display_label()
+            ));
+        }
+    }
+
     fn refresh_local_models_async(&mut self) {
         let core = self.core.clone();
         let url = self.settings.ollama_url.clone();
@@ -2331,12 +2367,23 @@ impl DraftrApp {
         if self.settings.dictation_only {
             return;
         }
-        self.cancel_tone_comparison();
+        if self.page != Page::Settings || self.settings_ui.section != SettingsSection::VoiceAi {
+            self.cancel_tone_comparison();
+        }
         self.settings_ui.filter.clear();
         self.settings_ui.section = SettingsSection::VoiceAi;
-        self.settings_ui.writing_preferences_open = true;
         self.switch_page(Page::Settings);
         self.tour_registry.request_reveal("settings.writing_preferences");
+    }
+
+    fn open_style_category(&mut self, category: style_profile::StyleCategory) {
+        if self.settings.dictation_only {
+            return;
+        }
+        if self.settings_ui.style_ui.select_category(category) {
+            self.cancel_tone_comparison();
+        }
+        self.open_writing_preferences();
     }
 
     fn switch_page(&mut self, next: Page) {
@@ -2355,8 +2402,8 @@ impl DraftrApp {
         if self.page != next {
             self.scratchpad_transform = None;
             self.settings_ui.voice_modal = 0;
-            self.settings_ui.tone_error = None;
-            self.settings_ui.tone_app_input.clear();
+            self.settings_ui.style_ui.exception_error = None;
+            self.settings_ui.style_ui.exception_app_input.clear();
             self.history_ui.confirm_clear = false;
             self.flush_all_debounced();
             if self.page == Page::Lab {
@@ -2364,7 +2411,9 @@ impl DraftrApp {
                 self.lab_ui.draft_selection = None;
             }
             if self.page == Page::Settings {
-                if self.tone_comparison_visible() {
+                if self.tone_comparison_visible()
+                    || self.settings_ui.style_ui.tone_comparison.running
+                {
                     self.cancel_tone_comparison();
                 }
                 if self.settings_ui.voice_preview_active.is_some() {
@@ -2424,11 +2473,8 @@ impl DraftrApp {
             if !SettingsSection::DICTATION_ONLY.contains(&self.settings_ui.section) {
                 self.settings_ui.section = SettingsSection::General;
             }
-            if self.settings_ui.voice_modal == 3 {
-                self.settings_ui.voice_modal = 0;
-                self.settings_ui.tone_error = None;
-                self.settings_ui.tone_app_input.clear();
-            }
+            self.settings_ui.style_ui.exception_error = None;
+            self.settings_ui.style_ui.exception_app_input.clear();
         } else if let Ok(mut g) = self.call_detect_shared.try_lock() {
             g.enabled = self.settings.effective_call_auto_detect();
         }
@@ -2575,7 +2621,7 @@ impl DraftrApp {
         if let Some(job) = &self.tone_comparison_job {
             job.cancel.store(true, Ordering::Release);
         }
-        let comparison = &mut self.settings_ui.tone_comparison;
+        let comparison = &mut self.settings_ui.style_ui.tone_comparison;
         comparison.clear_results();
         if self.tone_comparison_job.is_some() {
             comparison.status = Some("Stopping the previous comparison…".into());
@@ -2589,7 +2635,7 @@ impl DraftrApp {
                 self.settings.dictation_only,
                 &self.settings_ui.filter.trim().to_ascii_lowercase(),
             )
-            && !self.settings_ui.writing_preferences_open
+            && self.settings_ui.style_ui.tone_comparison.open
     }
 
     fn edit_writing_preferences(
@@ -2604,8 +2650,8 @@ impl DraftrApp {
             }
             Ok(())
         });
-        self.settings_ui.writing_preferences.error = result.err();
-        if self.settings_ui.writing_preferences.error.is_some() {
+        self.settings_ui.style_ui.error = result.err();
+        if self.settings_ui.style_ui.error.is_some() {
             return false;
         }
         self.style_profile = candidate;
@@ -2617,13 +2663,13 @@ impl DraftrApp {
             return;
         }
         if self.tone_comparison_job.is_some() {
-            if !self.settings_ui.tone_comparison.running {
-                self.settings_ui.tone_comparison.status = Some("Stopping the previous comparison…".into());
+            if !self.settings_ui.style_ui.tone_comparison.running {
+                self.settings_ui.style_ui.tone_comparison.status = Some("Stopping the previous comparison…".into());
             }
             return;
         }
         let source = source.trim();
-        let comparison = &mut self.settings_ui.tone_comparison;
+        let comparison = &mut self.settings_ui.style_ui.tone_comparison;
         if source != comparison.source.trim() {
             return;
         }
@@ -2669,7 +2715,7 @@ impl DraftrApp {
     fn poll_tone_comparison(&mut self) {
         let Some(job) = &self.tone_comparison_job else { return };
         let canceled = job.cancel.load(Ordering::Acquire);
-        let comparison = &mut self.settings_ui.tone_comparison;
+        let comparison = &mut self.settings_ui.style_ui.tone_comparison;
         loop {
             match job.results.try_recv() {
                 Ok(_) if canceled => {}
@@ -2691,6 +2737,7 @@ impl DraftrApp {
                         comparison.status = Some(format!("{count} of 5 previews ready."));
                     }
                     self.tone_comparison_job = None;
+                    self.local_llm_status = local_llm::supervisor().status();
                     break;
                 }
             }
@@ -3601,46 +3648,44 @@ impl DraftrApp {
                     self.toast("Benchmark canceled");
                 }
                 UiAction::SetAutoAppTone(v) => self.settings.auto_app_tone = v,
-                UiAction::AddAppToneRule { app, tone } => {
+                UiAction::AddAppToneRule { app, tone, source } => {
                     match crate::settings_bridge::upsert_app_tone_rule(
                         &mut self.settings.app_tone_rules,
                         &app,
                         tone,
                     ) {
                         Ok(()) => {
-                            self.settings_ui.tone_app_input.clear();
-                            self.settings_ui.tone_error = None;
-                            if self.settings_ui.voice_modal == 3 {
-                                self.settings_ui.voice_modal = 0;
-                                let trimmed = app.trim();
-                                self.settings_ui.voice_style_tab = self
-                                    .settings
-                                    .app_tone_rules
-                                    .iter()
-                                    .position(|r| r.app.eq_ignore_ascii_case(trimmed))
-                                    .unwrap_or_else(|| {
-                                        self.settings.app_tone_rules.len().saturating_sub(1)
-                                    });
+                            if source == crate::ui::ToneRuleSource::Style {
+                                self.settings_ui.style_ui.exception_app_input.clear();
+                                self.settings_ui.style_ui.exception_error = None;
                             }
-                            self.toast("Saved app tone rule");
+                            self.toast(format!(
+                                "{} -> {}",
+                                app.trim(),
+                                crate::ui::tone_preset_ui_label(tone)
+                            ));
                         }
-                        Err(e) => self.settings_ui.tone_error = Some(e),
+                        Err(e) => match source {
+                            crate::ui::ToneRuleSource::Style => {
+                                self.settings_ui.style_ui.exception_error = Some(e);
+                            }
+                            crate::ui::ToneRuleSource::History => self.toast(e),
+                        },
                     }
                 }
                 UiAction::UpdateAppToneRule { index, tone } => {
                     if let Some(rule) = self.settings.app_tone_rules.get_mut(index) {
                         rule.tone = tone;
                         let app_name = rule.app.clone();
-                        self.toast(format!("{app_name} -> {}", tone.label()));
+                        self.toast(format!(
+                            "{app_name} -> {}",
+                            crate::ui::tone_preset_ui_label(tone)
+                        ));
                     }
                 }
                 UiAction::DeleteAppToneRule(idx) => {
                     if idx < self.settings.app_tone_rules.len() {
                         self.settings.app_tone_rules.remove(idx);
-                        self.settings_ui.voice_style_tab = self
-                            .settings_ui
-                            .voice_style_tab
-                            .min(self.settings.app_tone_rules.len().saturating_sub(1));
                     }
                 }
                 UiAction::DeleteSnippet(idx) => {
@@ -4744,24 +4789,25 @@ impl DraftrApp {
                 },
 
                 // Style & Writing Samples
+                UiAction::OpenStyleCategory(category) => self.open_style_category(category),
+                UiAction::RefreshStyleAiStatus => {
+                    self.refresh_local_llm_installed();
+                    if !self.preview() {
+                        self.refresh_local_models_async();
+                    }
+                }
                 UiAction::StartToneComparison { source } => self.start_tone_comparison(ctx, source),
                 UiAction::CancelToneComparison => self.cancel_tone_comparison(),
                 UiAction::StyleSetLevel { category, level } => {
-                    let config = self.style_profile.config_for_mut(category);
-                    if config.level == level {
-                        continue;
-                    }
-                    let previous = config.clone();
-                    config.level = level;
-                    config.lowercase_start = level == StyleLevel::VeryCasual;
-                    config.drop_trailing_period = matches!(level, StyleLevel::VeryCasual | StyleLevel::Casual);
-                    config.keep_contractions = level != StyleLevel::Formal;
-                    if !self.preview() {
-                        if style_profile::save_style_profile(&self.style_profile).is_err() {
-                            *self.style_profile.config_for_mut(category) = previous;
-                            self.toast("Could not save your dictation tone.");
+                    let path = self.style_profile_path.clone();
+                    let persist = !self.preview() || path.is_some();
+                    self.apply_style_level(category, level, persist, |store| {
+                        if let Some(path) = path.as_deref() {
+                            style_profile::save_style_profile_to(path, store)
+                        } else {
+                            style_profile::save_style_profile(store)
                         }
-                    }
+                    });
                 }
                 UiAction::StyleSetAutoCleanup { category, level } => {
                     self.edit_writing_preferences(|store| {
@@ -4780,6 +4826,7 @@ impl DraftrApp {
                         cfg.lowercase_start = lowercase_start;
                         cfg.drop_trailing_period = drop_trailing_period;
                         cfg.keep_contractions = keep_contractions;
+                        cfg.normalize_forced_flags();
                         Ok(())
                     });
                 }
@@ -4790,10 +4837,12 @@ impl DraftrApp {
                         store.add_sample(category, &text, now_unix)?;
                         Ok(())
                     }) {
-                        let draft = &mut self.settings_ui.writing_preferences.new_sample_text;
+                        let draft = &mut self.settings_ui.style_ui.new_sample_text;
                         if *draft == text {
                             draft.clear();
                         }
+                        self.settings_ui.style_ui.paste_open = false;
+                        self.settings_ui.style_ui.error = None;
                         self.toast("Added writing sample");
                     }
                 }
@@ -4891,6 +4940,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::UnloadLocalAiNow => {
+                    self.cancel_tone_comparison();
                     self.unload_running_local_ai();
                     self.toast("Local AI unloaded (0 MB VRAM)");
                 }
@@ -5580,8 +5630,6 @@ impl DraftrApp {
                 self.history_ui.confirm_clear = false;
             } else if voice_modal_open {
                 self.settings_ui.voice_modal = 0;
-                self.settings_ui.tone_error = None;
-                self.settings_ui.tone_app_input.clear();
             }
         }
     }
@@ -8705,7 +8753,7 @@ impl DraftrApp {
             let (pg, sec, th, lay, collapsed, tour_on, dict_only) = steps[self.ui_check_step_idx];
             self.page = if pg == Page::Style { Page::Settings } else { pg };
             self.settings_ui.section = sec;
-            self.settings_ui.writing_preferences_open = pg == Page::Style;
+            self.settings_ui.style_ui.fine_tune_open = pg == Page::Style;
             self.settings.theme = th;
             self.settings.layout = lay;
             self.settings.sidebar_collapsed = collapsed;
@@ -8961,7 +9009,9 @@ impl eframe::App for DraftrApp {
         if self.palette_open {
             self.command_palette(ctx, &p);
         }
-        if tone_comparison_was_visible && !self.tone_comparison_visible() {
+        if (tone_comparison_was_visible && !self.tone_comparison_visible())
+            || (self.snap.phase != Phase::Idle && self.settings_ui.style_ui.tone_comparison.running)
+        {
             self.cancel_tone_comparison();
         }
         self.floating_card(ctx);
@@ -11620,23 +11670,23 @@ mod close_policy_tests {
         let (send, results) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         app.tone_comparison_job = Some(super::ToneComparisonJob { cancel: cancel.clone(), results });
-        app.settings_ui.tone_comparison.running = true;
+        app.settings_ui.style_ui.tone_comparison.running = true;
         send.send((
             crate::style_profile::StyleLevel::Formal,
             Ok(crate::engine::TonePreview { text: "Formal example.".into(), warning: None }),
         )).unwrap();
         app.poll_tone_comparison();
-        assert!(app.settings_ui.tone_comparison.running);
-        assert!(matches!(&app.settings_ui.tone_comparison.rows[3], Some(Ok(row)) if row.text == "Formal example."));
+        assert!(app.settings_ui.style_ui.tone_comparison.running);
+        assert!(matches!(&app.settings_ui.style_ui.tone_comparison.rows[3], Some(Ok(row)) if row.text == "Formal example."));
 
         app.handle_actions(&ctx, vec![crate::ui::UiAction::SetLocalModel("new-model".into())]);
         assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
-        assert!(!app.settings_ui.tone_comparison.running);
-        assert!(app.settings_ui.tone_comparison.rows.iter().all(Option::is_none));
+        assert!(!app.settings_ui.style_ui.tone_comparison.running);
+        assert!(app.settings_ui.style_ui.tone_comparison.rows.iter().all(Option::is_none));
         send.send((crate::style_profile::StyleLevel::Formal, Err("stale".into()))).unwrap();
         app.poll_tone_comparison();
         assert!(app.tone_comparison_job.is_some());
-        assert!(app.settings_ui.tone_comparison.rows.iter().all(Option::is_none));
+        assert!(app.settings_ui.style_ui.tone_comparison.rows.iter().all(Option::is_none));
         drop(send);
         app.poll_tone_comparison();
         assert!(app.tone_comparison_job.is_none());
@@ -11660,9 +11710,9 @@ mod close_policy_tests {
             let (send, results) = std::sync::mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             app.tone_comparison_job = Some(super::ToneComparisonJob { cancel: cancel.clone(), results });
-            app.settings_ui.tone_comparison.running = true;
-            app.settings_ui.tone_comparison.source = "My original text.".into();
-            app.settings_ui.tone_comparison.rows[0] = Some(Ok(TonePreview {
+            app.settings_ui.style_ui.tone_comparison.running = true;
+            app.settings_ui.style_ui.tone_comparison.source = "My original text.".into();
+            app.settings_ui.style_ui.tone_comparison.rows[0] = Some(Ok(TonePreview {
                 text: "Earlier Ollama preview.".into(),
                 warning: None,
             }));
@@ -11672,8 +11722,8 @@ mod close_policy_tests {
             }));
             let still_using_ollama = backend == LocalAiBackend::Ollama;
             assert_eq!(cancel.load(Ordering::Acquire), !still_using_ollama);
-            assert_eq!(app.settings_ui.tone_comparison.rows[0].is_some(), still_using_ollama);
-            assert_eq!(app.settings_ui.tone_comparison.source, "My original text.");
+            assert_eq!(app.settings_ui.style_ui.tone_comparison.rows[0].is_some(), still_using_ollama);
+            assert_eq!(app.settings_ui.style_ui.tone_comparison.source, "My original text.");
             assert_eq!(app.settings.local_ai_model_id, id);
             drop(send);
         }
@@ -11685,7 +11735,8 @@ mod close_policy_tests {
         let profile = test_profile("tone-comparison-filter");
         let mut app = make_test_app_on_page(&profile, super::Page::Settings);
         app.settings_ui.section = SettingsSection::VoiceAi;
-        app.settings_ui.tone_comparison.source = "My original text.".into();
+        app.settings_ui.style_ui.tone_comparison.open = true;
+        app.settings_ui.style_ui.tone_comparison.source = "My original text.".into();
         app.settings_ui.filter = "  Writing Preferences  ".into();
         assert!(app.tone_comparison_visible());
 
@@ -11694,8 +11745,8 @@ mod close_policy_tests {
         let ctx = eframe::egui::Context::default();
         app.start_tone_comparison(&ctx, "My original text.".into());
         assert!(app.tone_comparison_job.is_none());
-        assert!(app.settings_ui.tone_comparison.status.is_none());
-        assert_eq!(app.settings_ui.tone_comparison.source, "My original text.");
+        assert!(app.settings_ui.style_ui.tone_comparison.status.is_none());
+        assert_eq!(app.settings_ui.style_ui.tone_comparison.source, "My original text.");
         remove_test_profile(&profile);
     }
 
@@ -11943,23 +11994,24 @@ mod close_policy_tests {
                 "{label} should be visible in the Transforms toolbar");
         }
 
-        // 3. The five tone examples fit together under Voice & AI.
+        // 3. The Proof sheet, Compare-all-5 drawer, and Level bar render under Voice & AI
+        //    and support Tab/Enter keyboard selection.
+        app.settings_ui.style_ui.tone_comparison.open = true;
         let (style_boxes, _) = run_sidebar_page(&mut app, super::Page::Settings, crate::ui::SettingsSection::VoiceAi);
         let style_cards = app
             .tour_registry
             .rect_of("settings.dictation_tone")
             .expect("Dictation tone group must exist");
         assert!(
-            style_cards.height() < 420.0,
-            "Style cards collapsed vertically: height={}",
-            style_cards.height()
+            style_cards.width() > 300.0 && style_cards.height() > 180.0,
+            "Style Proof sheet + level bar collapsed: {style_cards:?}"
         );
         let neutral_quote = style_boxes
             .iter()
-            .filter(|(r, t)| t.contains("Review them when you have time") && style_cards.contains_rect(*r))
+            .filter(|(r, t)| t.contains("Sounds good, I'll follow up after lunch.") && style_cards.contains_rect(*r))
             .map(|(r, _)| *r)
             .next()
-            .expect("Selected Neutral style preview must render");
+            .expect("Selected Neutral deterministic preview must render inside drawer");
         assert!(
             neutral_quote.width() > 60.0,
             "Neutral style preview collapsed to 1-char column: width={}",
@@ -11993,6 +12045,7 @@ mod close_policy_tests {
             StyleLevel::Formal,
         );
         assert!(!app.style_profile.config_for(StyleCategory::Other).keep_contractions);
+        app.settings_ui.style_ui.tone_comparison.open = false;
 
         // 4. Help feature cards wrap horizontally & search icon leads on the left.
         let (help_boxes, help_circles) = run_sidebar_page(&mut app, super::Page::Help, crate::ui::SettingsSection::General);
@@ -12782,7 +12835,11 @@ mod close_policy_tests {
                     if dictation_only { Page::Dictate } else { Page::Settings },
                     "{entry}, Dictation Only = {dictation_only}",
                 );
-                assert_eq!(app.settings_ui.writing_preferences_open, !dictation_only, "{entry}");
+                assert_eq!(
+                    app.tour_registry.requested_reveal(),
+                    (!dictation_only).then_some("settings.writing_preferences"),
+                    "{entry}",
+                );
                 if !dictation_only {
                     assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi, "{entry}");
                     assert!(app.settings_ui.filter.is_empty(), "{entry}");
@@ -12790,10 +12847,11 @@ mod close_policy_tests {
             }
             let mut app = make_test_app_on_page(&profile, Page::Dictate);
             app.settings.dictation_only = dictation_only;
+            app.tour_registry.clear_reveal();
             app.handle_deeplink_target(parse_deeplink("draftr://settings/voice-ai").unwrap());
             assert_eq!(app.page, Page::Settings);
             assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
-            assert!(!app.settings_ui.writing_preferences_open);
+            assert!(app.tour_registry.requested_reveal().is_none());
             app.handle_deeplink_target(parse_deeplink("draftr://settings/snippets").unwrap());
             assert_eq!(app.page, Page::Dictionary);
             assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
@@ -12820,14 +12878,18 @@ mod close_policy_tests {
         app.settings.layout = crate::theme::LayoutId::Compact;
         app.settings_ui.section = SettingsSection::VoiceAi;
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         super::install_fonts(&ctx);
         let palette = app.settings.theme.palette();
         crate::theme::apply(&ctx, &palette, 1.0);
         let sample = "I’ll send the notes when the final check is complete.";
         app.style_profile.add_sample(StyleCategory::Other, sample, 42).unwrap();
         let frame = |app: &mut super::DraftrApp, events| {
+            static TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let t = TIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64 * 0.1;
             ctx.run(
                 egui::RawInput {
+                    time: Some(t),
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
                     events,
                     ..Default::default()
@@ -12860,44 +12922,112 @@ mod close_policy_tests {
         }).center();
         let output = frame(&mut app, vec![]);
         assert_eq!(visible(&output, "Other").len(), 1);
-        for label in ["Very casual", "Casual", "Neutral", "Formal", "Excited", "Compare your own text"] {
-            at(&output, label);
-        }
-        let output = click(&mut app, at(&output, "Writing preferences"));
-        assert!(app.settings_ui.writing_preferences_open);
-        assert_eq!(visible(&output, "Other").len(), 1);
-        assert!(visible(&output, "Compare your own text").is_empty());
+        assert!(visible(&output, "Compare all 5 with AI").len() == 1);
+        assert!(!app.settings_ui.style_ui.fine_tune_open);
+        assert!(!app.settings_ui.style_ui.samples_open);
         for label in [
-            "Saved writing samples",
-            sample,
-            "Formatting preferences",
-            "Lowercase start",
-            "Drop trailing period",
-            "Keep contractions",
-            "Auto Cleanup Level",
-            "Dictionary & voice snippets",
+            "Neutral",
+            "Fine-tune",
+            "Writing samples",
+            "1 of 5",
         ] {
             at(&output, label);
         }
+
+        // Open Fine-tune disclosure and switch Context from Other -> Email.
+        let output = click(&mut app, at(&output, "Fine-tune"));
+        assert!(app.settings_ui.style_ui.fine_tune_open);
         let output = click(&mut app, at(&output, "Other"));
         let output = click(&mut app, at(&output, "Email"));
-        assert_eq!(app.settings_ui.tone_comparison.category, StyleCategory::Email);
+        assert_eq!(app.settings_ui.style_ui.selected_category, StyleCategory::Email);
         assert_eq!(visible(&output, "Email").len(), 1);
-        let preferences = app.tour_registry.rect_of("settings.writing_preferences").unwrap();
-        let row = at(&output, "Lowercase start");
+
+        // Scroll Fine-tune's first row + toggle squarely into view, then click the stacked pill_toggle.
+        frame(&mut app, vec![Event::PointerMoved(Pos2::new(240.0, 400.0))]);
+        frame(
+            &mut app,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -360.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let mut output = frame(&mut app, vec![]);
+        for _ in 0..4 {
+            output = frame(&mut app, vec![]);
+        }
+        let sub_rect = visible(&output, "\"sounds good\" instead of \"Sounds good\"")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                let _ = at(&output, "\"sounds good\" instead of \"Sounds good\"");
+                unreachable!()
+            });
+        let checkboxes: Vec<_> = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .map(|tree| {
+                tree.nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox)
+                    .filter_map(|(id, n)| Some((*id, n.bounds()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let toggle_pos = checkboxes
+            .iter()
+            .find_map(|(_, b)| {
+                (b.y0 >= f64::from(sub_rect.bottom()) && b.y0 <= f64::from(sub_rect.bottom()) + 60.0)
+                    .then(|| Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+            })
+            .unwrap_or_else(|| panic!("Lowercase first letter checkbox not found in {checkboxes:?} below {sub_rect:?}"));
         let old_other = app.style_profile.config_for(StyleCategory::Other);
         let old_email = app.style_profile.config_for(StyleCategory::Email);
-        let output = click(&mut app, Pos2::new(preferences.right() - 34.0, row.y));
+        let output = click(&mut app, toggle_pos);
         assert_eq!(app.style_profile.config_for(StyleCategory::Other), old_other);
-        assert_ne!(app.style_profile.config_for(StyleCategory::Email).lowercase_start, old_email.lowercase_start);
+        assert_ne!(
+            app.style_profile.config_for(StyleCategory::Email).lowercase_start,
+            old_email.lowercase_start,
+            "toggle click at {toggle_pos:?} (sub={sub_rect:?}, checkboxes={checkboxes:?}, clip={:?}) did not flip Email.lowercase_start",
+            output.shapes.iter().map(|s| s.clip_rect).collect::<Vec<_>>()
+        );
 
         let unsaved = "Keep this unfinished sample";
-        app.settings_ui.writing_preferences.new_sample_text = unsaved.into();
-        let output = click(&mut app, at(&output, "Dictation tone"));
-        assert!(!app.settings_ui.writing_preferences_open);
-        assert_eq!(visible(&output, "Email").len(), 1);
-        assert_eq!(app.settings_ui.writing_preferences.new_sample_text, unsaved);
+        app.settings_ui.style_ui.new_sample_text = unsaved.into();
+        let _output = click(&mut app, at(&output, "Fine-tune"));
+        assert!(!app.settings_ui.style_ui.fine_tune_open);
+        assert_eq!(app.settings_ui.style_ui.new_sample_text, unsaved);
         assert!(app.style_profile.samples_for(StyleCategory::Email).is_empty());
+
+        // Scroll back up to Context combo, switch to Other, open Writing samples disclosure,
+        // and scroll to confirm sample + Dictionary link fit cleanly in Compact.
+        frame(&mut app, vec![Event::PointerMoved(Pos2::new(240.0, 400.0))]);
+        frame(
+            &mut app,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 320.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let output = frame(&mut app, vec![]);
+        let output = click(&mut app, at(&output, "Email"));
+        let output = click(&mut app, at(&output, "Other"));
+        let _output = click(&mut app, at(&output, "Writing samples"));
+        assert!(app.settings_ui.style_ui.samples_open);
+        frame(&mut app, vec![Event::PointerMoved(Pos2::new(240.0, 400.0))]);
+        frame(
+            &mut app,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -320.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let output = frame(&mut app, vec![]);
+        at(&output, sample);
+        at(&output, "Dictionary & voice snippets");
         remove_test_profile(&profile);
     }
 
@@ -12918,7 +13048,7 @@ mod close_policy_tests {
         std::fs::rename(&file, &previous_file).unwrap();
         std::fs::create_dir(&file).unwrap();
         let draft = "A sample to retry";
-        app.settings_ui.writing_preferences.new_sample_text = draft.into();
+        app.settings_ui.style_ui.new_sample_text = draft.into();
         let ctx = eframe::egui::Context::default();
         for action in [
             UiAction::StyleSetFlags {
@@ -12931,16 +13061,16 @@ mod close_policy_tests {
         ] {
             app.handle_actions(&ctx, vec![action]);
             assert_eq!(app.style_profile, previous);
-            assert_eq!(app.settings_ui.writing_preferences.new_sample_text, draft);
-            assert!(app.settings_ui.writing_preferences.error.as_deref().unwrap().contains("Could not save"));
+            assert_eq!(app.settings_ui.style_ui.new_sample_text, draft);
+            assert!(app.settings_ui.style_ui.error.as_deref().unwrap().contains("Could not save"));
         }
         assert_eq!(style_profile::load_style_profile_from(&previous_file), previous);
 
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(&previous_file, &file).unwrap();
         app.handle_actions(&ctx, vec![UiAction::StyleAddSample { category, text: draft.into() }]);
-        assert!(app.settings_ui.writing_preferences.new_sample_text.is_empty());
-        assert!(app.settings_ui.writing_preferences.error.is_none());
+        assert!(app.settings_ui.style_ui.new_sample_text.is_empty());
+        assert!(app.settings_ui.style_ui.error.is_none());
         assert_eq!(app.style_profile.samples_for(category)[1].text, draft);
         assert_eq!(style_profile::load_style_profile_from(&file), app.style_profile);
         std::fs::remove_file(&file).unwrap();
@@ -13007,7 +13137,6 @@ mod close_policy_tests {
             assert_eq!(app.page, page, "{alias}");
             assert_eq!(app.tour_registry.requested_reveal(), Some(target), "{alias}");
             if target == "settings.writing_preferences" {
-                assert!(app.settings_ui.writing_preferences_open, "{alias}");
                 assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi, "{alias}");
             }
         }
@@ -13425,15 +13554,18 @@ mod close_policy_tests {
         assert_eq!(app.settings.local_ai_backend, crate::storage::LocalAiBackend::BuiltIn);
         assert_eq!(app.settings.local_ai_model_id, "qwen2.5-1.5b");
 
-        app.settings_ui.voice_modal = 3;
+        app.settings_ui.style_ui.exception_app_input = "Slack".into();
+        app.settings_ui.style_ui.exception_error = Some("Previous error".into());
         app.handle_actions(
             &ctx,
             vec![crate::ui::UiAction::AddAppToneRule {
                 app: "Slack".into(),
                 tone: crate::app_tone::TonePreset::Casual,
+                source: crate::ui::ToneRuleSource::Style,
             }],
         );
-        assert_eq!(app.settings_ui.voice_modal, 0);
+        assert!(app.settings_ui.style_ui.exception_app_input.is_empty());
+        assert!(app.settings_ui.style_ui.exception_error.is_none());
         let slack_idx = app
             .settings
             .app_tone_rules
@@ -13452,19 +13584,27 @@ mod close_policy_tests {
             crate::app_tone::TonePreset::Polished
         );
 
-        app.settings_ui.voice_style_tab = app.settings.app_tone_rules.len().saturating_sub(1);
-        let delete_idx = app.settings_ui.voice_style_tab;
+        let delete_idx = app.settings.app_tone_rules.len().saturating_sub(1);
         app.handle_actions(&ctx, vec![crate::ui::UiAction::DeleteAppToneRule(delete_idx)]);
-        assert!(
-            app.settings_ui.voice_style_tab
-                <= app.settings.app_tone_rules.len().saturating_sub(1),
-            "DeleteAppToneRule must clamp voice_style_tab"
+
+        // History add errors toast instead of overwriting Style's exception_error.
+        app.settings_ui.style_ui.exception_app_input = "KeepMe".into();
+        app.toast = None;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::AddAppToneRule {
+                app: "   ".into(),
+                tone: crate::app_tone::TonePreset::Casual,
+                source: crate::ui::ToneRuleSource::History,
+            }],
         );
+        assert_eq!(app.settings_ui.style_ui.exception_app_input, "KeepMe");
+        assert!(app.settings_ui.style_ui.exception_error.is_none());
+        assert!(app.toast.is_some());
 
         app.switch_page(crate::app::Page::Settings);
         app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
-        app.settings_ui.voice_modal = 3;
-        app.settings_ui.tone_app_input = "Linear".into();
+        app.settings_ui.voice_modal = 2;
         app.history_ui.confirm_clear = true;
         let _ = ctx.run(
             eframe::egui::RawInput {
@@ -13508,10 +13648,6 @@ mod close_policy_tests {
             |ctx| app.shortcuts(ctx),
         );
         assert_eq!(app.settings_ui.voice_modal, 0, "Esc must close Voice modal");
-        assert!(
-            app.settings_ui.tone_app_input.is_empty(),
-            "Esc closing Modal 3 must clear tone_app_input"
-        );
         assert!(
             app.history_ui.confirm_clear,
             "Stale Insights confirm_clear must not consume Esc inside Settings"
@@ -13693,7 +13829,7 @@ mod close_policy_tests {
         let mut app = make_test_app(&path);
         app.page = super::Page::Lab;
         app.settings_ui.section = SettingsSection::PromptLab;
-        app.settings_ui.voice_modal = 3;
+        app.settings_ui.voice_modal = 2;
         app.settings.destination = Destination::Workspace;
         app.settings.auto_app_tone = true;
         app.settings.call_auto_detect = true;
@@ -14769,6 +14905,224 @@ mod close_policy_tests {
         // 3. Reopening via UiAction::OpenWhatsNew works anytime.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
         assert!(app.show_whats_new);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn t2_style_set_level_preset_reset_toast_and_forced_flags() {
+        use crate::style_profile::{StyleCategory, StyleLevel};
+        use crate::ui::UiAction;
+        use eframe::egui;
+
+        let path = test_profile("t2-style-level");
+        let mut app = make_test_app(&path);
+        let ctx = egui::Context::default();
+
+        // Normal switch when switches are at default preset: sets Formal preset with NO toast.
+        app.toast = None;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::StyleSetLevel {
+                category: StyleCategory::Other,
+                level: StyleLevel::Formal,
+            }],
+        );
+        let cfg = app.style_profile.config_for(StyleCategory::Other);
+        assert_eq!(cfg.level, StyleLevel::Formal);
+        assert!(!cfg.keep_contractions);
+        assert!(!cfg.lowercase_start);
+        assert!(!cfg.drop_trailing_period);
+        assert!(app.toast.is_none(), "normal level switch must emit no toast");
+
+        // Customize Fine-tune switches, then re-click Formal: must reset switches and emit quiet toast.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::StyleSetFlags {
+                category: StyleCategory::Other,
+                lowercase_start: true,
+                drop_trailing_period: true,
+                keep_contractions: true,
+            }],
+        );
+        app.toast = None;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::StyleSetLevel {
+                category: StyleCategory::Other,
+                level: StyleLevel::Formal,
+            }],
+        );
+        let cfg = app.style_profile.config_for(StyleCategory::Other);
+        assert!(!cfg.lowercase_start && !cfg.drop_trailing_period && !cfg.keep_contractions);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Formal preset applied — Fine-tune switches updated")
+        );
+
+        // Re-clicking Formal again when already at preset is a no-op with no toast.
+        app.toast = None;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::StyleSetLevel {
+                category: StyleCategory::Other,
+                level: StyleLevel::Formal,
+            }],
+        );
+        assert!(app.toast.is_none());
+
+        // StyleSetFlags enforces forced flags on Excited and VeryCasual.
+        app.handle_actions(
+            &ctx,
+            vec![
+                UiAction::StyleSetLevel {
+                    category: StyleCategory::Other,
+                    level: StyleLevel::Excited,
+                },
+                UiAction::StyleSetFlags {
+                    category: StyleCategory::Other,
+                    lowercase_start: false,
+                    drop_trailing_period: true,
+                    keep_contractions: true,
+                },
+            ],
+        );
+        assert!(!app.style_profile.config_for(StyleCategory::Other).drop_trailing_period);
+
+        app.handle_actions(
+            &ctx,
+            vec![
+                UiAction::StyleSetLevel {
+                    category: StyleCategory::Other,
+                    level: StyleLevel::VeryCasual,
+                },
+                UiAction::StyleSetFlags {
+                    category: StyleCategory::Other,
+                    lowercase_start: false,
+                    drop_trailing_period: false,
+                    keep_contractions: false,
+                },
+            ],
+        );
+        let vc = app.style_profile.config_for(StyleCategory::Other);
+        assert!(vc.lowercase_start && vc.drop_trailing_period && !vc.keep_contractions);
+
+        // Save error rolls back config and emits error toast (NOT preset toast).
+        let before_err = app.style_profile.config_for(StyleCategory::Other);
+        assert!(!before_err.keep_contractions); // customized relative to VeryCasual preset
+        app.toast = None;
+        app.apply_style_level(StyleCategory::Other, StyleLevel::Formal, true, |_| {
+            Err(std::io::Error::other("disk full"))
+        });
+        assert_eq!(app.style_profile.config_for(StyleCategory::Other), before_err);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Could not save your dictation tone.")
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn t6_style_open_category_compare_guards_and_paste_open_reset() {
+        use crate::style_profile::StyleCategory;
+        use crate::ui::{SettingsSection, UiAction};
+        use eframe::egui;
+
+        assert_eq!(super::Page::Style.label(), "Writing preferences");
+
+        let path = test_profile("t6-style-handoff");
+        let mut app = make_test_app(&path);
+        let ctx = egui::Context::default();
+
+        // OpenStyleCategory is a no-op when dictation_only == true.
+        app.settings.dictation_only = true;
+        app.page = super::Page::Dictate;
+        app.handle_actions(&ctx, vec![UiAction::OpenStyleCategory(StyleCategory::Email)]);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.settings_ui.style_ui.selected_category, StyleCategory::Other);
+
+        // Direct context switching inside Style preserves global App exceptions & Fine-tune open state
+        // while clearing per-context inputs.
+        app.settings_ui.style_ui.fine_tune_open = true;
+        app.settings_ui.style_ui.exception_app_input = "Linear".into();
+        app.settings_ui.style_ui.paste_open = true;
+        app.settings_ui.style_ui.preview_edit_open = true;
+        app.settings_ui.style_ui.preview_input = "temp".into();
+        app.settings_ui.style_ui.new_sample_text = "draft sample".into();
+        app.settings_ui.style_ui.error = Some("err".into());
+        assert!(app.settings_ui.style_ui.select_category(StyleCategory::Email));
+        assert!(!app.settings_ui.style_ui.paste_open);
+        assert!(!app.settings_ui.style_ui.preview_edit_open);
+        assert!(app.settings_ui.style_ui.preview_input.is_empty());
+        assert!(app.settings_ui.style_ui.new_sample_text.is_empty());
+        assert!(app.settings_ui.style_ui.error.is_none());
+        assert!(app.settings_ui.style_ui.fine_tune_open);
+        assert_eq!(app.settings_ui.style_ui.exception_app_input, "Linear");
+
+        // When dictation_only == false, OpenStyleCategory routes to Settings › Voice & AI,
+        // selects category, resets per-context UI state, and cancels any running comparison.
+        app.settings.dictation_only = false;
+        app.settings_ui.style_ui.paste_open = true;
+        app.settings_ui.style_ui.preview_edit_open = true;
+        app.settings_ui.style_ui.preview_input = "temp".into();
+        app.settings_ui.style_ui.new_sample_text = "draft sample".into();
+        app.settings_ui.style_ui.error = Some("err".into());
+        let (_send, results) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.tone_comparison_job = Some(super::ToneComparisonJob {
+            cancel: cancel.clone(),
+            results,
+        });
+        app.settings_ui.style_ui.tone_comparison.running = true;
+
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::OpenStyleCategory(StyleCategory::WorkMessages)],
+        );
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
+        assert_eq!(app.settings_ui.style_ui.selected_category, StyleCategory::WorkMessages);
+        assert!(!app.settings_ui.style_ui.paste_open);
+        assert!(!app.settings_ui.style_ui.preview_edit_open);
+        assert!(app.settings_ui.style_ui.preview_input.is_empty());
+        assert!(app.settings_ui.style_ui.new_sample_text.is_empty());
+        assert!(app.settings_ui.style_ui.error.is_none());
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+
+        // start_tone_comparison runs when tone_comparison.open == true under Voice & AI.
+        app.tone_comparison_job = None;
+        app.settings_ui.style_ui.tone_comparison.running = false;
+        app.settings_ui.style_ui.tone_comparison.open = true;
+        app.settings_ui.style_ui.tone_comparison.source = "Please check this update.".into();
+        app.start_tone_comparison(&ctx, "Please check this update.".into());
+        assert_eq!(
+            app.settings_ui.style_ui.tone_comparison.status.as_deref(),
+            Some("Tone comparison needs a running local model.")
+        );
+
+        // UnloadLocalAiNow cancels a running comparison.
+        let (_send2, results2) = std::sync::mpsc::channel();
+        let cancel2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.tone_comparison_job = Some(super::ToneComparisonJob {
+            cancel: cancel2.clone(),
+            results: results2,
+        });
+        app.settings_ui.style_ui.tone_comparison.running = true;
+        app.handle_actions(&ctx, vec![UiAction::UnloadLocalAiNow]);
+        assert!(cancel2.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!app.settings_ui.style_ui.tone_comparison.running);
+
+        // StyleAddSample closes paste_open on success.
+        app.settings_ui.style_ui.paste_open = true;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::StyleAddSample {
+                category: StyleCategory::WorkMessages,
+                text: "Looks good, let's merge once CI passes.".into(),
+            }],
+        );
+        assert!(!app.settings_ui.style_ui.paste_open);
 
         remove_test_profile(&path);
     }

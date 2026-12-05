@@ -72,7 +72,7 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
     FeatureJumpItem {
         group: "Personalization & Power Tools",
         title: "Writing preferences",
-        body: "In Voice & AI, add writing samples and set formatting and automatic cleanup for each context.",
+        body: "In Voice & AI, pick a context, choose a tone level, preview changes or compare all five with AI, and set Fine-tune switches, app exceptions, and writing samples.",
         anchor_id: "settings.writing_preferences",
         icon: Icon::Style,
     },

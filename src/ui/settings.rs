@@ -2,23 +2,19 @@
 //! and interactive Hotkey Picker modal.
 
 use crate::app::Page;
-use crate::app_tone::TonePreset;
 use crate::automation;
 use crate::lantern_anim::VoicePalette;
 use crate::lantern_style::LanternStyle;
 use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
 use crate::storage::{
-    Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice, Style,
+    Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice,
     CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
 };
-use crate::style_profile::{StyleCategory, StyleLevel};
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
-use crate::ui::{personalize, widgets};
-use crate::ui::{
-    HotkeyModalState, SettingsSection, SettingsUiState, ToneComparisonUiState, UiAction, UiView,
-    TONE_COMPARISON_INPUT_ID,
-};
+use crate::ui::personalize;
+use crate::ui::widgets::{self, grouped_pref_row};
+use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
 use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Frame, Id,
@@ -165,8 +161,6 @@ pub fn render_settings(
             ui.allocate_ui_with_layout(vec2(tone_width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(tone_width);
                 ui.set_max_width(tone_width);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.spacing_mut().interact_size.y = 24.0;
                 render_writing_settings(ui, p, view, state, actions);
             });
         });
@@ -178,14 +172,10 @@ pub fn render_settings(
 
     ui.add_space(10.0);
 
-    if state.section != SettingsSection::VoiceAi && state.voice_modal != 0 {
+    if state.section != SettingsSection::VoiceAi {
         state.voice_modal = 0;
-        state.tone_error = None;
-        state.tone_app_input.clear();
-    } else if view.settings.dictation_only && state.voice_modal == 3 {
-        state.voice_modal = 0;
-        state.tone_error = None;
-        state.tone_app_input.clear();
+        state.style_ui.exception_app_input.clear();
+        state.style_ui.exception_error = None;
     }
 
     render_section_content(ui, p, view, state, &query, &matching, actions);
@@ -205,7 +195,7 @@ fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: 
     let label = section.label().to_ascii_lowercase();
     let keywords = section.keywords().to_ascii_lowercase();
     let writing_keywords = if section == SettingsSection::VoiceAi && !dictation_only {
-        "writing preferences saved samples lowercase start drop trailing period keep contractions auto cleanup level"
+        "writing preferences tone & style style dictation tone compare your own text compare all 5 with ai generate all five presets fine-tune lowercase first letter lowercase start drop final period drop trailing period keep contractions filler words auto cleanup level app exceptions auto-match by app app tone casual polished technical very casual excited writing samples saved samples formatting rules context personal work email code"
     } else {
         ""
     };
@@ -2363,12 +2353,12 @@ fn render_general_screen_assistant_card(
 // Section 2: Voice & AI (Wispr Flow-inspired grouped rows + focused modals + Style cards)
 // ---------------------------------------------------------------------------
 
-struct ActiveAiSummary {
+pub(super) struct ActiveAiSummary {
     selected_builtin: bool,
     using_builtin: bool,
-    backend_tag: &'static str,
-    model_label: String,
-    status_label: String,
+    pub(super) backend_tag: &'static str,
+    pub(super) model_label: String,
+    pub(super) status_label: String,
     ollama_offline_warning: bool,
 }
 
@@ -2387,7 +2377,7 @@ fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
     view.settings.local_ai_model_id.as_str()
 }
 
-fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
+pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
     let st = view.local_llm_status;
     let builtin_ready = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
     let selected_builtin = match view.settings.local_ai_backend {
@@ -2661,51 +2651,6 @@ fn benchmark_banner_title(ms: &crate::ui::ModelStatusSnapshot) -> String {
     }
 }
 
-fn recent_apps_without_rule(view: &UiView<'_>) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in view.history.iter().rev() {
-        let app = entry.app_name.trim();
-        if app.is_empty() {
-            continue;
-        }
-        let has_rule = view
-            .settings
-            .app_tone_rules
-            .iter()
-            .any(|r| crate::app_tone::same_app_rule(&r.app, app));
-        let already = out
-            .iter()
-            .any(|s: &String| crate::app_tone::same_app_rule(s, app));
-        if !has_rule && !already {
-            out.push(app.to_owned());
-            if out.len() >= 4 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn tone_example(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "Ready to ship as soon as the final check passes.",
-        TonePreset::Casual => "hey, let me know when you're ready to ship",
-        TonePreset::Polished => {
-            "Please let me know once you are ready to proceed with the release."
-        }
-        TonePreset::Technical => "Ready to merge once cargo test and clippy pass cleanly.",
-    }
-}
-
-fn style_card_desc(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "Balanced natural capitalization and punctuation",
-        TonePreset::Casual => "Relaxed phrasing and lighter punctuation for chat",
-        TonePreset::Polished => "Complete sentences and crisp formatting for email or docs",
-        TonePreset::Technical => "Preserves file paths, flags, commands, and identifiers",
-    }
-}
-
 fn grouped_sheet_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut Ui)) {
     Frame::default()
         .fill(p.surface)
@@ -2716,59 +2661,6 @@ fn grouped_sheet_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut U
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
-}
-
-fn grouped_pref_row(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    subtitle: Option<&str>,
-    help: Option<&str>,
-    subtitle_color: Color32,
-    right: impl FnOnce(&mut Ui),
-) {
-    ui.add_space(8.0);
-    let sub = subtitle.map(str::trim).filter(|s| !s.is_empty());
-    let narrow = ui.available_width() < 540.0;
-    if narrow {
-        ui.vertical(|ui| {
-            widgets::label_with_help(ui, p, title, 13.5, true, help);
-            if let Some(sub) = sub {
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color)).wrap());
-            }
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                right(ui);
-            });
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
-            let left_w = (ui.available_width() - 270.0).max(220.0);
-            let min_h = 28.0_f32;
-            let layout = if sub.is_some() {
-                Layout::top_down(Align::Min)
-            } else {
-                Layout::left_to_right(Align::Center)
-            };
-            ui.allocate_ui_with_layout(vec2(left_w, if sub.is_some() { 0.0 } else { min_h }), layout, |ui| {
-                ui.set_width(left_w);
-                ui.set_max_width(left_w);
-                widgets::label_with_help(ui, p, title, 13.5, true, help);
-                if let Some(sub) = sub {
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color))
-                            .wrap(),
-                    );
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), right);
-        });
-    }
-    ui.add_space(8.0);
 }
 
 fn is_ai_install_kind(kind: &str) -> bool {
@@ -2900,259 +2792,23 @@ fn render_writing_settings(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    if state.writing_preferences_open {
-        let category = state.tone_comparison.category;
-        let level = view.style_profile.config_for(category).level;
-        let summary = format!("{} · {}", category.label(), level.label());
-        let (rect, clicked) = writing_disclosure(ui, p, "Dictation tone", &summary, false);
-        view.tour_registry.register("settings.dictation_tone", rect);
-        if clicked {
-            state.writing_preferences_open = false;
-        }
-    } else {
-        let ai = resolve_active_ai_summary(view);
-        render_dictation_tone(ui, p, view, &ai, &mut state.tone_comparison, actions);
-    }
-
-    ui.add_space(4.0);
-    let (rect, clicked) = writing_disclosure(
-        ui, p, "Writing preferences", "Samples, formatting and automatic cleanup",
-        state.writing_preferences_open,
-    );
+    let prefs_scope = ui.scope(|ui| {
+        personalize::render_style_tone_and_preferences(
+            ui,
+            p,
+            view,
+            &mut state.style_ui,
+            actions,
+        );
+        ui.add_space(12.0);
+        render_dictionary_link(ui, p, view, actions);
+    });
+    let rect = prefs_scope.response.rect;
     let target = "settings.writing_preferences";
     if view.tour_registry.requested_reveal() == Some(target) && ui.clip_rect().contains_rect(rect) {
         view.tour_registry.clear_reveal();
     }
     view.tour_registry.track_rect(target, ui, rect);
-    if clicked {
-        if state.writing_preferences_open {
-            state.writing_preferences_open = false;
-        } else {
-            actions.push(UiAction::OpenWritingPreferences);
-        }
-    }
-    if state.writing_preferences_open {
-        ui.add_space(4.0);
-        grouped_sheet_card(ui, p, |ui| {
-            ui.add_space(3.0);
-            render_writing_context(ui, p, "Saved writing samples", &mut state.tone_comparison, actions);
-            personalize::render_writing_preferences(
-                ui,
-                p,
-                view,
-                state.tone_comparison.category,
-                &mut state.writing_preferences,
-                actions,
-            );
-        });
-    }
-    ui.add_space(4.0);
-    render_dictionary_link(ui, p, view, actions);
-}
-
-fn writing_disclosure(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    detail: &str,
-    open: bool,
-) -> (egui::Rect, bool) {
-    let mut clicked = false;
-    let card = ui.scope(|ui| {
-        grouped_sheet_card(ui, p, |ui| {
-            let toggle = widgets::disclosure_btn(ui, p, title, open, 14.0, true, p.fg);
-            toggle.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), open, title)
-            });
-            if toggle.has_focus() {
-                ui.painter().rect_stroke(
-                    toggle.rect, CornerRadius::same(4), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside,
-                );
-            }
-            clicked = toggle.clicked();
-            ui.add(egui::Label::new(RichText::new(detail).size(11.8).color(p.muted)).wrap());
-        });
-    });
-    (card.response.rect, clicked)
-}
-
-fn render_writing_context(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    state: &mut ToneComparisonUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(16.0).strong().color(p.fg));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let context_label = state.category.label();
-            let context = widgets::bounded_combo(
-                ui, "dictation_tone_context", context_label, Some(context_label), 142.0, |ui| {
-                    let mut changed = false;
-                    for category in StyleCategory::ALL {
-                        changed |= ui.selectable_value(&mut state.category, category, category.label()).changed();
-                    }
-                    changed
-                },
-            );
-            context.response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::ComboBox, ui.is_enabled(), format!("Writing context, {}", state.category.label()),
-                )
-            });
-            if context.inner == Some(true) {
-                state.clear_results();
-                actions.push(UiAction::CancelToneComparison);
-            }
-        });
-    });
-}
-
-fn render_dictation_tone(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    ai: &ActiveAiSummary,
-    state: &mut ToneComparisonUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let card = ui.scope(|ui| {
-        grouped_sheet_card(ui, p, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            render_writing_context(ui, p, "Dictation tone", state, actions);
-            ui.add_space(4.0);
-
-            let selected_level = view.style_profile.config_for(state.category).level;
-            for (idx, level) in StyleLevel::ALL.into_iter().enumerate() {
-                widgets::hline_soft(ui, p);
-                let selected = selected_level == level;
-                let label = if level == StyleLevel::VeryCasual { "Very casual" } else { level.label() };
-                let row = Frame::default()
-                    .fill(if selected { blend(p.surface, p.accent, 0.12) } else { p.surface })
-                    .inner_margin(Margin::symmetric(6, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (mark, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                            ui.painter().circle_stroke(mark.center(), 5.5, Stroke::new(1.0_f32, p.muted));
-                            if selected {
-                                ui.painter().circle_filled(mark.center(), 3.4, p.accent);
-                            }
-                            ui.allocate_ui_with_layout(
-                                vec2(79.0, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_min_width(79.0);
-                                    ui.label(RichText::new(label).size(12.5).strong().color(p.fg));
-                                },
-                            );
-                            let sample_width = ui.available_width().max(0.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(sample_width, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(sample_width);
-                                    ui.set_max_width(sample_width);
-                                    let (text, warning, color) = match &state.rows[idx] {
-                                        Some(Ok(result)) => (result.text.as_str(), result.warning.as_deref(), p.fg),
-                                        Some(Err(error)) => (error.as_str(), None, p.muted),
-                                        None if state.running => ("Waiting for result…", None, p.muted),
-                                        None => (personalize::style_level_example(state.category, level), None, p.fg),
-                                    };
-                                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
-                                    if let Some(warning) = warning {
-                                        ui.add(egui::Label::new(RichText::new(warning).size(11.5).color(p.amber)).wrap());
-                                    }
-                                },
-                            );
-                        });
-                    });
-                let hit = ui
-                    .interact(row.response.rect, Id::new(("tone_comparison_row", level.id())), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, label));
-                if hit.has_focus() {
-                    ui.painter().rect_stroke(row.response.rect, CornerRadius::same(4), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
-                }
-                if hit.clicked() && !selected {
-                    actions.push(UiAction::StyleSetLevel { category: state.category, level });
-                }
-            }
-            widgets::hline_soft(ui, p);
-            if state.rows.iter().any(|row| matches!(row, Some(Ok(_)))) {
-                ui.add(egui::Label::new(RichText::new(
-                    "Review these rewrites against your original. Dictation follows your Writing mode."
-                ).size(11.8).color(p.muted)).wrap());
-            }
-            egui::CollapsingHeader::new(RichText::new("Compare your own text").strong().color(p.accent))
-                .id_salt("dictation_tone_compare")
-                .show(ui, |ui| render_tone_comparison_input(ui, p, ai, state, actions));
-        });
-    });
-    view.tour_registry.register("settings.dictation_tone", card.response.rect);
-}
-
-fn render_tone_comparison_input(
-    ui: &mut Ui,
-    p: &Palette,
-    ai: &ActiveAiSummary,
-    state: &mut ToneComparisonUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let edit = ui.add(
-        TextEdit::multiline(&mut state.source)
-            .id(Id::new(TONE_COMPARISON_INPUT_ID))
-            .desired_width(f32::INFINITY)
-            .desired_rows(2)
-            .hint_text("Paste a short message to compare all five tones"),
-    );
-    if edit.changed() {
-        state.clear_results();
-        actions.push(UiAction::CancelToneComparison);
-    }
-    let has_results = state.rows.iter().any(Option::is_some);
-    if !state.rows.iter().any(|row| matches!(row, Some(Ok(_)))) {
-        ui.add(egui::Label::new(RichText::new(
-            "These are rewrite previews. Dictation follows your Writing mode."
-        ).size(11.8).color(p.muted)).wrap());
-    }
-    let limit = crate::engine::TONE_COMPARISON_MAX_CHARS;
-    let source = state.source.trim();
-    let over_limit = source.chars().count() > limit;
-    let can_generate = !source.is_empty() && !over_limit;
-    let mut use_sample = false;
-    let mut reset = false;
-    ui.horizontal_wrapped(|ui| {
-        use_sample = widgets::ghost_btn(ui, p, "Use test sample", source.is_empty()).clicked();
-        if state.running {
-            reset = widgets::secondary_btn(ui, p, "Cancel", true).clicked();
-        } else {
-            if has_results {
-                reset = widgets::ghost_btn(ui, p, "Restore examples", true).clicked();
-            }
-            if widgets::primary_btn(ui, p, "Generate all five", can_generate).clicked() {
-                actions.push(UiAction::StartToneComparison { source: source.to_owned() });
-            }
-        }
-    });
-    if use_sample || reset {
-        state.clear_results();
-        actions.push(UiAction::CancelToneComparison);
-        if use_sample {
-            state.source = "I'll send the notes after lunch. Please take a look when you have time.".into();
-            edit.request_focus();
-        }
-    }
-    let hint = if over_limit {
-        format!("Keep your sample to {limit} characters or fewer.")
-    } else if let Some(status) = &state.status {
-        status.clone()
-    } else {
-        format!("{} · {} · {}", ai.model_label, ai.backend_tag, ai.status_label)
-    };
-    ui.add(egui::Label::new(RichText::new(hint).size(11.8).color(p.muted)).wrap());
 }
 
 fn render_voice_ai(
@@ -3364,29 +3020,15 @@ fn render_voice_ai(
                 view.tour_registry
                     .track("settings.local_ai", &ai_row_scope.response);
 
-                // Row 4: Writing mode (only applies when dictation cleanup is on)
-                if view.settings.cleanup {
-                    widgets::hline_soft(ui, p);
-                    grouped_pref_row(
-                        ui,
-                        p,
-                        "Writing mode",
-                        None,
-                        Some("Tighten smooths phrasing; Keep wording preserves your exact words."),
-                        p.muted,
-                        |ui| {
-                            for (s, lbl) in [
-                                (Style::Clean, "Keep wording"),
-                                (Style::Tighten, "Tighten"),
-                            ] {
-                                let active = view.settings.style == s;
-                                if pill_toggle_btn(ui, p, lbl, active).clicked() && !active {
-                                    actions.push(UiAction::SetStyle(s));
-                                }
-                            }
-                        },
-                    );
-                }
+                // Row 4: AI rewording (visible in both Full Workspace and Dictation Only)
+                widgets::hline_soft(ui, p);
+                personalize::render_ai_rewording_row(
+                    ui,
+                    p,
+                    view,
+                    "settings_voice_ai_rewording",
+                    actions,
+                );
 
                 // Row 5: GPU memory stays visible whenever Built-in AI is selected or loaded in VRAM
                 if ai.using_builtin || st.running {
@@ -3440,212 +3082,18 @@ fn render_voice_ai(
             });
 
             if !view.settings.dictation_only {
-                ui.add_space(22.0);
+                ui.add_space(18.0);
 
                 // ===============================================================
-                // Section 2: Style (Wispr Flow App Tabs + Clickable Style Cards)
+                // Section 2: App exceptions (custom app tone overrides)
                 // ===============================================================
-                let render_auto_toggle = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
-                    let mut auto_tone = view.settings.auto_app_tone;
-                    if widgets::pill_toggle(ui, p, &mut auto_tone).changed() {
-                        actions.push(UiAction::SetAutoAppTone(auto_tone));
-                    }
-                    ui.label(
-                        RichText::new("Auto-match by app")
-                            .size(12.5)
-                            .color(p.muted),
-                    );
-                };
-                let style_help = Some("Choose how your writing sounds in each app.");
-                if ui.available_width() < 540.0 {
-                    widgets::label_with_help(ui, p, "Style", 16.0, true, style_help);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                        render_auto_toggle(ui, actions);
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2((ui.available_width() - 220.0).max(200.0), 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                widgets::label_with_help(ui, p, "Style", 16.0, true, style_help);
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_auto_toggle(ui, actions);
-                        });
-                    });
-                }
-                ui.add_space(10.0);
-
-                let rules = &view.settings.app_tone_rules;
-                let mut active_tab = state.voice_style_tab.min(rules.len().saturating_sub(1));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for (idx, rule) in rules.iter().enumerate() {
-                        let truncated = rule.app.chars().count() > 24;
-                        let tab_lbl = if truncated {
-                            format!("{}...", rule.app.chars().take(21).collect::<String>())
-                        } else {
-                            rule.app.clone()
-                        };
-                        let mut resp = pill_toggle_btn(ui, p, &tab_lbl, active_tab == idx);
-                        if truncated {
-                            resp = resp.on_hover_text(&rule.app);
-                        }
-                        if resp.clicked() {
-                            state.voice_style_tab = idx;
-                            active_tab = idx;
-                        }
-                    }
-                    if widgets::secondary_btn(ui, p, "+ Add app", true).clicked() {
-                        state.tone_error = None;
-                        state.tone_app_input.clear();
-                        state.voice_modal = 3;
-                    }
-                    if !rules.is_empty() && widgets::ghost_btn(ui, p, "Remove app", true).clicked() {
-                        actions.push(UiAction::DeleteAppToneRule(active_tab));
-                    }
-                });
-                ui.add_space(10.0);
-
-                if let Some(active_rule) = rules.get(active_tab) {
-                    let card_cols = if ui.available_width() >= 520.0 { 2 } else { 1 };
-                    let gap = 10.0_f32;
-                    let card_w = if card_cols == 2 {
-                        ((ui.available_width() - gap) * 0.5).floor().max(220.0)
-                    } else {
-                        ui.available_width()
-                    };
-
-                    let render_style_card =
-                        |ui: &mut Ui, preset: TonePreset, actions: &mut Vec<UiAction>| {
-                            let selected = active_rule.tone == preset;
-                            let fill = if selected {
-                                blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 })
-                            } else {
-                                p.surface
-                            };
-                            let border = if selected {
-                                Stroke::new(1.5_f32, p.accent)
-                            } else {
-                                Stroke::new(1.0_f32, p.line_soft())
-                            };
-                            let resp = Frame::default()
-                                .fill(fill)
-                                .stroke(border)
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(preset.label())
-                                                .size(14.0)
-                                                .strong()
-                                                .color(p.fg),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if selected {
-                                                paint_checkmark(ui, p.accent);
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(3.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(style_card_desc(preset))
-                                                .size(12.0)
-                                                .color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(8.0);
-                                    Frame::default()
-                                        .fill(blend(p.bg, p.surface, 0.45))
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(9, 7))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(tone_example(preset))
-                                                        .size(12.0)
-                                                        .italics()
-                                                        .color(p.fg),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                });
-                            let click_resp = ui
-                                .interact(
-                                    resp.response.rect,
-                                    ui.id().with(("settings_style_card", preset.id())),
-                                    Sense::click(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if click_resp.has_focus() {
-                                ui.painter().rect_stroke(
-                                    resp.response.rect.expand(1.5),
-                                    CornerRadius::same(11),
-                                    Stroke::new(2.0_f32, p.accent),
-                                    egui::StrokeKind::Outside,
-                                );
-                            }
-                            if click_resp.clicked() && !selected {
-                                actions.push(UiAction::UpdateAppToneRule {
-                                    index: active_tab,
-                                    tone: preset,
-                                });
-                            }
-                        };
-
-                    if card_cols == 2 {
-                        for chunk in TonePreset::ALL.chunks(2) {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for &preset in chunk {
-                                    ui.allocate_ui_with_layout(
-                                        vec2(card_w, 0.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(card_w);
-                                            render_style_card(ui, preset, actions);
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    } else {
-                        for &preset in &TonePreset::ALL {
-                            render_style_card(ui, preset, actions);
-                            ui.add_space(8.0);
-                        }
-                    }
-                } else {
-                    grouped_sheet_card(ui, p, |ui| {
-                        grouped_pref_row(
-                            ui,
-                            p,
-                            "No custom app rules yet",
-                            None,
-                            Some("Built-in app matching applies when Auto-match is on, or add apps like Slack, VS Code, or Outlook."),
-                            p.muted,
-                            |ui| {
-                                if widgets::secondary_btn(ui, p, "+ Add first app", true).clicked() {
-                                    state.tone_error = None;
-                                    state.tone_app_input.clear();
-                                    state.voice_modal = 3;
-                                }
-                            },
-                        );
-                    });
-                }
+                personalize::render_app_exceptions_card(
+                    ui,
+                    p,
+                    view,
+                    &mut state.style_ui,
+                    actions,
+                );
             }
 
             if view.settings.dictation_only {
@@ -3813,23 +3261,19 @@ fn render_voice_modals(
                 .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
             if resp.clicked() {
                 state.voice_modal = 0;
-                state.tone_error = None;
-                state.tone_app_input.clear();
             }
         });
 
     let modal_kind = state.voice_modal;
     let max_w = match modal_kind {
         1 => 600.0_f32,
-        2 => 640.0_f32,
-        _ => 420.0_f32,
+        _ => 640.0_f32,
     };
     let modal_w = (screen.width() - 72.0).clamp(260.0, max_w);
     let modal_scroll_h = (screen.height() - 140.0).clamp(180.0, 560.0);
     let title = match modal_kind {
         1 => "Voice recognition model",
-        2 => "AI writing model & benchmarks",
-        _ => "Add an app style rule",
+        _ => "AI writing model & benchmarks",
     };
     let ms = view.model_status;
     let ai = resolve_active_ai_summary(view);
@@ -3857,8 +3301,6 @@ fn render_voice_modals(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::secondary_btn(ui, p, "Done", true).clicked() {
                         state.voice_modal = 0;
-                        state.tone_error = None;
-                        state.tone_app_input.clear();
                     }
                 });
             });
@@ -4117,7 +3559,7 @@ fn render_voice_modals(
                 }
 
                 // Modal 2: AI Writing Models, Grouped Routing, Per-Model Benchmarks & Downloads
-                2 => {
+                _ => {
                     egui::ScrollArea::vertical()
                         .id_salt(("voice_modal_scroll", 2u8))
                         .max_height(modal_scroll_h)
@@ -4661,92 +4103,6 @@ fn render_voice_modals(
                         });
                 }
 
-                // Modal 3: Add App Style Rule
-                _ => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("voice_modal_scroll", 3u8))
-                        .max_height(modal_scroll_h)
-                        .show(ui, |ui| {
-                            let recent = recent_apps_without_rule(view);
-                            if !recent.is_empty() {
-                                ui.label(RichText::new("Recent apps").size(12.0).color(p.muted));
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    for app_name in &recent {
-                                        if pill_toggle_btn(
-                                            ui,
-                                            p,
-                                            app_name,
-                                            state.tone_app_input.eq_ignore_ascii_case(app_name),
-                                        )
-                                        .clicked()
-                                        {
-                                            state.tone_app_input = app_name.clone();
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-                            }
-
-                            ui.label(RichText::new("App name").size(12.5).strong().color(p.fg));
-                            ui.add_space(4.0);
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut state.tone_app_input)
-                                    .hint_text("Discord, Slack, Outlook, Chrome...")
-                                    .desired_width(ui.available_width()),
-                            );
-                            let enter_submit = resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && !state.tone_app_input.trim().is_empty();
-                            ui.add_space(10.0);
-
-                            ui.label(
-                                RichText::new("Starting style").size(12.5).strong().color(p.fg),
-                            );
-                            ui.add_space(4.0);
-                            let tone_opts = TonePreset::ALL.map(|t| (t, t.label()));
-                            let sel_lbl = state.tone_preset_input.label();
-                            widgets::styled_combo(
-                                ui,
-                                "settings_tone_preset_add",
-                                &mut state.tone_preset_input,
-                                sel_lbl,
-                                180.0,
-                                &tone_opts,
-                            );
-                            if let Some(err) = state.tone_error.as_deref().filter(|s| !s.is_empty())
-                            {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err).size(12.0).color(p.rec));
-                            }
-                            ui.add_space(12.0);
-                            let mut submit = enter_submit;
-                            ui.horizontal(|ui| {
-                                if widgets::primary_btn(
-                                    ui,
-                                    p,
-                                    "Add app",
-                                    !state.tone_app_input.trim().is_empty(),
-                                )
-                                .clicked()
-                                {
-                                    submit = true;
-                                }
-                                if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                                    state.voice_modal = 0;
-                                    state.tone_error = None;
-                                    state.tone_app_input.clear();
-                                }
-                            });
-                            if submit {
-                                actions.push(UiAction::AddAppToneRule {
-                                    app: state.tone_app_input.clone(),
-                                    tone: state.tone_preset_input,
-                                });
-                            }
-                        });
-                }
             }
         });
 }
@@ -6667,11 +6023,16 @@ pub(crate) fn is_ollama_model_installed(models: &[String], id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_tone::TonePreset;
     use crate::storage::Settings;
-    use crate::ui::ModelStatusSnapshot;
+    use crate::ui::{ModelStatusSnapshot, StyleUiState, ToneComparisonUiState, ToneRuleSource};
 
     #[test]
     fn tone_comparison_input_generates_only_for_valid_text_and_can_cancel() {
+        use crate::engine::{EngineState, FileImportSnapshot, Phase};
+        use crate::updater::UpdateSnapshot;
+        use std::collections::VecDeque;
+
         fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
@@ -6682,32 +6043,113 @@ mod tests {
             }
         }
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
         let palette = ThemeId::CadSlate.palette();
-        let ai = ActiveAiSummary {
-            selected_builtin: false,
-            using_builtin: false,
-            backend_tag: "Ollama",
-            model_label: "qwen3.5:2b".into(),
-            status_label: "ready on Ollama".into(),
-            ollama_offline_warning: false,
+        let settings = Settings::default();
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
         };
-        let frame = |state: &mut ToneComparisonUiState, events| {
+        let levels = VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = crate::ui::test_stores();
+        let view = UiView {
+            page: Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &stores.tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+        let frame = |state: &mut StyleUiState, events| {
             let mut actions = Vec::new();
             let output = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 900.0))),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_tone_comparison_input(ui, &palette, &ai, state, &mut actions);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            personalize::render_style_tone_and_preferences(
+                                ui,
+                                &palette,
+                                &view,
+                                state,
+                                &mut actions,
+                            );
+                        });
                     });
                 },
             );
             (output, actions)
         };
-        let click = |state: &mut ToneComparisonUiState, label| {
+        let click = |state: &mut StyleUiState, label| {
             let (output, _) = frame(state, Vec::new());
             let point = output.shapes.iter().find_map(|shape| text_position(&shape.shape, label))
                 .expect("comparison button must be visible");
@@ -6720,18 +6162,24 @@ mod tests {
             let _ = frame(state, vec![Event::PointerMoved(point), mouse_button(true)]);
             frame(state, vec![mouse_button(false)]).1
         };
-        let mut state = ToneComparisonUiState::default();
+        let mut state = StyleUiState {
+            tone_comparison: ToneComparisonUiState {
+                open: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(click(&mut state, "Generate all five").is_empty());
         assert!(matches!(&click(&mut state, "Use test sample")[..], [UiAction::CancelToneComparison]));
-        let source = state.source.clone();
+        let source = state.tone_comparison.source.clone();
         assert!(!source.is_empty());
         assert!(matches!(&click(&mut state, "Generate all five")[..],
             [UiAction::StartToneComparison { source: value }] if value == &source));
-        state.running = true;
-        state.rows[0] = Some(Err("Preview failed".into()));
+        state.tone_comparison.running = true;
+        state.tone_comparison.rows[0] = Some(Err("Preview failed".into()));
         assert!(matches!(&click(&mut state, "Cancel")[..], [UiAction::CancelToneComparison]));
-        assert_eq!(state.source, source);
-        assert!(!state.running && state.rows.iter().all(Option::is_none));
+        assert_eq!(state.tone_comparison.source, source);
+        assert!(!state.tone_comparison.running && state.tone_comparison.rows.iter().all(Option::is_none));
     }
 
     #[test]
@@ -7156,12 +6604,46 @@ mod tests {
         }
         assert!(section_matches(SettingsSection::VoiceAi, "llama server", false));
         assert!(section_matches(SettingsSection::VoiceAi, "vram unload", false));
-        assert!(section_matches(SettingsSection::VoiceAi, "dictation tone", false));
-        assert!(section_matches(SettingsSection::VoiceAi, "compare your own text", false));
-        for query in ["writing preferences", "samples", "formatting", "auto cleanup level"] {
-            assert!(section_matches(SettingsSection::VoiceAi, query, false), "{query}");
+        for query in ["ai rewording", "keep words", "tighten"] {
+            assert!(section_matches(SettingsSection::VoiceAi, query, false), "{query} full");
+            assert!(section_matches(SettingsSection::VoiceAi, query, true), "{query} dictation_only");
         }
-        assert!(!section_matches(SettingsSection::VoiceAi, "writing preferences", true));
+        for hidden_query in [
+            "writing preferences",
+            "tone & style",
+            "style",
+            "dictation tone",
+            "compare your own text",
+            "compare all 5 with ai",
+            "generate all five",
+            "presets",
+            "fine-tune",
+            "lowercase first letter",
+            "drop final period",
+            "keep contractions",
+            "filler words",
+            "auto cleanup level",
+            "app exceptions",
+            "auto-match by app",
+            "app tone",
+            "casual",
+            "polished",
+            "technical",
+            "very casual",
+            "excited",
+            "writing samples",
+            "saved samples",
+            "formatting",
+        ] {
+            assert!(
+                section_matches(SettingsSection::VoiceAi, hidden_query, false),
+                "{hidden_query} must match in Full Workspace"
+            );
+            assert!(
+                !section_matches(SettingsSection::VoiceAi, hidden_query, true),
+                "{hidden_query} must NOT match in Dictation Only"
+            );
+        }
         assert!(section_matches(SettingsSection::General, "mouse button", false));
         assert!(section_matches(SettingsSection::General, "stacked messages", false));
         assert!(section_matches(SettingsSection::Appearance, "screen share", false));
@@ -7303,13 +6785,26 @@ mod tests {
             assert!(joined.contains("Voice recognition"));
             assert!(joined.contains("AI writing cleanup"));
             assert!(joined.contains("AI model"));
-            assert!(joined.contains("Writing mode"));
-            assert!(joined.contains("Style"));
+            assert!(joined.contains("AI rewording"));
+            assert!(!joined.contains("Writing mode"));
+            assert!(joined.contains("App exceptions"));
+            assert!(
+                tour_registry.rect_of("settings.writing_preferences").is_some(),
+                "Voice & AI must register settings.writing_preferences TourRegistry anchor at {w}x{h}"
+            );
+            assert!(
+                tour_registry.rect_of("style.cards").is_some(),
+                "Voice & AI must register style.cards TourRegistry anchor at {w}x{h}"
+            );
             let tone_rect = tour_registry.rect_of("settings.dictation_tone").expect("dictation tone module");
             assert!(tone_rect.width() <= w, "dictation tone must fit available width");
-            assert!(tone_rect.height() < 380.0, "five examples must remain compact at {w}: {tone_rect:?}");
-            for tone in ["Very casual", "Casual", "Neutral", "Formal", "Excited"] {
-                assert!(texts.iter().any(|item| item == tone), "missing tone {tone}");
+            assert!(tone_rect.height() > 180.0, "Proof sheet and level control must render at {w}: {tone_rect:?}");
+            if w >= 600.0 {
+                for tone in ["Very casual", "Casual", "Neutral", "Formal", "Excited"] {
+                    assert!(texts.iter().any(|item| item == tone), "missing tone {tone}");
+                }
+            } else {
+                assert!(texts.iter().any(|item| item == "Neutral"), "missing active tone Neutral at {w}");
             }
 
             ui_state.voice_modal = 2;
@@ -7928,29 +7423,99 @@ mod tests {
         }
         let mut texts = Vec::new();
         out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
-        assert!(texts.iter().any(|(t, _)| t == "GPU memory"));
-        assert!(texts.iter().any(|(t, _)| t.contains("Installing Qwen 2.5 1.5B")));
-        assert!(texts.iter().any(|(t, _)| t.contains("Benchmarking local AI writing models")));
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("GPU memory"));
+        assert!(joined.contains("Installing Qwen 2.5 1.5B"));
+        assert!(joined.contains("Benchmarking local AI writing models"));
+        assert!(joined.contains("App exceptions"));
+        assert!(joined.contains("Auto-match by app"));
+        assert!(joined.contains("Slack"));
+        assert!(joined.contains("Work context · Neutral"));
+        assert!(texts.iter().any(|(t, _)| t == "Neutral"));
 
-        let casual_pos = texts
-            .iter()
-            .find(|(t, _)| t == "Casual")
-            .map(|(_, r)| r.center())
-            .expect("Casual style card must render");
+        // Removing the Slack exception emits DeleteAppToneRule(0).
+        let remove_rect = ctx
+            .read_response(Id::new(("app_tone_remove", 0usize)))
+            .map(|r| r.rect)
+            .expect("App exception remove button must exist");
+        let remove_pos = remove_rect.center();
         for events in [
             vec![
-                Event::PointerMoved(casual_pos),
+                Event::PointerMoved(remove_pos),
                 Event::PointerButton {
-                    pos: casual_pos,
+                    pos: remove_pos,
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: Modifiers::NONE,
                 },
             ],
             vec![
-                Event::PointerMoved(casual_pos),
+                Event::PointerMoved(remove_pos),
                 Event::PointerButton {
-                    pos: casual_pos,
+                    pos: remove_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::DeleteAppToneRule(0))),
+            "Clicking remove icon must emit DeleteAppToneRule(0), got {actions:?}"
+        );
+
+        // Adding a rule inline emits AddAppToneRule with ToneRuleSource::Style.
+        ui_state.style_ui.exception_app_input = "Notion".into();
+        let add_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut add_texts = Vec::new();
+        add_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut add_texts));
+        let add_pos = add_texts
+            .iter()
+            .find(|(t, _)| t == "Add")
+            .map(|(_, r)| r.center())
+            .expect("Add button must render in App exceptions");
+        for events in [
+            vec![
+                Event::PointerMoved(add_pos),
+                Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                Event::PointerMoved(add_pos),
+                Event::PointerButton {
+                    pos: add_pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     modifiers: Modifiers::NONE,
@@ -7976,16 +7541,18 @@ mod tests {
         assert!(
             actions.iter().any(|a| matches!(
                 a,
-                UiAction::UpdateAppToneRule {
-                    index: 0,
-                    tone: TonePreset::Casual
-                }
+                UiAction::AddAppToneRule {
+                    app,
+                    tone: TonePreset::Default,
+                    source: ToneRuleSource::Style,
+                } if app == "Notion"
             )),
-            "Clicking Casual style card must emit UpdateAppToneRule, got {actions:?}"
+            "Clicking Add must emit AddAppToneRule with ToneRuleSource::Style, got {actions:?}"
         );
+        ui_state.style_ui.exception_app_input.clear();
 
-        // Verify all 3 modals fit inside 480x760 Compact as well as wide viewports.
-        for modal in [1u8, 2, 3] {
+        // Verify modals 1 and 2 fit inside 480x760 Compact as well as wide viewports.
+        for modal in [1u8, 2] {
             ui_state.voice_modal = modal;
             for (w, h) in [(900.0_f32, 1200.0_f32), (480.0_f32, 760.0_f32)] {
                 let mut modal_out = egui::FullOutput::default();
@@ -8010,7 +7577,7 @@ mod tests {
                     "Modal {modal} must render visible Done button at {w}x{h}"
                 );
                 for (lbl, rect) in &m_texts {
-                    if lbl == "Done" || lbl == "Voice recognition model" || lbl == "AI writing model & benchmarks" || lbl == "Add an app style rule" {
+                    if lbl == "Done" || lbl == "Voice recognition model" || lbl == "AI writing model & benchmarks" {
                         assert!(
                             rect.left() >= -1.0
                                 && rect.top() >= -1.0
@@ -8208,10 +7775,89 @@ mod tests {
             );
         }
 
-        // Switching section clears orphaned voice_modal and tone_app_input.
+        // Dictation only mode hides "App exceptions" and shows "AI rewording" in both cleanup ON and OFF states.
+        for cleanup_on in [true, false] {
+            let dict_only_settings = Settings {
+                dictation_only: true,
+                cleanup: cleanup_on,
+                style: crate::storage::Style::Clean,
+                ..Settings::default()
+            };
+            let view_dict_only = UiView {
+                settings: &dict_only_settings,
+                ..view_fresh
+            };
+            let dict_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view_dict_only, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+            let mut d_texts = Vec::new();
+            dict_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut d_texts));
+            let d_joined: String = d_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(!d_joined.contains("App exceptions"), "Dictation only must hide App exceptions");
+            assert!(d_joined.contains("AI rewording"), "Dictation only must render AI rewording");
+            if cleanup_on {
+                assert!(d_joined.contains("Keep words") && d_joined.contains("Tighten"));
+            } else {
+                assert!(d_joined.contains("AI cleanup is off") && d_joined.contains("Turn on"));
+                let turn_on_pos = d_texts
+                    .iter()
+                    .find(|(t, _)| t == "Turn on")
+                    .map(|(_, r)| r.center())
+                    .expect("Turn on button must render when cleanup is off");
+                for events in [
+                    vec![
+                        Event::PointerMoved(turn_on_pos),
+                        Event::PointerButton {
+                            pos: turn_on_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    vec![
+                        Event::PointerMoved(turn_on_pos),
+                        Event::PointerButton {
+                            pos: turn_on_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                ] {
+                    actions.clear();
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                render_voice_ai(ui, &p, &view_dict_only, &mut ui_state, &mut actions);
+                            });
+                        },
+                    );
+                }
+                assert!(
+                    actions.iter().any(|a| matches!(a, UiAction::SetCleanup(true))),
+                    "Clicking Turn on must emit SetCleanup(true)"
+                );
+            }
+        }
+
+        // Switching section clears orphaned voice_modal and exception_app_input/exception_error.
         ui_state.section = SettingsSection::General;
         ui_state.voice_modal = 2;
-        ui_state.tone_app_input = "Slack".into();
+        ui_state.style_ui.exception_app_input = "Slack".into();
+        ui_state.style_ui.exception_error = Some("Previous error".into());
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
@@ -8224,7 +7870,8 @@ mod tests {
             },
         );
         assert_eq!(ui_state.voice_modal, 0, "Leaving VoiceAi section must reset voice_modal");
-        assert!(ui_state.tone_app_input.is_empty());
+        assert!(ui_state.style_ui.exception_app_input.is_empty());
+        assert!(ui_state.style_ui.exception_error.is_none());
     }
 
     #[test]
