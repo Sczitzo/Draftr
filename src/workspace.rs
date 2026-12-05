@@ -1025,9 +1025,19 @@ impl Workspace {
                         Ok(raw) => Assessment::parse(raw, resolved_by, id).ok_or_else(|| {
                             "The checking model did not return a usable score. Your written draft was kept in recovery.".to_owned()
                         }),
-                        Err(err) => Err(format!(
-                            "Checking failed ({err}). Your written draft was kept in recovery."
-                        )),
+                        Err(err) => {
+                            let trimmed = err.trim();
+                            let clean = trimmed
+                                .strip_suffix("Your draft is still saved.")
+                                .or_else(|| trimmed.strip_suffix("Your draft and instruction are preserved."))
+                                .unwrap_or(trimmed)
+                                .trim()
+                                .trim_end_matches(['.', '!', '?'])
+                                .trim();
+                            Err(format!(
+                                "Checking failed: {clean}. Your written draft was kept in recovery."
+                            ))
+                        }
                     };
                     let score = match parsed {
                         Ok(score) => score,
@@ -3013,6 +3023,52 @@ mod tests {
             .unwrap();
         assert!(coding_fb.system.contains("AI coding agent"));
         w.cancel_local(coding_fb.id);
+
+        // Step 2 checking failure cleans nested "Your draft is still saved." wording without `saved.).`.
+        let err_pass = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx3), json!("Refactor the front-end and back-end codebase"), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let err_judge = w
+            .finish_local(err_pass.id, Ok("Clean rewrite saved to recovery".into()), "Writer")
+            .unwrap();
+        assert!(w
+            .finish_local(
+                err_judge.id,
+                Err("Gemini hit a spending or quota limit (HTTP 429): Your project has exceeded its monthly spending cap. Your draft is still saved.".into()),
+                "Checker",
+            )
+            .is_none());
+        let retained_after_err = w.call("get_retained", &[]).unwrap();
+        let err_entry = retained_after_err
+            .as_array()
+            .and_then(|arr| arr.last())
+            .expect("retained item after step 2 error");
+        let expected_err = "Checking failed: Gemini hit a spending or quota limit (HTTP 429): Your project has exceeded its monthly spending cap. Your written draft was kept in recovery.";
+        assert_eq!(err_entry["text"], "Clean rewrite saved to recovery");
+        assert_eq!(err_entry["message"], expected_err);
+        assert_eq!(w.snapshot()["error"], expected_err);
+        assert!(!expected_err.contains("saved.)."));
+
+        // Empty Step 2 response does not produce a double preservation sentence.
+        let empty_pass = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx3), json!("Refactor the front-end and back-end codebase"), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let empty_judge = w
+            .finish_local(empty_pass.id, Ok("Draft kept on empty check".into()), "Writer")
+            .unwrap();
+        assert!(w.finish_local(empty_judge.id, Ok("   ".into()), "Checker").is_none());
+        let expected_empty = "Checking failed: The selected model did not return a usable result. Your written draft was kept in recovery.";
+        assert_eq!(w.snapshot()["error"], expected_empty);
 
         clean_profile(&path);
     }

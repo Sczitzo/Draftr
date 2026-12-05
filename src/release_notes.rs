@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.10.1",
+        date: "December 2026",
+        summary: "Clearer cloud AI 429 limit errors, smarter Gemini retry handling, one-click Prompt Lab recovery, and cloud failure diagnostics",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Clearer spending, quota, and rate-limit errors",
+                detail: "HTTP 429 responses now distinguish spending or quota caps from temporary rate limits and include the sanitized first sentence of the provider's explanation.",
+            },
+            ReleaseHighlight {
+                title: "Fail-fast caps and Gemini retryDelay support",
+                detail: "Hard spending caps and waits over 15 seconds fail immediately instead of wasting retries, while short rate limits honor HTTP Retry-After and Gemini JSON retryDelay.",
+            },
+            ReleaseHighlight {
+                title: "One-click Recovery and cloud diagnostics",
+                detail: "Prompt Lab error banners now include a direct View recovery button when a Step 1 draft was saved, and cloud AI failures record sanitized entries in diagnostics-log.txt.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.10.0",
         date: "December 2026",
         summary: "Unified Voice & AI writing preferences with live tone preview, AI comparison, fine-tune toggles, and app exceptions",

@@ -2587,7 +2587,11 @@ pub fn render_lab_compact_footer(
         || (state.show_recovery && !view.retained.is_empty());
 
     if has_open_drawer {
-        let total_bottom_h = compact_dock_height(view) + compact_footer_min_height(state, view);
+        let measured_bottom_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(egui::Id::new("lab_compact_bottom_total_h")))
+            .unwrap_or_else(|| compact_dock_height(view) + compact_footer_min_height(state, view));
+        let total_bottom_h = measured_bottom_h.max(compact_dock_height(view) + compact_footer_min_height(state, view));
         let sheet_id = egui::Id::new("lab_compact_bottom_sheet");
         let screen = ui.ctx().screen_rect();
         let sheet_w = (screen.width() - 24.0).clamp(240.0, 448.0);
@@ -2597,8 +2601,10 @@ pub fn render_lab_compact_footer(
             .unwrap_or(190.0);
         let x = screen.left() + (screen.width() - sheet_w) * 0.5;
         let min_y = screen.top() + 58.0;
-        let max_y = (screen.bottom() - total_bottom_h - 90.0).max(min_y);
-        let y = (screen.bottom() - total_bottom_h - 6.0 - est_h).clamp(min_y, max_y);
+        let max_bottom = (screen.bottom() - total_bottom_h - 6.0).max(min_y + 110.0);
+        let max_y = (max_bottom - 90.0).max(min_y);
+        let y = (max_bottom - est_h).clamp(min_y, max_y);
+        let max_scroll_h = ((max_bottom - min_y) - 22.0).clamp(90.0, 260.0);
         egui::Area::new(sheet_id)
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(x, y))
@@ -2614,7 +2620,7 @@ pub fn render_lab_compact_footer(
                         ui.set_max_width(sheet_w);
                         ScrollArea::vertical()
                             .id_salt("lab_compact_sheet_scroll")
-                            .max_height(260.0)
+                            .max_height(max_scroll_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 render_lab_drawers(
@@ -2658,6 +2664,15 @@ pub fn render_lab_compact_footer(
         Some(view.tour_registry),
         actions,
     );
+
+    let measured_bottom_h =
+        (ui.ctx().screen_rect().bottom() - (ui.min_rect().top() - 10.0)).max(0.0);
+    let bottom_key = egui::Id::new("lab_compact_bottom_total_h");
+    let prev_bottom_h = ui.ctx().data(|d| d.get_temp::<f32>(bottom_key));
+    ui.ctx().data_mut(|d| d.insert_temp(bottom_key, measured_bottom_h));
+    if prev_bottom_h.is_none_or(|prev| (prev - measured_bottom_h).abs() > 1.0) {
+        ui.ctx().request_repaint();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4335,7 +4350,9 @@ fn render_floating_annotation_box(
     let opened_frame = floating.opened_frame;
     let dock_h = compact_dock_height(view);
     let bottom_inset = if pinned_footer {
-        dock_h + compact_footer_min_height(state, view)
+        ui.ctx()
+            .data(|d| d.get_temp::<f32>(egui::Id::new("lab_compact_bottom_total_h")))
+            .unwrap_or_else(|| dock_h + compact_footer_min_height(state, view))
     } else {
         dock_h + 12.0
     };
@@ -4572,15 +4589,32 @@ fn render_lab_status_bars(
         if top_space {
             ui.add_space(8.0);
         }
-        Frame::default()
-            .fill(blend(p.surface, p.rec, if p.dark { 0.12 } else { 0.08 }))
-            .stroke(Stroke::new(1.0_f32, blend(p.surface, p.rec, 0.55)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(err).size(12.5).color(p.rec)).wrap());
-            });
+        let action_label = (!view.retained.is_empty()).then_some(if state.show_recovery {
+            "Hide recovery"
+        } else {
+            "View recovery"
+        });
+        let mut clicked = false;
+        render_tinted_action_banner(
+            ui,
+            p,
+            p.rec,
+            CornerRadius::same(9),
+            Margin::symmetric(12, 8),
+            err,
+            false,
+            action_label.is_some(),
+            |ui, _rtl| {
+                if let Some(btn_lbl) = action_label {
+                    if widgets::secondary_btn(ui, p, btn_lbl, true).clicked() {
+                        clicked = true;
+                    }
+                }
+            },
+        );
+        if clicked {
+            state.show_recovery = !state.show_recovery;
+        }
         return;
     }
 
@@ -9494,5 +9528,205 @@ mod tests {
             assert!(b_texts.iter().any(|(t, _)| t == "Dismiss"));
             assert!(b_texts.iter().any(|(t, _)| t == "View recovery"));
         }
+
+        // 5. Error banner shows "View recovery" only when retained items exist, works in Wide & Compact 480x760, and opens Recovery.
+        let mut err_fx = LabViewFixture::new();
+        err_fx.retained = vec![(
+            "Step 1 rewritten prompt".into(),
+            "Checking failed: Gemini hit a spending or quota limit (HTTP 429): Your project has exceeded its monthly spending cap. Your written draft was kept in recovery.".into(),
+        )];
+        let err_view = err_fx.view(&cloud_settings, &populated_models, true, (true, true, true));
+        for width in [1040.0_f32, 480.0_f32] {
+            let (ctx_e, p_e) = test_egui_ctx(ThemeId::ClassicBlueprint);
+            let mut e_state = LabUiState {
+                draft: "Original draft".into(),
+                error: Some("Checking failed: Gemini hit a spending or quota limit (HTTP 429): Your project has exceeded its monthly spending cap. Your written draft was kept in recovery.".into()),
+                ..Default::default()
+            };
+            let mut e_actions = Vec::new();
+            let mut e_out = egui::FullOutput::default();
+            for _ in 0..2 {
+                e_out = ctx_e.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let pinned = use_pinned_lab_footer(
+                            if width < 680.0 {
+                                crate::theme::LayoutId::Compact
+                            } else {
+                                crate::theme::LayoutId::Sidebar
+                            },
+                            width,
+                        );
+                        if pinned {
+                            egui::TopBottomPanel::bottom("lab_err_test_footer")
+                                .min_height(compact_footer_min_height(&e_state, &err_view))
+                                .show(ctx, |ui| {
+                                    render_lab_compact_footer(ui, &p_e, &err_view, &mut e_state, &mut e_actions);
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_lab_with_footer_mode(ui, &p_e, &err_view, &mut e_state, pinned, &mut e_actions);
+                        });
+                    },
+                );
+            }
+            let e_texts = assert_painted_texts_clean(&e_out, width, &format!("error recovery w={width}"));
+            assert!(
+                e_texts.iter().any(|(t, _)| t.contains("Checking failed:")),
+                "Expected error message at width={width}"
+            );
+            let rec_btn_pos = e_texts
+                .iter()
+                .find(|(t, _)| t == "View recovery")
+                .map(|(_, rect)| rect.center())
+                .expect("Expected View recovery button inside error banner");
+
+            let _click_out = ctx_e.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(rec_btn_pos),
+                        egui::Event::PointerButton {
+                            pos: rec_btn_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: rec_btn_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let pinned = use_pinned_lab_footer(
+                        if width < 680.0 {
+                            crate::theme::LayoutId::Compact
+                        } else {
+                            crate::theme::LayoutId::Sidebar
+                        },
+                        width,
+                    );
+                    if pinned {
+                        egui::TopBottomPanel::bottom("lab_err_test_footer")
+                            .min_height(compact_footer_min_height(&e_state, &err_view))
+                            .show(ctx, |ui| {
+                                render_lab_compact_footer(ui, &p_e, &err_view, &mut e_state, &mut e_actions);
+                            });
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_lab_with_footer_mode(ui, &p_e, &err_view, &mut e_state, pinned, &mut e_actions);
+                    });
+                },
+            );
+            assert!(e_state.show_recovery, "Clicking View recovery must open recovery at width={width}");
+            let mut open_out = egui::FullOutput::default();
+            for _ in 0..2 {
+                open_out = ctx_e.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let pinned = use_pinned_lab_footer(
+                            if width < 680.0 {
+                                crate::theme::LayoutId::Compact
+                            } else {
+                                crate::theme::LayoutId::Sidebar
+                            },
+                            width,
+                        );
+                        if pinned {
+                            egui::TopBottomPanel::bottom("lab_err_test_footer")
+                                .min_height(compact_footer_min_height(&e_state, &err_view))
+                                .show(ctx, |ui| {
+                                    render_lab_compact_footer(ui, &p_e, &err_view, &mut e_state, &mut e_actions);
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_lab_with_footer_mode(ui, &p_e, &err_view, &mut e_state, pinned, &mut e_actions);
+                        });
+                    },
+                );
+            }
+            let open_texts = if width >= 680.0 {
+                assert_painted_texts_clean(&open_out, width, &format!("recovery open w={width}"))
+            } else {
+                // On Compact, `lab_compact_bottom_sheet` floats on `Order::Foreground` above `CentralPanel`.
+                let mut texts = Vec::new();
+                for clipped in &open_out.shapes {
+                    collect_text_rects(&clipped.shape, &mut texts);
+                }
+                for (txt, rect) in &texts {
+                    assert!(
+                        rect.left() >= -0.5 && rect.right() <= width + 1.0,
+                        "recovery open w={width}: `{txt}` ({rect:?}) overflowed viewport width {width}"
+                    );
+                }
+                texts
+            };
+            assert!(open_texts.iter().any(|(t, _)| t == "Recovery"));
+            assert!(open_texts.iter().any(|(t, _)| t == "Hide recovery"));
+            assert!(open_texts.iter().any(|(t, _)| t == "Step 1 rewritten prompt"));
+            if width < 680.0 {
+                // Recovery bottom sheet actions must stay strictly above the error banner inside lab-compact-footer.
+                let sheet_bottom = open_texts
+                    .iter()
+                    .filter(|(t, _)| t == "Copy" || t == "Dismiss" || t == "Step 1 rewritten prompt")
+                    .map(|(_, r)| r.bottom())
+                    .fold(0.0_f32, f32::max);
+                let footer_err_top = open_texts
+                    .iter()
+                    .filter(|(t, _)| t == "Hide recovery")
+                    .map(|(_, r)| r.top())
+                    .fold(f32::MAX, f32::min);
+                assert!(
+                    sheet_bottom < footer_err_top,
+                    "Compact recovery sheet bottom ({sheet_bottom}) overlapped footer error top ({footer_err_top})"
+                );
+            }
+        }
+
+        // Without retained items, View recovery must not appear on the error banner.
+        err_fx.retained.clear();
+        let empty_ret_view = err_fx.view(&cloud_settings, &populated_models, true, (true, true, true));
+        let (ctx_no_ret, p_no_ret) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut no_ret_state = LabUiState {
+            error: Some("Gemini timed out before responding. Your draft is still saved.".into()),
+            ..Default::default()
+        };
+        let mut no_ret_actions = Vec::new();
+        let mut no_ret_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            no_ret_out = ctx_no_ret.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_lab_status_bars(
+                            ui,
+                            &p_no_ret,
+                            &empty_ret_view,
+                            &mut no_ret_state,
+                            false,
+                            false,
+                            false,
+                            true,
+                            &mut no_ret_actions,
+                        );
+                    });
+                },
+            );
+        }
+        let no_ret_texts = assert_painted_texts_clean(&no_ret_out, 480.0, "error without retained");
+        assert!(!no_ret_texts.iter().any(|(t, _)| t == "View recovery"));
     }
 }
