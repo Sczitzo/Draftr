@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.10.2",
+        date: "December 2026",
+        summary: "Diagnostics privacy fix (fixed codes only), RFC 9110 Retry-After HTTP-dates, 503 long-wait fail-fast, and clearer unsaved recovery warning",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Zero provider prose in diagnostics logs",
+                detail: "Cloud AI diagnostic entries now record only provider, HTTP status, and Draftr reason codes so provider-quoted draft text can never enter diagnostics-log.txt or Copy diagnostics.",
+            },
+            ReleaseHighlight {
+                title: "Retry-After HTTP-dates, 503 fast-fail, and safer reads",
+                detail: "Added RFC 9110 HTTP-date Retry-After parsing, fail-fast on 503/529 waits over 15 seconds, tighter 429 hard-cap matching, and deadline/cancel-checked error-body reads.",
+            },
+            ReleaseHighlight {
+                title: "Honest unsaved Step 2 recovery warning",
+                detail: "When a Step 2 checking failure leaves a rewrite open in memory because disk saving failed, the error banner now warns you to copy it before closing.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.10.1",
         date: "December 2026",
         summary: "Clearer cloud AI 429 limit errors, smarter Gemini retry handling, one-click Prompt Lab recovery, and cloud failure diagnostics",

@@ -1911,21 +1911,90 @@ fn redact_provider_secrets(raw: &str) -> String {
     SECRET_PATTERNS.replace_all(raw, "[redacted]").into_owned()
 }
 
+fn parse_http_date_retry_secs(raw: &str, now_unix: i64) -> Option<f64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let weekday = parts[0].strip_suffix(',')?;
+    if !matches!(
+        weekday,
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if parts[3].len() != 4 || !parts[3].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = parts[3].parse().ok()?;
+    if !(1970..=2100).contains(&year) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hh: i64 = hms[0].parse().ok()?;
+    let mm: i64 = hms[1].parse().ok()?;
+    let ss: i64 = hms[2].parse().ok()?;
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let target_unix = days * 86_400 + hh * 3_600 + mm * 60 + ss;
+    let diff = target_unix - now_unix;
+    (diff > 0).then_some(diff as f64)
+}
+
 fn parse_retry_after_raw(header: Option<&str>) -> Option<Duration> {
     let raw = header?.trim();
     if raw.is_empty() {
         return None;
     }
-    let secs = raw.parse::<f64>().ok()?;
-    if !secs.is_finite() || secs < 0.0 {
-        return None;
-    }
+    let secs = if let Ok(n) = raw.parse::<f64>() {
+        (n.is_finite() && n >= 0.0).then_some(n)?
+    } else {
+        let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        parse_http_date_retry_secs(raw, now_unix)?
+    };
     Some(Duration::from_secs_f64(secs.clamp(0.1, 86_400.0)))
-}
-
-#[allow(dead_code)]
-fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
-    parse_retry_after_raw(header).map(|d| d.min(MAX_RETRY_AFTER))
 }
 
 fn parse_protobuf_duration_secs(raw: &str) -> Option<f64> {
@@ -1980,49 +2049,61 @@ fn parse_text_retry_delay_secs(text: &str) -> Option<f64> {
     secs.is_finite().then_some(secs)
 }
 
-fn parse_provider_retry_delay(header: Option<&str>, body: &str) -> Option<Duration> {
-    if let Some(d) = parse_retry_after_raw(header) {
-        return Some(d);
-    }
+fn parse_provider_retry_delay_secs(body: &str) -> Option<f64> {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         if let Some(details) = v["error"]["details"].as_array() {
             for item in details {
                 if let Some(delay_str) = item["retryDelay"].as_str() {
                     if let Some(secs) = parse_protobuf_duration_secs(delay_str) {
-                        return Some(Duration::from_secs_f64(secs.clamp(0.1, 86_400.0)));
+                        return Some(secs);
                     }
                 }
             }
         }
         if let Some(msg) = v["error"]["message"].as_str().or_else(|| v["message"].as_str()) {
-            if let Some(secs) = parse_text_retry_delay_secs(msg) {
-                return Some(Duration::from_secs_f64(secs.clamp(0.1, 86_400.0)));
-            }
+            return parse_text_retry_delay_secs(msg);
         }
-    } else if let Some(secs) = parse_text_retry_delay_secs(body) {
-        return Some(Duration::from_secs_f64(secs.clamp(0.1, 86_400.0)));
+        return None;
     }
-    None
+    parse_text_retry_delay_secs(body)
+}
+
+fn parse_provider_retry_delay(header: Option<&str>, body: &str) -> Option<Duration> {
+    if let Some(d) = parse_retry_after_raw(header) {
+        return Some(d);
+    }
+    parse_provider_retry_delay_secs(body)
+        .map(|secs| Duration::from_secs_f64(secs.clamp(0.1, 86_400.0)))
 }
 
 fn is_spending_or_quota_429(combined_lower: &str, has_retry_delay: bool) -> bool {
-    const HARD_CAP_TERMS: &[&str] = &[
+    const UNCONDITIONAL_HARD_CAPS: &[&str] = &[
         "spending cap",
         "spend cap",
+        "insufficient_quota",
+        "insufficient funds",
+        "credit balance",
+        "payment required",
+        "limit: 0",
+        "monthly spending",
+        "monthly spend",
+    ];
+    const SOFT_CAP_TERMS: &[&str] = &[
+        "quota",
+        "billing",
         "insufficient",
         "credit",
         "balance",
         "payment",
-        "limit: 0",
         "monthly",
         "per day",
         "requests per day",
         "daily",
     ];
-    if HARD_CAP_TERMS.iter().any(|term| combined_lower.contains(term)) {
+    if UNCONDITIONAL_HARD_CAPS.iter().any(|term| combined_lower.contains(term)) {
         return true;
     }
-    (combined_lower.contains("quota") || combined_lower.contains("billing")) && !has_retry_delay
+    !has_retry_delay && SOFT_CAP_TERMS.iter().any(|term| combined_lower.contains(term))
 }
 
 fn retry_backoff_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
@@ -2054,35 +2135,112 @@ fn sleep_cancellable(delay: Duration, deadline: Instant, cancel: Option<&Arc<Ato
     !is_cancelled(cancel)
 }
 
-fn format_cloud_diag_event(provider: PromptProvider, code: Option<u16>, err_msg: &str) -> String {
-    let trimmed = err_msg
-        .trim()
-        .strip_suffix("Your draft is still saved.")
-        .unwrap_or(err_msg.trim())
-        .trim();
-    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    let prefix = match code {
-        Some(c) => format!("provider={} status={c} ", provider.id()),
-        None => format!("provider={} ", provider.id()),
-    };
-    let raw = format!("{prefix}{collapsed}");
-    let redacted = redact_provider_secrets(&raw);
-    let mut end = redacted.len().min(220);
-    while end > 0 && !redacted.is_char_boundary(end) {
-        end -= 1;
+fn read_bounded_error_body(
+    resp: ureq::Response,
+    deadline: Instant,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, &'static str> {
+    const MAX_BODY_BYTES: usize = 16 * 1024;
+    let mut reader = resp.into_reader();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while bytes.len() < MAX_BODY_BYTES {
+        if is_cancelled(cancel) {
+            return Err("canceled");
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let max_read = (MAX_BODY_BYTES - bytes.len()).min(chunk.len());
+        match reader.read(&mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if is_cancelled(cancel) {
+                    return Err("canceled");
+                }
+                break;
+            }
+        }
     }
-    redacted[..end].trim().to_owned()
+    if is_cancelled(cancel) {
+        return Err("canceled");
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn log_cloud_diag_failure(provider: PromptProvider, code: Option<u16>, err_msg: &str) {
+fn cloud_status_diag_reason(
+    code: u16,
+    body: &str,
+    retry_header: Option<&str>,
+    wait_hint: Option<Duration>,
+) -> &'static str {
+    let (err_type, raw_msg) = extract_raw_provider_error(body);
+    let combined_lower = format!(
+        "{} {}",
+        err_type.as_deref().unwrap_or(""),
+        raw_msg.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    match code {
+        401 | 403 => "auth_rejected",
+        404 => "model_not_found",
+        400 | 422 => {
+            if combined_lower.contains("context")
+                || combined_lower.contains("token")
+                || combined_lower.contains("too long")
+                || combined_lower.contains("maximum")
+            {
+                "context_length"
+            } else if combined_lower.contains("model") {
+                "model_rejected"
+            } else {
+                "bad_request"
+            }
+        }
+        429 => {
+            let has_delay_hint =
+                wait_hint.is_some() || parse_provider_retry_delay(retry_header, body).is_some();
+            if is_spending_or_quota_429(&combined_lower, has_delay_hint) {
+                "spending_or_quota_cap"
+            } else if wait_hint.is_some_and(|d| d > MAX_RETRY_AFTER) {
+                "rate_limit_long_wait"
+            } else {
+                "rate_limit"
+            }
+        }
+        500 | 502 | 503 | 529 => {
+            if wait_hint.is_some_and(|d| d > MAX_RETRY_AFTER && matches!(code, 503 | 529)) {
+                "server_unavailable_long_wait"
+            } else {
+                "server_unavailable"
+            }
+        }
+        _ => "http_error",
+    }
+}
+
+fn format_cloud_diag_event(
+    provider: PromptProvider,
+    code: Option<u16>,
+    reason: &'static str,
+) -> String {
+    match code {
+        Some(c) => format!("provider={} status={c} reason={reason}", provider.id()),
+        None => format!("provider={} reason={reason}", provider.id()),
+    }
+}
+
+fn log_cloud_diag_failure(provider: PromptProvider, code: Option<u16>, reason: &'static str) {
     #[cfg(not(test))]
     {
-        let entry = format_cloud_diag_event(provider, code, err_msg);
+        let entry = format_cloud_diag_event(provider, code, reason);
         crate::diagnostics::record_event("cloud-ai", &entry);
     }
     #[cfg(test)]
     {
-        let _ = (provider, code, err_msg);
+        let _ = (provider, code, reason);
     }
 }
 
@@ -2100,16 +2258,16 @@ where
             return Err("Request canceled.".into());
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
-            let msg = format!("{} timed out before responding. Your draft is still saved.", provider.label());
-            log_cloud_diag_failure(provider, None, &msg);
-            return Err(msg);
+            log_cloud_diag_failure(provider, None, "deadline_timeout");
+            return Err(format!("{} timed out before responding. Your draft is still saved.", provider.label()));
         };
         match make_call(remaining) {
             Ok(resp) => return Ok(resp),
             Err(ureq::Error::Status(code, resp)) => {
                 let retry_header = resp.header("Retry-After").map(str::to_owned);
-                let mut body = String::new();
-                let _ = resp.into_reader().take(16 * 1024).read_to_string(&mut body);
+                let Ok(body) = read_bounded_error_body(resp, deadline, cancel) else {
+                    return Err("Request canceled.".into());
+                };
                 let requested_delay = parse_provider_retry_delay(retry_header.as_deref(), &body);
                 if code == 429 {
                     let (err_type, raw_msg) = extract_raw_provider_error(&body);
@@ -2127,20 +2285,27 @@ where
                             retry_header.as_deref(),
                             None,
                         );
-                        log_cloud_diag_failure(provider, Some(code), &msg);
+                        log_cloud_diag_failure(provider, Some(code), "spending_or_quota_cap");
                         return Err(msg);
                     }
-                    if requested_delay.is_some_and(|d| d > MAX_RETRY_AFTER) {
-                        let msg = format_cloud_status_error(
-                            provider,
-                            code,
-                            &body,
-                            retry_header.as_deref(),
-                            requested_delay,
-                        );
-                        log_cloud_diag_failure(provider, Some(code), &msg);
-                        return Err(msg);
-                    }
+                }
+                if matches!(code, 429 | 503 | 529)
+                    && requested_delay.is_some_and(|d| d > MAX_RETRY_AFTER)
+                {
+                    let msg = format_cloud_status_error(
+                        provider,
+                        code,
+                        &body,
+                        retry_header.as_deref(),
+                        requested_delay,
+                    );
+                    let diag_reason = if code == 429 {
+                        "rate_limit_long_wait"
+                    } else {
+                        "server_unavailable_long_wait"
+                    };
+                    log_cloud_diag_failure(provider, Some(code), diag_reason);
+                    return Err(msg);
                 }
                 if is_transient_status(code) && attempt < MAX_CLOUD_RETRIES {
                     let delay = retry_backoff_delay(
@@ -2151,12 +2316,11 @@ where
                         if is_cancelled(cancel) {
                             return Err("Request canceled.".into());
                         }
-                        let msg = format!(
+                        log_cloud_diag_failure(provider, Some(code), "retry_timeout");
+                        return Err(format!(
                             "{} timed out before retrying. Your draft is still saved.",
                             provider.label()
-                        );
-                        log_cloud_diag_failure(provider, Some(code), &msg);
-                        return Err(msg);
+                        ));
                     }
                     continue;
                 }
@@ -2165,9 +2329,15 @@ where
                     code,
                     &body,
                     retry_header.as_deref(),
-                    None,
+                    requested_delay,
                 );
-                log_cloud_diag_failure(provider, Some(code), &msg);
+                let diag_reason = cloud_status_diag_reason(
+                    code,
+                    &body,
+                    retry_header.as_deref(),
+                    requested_delay,
+                );
+                log_cloud_diag_failure(provider, Some(code), diag_reason);
                 return Err(msg);
             }
             Err(ureq::Error::Transport(t)) => {
@@ -2177,27 +2347,31 @@ where
                         if is_cancelled(cancel) {
                             return Err("Request canceled.".into());
                         }
-                        let msg = format!(
+                        log_cloud_diag_failure(provider, None, "retry_timeout");
+                        return Err(format!(
                             "{} timed out before retrying. Your draft is still saved.",
                             provider.label()
-                        );
-                        log_cloud_diag_failure(provider, None, &msg);
-                        return Err(msg);
+                        ));
                     }
                     continue;
                 }
                 if is_cancelled(cancel) {
                     return Err("Request canceled.".into());
                 }
+                let t_lower = t.to_string().to_ascii_lowercase();
+                let diag_reason = if t_lower.contains("timed out") || t_lower.contains("timeout") {
+                    "transport_timeout"
+                } else {
+                    "transport_unreachable"
+                };
                 let msg = cloud_error(provider, ureq::Error::Transport(t));
-                log_cloud_diag_failure(provider, None, &msg);
+                log_cloud_diag_failure(provider, None, diag_reason);
                 return Err(msg);
             }
         }
     }
-    let msg = format!("{} could not complete the request. Your draft is still saved.", provider.label());
-    log_cloud_diag_failure(provider, None, &msg);
-    Err(msg)
+    log_cloud_diag_failure(provider, None, "request_incomplete");
+    Err(format!("{} could not complete the request. Your draft is still saved.", provider.label()))
 }
 
 pub(crate) fn sanitize_provider_detail(raw: &str) -> String {
@@ -2336,7 +2510,16 @@ fn format_cloud_status_error(
                 "reached a request or usage limit (HTTP 429)".into()
             }
         }
-        500 | 502 | 503 | 529 => format!("is temporarily unavailable (HTTP {code})"),
+        500 | 502 | 503 | 529 => {
+            if let Some(wait) =
+                wait_hint.filter(|d| *d > MAX_RETRY_AFTER && matches!(code, 503 | 529))
+            {
+                let secs = wait.as_secs().max(1);
+                format!("is temporarily unavailable (HTTP {code}); try again in about {secs}s")
+            } else {
+                format!("is temporarily unavailable (HTTP {code})")
+            }
+        }
         _ => {
             if let Some(kind) = err_type.as_deref() {
                 format!("returned HTTP {code} ({kind})")
@@ -2356,8 +2539,7 @@ fn cloud_error(provider: PromptProvider, error: ureq::Error) -> String {
             let retry_header = r.header("Retry-After").map(str::to_owned);
             let mut body = String::new();
             let _ = r.into_reader().take(16 * 1024).read_to_string(&mut body);
-            let wait_hint = parse_provider_retry_delay(retry_header.as_deref(), &body)
-                .filter(|d| *d > MAX_RETRY_AFTER);
+            let wait_hint = parse_provider_retry_delay(retry_header.as_deref(), &body);
             format_cloud_status_error(provider, code, &body, retry_header.as_deref(), wait_hint)
         }
         ureq::Error::Transport(t) => {
@@ -5962,8 +6144,8 @@ mod local_tests {
         assert!(long_err.contains("try again in about 45s"), "got: {long_err}");
         assert!(long_err.contains("Rate limit exceeded."), "got: {long_err}");
 
-        // 4. Secret redaction in 429 errors and diagnostics log events (isolated temp profile).
-        let secret_body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Rate limit for key AIzaSySecretKey12345 and sk-secretkey987654 with Bearer tok_abc."}}"#;
+        // 4. P1 Privacy: provider-quoted draft text and secrets NEVER enter diagnostics-log.txt or Copy diagnostics.
+        let secret_body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Rate limit for Private draft text: Q4 compensation plan for Alice with key AIzaSySecretKey12345 and sk-secretkey987654 with Bearer tok_abc."}}"#;
         let formatted_secret =
             format_cloud_status_error(PromptProvider::Gemini, 429, secret_body, None, None);
         assert!(!formatted_secret.contains("AIzaSySecretKey12345"));
@@ -5971,9 +6153,12 @@ mod local_tests {
         assert!(!formatted_secret.contains("tok_abc"));
         assert!(formatted_secret.contains("[redacted]"));
 
-        let diag_line = format_cloud_diag_event(PromptProvider::Gemini, Some(429), &formatted_secret);
-        assert!(diag_line.starts_with("provider=gemini status=429 "));
-        assert!(!diag_line.contains("Your draft is still saved."));
+        let diag_reason = cloud_status_diag_reason(429, secret_body, None, None);
+        let diag_line = format_cloud_diag_event(PromptProvider::Gemini, Some(429), diag_reason);
+        assert_eq!(diag_line, "provider=gemini status=429 reason=rate_limit");
+        assert!(!diag_line.contains("Private draft text"));
+        assert!(!diag_line.contains("compensation"));
+        assert!(!diag_line.contains("Alice"));
         assert!(!diag_line.contains("AIzaSySecretKey12345"));
 
         let diag_dir = std::env::temp_dir().join(format!("draftr-cloud-diag-{}", std::process::id()));
@@ -5981,7 +6166,25 @@ mod local_tests {
         crate::diagnostics::record_event_at(&diag_dir, "cloud-ai", &diag_line);
         let events = crate::diagnostics::read_recent_events(&diag_dir);
         assert_eq!(events.len(), 1);
-        assert!(events[0].contains("[cloud-ai] provider=gemini status=429"));
+        assert!(events[0].contains("[cloud-ai] provider=gemini status=429 reason=rate_limit"));
+        let report_ctx = crate::diagnostics::DiagnosticContext {
+            version: "1.10.2".into(),
+            os_label: "Windows 11".into(),
+            arch: "x86_64".into(),
+            speech_engine: "Parakeet".into(),
+            formatting_mode: "Tighten".into(),
+            theme_label: "Classic Blueprint".into(),
+            layout_label: "Sidebar".into(),
+            data_dir_redacted: "%APPDATA%\\Draftr".into(),
+            last_lab_summary: None,
+            recent_events: events,
+            latest_crash: None,
+        };
+        let md_report = crate::diagnostics::format_markdown_report(&report_ctx);
+        assert!(md_report.contains("[cloud-ai] provider=gemini status=429 reason=rate_limit"));
+        assert!(!md_report.contains("Private draft text"));
+        assert!(!md_report.contains("compensation"));
+        assert!(!md_report.contains("Alice"));
         let _ = std::fs::remove_dir_all(&diag_dir);
 
         // 5. Duration parsing edge cases ("500ms", mixed-sign malformed durations) & punctuation.
@@ -6092,5 +6295,131 @@ mod local_tests {
         assert_eq!(exh_hits.load(Ordering::SeqCst), MAX_CLOUD_RETRIES + 1);
         assert!(exh_err.contains("reached a rate limit (HTTP 429)"), "got: {exh_err}");
         assert!(!exh_err.contains("spending or quota limit"), "got: {exh_err}");
+
+        // 8. RFC 9110 HTTP-date Retry-After parsing (future succeeds, past/invalid returns None) & leap years.
+        assert_eq!(
+            parse_http_date_retry_secs("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_732),
+            Some(45.0)
+        );
+        assert_eq!(
+            parse_http_date_retry_secs("Thu, 29 Feb 2024 00:00:30 GMT", 1_709_164_800),
+            Some(30.0)
+        );
+        assert_eq!(
+            parse_http_date_retry_secs("Wed, 29 Feb 2023 00:00:30 GMT", 1_677_628_800),
+            None
+        );
+        assert_eq!(
+            parse_http_date_retry_secs("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777),
+            None
+        );
+        assert_eq!(
+            parse_http_date_retry_secs("Sun, 06 Nov 1994 08:49:37 PST", 784_111_732),
+            None
+        );
+
+        // 9. 503 with Retry-After: 60 fails fast (1 attempt) with wait hint.
+        let s503_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s503_addr = s503_listener.local_addr().unwrap();
+        let s503_hits = Arc::new(AtomicUsize::new(0));
+        let s503_hits_srv = Arc::clone(&s503_hits);
+        let s503_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = s503_listener.accept() {
+                s503_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                drain_and_reply(&mut stream, resp.as_bytes());
+            }
+        });
+        let s503_err = execute_cloud_with_retry(
+            PromptProvider::Gemini,
+            Instant::now() + Duration::from_secs(10),
+            None,
+            |rem| {
+                local_agent()
+                    .post(&format!("http://{s503_addr}/503"))
+                    .timeout(rem)
+                    .send_string("{}")
+            },
+        )
+        .unwrap_err();
+        let _ = s503_handle.join();
+        assert_eq!(s503_hits.load(Ordering::SeqCst), 1, "503 with Retry-After > 15s must fail fast");
+        assert!(
+            s503_err.contains("is temporarily unavailable (HTTP 503); try again in about 60s"),
+            "got: {s503_err}"
+        );
+
+        // 10. Transient 429 mentioning "daily" alongside retryDelay "0.1s" retries & succeeds.
+        let daily_body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Per-minute limit reached; daily quota remains healthy.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.1s"}]}}"#;
+        let daily_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let daily_addr = daily_listener.local_addr().unwrap();
+        let daily_hits = Arc::new(AtomicUsize::new(0));
+        let daily_hits_srv = Arc::clone(&daily_hits);
+        let daily_handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = daily_listener.accept() {
+                    daily_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = if idx == 0 {
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{daily_body}",
+                            daily_body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_owned()
+                    };
+                    drain_and_reply(&mut stream, resp.as_bytes());
+                }
+            }
+        });
+        let daily_ok = execute_cloud_with_retry(
+            PromptProvider::Gemini,
+            Instant::now() + Duration::from_secs(10),
+            None,
+            |rem| {
+                local_agent()
+                    .post(&format!("http://{daily_addr}/daily"))
+                    .timeout(rem)
+                    .send_string("{}")
+            },
+        )
+        .unwrap();
+        let _ = daily_handle.join();
+        assert_eq!(daily_ok.status(), 200);
+        assert_eq!(daily_hits.load(Ordering::SeqCst), 2);
+
+        // 11. Cancellation during error-body read stops cleanly as "Request canceled.".
+        let slow_err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_err_addr = slow_err_listener.local_addr().unwrap();
+        let slow_err_cancel = Arc::new(AtomicBool::new(false));
+        let slow_err_cancel_srv = Arc::clone(&slow_err_cancel);
+        let slow_err_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_err_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":",
+                );
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(40));
+                slow_err_cancel_srv.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = stream.write_all(b"\"slow\"}");
+                let _ = stream.flush();
+            }
+        });
+        let slow_err = execute_cloud_with_retry(
+            PromptProvider::Gemini,
+            Instant::now() + Duration::from_secs(5),
+            Some(&slow_err_cancel),
+            |rem| {
+                local_agent()
+                    .post(&format!("http://{slow_err_addr}/slow-err"))
+                    .timeout(rem)
+                    .send_string("{}")
+            },
+        )
+        .unwrap_err();
+        let _ = slow_err_handle.join();
+        assert_eq!(slow_err, "Request canceled.");
     }
 }

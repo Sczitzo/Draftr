@@ -1042,8 +1042,8 @@ impl Workspace {
                     let score = match parsed {
                         Ok(score) => score,
                         Err(warning) => {
-                            self.retain(&text, &warning);
-                            fail(self, &warning);
+                            let banner = self.retain_with_banner(&text, &warning);
+                            fail(self, &banner);
                             return None;
                         }
                     };
@@ -1134,14 +1134,11 @@ impl Workspace {
                                 message,
                             });
                         } else {
-                            self.retain(
+                            let banner = self.retain_with_banner(
                                 &saved_text,
-                                "The scored draft could not be saved in Prompt Lab. Copy it from recovery if you want to keep it.",
-                            );
-                            fail(
-                                self,
                                 "The scored draft could not be saved. Your draft was kept in recovery.",
                             );
+                            fail(self, &banner);
                         }
                         return None;
                     }
@@ -1301,6 +1298,21 @@ impl Workspace {
         }
         self.save_error = "";
         true
+    }
+
+    fn retain_with_banner(&mut self, text: &str, warning: &str) -> String {
+        if self.retain(text, warning) {
+            warning.to_owned()
+        } else {
+            let prefix = warning
+                .strip_suffix("Your written draft was kept in recovery.")
+                .or_else(|| warning.strip_suffix("Your draft was kept in recovery."))
+                .unwrap_or(warning)
+                .trim();
+            format!(
+                "{prefix} Your written draft is open in recovery but could not be saved to disk — copy it before closing."
+            )
+        }
     }
 
     pub fn retain(&mut self, text: &str, reason: &str) -> bool {
@@ -3069,6 +3081,29 @@ mod tests {
         assert!(w.finish_local(empty_judge.id, Ok("   ".into()), "Checker").is_none());
         let expected_empty = "Checking failed: The selected model did not return a usable result. Your written draft was kept in recovery.";
         assert_eq!(w.snapshot()["error"], expected_empty);
+
+        // Failed disk commit during Step 2 warns honestly in the error banner.
+        let ro_pass = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx3), json!("Refactor the front-end and back-end codebase"), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let ro_judge = w
+            .finish_local(ro_pass.id, Ok("Unsaved rewrite".into()), "Writer")
+            .unwrap();
+        w.read_only = true;
+        assert!(w
+            .finish_local(ro_judge.id, Err("Gemini timed out before responding. Your draft is still saved.".into()), "Checker")
+            .is_none());
+        let ro_err = w.snapshot()["error"].as_str().unwrap().to_owned();
+        assert!(
+            ro_err.contains("could not be saved to disk — copy it before closing."),
+            "got: {ro_err}"
+        );
+        assert!(w.has_unsaved_recovery());
 
         clean_profile(&path);
     }
