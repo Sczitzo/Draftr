@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.11.0",
+        date: "December 2026",
+        summary: "Attach local project folders to Prompt Lab with live context preview, theme-tinted brand icons, and a cleaner collapsed sidebar",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Project-folder context in Prompt Lab",
+                detail: "Attach any folder via Browse, drag-and-drop, pasted path, recent folders, or Ctrl+K so Engineer, Refine, Rebuild, and Check ground prompts in real project files, commands, and stack conventions.",
+            },
+            ReleaseHighlight {
+                title: "Privacy-first context preview and 8K fitting",
+                detail: "Nested .gitignore rules, secret-file exclusions, inline secret scrubbing, XML boundary isolation, Write/Check destination labels, and evidence-first Step 2 fitting protect sensitive data.",
+            },
+            ReleaseHighlight {
+                title: "Theme-tinted brand mark and cleaner collapsed sidebar",
+                detail: "The Draftr icon adapts immediately when switching themes, and collapsing the sidebar centers a clean expand button (including instant toggles under Windows Reduced Motion).",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.10.2",
         date: "December 2026",
         summary: "Diagnostics privacy fix (fixed codes only), RFC 9110 Retry-After HTTP-dates, 503 long-wait fail-fast, and clearer unsaved recovery warning",
