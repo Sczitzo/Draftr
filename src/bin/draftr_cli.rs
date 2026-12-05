@@ -34,25 +34,8 @@ mod theme {
 }
 
 #[allow(dead_code)]
-mod lantern_anim {
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum LanternStyle {
-        #[default]
-        WordPlotter,
-        LetterPlotter,
-        CadPlotter,
-        Lissajous,
-        Chladni,
-        Spirograph,
-        Lorenz,
-        Phyllotaxis,
-        Fourier,
-        ClassicRing,
-    }
-}
+#[path = "../lantern_style.rs"]
+mod lantern_style;
 
 mod diagnostics {
     pub fn error(_msg: &str) {}

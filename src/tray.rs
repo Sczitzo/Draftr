@@ -2,12 +2,13 @@
 //!
 //! Original menu: "Open Draftr" (default, also on click), favourites submenu ("(none saved yet)"
 //! disabled when empty, each item "{name}  ({uses})" copies the text), and Quit. The icon shows
-//! the Draftr mark coloured by state; the tooltip reads "Draftr: <status>".
+//! the themed Draftr mark with a status dot; the tooltip reads "Draftr: <status>".
 //! Quit closes the app through the same save check as the window's close button.
 
 use crate::mark;
 use crate::storage::Favorite;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -34,19 +35,19 @@ pub enum TrayState {
 }
 
 impl TrayState {
-    fn color(self) -> [u8; 3] {
+    fn badge(self) -> Option<[u8; 3]> {
         match self {
-            TrayState::Loading => [0x8E, 0x88, 0x80],
-            TrayState::Idle => mark::IDLE,
-            TrayState::Recording => [0xE5, 0x48, 0x4D],
-            TrayState::Working => [0xF5, 0xA5, 0x24],
+            TrayState::Loading => Some([0x8E, 0x88, 0x80]),
+            TrayState::Idle => None,
+            TrayState::Recording => Some([0xE5, 0x48, 0x4D]),
+            TrayState::Working => Some([0xF5, 0xA5, 0x24]),
         }
     }
 }
 
 pub struct Tray {
     icon: TrayIcon,
-    state: Option<TrayState>,
+    icon_key: (TrayState, [u8; 3]),
     tooltip: String,
     /// Names and use counts the menu was last built from, to rebuild only on change.
     fav_key: Vec<(String, u32)>,
@@ -60,9 +61,9 @@ pub struct Tray {
     rx: Receiver<TrayAction>,
 }
 
-fn make_icon(state: TrayState) -> Option<Icon> {
+fn make_icon(state: TrayState, accent: [u8; 3]) -> Option<Icon> {
     let size = 32;
-    Icon::from_rgba(mark::rgba(size, state.color()), size, size).ok()
+    Icon::from_rgba(mark::rgba(size, accent, state.badge()), size, size).ok()
 }
 
 fn fav_label(f: &Favorite) -> String {
@@ -145,13 +146,13 @@ fn build_menu(
 
 impl Tray {
     /// Queue the action before waking the app. The tray callback must return without changing windows.
-    pub fn new(favs: &[Favorite], wake: impl Fn() + Send + Sync + 'static) -> Result<Tray, String> {
+    pub fn new(favs: &[Favorite], accent: [u8; 3], wake: impl Fn() + Send + Sync + 'static) -> Result<Tray, String> {
         let (tx, rx) = channel::<TrayAction>();
         let wake = std::sync::Arc::new(wake);
         {
             let tx = tx.clone();
             let wake = wake.clone();
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
                 let id = e.id().0.as_str();
                 let action = match id {
                     "open" => Some(TrayAction::Open),
@@ -170,7 +171,7 @@ impl Tray {
                         wake();
                     }
                 }
-            }));
+            })));
         }
         {
             let wake = wake.clone();
@@ -190,12 +191,12 @@ impl Tray {
             .with_menu(Box::new(build_menu(favs, false, false, false, false, false, false, false)))
             .with_menu_on_left_click(false)
             .with_tooltip("Draftr: loading")
-            .with_icon(make_icon(TrayState::Loading).ok_or("icon")?)
+            .with_icon(make_icon(TrayState::Loading, accent).ok_or("icon")?)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Tray {
             icon,
-            state: Some(TrayState::Loading),
+            icon_key: (TrayState::Loading, accent),
             tooltip: "Draftr: loading".into(),
             fav_key: favs.iter().map(|f| (f.name.clone(), f.uses)).collect(),
             has_last_dictation: false,
@@ -218,6 +219,7 @@ impl Tray {
     pub fn sync(
         &mut self,
         state: TrayState,
+        accent: [u8; 3],
         status: &str,
         favs: &[Favorite],
         has_last_dictation: bool,
@@ -228,9 +230,12 @@ impl Tray {
         exclude_from_capture: bool,
         dictation_only: bool,
     ) {
-        if self.state != Some(state) {
-            let _ = self.icon.set_icon(make_icon(state));
-            self.state = Some(state);
+        if self.icon_key != (state, accent) {
+            if let Some(icon) = make_icon(state, accent) {
+                if self.icon.set_icon(Some(icon)).is_ok() {
+                    self.icon_key = (state, accent);
+                }
+            }
         }
         // Windows limits tooltips to 127 characters.
         let tip: String = format!("Draftr: {status}").chars().take(120).collect();

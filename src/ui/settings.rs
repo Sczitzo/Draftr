@@ -4,7 +4,8 @@
 use crate::app::Page;
 use crate::app_tone::TonePreset;
 use crate::automation;
-use crate::lantern_anim::{LanternStyle, VoicePalette};
+use crate::lantern_anim::VoicePalette;
+use crate::lantern_style::LanternStyle;
 use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
 use crate::storage::{
@@ -4885,8 +4886,7 @@ fn render_appearance(
             };
             state.lantern_preview_t = now_t;
 
-            // Synthetic speaking cadence + rotating sample keywords so the live preview
-            // demonstrates fast draw, ~2.0s viewing hold, and slow fade-out right in Settings.
+            // Simulate speech and pauses without opening the microphone.
             let cycle = now_t % 3.4;
             let energy = if cycle < 2.1 {
                 let syl = 0.5 + 0.5 * ((now_t * 13.5).sin() as f32);
@@ -4894,11 +4894,9 @@ fn render_appearance(
             } else {
                 0.0
             };
-            let sample_words = ["rocket", "coffee", "house", "star"];
-            let kw_idx = ((now_t / 3.4).floor() as usize) % sample_words.len();
             state
                 .lantern_preview
-                .step(cur_style, sample_words[kw_idx], energy, dt, animated);
+                .step(cur_style, energy, dt, animated);
             if animated {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }

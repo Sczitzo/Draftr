@@ -463,7 +463,7 @@ pub struct Settings {
     #[serde(default = "default_sound_pack")]
     pub sound_pack: String,
     #[serde(default)]
-    pub lantern_style: crate::lantern_anim::LanternStyle,
+    pub lantern_style: crate::lantern_style::LanternStyle,
     #[serde(default)]
     pub dictation_only: bool,
     #[serde(default)]
@@ -666,7 +666,7 @@ impl Default for Settings {
             stacked_messages: false,
             creator_mode: false,
             sound_pack: default_sound_pack(),
-            lantern_style: crate::lantern_anim::LanternStyle::default(),
+            lantern_style: crate::lantern_style::LanternStyle::default(),
             dictation_only: false,
             mode_chosen: false,
             start_minimized_to_tray: false,
@@ -1864,7 +1864,7 @@ mod tests {
         assert_eq!(legacy_settings.sound_pack, "default");
         assert_eq!(
             legacy_settings.lantern_style,
-            crate::lantern_anim::LanternStyle::WordPlotter
+            crate::lantern_style::LanternStyle::ClassicRing
         );
 
         // Explicit overrides for true-default fields must take effect.
@@ -1912,7 +1912,7 @@ mod tests {
         assert_eq!(overrides.sound_pack, "studio");
         assert_eq!(
             overrides.lantern_style,
-            crate::lantern_anim::LanternStyle::Lorenz
+            crate::lantern_style::LanternStyle::Lorenz
         );
     }
 
