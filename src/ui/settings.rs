@@ -4985,11 +4985,17 @@ fn render_appearance(
 
     // Lantern voice animation picker with live preview
     let cur_style = view.settings.lantern_style;
+    let style_badge = format!(
+        "{} · {}/{}",
+        cur_style.label(),
+        cur_style.index() + 1,
+        LanternStyle::ALL.len()
+    );
     widgets::frame_titled(
         ui,
         p,
         "Lantern voice animation",
-        Some(cur_style.label()),
+        Some(&style_badge),
         false,
         |ui| {
             let animated = crate::lantern::animations_enabled();
@@ -5018,6 +5024,9 @@ fn render_appearance(
 
             let mut selected = cur_style;
             let mut style_changed = false;
+            let mut click_step: isize = 0;
+            let mut preview_rect = egui::Rect::NOTHING;
+            let mut picker_rect = egui::Rect::NOTHING;
             let opts: Vec<(LanternStyle, &str)> = LanternStyle::ALL
                 .into_iter()
                 .map(|st| (st, st.label()))
@@ -5025,7 +5034,54 @@ fn render_appearance(
             let pal = VoicePalette::from_theme(p);
             let avail = ui.available_width();
 
-            let mut draw_controls = |ui: &mut Ui, selected: &mut LanternStyle, width: f32| {
+            let draw_preview = |ui: &mut Ui,
+                                state: &mut SettingsUiState,
+                                selected: LanternStyle,
+                                click_step: &mut isize,
+                                preview_rect: &mut egui::Rect| {
+                let id = ui.make_persistent_id("settings_lantern_preview_btn");
+                let (_, rect) = ui.allocate_space(vec2(84.0, 84.0));
+                let resp = ui.interact(rect, id, Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "Next voice style",
+                    )
+                });
+                state.lantern_preview.draw(
+                    ui.painter(),
+                    rect.center(),
+                    84.0,
+                    selected,
+                    energy,
+                    now_t as f32,
+                    animated,
+                    &pal,
+                );
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect.shrink(2.0),
+                        CornerRadius::same(18),
+                        Stroke::new(1.2_f32, p.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click or scroll to cycle voice styles")
+                    .clicked()
+                {
+                    *click_step += 1;
+                }
+                *preview_rect = rect;
+            };
+
+            let mut draw_controls = |ui: &mut Ui,
+                                     selected: &mut LanternStyle,
+                                     width: f32,
+                                     click_step: &mut isize,
+                                     picker_rect: &mut egui::Rect| {
                 ui.label(
                     RichText::new("Voice indicator style")
                         .size(13.0)
@@ -5033,16 +5089,53 @@ fn render_appearance(
                         .color(p.fg),
                 );
                 ui.add_space(4.0);
-                if widgets::styled_combo(
-                    ui,
-                    "settings_lantern_style",
-                    selected,
-                    selected.label(),
-                    width.min(280.0).max(170.0),
-                    &opts,
-                ) {
-                    style_changed = true;
-                }
+                let row_resp = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let btn_h = ui.spacing().interact_size.y.max(28.0);
+                    let btn_size = vec2(30.0, btn_h);
+                    let arrows_w = btn_size.x * 2.0 + 6.0 * 2.0;
+                    let combo_w = (width - arrows_w).clamp(80.0, 280.0);
+                    let tip = format!("{} — scroll to cycle", selected.label());
+                    widgets::bounded_combo(
+                        ui,
+                        "settings_lantern_style",
+                        selected.label(),
+                        Some(&tip),
+                        combo_w,
+                        |ui| {
+                            for &(val, label) in &opts {
+                                if ui.selectable_value(selected, val, label).changed() {
+                                    style_changed = true;
+                                }
+                            }
+                        },
+                    );
+                    if lantern_stepper_btn(
+                        ui,
+                        p,
+                        "lantern_style_prev",
+                        false,
+                        btn_size,
+                        "Previous voice style",
+                    )
+                    .clicked()
+                    {
+                        *click_step -= 1;
+                    }
+                    if lantern_stepper_btn(
+                        ui,
+                        p,
+                        "lantern_style_next",
+                        true,
+                        btn_size,
+                        "Next voice style",
+                    )
+                    .clicked()
+                    {
+                        *click_step += 1;
+                    }
+                });
+                *picker_rect = row_resp.response.rect;
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
@@ -5057,47 +5150,214 @@ fn render_appearance(
             if avail >= 400.0 {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
-                    let (preview_rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), egui::Sense::hover());
-                    state.lantern_preview.draw(
-                        ui.painter(),
-                        preview_rect.center(),
-                        84.0,
-                        selected,
-                        energy,
-                        now_t as f32,
-                        animated,
-                        &pal,
-                    );
+                    draw_preview(ui, state, selected, &mut click_step, &mut preview_rect);
                     let rest_w = (ui.available_width()).max(170.0);
                     ui.vertical(|ui| {
                         ui.set_width(rest_w);
-                        draw_controls(ui, &mut selected, rest_w);
+                        draw_controls(ui, &mut selected, rest_w, &mut click_step, &mut picker_rect);
                     });
                 });
             } else {
                 ui.vertical(|ui| {
-                    let (preview_rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), egui::Sense::hover());
-                    state.lantern_preview.draw(
-                        ui.painter(),
-                        preview_rect.center(),
-                        84.0,
-                        selected,
-                        energy,
-                        now_t as f32,
-                        animated,
-                        &pal,
-                    );
+                    draw_preview(ui, state, selected, &mut click_step, &mut preview_rect);
                     ui.add_space(8.0);
-                    draw_controls(ui, &mut selected, avail);
+                    draw_controls(ui, &mut selected, avail, &mut click_step, &mut picker_rect);
                 });
+            }
+
+            let in_zone =
+                ui.rect_contains_pointer(preview_rect) || ui.rect_contains_pointer(picker_rect);
+            let popup_open = ui.memory(|m| m.any_popup_open());
+            let (wheel_events, raw_scroll_y, smooth_scroll_y) = ui.input(|i| {
+                let events: Vec<(egui::MouseWheelUnit, egui::Vec2, Modifiers)> = i
+                    .events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } => Some((*unit, *delta, *modifiers)),
+                        _ => None,
+                    })
+                    .collect();
+                (events, i.raw_scroll_delta.y, i.smooth_scroll_delta.y)
+            });
+            let (wheel_step, consume_scroll) = process_lantern_wheel(
+                in_zone,
+                popup_open,
+                now_t,
+                &wheel_events,
+                raw_scroll_y,
+                smooth_scroll_y,
+                &mut state.lantern_scroll_accum,
+                &mut state.lantern_page_scroll_until,
+                &mut state.lantern_wheel_suppress_until,
+            );
+            if consume_scroll {
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
+
+            let total_step = click_step + wheel_step;
+            if total_step != 0 {
+                selected = selected.step(total_step);
+                style_changed = true;
             }
 
             if style_changed {
                 state.lantern_preview.reset();
                 actions.push(UiAction::SetLanternStyle(selected));
+                ui.ctx().request_repaint();
             }
         },
     );
+}
+
+fn paint_stepper_chevron(painter: &egui::Painter, rect: egui::Rect, next: bool, color: Color32) {
+    let c = rect.center();
+    let dx = 2.6_f32;
+    let dy = 3.8_f32;
+    let st = Stroke::new(1.5_f32, color);
+    if next {
+        painter.add(egui::Shape::line(
+            vec![
+                pos2(c.x - dx * 0.6, c.y - dy),
+                pos2(c.x + dx, c.y),
+                pos2(c.x - dx * 0.6, c.y + dy),
+            ],
+            st,
+        ));
+    } else {
+        painter.add(egui::Shape::line(
+            vec![
+                pos2(c.x + dx * 0.6, c.y - dy),
+                pos2(c.x - dx, c.y),
+                pos2(c.x + dx * 0.6, c.y + dy),
+            ],
+            st,
+        ));
+    }
+}
+
+fn lantern_stepper_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    next: bool,
+    size: egui::Vec2,
+    tooltip: &str,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let (_, rect) = ui.allocate_space(size);
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.has_focus();
+        let active = resp.is_pointer_button_down_on();
+        let fill = if active {
+            blend(p.surface2, p.accent, 0.20)
+        } else if hovered {
+            blend(p.surface2, p.fg, 0.06)
+        } else {
+            p.surface2
+        };
+        let stroke_col = if hovered { p.accent } else { p.line_soft() };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0_f32, stroke_col),
+            StrokeKind::Inside,
+        );
+        paint_stepper_chevron(ui.painter(), rect, next, p.fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_lantern_wheel(
+    in_zone: bool,
+    popup_open: bool,
+    now_t: f64,
+    wheel_events: &[(egui::MouseWheelUnit, egui::Vec2, Modifiers)],
+    raw_scroll_y: f32,
+    smooth_scroll_y: f32,
+    scroll_accum: &mut f32,
+    page_scroll_until: &mut f64,
+    suppress_until: &mut f64,
+) -> (isize, bool) {
+    const GUARD_SECS: f64 = 0.25;
+    const POINT_THRESHOLD: f32 = 24.0;
+
+    if popup_open {
+        *scroll_accum = 0.0;
+        return (0, false);
+    }
+
+    if !in_zone {
+        if raw_scroll_y.abs() > 0.01 {
+            *suppress_until = 0.0;
+            *page_scroll_until = now_t + GUARD_SECS;
+            *scroll_accum = 0.0;
+            return (0, false);
+        }
+        if now_t < *suppress_until {
+            *scroll_accum = 0.0;
+            return (0, true);
+        }
+        if smooth_scroll_y.abs() > 0.5 {
+            *page_scroll_until = now_t + GUARD_SECS;
+        }
+        *scroll_accum = 0.0;
+        return (0, false);
+    }
+
+    if now_t < *page_scroll_until {
+        if raw_scroll_y.abs() > 0.01 || smooth_scroll_y.abs() > 0.5 {
+            *page_scroll_until = now_t + GUARD_SECS;
+        }
+        *scroll_accum = 0.0;
+        return (0, false);
+    }
+
+    let mut step: isize = 0;
+    for &(unit, delta, mods) in wheel_events {
+        if mods.ctrl || mods.mac_cmd || mods.command {
+            continue;
+        }
+        match unit {
+            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                if delta.y < 0.0 {
+                    step += 1;
+                } else if delta.y > 0.0 {
+                    step -= 1;
+                }
+                *scroll_accum = 0.0;
+            }
+            egui::MouseWheelUnit::Point => {
+                *scroll_accum += delta.y;
+                while *scroll_accum <= -POINT_THRESHOLD {
+                    step += 1;
+                    *scroll_accum += POINT_THRESHOLD;
+                }
+                while *scroll_accum >= POINT_THRESHOLD {
+                    step -= 1;
+                    *scroll_accum -= POINT_THRESHOLD;
+                }
+            }
+        }
+    }
+
+    if step != 0 {
+        *suppress_until = now_t + GUARD_SECS;
+    }
+
+    (step, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -9495,6 +9755,501 @@ mod tests {
                     "Hotkey card border + focus ring must both open cleanly around the 'Hotkey' title"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn process_lantern_wheel_handles_notches_touchpad_guard_and_popups() {
+        let mut accum = 0.0_f32;
+        let mut page_until = 0.0_f64;
+        let mut suppress_until = 0.0_f64;
+        let line_down = vec![(egui::MouseWheelUnit::Line, vec2(0.0, -1.0), Modifiers::NONE)];
+        let line_up = vec![(egui::MouseWheelUnit::Line, vec2(0.0, 1.0), Modifiers::NONE)];
+
+        // 1. Notched wheel down/up inside zone steps immediately and pauses parent scroll.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.0,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (1, true));
+        assert!((suppress_until - 1.25).abs() < 1e-6);
+
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.05,
+            &line_up,
+            40.0,
+            40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (-1, true));
+
+        // 2. Leaving the zone right after a step eats leftover smoothing tail, then a fresh
+        // outside raw scroll cancels suppression and arms the page-scroll guard.
+        let (step, consume) = process_lantern_wheel(
+            false,
+            false,
+            1.10,
+            &[],
+            0.0,
+            12.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, true));
+
+        let (step, consume) = process_lantern_wheel(
+            false,
+            false,
+            1.15,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, false));
+        assert!((page_until - 1.40).abs() < 1e-6);
+
+        // 3. Rolling into the zone during active page-scroll guard does NOT flip and does NOT
+        // block page scroll, and keeps extending the guard while scrolling continues.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.30,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, false));
+        assert!((page_until - 1.55).abs() < 1e-6);
+
+        // Once quiet for >= 0.25s, wheel cycling responds immediately again.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.60,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (1, true));
+
+        // 4. Touchpad Point events accumulate until the 24pt threshold and ignore Ctrl+Scroll.
+        let point_half = vec![(egui::MouseWheelUnit::Point, vec2(0.0, -14.0), Modifiers::NONE)];
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            2.0,
+            &point_half,
+            -14.0,
+            -14.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, true));
+        assert!((accum - (-14.0)).abs() < 1e-5);
+
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            2.02,
+            &point_half,
+            -14.0,
+            -14.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (1, true));
+        assert!((accum - (-4.0)).abs() < 1e-5);
+
+        let ctrl_scroll = vec![(egui::MouseWheelUnit::Line, vec2(0.0, -1.0), Modifiers::CTRL)];
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            2.1,
+            &ctrl_scroll,
+            0.0,
+            0.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, true));
+
+        // 5. Open popup suppresses wheel cycling and clears point accumulator.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            true,
+            2.2,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, false));
+        assert_eq!(accum, 0.0);
+    }
+
+    #[test]
+    fn appearance_lantern_arrows_preview_click_and_wheel_cycling() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let mut settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let stores = crate::ui::test_stores();
+
+        fn collect_shapes(
+            shape: &egui::epaint::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            rects: &mut Vec<egui::Rect>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::epaint::Shape::Rect(r) => rects.push(r.rect),
+                egui::epaint::Shape::Vec(v) => v
+                    .iter()
+                    .for_each(|s| collect_shapes(s, texts, rects)),
+                _ => {}
+            }
+        }
+
+        let run_frame = |ui_state: &mut SettingsUiState,
+                         s: &mut crate::storage::Settings,
+                         screen_size: egui::Vec2,
+                         time: f64,
+                         events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let mut scroll_y = 0.0_f32;
+            let view = UiView {
+                page: crate::app::Page::Settings,
+                settings: s,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: false,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 0.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &stores.unified_tasks,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), screen_size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let sa = egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_appearance(ui, &p, &view, ui_state, &mut actions);
+                            ui.add_space(800.0);
+                        });
+                        scroll_y = sa.state.offset.y;
+                    });
+                },
+            );
+            for act in &actions {
+                if let UiAction::SetLanternStyle(st) = act {
+                    s.lantern_style = *st;
+                }
+            }
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            out.shapes
+                .iter()
+                .for_each(|c| collect_shapes(&c.shape, &mut texts, &mut rects));
+            (actions, scroll_y, texts, rects)
+        };
+
+        let mut ui_state = SettingsUiState::default();
+        let desktop = vec2(780.0, 1400.0);
+
+        // Warm-up frames at wide layout to locate controls.
+        let (_, _, texts, rects) = run_frame(&mut ui_state, &mut settings, desktop, 1.0, vec![]);
+        let badge_text = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .find(|t| t.contains("Classic Voice Ring · 1/7"))
+            .expect("Header pill must show 'Classic Voice Ring · 1/7'");
+        assert!(badge_text.contains("1/7"));
+
+        let style_label_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Voice indicator style")
+            .map(|(_, r)| *r)
+            .expect("Voice indicator style label must render");
+        let combo_text_rect = texts
+            .iter()
+            .find(|(t, r)| t == "Classic Voice Ring" && r.top() > style_label_rect.top())
+            .map(|(_, r)| *r)
+            .expect("Lantern dropdown text must render");
+
+        let mut stepper_rects: Vec<egui::Rect> = rects
+            .iter()
+            .copied()
+            .filter(|r| (r.width() - 30.0).abs() < 0.5 && r.top() > style_label_rect.top())
+            .collect();
+        stepper_rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        stepper_rects.dedup_by(|a, b| (a.left() - b.left()).abs() < 0.5 && (a.top() - b.top()).abs() < 0.5);
+        assert_eq!(stepper_rects.len(), 2, "Expected Prev and Next stepper rects: {stepper_rects:?}");
+        let prev_rect = stepper_rects[0];
+        let next_rect = stepper_rects[1];
+
+        let preview_rect = egui::Rect::from_center_size(
+            pos2(style_label_rect.left() - 14.0 - 42.0, style_label_rect.top() + 42.0),
+            vec2(84.0, 84.0),
+        );
+
+        let click_at = |ui_state: &mut SettingsUiState,
+                        s: &mut crate::storage::Settings,
+                        t: f64,
+                        pos: egui::Pos2| {
+            let _ = run_frame(ui_state, s, desktop, t, vec![Event::PointerMoved(pos)]);
+            let _ = run_frame(
+                ui_state,
+                s,
+                desktop,
+                t + 0.02,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            run_frame(
+                ui_state,
+                s,
+                desktop,
+                t + 0.04,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        };
+
+        // 1. Clicking Prev from ClassicRing (1/7) wraps to Fourier (7/7), then Next wraps back to ClassicRing (1/7).
+        let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.1, prev_rect.center());
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Fourier))));
+        assert_eq!(settings.lantern_style, LanternStyle::Fourier);
+
+        let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.2, next_rect.center());
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::ClassicRing))));
+        assert_eq!(settings.lantern_style, LanternStyle::ClassicRing);
+
+        // 2. Clicking the 84x84 preview box advances to Lissajous (2/7).
+        let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.3, preview_rect.center());
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Lissajous))));
+        assert_eq!(settings.lantern_style, LanternStyle::Lissajous);
+
+        // 3. Hovering picker row and scrolling down advances style AND keeps ScrollArea offset at 0.0.
+        let _ = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.0,
+            vec![Event::PointerMoved(combo_text_rect.center())],
+        );
+        let (acts, scroll_y, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.05,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Chladni))));
+        assert_eq!(scroll_y, 0.0, "Hover-scrolling picker must pause parent ScrollArea");
+
+        // 4. Hovering the 84x84 preview box and scrolling up steps back to Lissajous without scrolling page.
+        let _ = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.4,
+            vec![Event::PointerMoved(preview_rect.center())],
+        );
+        let (acts, scroll_y, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.45,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Lissajous))));
+        assert_eq!(scroll_y, 0.0, "Hover-scrolling preview must pause parent ScrollArea");
+
+        // 5. Scrolling outside the zone moves the ScrollArea without changing style, and rolling into
+        // the zone within 0.25s does NOT flip the style.
+        let outside_pos = pos2(760.0, 20.0);
+        let _ = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            3.0,
+            vec![Event::PointerMoved(outside_pos)],
+        );
+        let (acts, scroll_y, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            3.05,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -2.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(acts.is_empty(), "Scrolling outside Lantern zone must not change style");
+        assert!(scroll_y > 0.0, "Scrolling outside Lantern zone must scroll Appearance page");
+
+        let (acts, _, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            3.10,
+            vec![
+                Event::PointerMoved(preview_rect.center()),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, -1.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            acts.is_empty(),
+            "Accidental-scroll guard must prevent flipping style within 0.25s of page scroll"
+        );
+
+        // 6. Compact viewport (480x760 inner width) must keep [ Dropdown ] [ ‹ ] [ › ] inside bounds.
+        let compact = vec2(444.0, 2200.0);
+        let (_, _, c_texts, c_rects) = run_frame(&mut ui_state, &mut settings, compact, 4.0, vec![]);
+        let c_label = c_texts
+            .iter()
+            .find(|(t, _)| t == "Voice indicator style")
+            .map(|(_, r)| *r)
+            .expect("Compact view must render Voice indicator style");
+        let c_steppers: Vec<egui::Rect> = c_rects
+            .iter()
+            .copied()
+            .filter(|r| (r.width() - 30.0).abs() < 0.5 && r.top() > c_label.top())
+            .collect();
+        assert!(!c_steppers.is_empty(), "Compact view must render stepper buttons");
+        for sr in c_steppers {
+            assert!(
+                sr.right() <= compact.x,
+                "Compact stepper button overflowed right edge: {sr:?} vs {}",
+                compact.x
+            );
         }
     }
 }

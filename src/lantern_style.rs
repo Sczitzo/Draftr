@@ -86,4 +86,39 @@ impl LanternStyle {
             }
         }
     }
+
+    #[allow(dead_code)]
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&st| st == self).unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let next = (self.index() as isize + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LanternStyle;
+
+    #[test]
+    fn index_and_step_wrap_at_both_ends() {
+        assert_eq!(LanternStyle::ClassicRing.index(), 0);
+        assert_eq!(LanternStyle::Fourier.index(), LanternStyle::ALL.len() - 1);
+
+        assert_eq!(LanternStyle::ClassicRing.step(1), LanternStyle::Lissajous);
+        assert_eq!(LanternStyle::ClassicRing.step(-1), LanternStyle::Fourier);
+        assert_eq!(LanternStyle::Fourier.step(1), LanternStyle::ClassicRing);
+        assert_eq!(LanternStyle::Fourier.step(-1), LanternStyle::Phyllotaxis);
+
+        for &style in &LanternStyle::ALL {
+            assert_eq!(style.step(7), style);
+            assert_eq!(style.step(-7), style);
+            assert_eq!(style.step(9), style.step(2));
+            assert_eq!(style.step(-9), style.step(-2));
+        }
+    }
 }
