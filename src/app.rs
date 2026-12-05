@@ -7445,7 +7445,12 @@ impl DraftrApp {
                             });
                             self.tour_registry.track("writing.tabs", &tabs.response);
                             if self.page == Page::Transforms {
-                                let label = ui::personalize::rewrite_model_label(&view);
+                                let label = ui::personalize::rewrite_model_label(
+                                    view.settings,
+                                    view.local_llm_status,
+                                    view.installed_local_llm_ids,
+                                    view.ollama_available.then_some(view.models),
+                                );
                                 ui.label(RichText::new(label).size(12.0).color(p.muted));
                                 self.transforms_ui.editor.render_controls(ui, p, &view, &self.transforms_ui.input_text);
                             }

@@ -228,29 +228,44 @@ pub fn snippet_format_label(fmt: SnippetFormat) -> &'static str {
 // 1. Transforms & Polish Screen
 // ===========================================================================
 
-/// Render the one-page Transforms editor and its recipe management controls.
-pub fn rewrite_model_label(view: &UiView<'_>) -> String {
+pub fn rewrite_model_label(
+    settings: &crate::storage::Settings,
+    builtin_status: &crate::local_llm::LocalLlmStatus,
+    installed_ids: &std::collections::HashSet<String>,
+    ollama_models: Option<&[String]>,
+) -> String {
     use crate::{local_llm, storage::LocalAiBackend};
 
-    let backend = view.settings.local_ai_backend;
-    let builtin = local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids);
-    if view.local_llm_status.runtime_installed {
-        if let Some(model) = builtin {
-            return format!("On this device · Built-in AI · {}", model.name);
+    let backend = settings.local_ai_backend;
+    let ollama_model = ollama_models.and_then(|models| {
+        super::settings::find_installed_ollama_model(models, &settings.local_model)
+    });
+    let builtin_model = local_llm::active_builtin_model_entry(settings, installed_ids)
+        .filter(|_| builtin_status.runtime_installed);
+    if let Some(model) = builtin_model {
+        if builtin_status.running && builtin_status.model_id.as_deref() == Some(model.id) {
+            return format!("On this device · Built-in AI · {} (running)", model.name);
         }
+        if builtin_status.last_error.is_none() {
+            return format!("On this device · Built-in AI · {} (starts on demand)", model.name);
+        }
+        if let Some(ollama_model) = ollama_model.filter(|_| backend == LocalAiBackend::Auto) {
+            return format!("Built-in AI couldn’t start · Ollama available on this device · {ollama_model}");
+        }
+        return "Built-in AI couldn’t start · Check Settings → Voice & AI".to_owned();
     }
     if backend == LocalAiBackend::BuiltIn {
         return "Built-in AI unavailable · Check Settings → Voice & AI".to_owned();
     }
 
-    let model = view.settings.local_model.trim();
-    if view.ollama_available && super::settings::find_installed_ollama_model(view.models, model).is_some() {
+    if let Some(model) = ollama_model {
         format!("On this device · Ollama · {model}")
     } else {
         "Ollama model unavailable · Check Settings → Voice & AI".to_owned()
     }
 }
 
+/// Render the one-page Transforms editor and its recipe management controls.
 pub fn render_transforms(
     ui: &mut Ui,
     p: &Palette,
@@ -1511,6 +1526,43 @@ mod tests {
         } else {
             ((s + 0.055) / 1.055).powf(2.4)
         }
+    }
+
+    #[test]
+    fn rewrite_model_label_distinguishes_start_failure_from_running_and_idle() {
+        use crate::{local_llm::LOCAL_LLM_CATALOG, storage::LocalAiBackend};
+
+        let model = &LOCAL_LLM_CATALOG[0];
+        let installed = [model.id.to_owned()].into_iter().collect();
+        let ollama = ["qwen:test".to_owned()];
+        let mut settings = Settings {
+            local_ai_backend: LocalAiBackend::Auto,
+            local_ai_model_id: model.id.to_owned(),
+            local_model: ollama[0].clone(),
+            ..Default::default()
+        };
+        let mut status = test_stores().local_llm_status.clone();
+        status.runtime_installed = true;
+        status.last_error = Some("internal runtime error details".into());
+
+        let label = rewrite_model_label(&settings, &status, &installed, Some(&ollama));
+        assert!(label.contains("couldn’t start"), "{label}");
+        assert!(label.contains("Ollama available") && label.contains(&ollama[0]), "{label}");
+        assert!(!label.contains("internal runtime error details"), "{label}");
+        let label = rewrite_model_label(&settings, &status, &installed, None);
+        assert!(label.contains("couldn’t start") && !label.contains("Ollama available"), "{label}");
+
+        settings.local_ai_backend = LocalAiBackend::BuiltIn;
+        let label = rewrite_model_label(&settings, &status, &installed, Some(&ollama));
+        assert!(label.contains("couldn’t start") && !label.contains("Ollama"), "{label}");
+
+        status.last_error = None;
+        let label = rewrite_model_label(&settings, &status, &installed, None);
+        assert!(label.contains("starts on demand") && label.contains(model.name), "{label}");
+        status.running = true;
+        status.model_id = Some(model.id.to_owned());
+        let label = rewrite_model_label(&settings, &status, &installed, None);
+        assert!(label.contains("running") && label.contains(model.name), "{label}");
     }
 
     fn contrast(a: Color32, b: Color32) -> f64 {
