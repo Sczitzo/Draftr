@@ -12,6 +12,11 @@ const MAX_APP_TONE_RULES: usize = 100;
 
 #[cfg(test)]
 pub use crate::storage::validate_claude_model;
+#[allow(unused_imports)]
+pub use crate::gemini_live::{
+    validate_live_model, validate_live_voice, validate_live_voice_with_lookup,
+    LiveVoiceVerification, ValidatedLiveVoice,
+};
 
 fn validate_optional_hotkey_against(
     candidate: Option<Hotkey>,
@@ -483,5 +488,88 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_cmd).is_err());
+    }
+
+    #[test]
+    fn settings_bridge_live_voice_validation_and_settings_roundtrip() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        assert_eq!(validate_live_model("gemini-4-live").unwrap(), "gemini-4-live");
+        assert_eq!(validate_live_model("gemini-3.8-live").unwrap(), "gemini-3.8-live");
+
+        // All 30 built-in voices validate as BuiltIn.
+        assert_eq!(crate::gemini_live::GEMINI_LIVE_VOICES.len(), 30);
+        for &(id, _) in &crate::gemini_live::GEMINI_LIVE_VOICES {
+            let res = validate_live_voice_with_lookup(id, None, None).unwrap();
+            assert_eq!(res.id, id);
+            assert_eq!(res.verification, LiveVoiceVerification::BuiltIn);
+        }
+
+        // Unknown valid voice IDs are allowed offline as Unverified without blocking save.
+        let offline = validate_live_voice_with_lookup("voice_custom_offline", None, None).unwrap();
+        assert_eq!(
+            offline,
+            ValidatedLiveVoice {
+                id: "voice_custom_offline".into(),
+                verification: LiveVoiceVerification::Unverified,
+            }
+        );
+        assert_eq!(
+            validate_live_voice("voice_custom_offline").unwrap(),
+            "voice_custom_offline"
+        );
+
+        // Invalid syntax is still rejected.
+        for bad in ["../bad", "bad voice", ".hidden", "voice/slash"] {
+            assert!(validate_live_voice(bad).is_err(), "expected err for {bad}");
+            assert!(
+                validate_live_voice_with_lookup(bad, None, None).is_err(),
+                "expected lookup err for {bad}"
+            );
+        }
+
+        // Mock GET /v1beta/voices verifies an external voice ID when reachable.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET "));
+            assert!(req.to_ascii_lowercase().contains("x-goog-api-key: key-123"));
+            let body = r#"{"voices":[{"id":"voice_ext_42","displayName":"External Studio"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let url = format!("http://{addr}/v1beta/voices");
+        let verified =
+            validate_live_voice_with_lookup("voice_ext_42", Some(&url), Some("key-123")).unwrap();
+        assert_eq!(
+            verified,
+            ValidatedLiveVoice {
+                id: "voice_ext_42".into(),
+                verification: LiveVoiceVerification::VerifiedOnline,
+            }
+        );
+        let _ = server.join();
+
+        // Serialization roundtrip preserves custom assistant_live_model & assistant_live_voice.
+        let s = Settings {
+            assistant_live_model: "gemini-custom-live-exp".into(),
+            assistant_live_voice: "voice_ext_42".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.assistant_live_model, "gemini-custom-live-exp");
+        assert_eq!(back.assistant_live_voice, "voice_ext_42");
     }
 }

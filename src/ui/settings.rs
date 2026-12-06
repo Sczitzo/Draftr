@@ -1791,6 +1791,48 @@ fn render_general_behavior_card(
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveModelDropdownState<'a> {
+    selected_preset: Option<&'a str>,
+    display_label: &'static str,
+    show_custom_input: bool,
+}
+
+fn resolve_live_model_dropdown(saved: &str, custom_open: bool) -> LiveModelDropdownState<'static> {
+    let trimmed = saved.trim();
+    if !custom_open {
+        if trimmed.is_empty() {
+            return LiveModelDropdownState {
+                selected_preset: Some(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL),
+                display_label: crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL,
+                show_custom_input: false,
+            };
+        }
+        if let Some(&(id, label)) = crate::gemini_live::GEMINI_LIVE_MODEL_PRESETS
+            .iter()
+            .find(|&&(id, _)| id == trimmed)
+        {
+            return LiveModelDropdownState {
+                selected_preset: Some(id),
+                display_label: label,
+                show_custom_input: false,
+            };
+        }
+    }
+    LiveModelDropdownState {
+        selected_preset: None,
+        display_label: "Custom…",
+        show_custom_input: true,
+    }
+}
+
+struct LiveVoiceOption {
+    id: String,
+    label: String,
+    subtitle: Option<String>,
+    display_text: String,
+}
+
 fn render_general_screen_assistant_card(
     ui: &mut Ui,
     p: &Palette,
@@ -1924,11 +1966,69 @@ fn render_general_screen_assistant_card(
 
             if is_live {
                 ui.add_space(6.0);
+                let saved_voice = view.settings.assistant_live_voice.trim();
+                let mut catalog: Vec<LiveVoiceOption> = crate::gemini_live::GEMINI_LIVE_VOICES
+                    .iter()
+                    .map(|&(id, label)| {
+                        let sub = label
+                            .split_once('(')
+                            .and_then(|(_, rest)| rest.strip_suffix(')'))
+                            .map(str::to_owned);
+                        LiveVoiceOption {
+                            id: id.to_owned(),
+                            label: id.to_owned(),
+                            subtitle: sub,
+                            display_text: label.to_owned(),
+                        }
+                    })
+                    .collect();
+                for v in &state.gemini_live_voices {
+                    let already = catalog.iter().any(|item| {
+                        if crate::gemini_live::is_opaque_voice_id(&v.id) {
+                            item.id == v.id
+                        } else {
+                            item.id.eq_ignore_ascii_case(&v.id)
+                        }
+                    });
+                    if already {
+                        continue;
+                    }
+                    let display_text = if v.display_name != v.id {
+                        format!("{} ({})", v.display_name, v.id)
+                    } else if let Some(sub) = v.subtitle.as_deref() {
+                        format!("{} ({sub})", v.display_name)
+                    } else {
+                        v.id.clone()
+                    };
+                    catalog.push(LiveVoiceOption {
+                        id: v.id.clone(),
+                        label: v.display_name.clone(),
+                        subtitle: v.subtitle.clone().or_else(|| Some("online".to_owned())),
+                        display_text,
+                    });
+                }
+                if crate::gemini_live::is_valid_voice_id_syntax(saved_voice)
+                    && !catalog.iter().any(|item| {
+                        if crate::gemini_live::is_opaque_voice_id(saved_voice) {
+                            item.id == saved_voice
+                        } else {
+                            item.id.eq_ignore_ascii_case(saved_voice)
+                        }
+                    })
+                {
+                    catalog.push(LiveVoiceOption {
+                        id: saved_voice.to_owned(),
+                        label: saved_voice.to_owned(),
+                        subtitle: Some("custom".to_owned()),
+                        display_text: format!("{saved_voice} (custom)"),
+                    });
+                }
+
                 setting_row(
                     ui,
                     p,
                     "Live voice",
-                    Some("Built-in Gemini voice used for Screen Assistant replies."),
+                    Some("Built-in studio voices or fetched/custom Google voice IDs for Screen Assistant replies."),
                     |ui| {
                         let selected_voice = crate::gemini_live::effective_live_voice(
                             &view.settings.assistant_live_voice,
@@ -1942,31 +2042,31 @@ fn render_general_screen_assistant_card(
                         } else {
                             None
                         };
-                        let items: Vec<widgets::VoicePickerItem<'_>> =
-                            crate::gemini_live::GEMINI_LIVE_VOICES
-                                .iter()
-                                .map(|&(id, label)| {
-                                    let sub = label
-                                        .split_once('(')
-                                        .and_then(|(_, rest)| rest.strip_suffix(')'));
-                                    widgets::VoicePickerItem {
-                                        id,
-                                        label: id,
-                                        subtitle: sub,
-                                        preview_key: format!("live:{id}"),
-                                        preview_enabled,
-                                        preview_disabled_reason: disabled_reason,
-                                    }
-                                })
-                                .collect();
-                        let selected_idx = items
+                        let items: Vec<widgets::VoicePickerItem<'_>> = catalog
                             .iter()
-                            .position(|it| it.id == selected_voice)
+                            .map(|opt| widgets::VoicePickerItem {
+                                id: &opt.id,
+                                label: &opt.label,
+                                subtitle: opt.subtitle.as_deref(),
+                                preview_key: format!("live:{}", opt.id),
+                                preview_enabled,
+                                preview_disabled_reason: disabled_reason,
+                            })
+                            .collect();
+                        let selected_idx = catalog
+                            .iter()
+                            .position(|it| {
+                                if crate::gemini_live::is_opaque_voice_id(selected_voice) {
+                                    it.id == selected_voice
+                                } else {
+                                    it.id.eq_ignore_ascii_case(selected_voice)
+                                }
+                            })
                             .unwrap_or(0);
-                        let voice_lbl = crate::gemini_live::GEMINI_LIVE_VOICES
+                        let voice_lbl = catalog
                             .get(selected_idx)
-                            .map(|&(_, label)| label)
-                            .unwrap_or("Aoede (Warm, natural)");
+                            .map(|opt| opt.display_text.as_str())
+                            .unwrap_or("Aoede (Breezy)");
                         match widgets::voice_picker_combo(
                             ui,
                             p,
@@ -1977,7 +2077,7 @@ fn render_general_screen_assistant_card(
                             &items,
                             state.voice_preview_active.as_deref(),
                             state.voice_preview_loading,
-                            None,
+                            Some(&mut state.gemini_live_voice_filter),
                         ) {
                             Some(widgets::VoicePickerEvent::Selected(idx)) => {
                                 if let Some(it) = items.get(idx) {
@@ -2004,38 +2104,232 @@ fn render_general_screen_assistant_card(
                     ui.add_space(4.0);
                     ui.label(RichText::new(err).size(12.0).color(p.rec));
                 }
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    let fetch_lbl = if state.gemini_live_voices_loading {
+                        "Loading voices…"
+                    } else {
+                        "Fetch online voices"
+                    };
+                    if widgets::secondary_btn(ui, p, fetch_lbl, !state.gemini_live_voices_loading)
+                        .clicked()
+                    {
+                        actions.push(UiAction::RefreshGeminiLiveVoices);
+                    }
+                    let custom_lbl = if state.gemini_live_custom_voice_open {
+                        "Hide custom ID"
+                    } else {
+                        "Custom ID…"
+                    };
+                    if widgets::secondary_btn(ui, p, custom_lbl, true).clicked() {
+                        state.gemini_live_custom_voice_open =
+                            !state.gemini_live_custom_voice_open;
+                        if !state.gemini_live_custom_voice_open {
+                            state.gemini_live_custom_voice_error = None;
+                        } else if state.gemini_live_custom_voice_input.is_empty()
+                            && !saved_voice.is_empty()
+                        {
+                            state.gemini_live_custom_voice_input = saved_voice.to_owned();
+                        }
+                    }
+                    if state.gemini_live_voices_loaded && !state.gemini_live_voices.is_empty() {
+                        widgets::badge(
+                            ui,
+                            p,
+                            &format!("{} online voices", state.gemini_live_voices.len()),
+                            Some(p.accent),
+                        );
+                    }
+                    let is_saved_builtin = saved_voice.is_empty()
+                        || !crate::gemini_live::is_valid_voice_id_syntax(saved_voice)
+                        || crate::gemini_live::GEMINI_LIVE_VOICES
+                            .iter()
+                            .any(|(id, _)| id.eq_ignore_ascii_case(saved_voice));
+                    if !is_saved_builtin {
+                        let verified_online = state.gemini_live_voice_verification.as_ref().is_some_and(
+                            |(id, status)| {
+                                id == saved_voice
+                                    && *status
+                                        == crate::gemini_live::LiveVoiceVerification::VerifiedOnline
+                            },
+                        );
+                        if verified_online {
+                            widgets::badge(ui, p, "Verified online", Some(p.green));
+                        } else {
+                            widgets::badge(ui, p, "Custom · unverified", Some(p.amber));
+                        }
+                    }
+                });
+                if let Some(err) = state.gemini_live_voices_error.as_deref() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{err} Using built-in voices."))
+                            .size(11.5)
+                            .color(p.amber),
+                    );
+                }
+
+                if state.gemini_live_custom_voice_open
+                    || state.gemini_live_custom_voice_error.is_some()
+                {
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Custom voice ID",
+                        Some("Enter a Google voice_... ID or studio voice name."),
+                        |ui| {
+                            let voice_edit_id = egui::Id::new("settings_assistant_live_custom_voice");
+                            let avail_w = ui.available_width();
+                            let apply_w = 64.0_f32;
+                            let gap = 6.0_f32;
+                            let input_w = (avail_w - apply_w - gap).clamp(80.0, 175.0);
+                            let mut submitted = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let resp = ui.add(
+                                    TextEdit::singleline(&mut state.gemini_live_custom_voice_input)
+                                        .id(voice_edit_id)
+                                        .margin(Margin::symmetric(10, 7))
+                                        .hint_text("e.g. voice_abc123")
+                                        .desired_width(input_w),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submitted = true;
+                                }
+                                if widgets::secondary_btn(ui, p, "Apply", true).clicked() {
+                                    submitted = true;
+                                }
+                            });
+                            if submitted {
+                                actions.push(UiAction::SetAssistantLiveVoice(
+                                    state.gemini_live_custom_voice_input.clone(),
+                                ));
+                            }
+                        },
+                    );
+                    if let Some(err) = state.gemini_live_custom_voice_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    }
+                }
+
                 ui.add_space(6.0);
+                let live_id = egui::Id::new("settings_assistant_live_model");
+                let was_focused_id = live_id.with("was_focused");
+                let live_focused = ui.ctx().memory(|m| m.has_focus(live_id));
+                let live_had_focus = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(was_focused_id))
+                    .unwrap_or(false);
+                let dropdown = resolve_live_model_dropdown(
+                    &view.settings.assistant_live_model,
+                    state.assistant_live_model_custom_open || live_focused || live_had_focus,
+                );
+                const LIVE_CUSTOM_SENTINEL: &str = "__custom__";
                 setting_row(
                     ui,
                     p,
                     "Live model",
-                    Some("Leave blank for Gemini's default native-audio model."),
+                    Some("Gemini model used for Screen Assistant live voice calls."),
                     |ui| {
-                        let live_id = egui::Id::new("settings_assistant_live_model");
-                        let focused = ui.ctx().memory(|m| m.has_focus(live_id));
-                        if !focused
-                            && state.assistant_live_model_error.is_none()
-                            && state.assistant_live_model_input
-                                != view.settings.assistant_live_model
-                        {
-                            state.assistant_live_model_input =
-                                view.settings.assistant_live_model.clone();
-                        }
-                        let input_w = 190.0_f32.min(ui.available_width().max(100.0));
-                        let resp = ui.add(
-                            TextEdit::singleline(&mut state.assistant_live_model_input)
-                                .id(live_id)
-                                .margin(Margin::symmetric(10, 7))
-                                .hint_text(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL)
-                                .desired_width(input_w),
+                        let mut selected = dropdown
+                            .selected_preset
+                            .unwrap_or(LIVE_CUSTOM_SENTINEL)
+                            .to_owned();
+                        let mut picked: Option<String> = None;
+                        widgets::bounded_combo(
+                            ui,
+                            "settings_assistant_live_model_combo",
+                            dropdown.display_label,
+                            Some(dropdown.display_label),
+                            210.0,
+                            |ui| {
+                                for &(model_id, preset_lbl) in
+                                    &crate::gemini_live::GEMINI_LIVE_MODEL_PRESETS
+                                {
+                                    if ui
+                                        .selectable_value(
+                                            &mut selected,
+                                            model_id.to_owned(),
+                                            preset_lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        picked = Some(model_id.to_owned());
+                                    }
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut selected,
+                                        LIVE_CUSTOM_SENTINEL.to_owned(),
+                                        "Custom…",
+                                    )
+                                    .changed()
+                                {
+                                    picked = Some(LIVE_CUSTOM_SENTINEL.to_owned());
+                                }
+                            },
                         );
-                        if resp.changed() {
-                            actions.push(UiAction::SetAssistantLiveModel(
-                                state.assistant_live_model_input.clone(),
-                            ));
+                        if let Some(val) = picked {
+                            if val == LIVE_CUSTOM_SENTINEL {
+                                state.assistant_live_model_custom_open = true;
+                                if state.assistant_live_model_error.is_none() {
+                                    state.assistant_live_model_input =
+                                        view.settings.assistant_live_model.clone();
+                                }
+                            } else {
+                                state.assistant_live_model_custom_open = false;
+                                state.assistant_live_model_input = val.clone();
+                                actions.push(UiAction::SetAssistantLiveModel(val));
+                            }
                         }
                     },
                 );
+
+                if dropdown.show_custom_input {
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Custom live model",
+                        Some("Enter an exact Gemini Live model ID (blank uses gemini-4-live)."),
+                        |ui| {
+                            if !live_focused
+                                && !live_had_focus
+                                && state.assistant_live_model_error.is_none()
+                                && state.assistant_live_model_input
+                                    != view.settings.assistant_live_model
+                            {
+                                state.assistant_live_model_input =
+                                    view.settings.assistant_live_model.clone();
+                            }
+                            let input_w = 190.0_f32.min(ui.available_width().max(100.0));
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut state.assistant_live_model_input)
+                                    .id(live_id)
+                                    .margin(Margin::symmetric(10, 7))
+                                    .hint_text(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL)
+                                    .desired_width(input_w),
+                            );
+                            if resp.has_focus() || resp.changed() {
+                                state.assistant_live_model_custom_open = true;
+                            }
+                            if resp.changed() {
+                                actions.push(UiAction::SetAssistantLiveModel(
+                                    state.assistant_live_model_input.clone(),
+                                ));
+                            }
+                            let still_focused = resp.has_focus();
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(was_focused_id, still_focused));
+                        },
+                    );
+                }
                 if let Some(err) = state.assistant_live_model_error.as_deref() {
                     ui.add_space(4.0);
                     ui.label(RichText::new(err).size(12.0).color(p.rec));
@@ -9995,5 +10289,195 @@ mod tests {
         assert!(texts.iter().any(|t| t == "8"), "missing Ctrl+8 keycap: {texts:?}");
         assert!(texts.iter().any(|t| t == "Shift"), "missing Shift keycap for Ctrl+Shift+Enter: {texts:?}");
         assert!(joined.contains("Paste active Prompt Lab draft"), "missing paste description: {joined}");
+    }
+
+    #[test]
+    fn live_model_dropdown_resolves_presets_and_custom_values() {
+        assert_eq!(
+            resolve_live_model_dropdown("", false),
+            LiveModelDropdownState {
+                selected_preset: Some("gemini-4-live"),
+                display_label: "gemini-4-live",
+                show_custom_input: false,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-4-live", false),
+            LiveModelDropdownState {
+                selected_preset: Some("gemini-4-live"),
+                display_label: "gemini-4-live",
+                show_custom_input: false,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-3.8-live", false),
+            LiveModelDropdownState {
+                selected_preset: Some("gemini-3.8-live"),
+                display_label: "gemini-3.8-live",
+                show_custom_input: false,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-custom-exp", false),
+            LiveModelDropdownState {
+                selected_preset: None,
+                display_label: "Custom…",
+                show_custom_input: true,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-4-live", true),
+            LiveModelDropdownState {
+                selected_preset: None,
+                display_label: "Custom…",
+                show_custom_input: true,
+            }
+        );
+    }
+
+    #[test]
+    fn screen_assistant_live_settings_renders_dropdown_custom_and_voice_controls() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        // 1. Default preset shows gemini-4-live and hides Custom live model input.
+        let default_settings = crate::storage::Settings {
+            assistant_provider: PromptProvider::Gemini,
+            assistant_live_mode: true,
+            ..Default::default()
+        };
+        let mut state = SettingsUiState::default();
+        let mut actions = Vec::new();
+        let view = crate::ui::make_test_view(crate::app::Page::Settings, &default_settings);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_general_screen_assistant_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+        assert!(texts.iter().any(|(t, _)| t == "gemini-4-live"));
+        assert!(texts.iter().any(|(t, _)| t == "Aoede (Breezy)"));
+        assert!(texts.iter().any(|(t, _)| t == "Fetch online voices"));
+        assert!(!texts.iter().any(|(t, _)| t == "Custom live model"));
+
+        // 2. Saved custom model & custom voice populate Custom… + Custom · unverified at Compact width.
+        let custom_settings = crate::storage::Settings {
+            assistant_provider: PromptProvider::Gemini,
+            assistant_live_mode: true,
+            assistant_live_model: "gemini-custom-live-v9".into(),
+            assistant_live_voice: "voice_custom_99".into(),
+            ..Default::default()
+        };
+        let mut custom_state = SettingsUiState::default();
+        let mut custom_actions = Vec::new();
+        let custom_view = crate::ui::make_test_view(crate::app::Page::Settings, &custom_settings);
+        let compact_w = 444.0_f32;
+        let mut out_custom = egui::FullOutput::default();
+        for _ in 0..2 {
+            custom_actions.clear();
+            out_custom = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(compact_w, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general_screen_assistant_card(
+                            ui,
+                            &p,
+                            &custom_view,
+                            &mut custom_state,
+                            &mut custom_actions,
+                        );
+                    });
+                },
+            );
+        }
+        let mut custom_texts = Vec::new();
+        out_custom
+            .shapes
+            .iter()
+            .for_each(|c| collect_texts(&c.shape, &mut custom_texts));
+        assert!(custom_texts.iter().any(|(t, _)| t == "Custom…"));
+        assert!(custom_texts.iter().any(|(t, _)| t == "Custom live model"));
+        assert!(custom_texts.iter().any(|(t, _)| t == "gemini-custom-live-v9"));
+        assert!(custom_texts.iter().any(|(t, _)| t == "Custom · unverified"));
+        assert_eq!(custom_state.assistant_live_model_input, "gemini-custom-live-v9");
+
+        // Click "Fetch online voices" and verify UiAction::RefreshGeminiLiveVoices is emitted.
+        let fetch_pos = custom_texts
+            .iter()
+            .find(|(t, _)| t == "Fetch online voices")
+            .map(|(_, r)| r.center())
+            .expect("Fetch online voices button must render");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(compact_w, 900.0),
+                    )),
+                    events: vec![
+                        Event::PointerMoved(fetch_pos),
+                        Event::PointerButton {
+                            pos: fetch_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general_screen_assistant_card(
+                            ui,
+                            &p,
+                            &custom_view,
+                            &mut custom_state,
+                            &mut custom_actions,
+                        );
+                    });
+                },
+            );
+        }
+        assert!(
+            custom_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::RefreshGeminiLiveVoices)),
+            "expected RefreshGeminiLiveVoices action on click"
+        );
     }
 }

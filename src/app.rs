@@ -819,6 +819,7 @@ impl DraftrApp {
             openai_model_input: settings.openai_model.clone(),
             gemini_model_input: settings.gemini_model.clone(),
             assistant_live_model_input: settings.assistant_live_model.clone(),
+            gemini_live_custom_voice_input: settings.assistant_live_voice.clone(),
             zonos_url_input: settings.assistant_zonos_url.clone(),
             mcp_client_tab: "claude-desktop".into(),
             ..Default::default()
@@ -2012,7 +2013,12 @@ impl DraftrApp {
     }
 
     fn refresh_api_keys(&mut self) {
+        let prev_gemini = self.cached_api_keys.2;
         self.cached_api_keys = compute_api_keys_present(self.preview());
+        if self.cached_api_keys.2 && !prev_gemini {
+            self.settings_ui.gemini_live_voices_error = None;
+            self.settings_ui.gemini_live_voices_loaded = false;
+        }
         let prev_el = self.cached_elevenlabs_key;
         self.cached_elevenlabs_key = if self.preview() {
             false
@@ -2051,6 +2057,28 @@ impl DraftrApp {
             self.settings_ui.elevenlabs_voices_loading = false;
             self.settings_ui.elevenlabs_voices_error =
                 Some("Could not start ElevenLabs voice refresh thread.".into());
+        }
+    }
+
+    fn refresh_gemini_live_voices_async(&mut self) {
+        if self.preview() || self.settings_ui.gemini_live_voices_loading {
+            return;
+        }
+        self.settings_ui.gemini_live_voices_loading = true;
+        self.settings_ui.gemini_live_voices_error = None;
+        let cloud_enabled = self.settings.cloud_enabled;
+        let core = self.core.clone();
+        if std::thread::Builder::new()
+            .name("gemini-live-voices".into())
+            .spawn(move || {
+                let res = crate::gemini_live::fetch_extended_voices(cloud_enabled, None);
+                core.emit(UiEvent::GeminiLiveVoicesLoaded(res));
+            })
+            .is_err()
+        {
+            self.settings_ui.gemini_live_voices_loading = false;
+            self.settings_ui.gemini_live_voices_error =
+                Some("Could not start Gemini voice refresh thread.".into());
         }
     }
 
@@ -4310,13 +4338,66 @@ impl DraftrApp {
                 UiAction::SetAssistantLiveVoice(v) => {
                     match crate::gemini_live::validate_live_voice(&v) {
                         Ok(clean) => {
+                            self.settings_ui.gemini_live_custom_voice_error = None;
+                            self.settings_ui.gemini_live_custom_voice_input = clean.clone();
                             if self.settings.assistant_live_voice != clean {
-                                self.settings.assistant_live_voice = clean;
+                                self.settings.assistant_live_voice = clean.clone();
                                 self.core.cancel_assistant_stream();
                                 self.core.live.shutdown();
                             }
+                            let is_builtin = clean.is_empty()
+                                || crate::gemini_live::GEMINI_LIVE_VOICES
+                                    .iter()
+                                    .any(|(id, _)| id.eq_ignore_ascii_case(&clean));
+                            if is_builtin {
+                                self.settings_ui.gemini_live_voice_verification = Some((
+                                    clean,
+                                    crate::gemini_live::LiveVoiceVerification::BuiltIn,
+                                ));
+                            } else if self.settings_ui.gemini_live_voices.iter().any(|info| {
+                                if crate::gemini_live::is_opaque_voice_id(&clean) {
+                                    info.id == clean
+                                } else {
+                                    info.id.eq_ignore_ascii_case(&clean)
+                                }
+                            }) {
+                                self.settings_ui.gemini_live_voice_verification = Some((
+                                    clean,
+                                    crate::gemini_live::LiveVoiceVerification::VerifiedOnline,
+                                ));
+                            } else {
+                                self.settings_ui.gemini_live_voice_verification = Some((
+                                    clean.clone(),
+                                    crate::gemini_live::LiveVoiceVerification::Unverified,
+                                ));
+                                if !self.preview() && self.settings.cloud_enabled {
+                                    if let Some(api_key) = cleanup::provider_key(PromptProvider::Gemini) {
+                                        let core = self.core.clone();
+                                        let voice_check = clean.clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("gemini-voice-check".into())
+                                            .spawn(move || {
+                                                if let Ok(validated) =
+                                                    crate::gemini_live::validate_live_voice_with_lookup(
+                                                        &voice_check,
+                                                        Some(crate::gemini_live::GEMINI_VOICES_API_URL),
+                                                        Some(&api_key),
+                                                    )
+                                                {
+                                                    core.emit(UiEvent::GeminiLiveVoiceVerified {
+                                                        voice_id: voice_check,
+                                                        verification: validated.verification,
+                                                    });
+                                                }
+                                            });
+                                    }
+                                }
+                            }
                         }
-                        Err(err) => self.toast(err),
+                        Err(err) => {
+                            self.settings_ui.gemini_live_custom_voice_error = Some(err.clone());
+                            self.toast(err);
+                        }
                     }
                 }
                 UiAction::SetAssistantWindowsVoice(v) => {
@@ -4347,6 +4428,7 @@ impl DraftrApp {
                 }
                 UiAction::RefreshWindowsVoices => self.refresh_windows_voices(),
                 UiAction::RefreshElevenLabsVoices => self.refresh_elevenlabs_voices_async(),
+                UiAction::RefreshGeminiLiveVoices => self.refresh_gemini_live_voices_async(),
                 UiAction::PreviewGeminiLiveVoice(voice) => {
                     self.core.live.stop_playback();
                     self.settings_ui.voice_preview_error = None;
@@ -4750,6 +4832,7 @@ impl DraftrApp {
                         self.core.live.shutdown();
                     } else {
                         self.settings_ui.elevenlabs_voices_error = None;
+                        self.settings_ui.gemini_live_voices_error = None;
                     }
                     self.refresh_lab_project_preview(true);
                 }
@@ -6829,6 +6912,50 @@ impl DraftrApp {
                         Err(err) => {
                             self.settings_ui.elevenlabs_voices_error = Some(err);
                         }
+                    }
+                }
+                UiEvent::GeminiLiveVoicesLoaded(res) => {
+                    self.settings_ui.gemini_live_voices_loading = false;
+                    match res {
+                        Ok(voices) => {
+                            self.settings_ui.gemini_live_voices_loaded = true;
+                            self.settings_ui.gemini_live_voices_error = None;
+                            let cur = self.settings.assistant_live_voice.trim().to_owned();
+                            if !cur.is_empty()
+                                && !crate::gemini_live::GEMINI_LIVE_VOICES
+                                    .iter()
+                                    .any(|(id, _)| id.eq_ignore_ascii_case(&cur))
+                            {
+                                let found = voices.iter().any(|v| {
+                                    if crate::gemini_live::is_opaque_voice_id(&cur) {
+                                        v.id == cur
+                                    } else {
+                                        v.id.eq_ignore_ascii_case(&cur)
+                                    }
+                                });
+                                self.settings_ui.gemini_live_voice_verification = Some((
+                                    cur,
+                                    if found {
+                                        crate::gemini_live::LiveVoiceVerification::VerifiedOnline
+                                    } else {
+                                        crate::gemini_live::LiveVoiceVerification::Unverified
+                                    },
+                                ));
+                            }
+                            self.settings_ui.gemini_live_voices = voices;
+                        }
+                        Err(err) => {
+                            self.settings_ui.gemini_live_voices_error = Some(err);
+                        }
+                    }
+                }
+                UiEvent::GeminiLiveVoiceVerified {
+                    voice_id,
+                    verification,
+                } => {
+                    if self.settings.assistant_live_voice == voice_id {
+                        self.settings_ui.gemini_live_voice_verification =
+                            Some((voice_id, verification));
                     }
                 }
                 UiEvent::ZonosStatusLoaded { url, status } => {
@@ -12943,6 +13070,8 @@ mod close_policy_tests {
             claude_model_input: settings.claude_model.clone(),
             openai_model_input: settings.openai_model.clone(),
             gemini_model_input: settings.gemini_model.clone(),
+            assistant_live_model_input: settings.assistant_live_model.clone(),
+            gemini_live_custom_voice_input: settings.assistant_live_voice.clone(),
             zonos_url_input: settings.assistant_zonos_url.clone(),
             ..Default::default()
         };

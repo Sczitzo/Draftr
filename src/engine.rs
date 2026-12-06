@@ -145,6 +145,11 @@ pub enum UiEvent {
     Models { models: Vec<String>, available: bool },
     AssistantReply(AssistantReply),
     ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
+    GeminiLiveVoicesLoaded(Result<Vec<crate::gemini_live::GeminiVoiceInfo>, String>),
+    GeminiLiveVoiceVerified {
+        voice_id: String,
+        verification: crate::gemini_live::LiveVoiceVerification,
+    },
     ZonosStatusLoaded {
         url: String,
         status: crate::tts::ZonosStatus,
