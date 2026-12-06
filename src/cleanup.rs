@@ -3677,20 +3677,33 @@ fn finalize_command_mode_output(
     }
 }
 
+pub(crate) const COMMAND_MODE_MAX_TOKENS: u32 = 4096;
+
 /// Transform highlighted text using a spoken Command Mode instruction via the active local AI backend.
-pub fn run_command_mode(s: &Settings, selected: &str, voice_command: &str) -> Result<String, String> {
-    let system = command_mode_system_prompt(&s.vocab);
+pub fn run_command_mode(
+    s: &Settings,
+    selected: &str,
+    voice_command: &str,
+    effective_vocab: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let vocab = if effective_vocab.trim().is_empty() {
+        s.vocab.as_str()
+    } else {
+        effective_vocab
+    };
+    let system = command_mode_system_prompt(vocab);
     let prompt = crate::command_mode::build_command_user_prompt(selected, voice_command);
     let resolved = resolve_local_endpoint_for_settings(s, None);
     let raw = run_resolved_local_chat(
         &resolved,
         &system,
         &prompt,
-        Duration::from_secs(30),
-        1024,
+        LAB_TIMEOUT,
+        COMMAND_MODE_MAX_TOKENS,
         None,
-        false,
-        None,
+        true,
+        cancel,
         None,
     )?;
     finalize_command_mode_output(&raw, selected, voice_command)
@@ -4823,7 +4836,15 @@ mod local_tests {
             ollama_url: "https://example.invalid".into(),
             ..Settings::default()
         };
-        assert!(run_command_mode(&remote, "hello", "capitalize").unwrap_err().contains("must run locally"));
+        assert!(run_command_mode(&remote, "hello", "capitalize", "", None).unwrap_err().contains("must run locally"));
+        let cancel_now = Arc::new(AtomicBool::new(true));
+        let local_ollama = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::Ollama,
+            local_model: "qwen2.5:7b".into(),
+            ..Settings::default()
+        };
+        assert_eq!(COMMAND_MODE_MAX_TOKENS, 4096);
+        assert!(run_command_mode(&local_ollama, "hello", "capitalize", "Draftr", Some(&cancel_now)).is_err());
         assert!(summarize_meeting(&remote, "Alice: ship Friday.").unwrap_err().contains("must run locally"));
         assert!(summarize_meeting(&Settings::default(), "   ").unwrap_err().contains("empty"));
     }

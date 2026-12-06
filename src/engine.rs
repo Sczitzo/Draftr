@@ -119,7 +119,7 @@ pub enum Cmd {
     /// Update the local AI idle watchdog threshold immediately.
     SetLocalAiIdleUnloadSecs(u64),
     /// Run a Transform recipe asynchronously and publish the result in `Core::transform_snapshot()`.
-    RunTransform { version: u64, recipe: TransformRecipe, one_off: bool },
+    RunTransform { version: u64, recipe: TransformRecipe, one_off: bool, cancel: Arc<AtomicBool> },
     /// Ask a grounded Q&A question over one meeting (`Some(id)`) or all meetings (`None`).
     AskMeeting { meeting_id: Option<u64>, question: String },
     /// Rebuild the bounded Vibe Coding workspace file & symbol index asynchronously.
@@ -469,6 +469,8 @@ pub struct Core {
     pub tts: crate::tts::TtsSpeaker,
     pub live: crate::gemini_live::LiveManager,
     assistant_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    command_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    transform_cancel: Mutex<Option<Arc<AtomicBool>>>,
     vibe_index: Mutex<Arc<crate::vibe_code::WorkspaceCodeIndex>>,
     vibe_indexing: AtomicBool,
     transform_state: Mutex<TransformRunState>,
@@ -596,6 +598,8 @@ impl Core {
                 crate::gemini_live::LiveManager::new()
             },
             assistant_cancel: Mutex::new(None),
+            command_cancel: Mutex::new(None),
+            transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
@@ -761,10 +765,15 @@ impl Core {
         self.engine_loading.load(Ordering::Acquire)
     }
 
+    pub(crate) fn command_active(&self) -> bool {
+        self.command_cancel.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub(crate) fn can_reload_engine(&self) -> bool {
         !self.engine_loading.load(Ordering::Acquire)
             && self.phase() == Phase::Idle
             && !self.controller_working.load(Ordering::Acquire)
+            && !self.command_active()
             && self.stacked_queue.in_flight() == 0
             && !self.meeting_active()
             && !self.file_import_active()
@@ -1538,13 +1547,40 @@ impl Core {
     }
 
     fn queue_transform(&self, recipe: TransformRecipe, text: String, one_off: bool) -> u64 {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self
+            .transform_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::Release);
+        }
         let version = self.transform_state.lock().unwrap().begin(recipe.id.clone(), text);
-        if self.tx.send(Cmd::RunTransform { version, recipe, one_off }).is_err() {
+        if self.tx.send(Cmd::RunTransform { version, recipe, one_off, cancel }).is_err() {
             self.finish_transform(version, Err("Could not start Transform. Try again.".into()));
         } else {
             self.repaint();
         }
         version.wrapping_add(1)
+    }
+
+    pub fn cancel_transform(&self) {
+        if let Some(flag) = self
+            .transform_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            flag.store(true, Ordering::Release);
+        }
+        let running_ver = {
+            let st = self.transform_state.lock().unwrap();
+            st.running.then_some(st.version)
+        };
+        if let Some(ver) = running_ver {
+            self.finish_transform(ver, Err("Edit canceled.".into()));
+        }
     }
 
     fn finish_transform(&self, version: u64, result: Result<TransformResult, String>) {
@@ -1590,6 +1626,7 @@ impl Core {
     pub fn can_accept_stacked_start(&self) -> bool {
         if self.preview
             || self.controller_working.load(Ordering::Acquire)
+            || self.command_active()
             || self.stacked_queue.in_flight() == 0
         {
             return false;
@@ -1776,6 +1813,40 @@ fn load_effective_vocab_for_core(core: &Core, base_vocab: &str) -> String {
     merge_effective_vocab(base_vocab, &dict_store.entries)
 }
 
+fn prewarm_local_ai_with(
+    settings: &Settings,
+    use_builtin: bool,
+    resolve_builtin_id: impl FnOnce(&Settings) -> Option<String>,
+    warm_builtin: impl FnOnce(&str, u64),
+    warm_ollama: impl FnOnce(&str, &str),
+) {
+    if use_builtin {
+        if let Some(target_id) = resolve_builtin_id(settings) {
+            warm_builtin(&target_id, settings.local_ai_idle_unload_secs);
+        }
+    } else if settings.local_ai_backend != LocalAiBackend::BuiltIn {
+        warm_ollama(&settings.ollama_url, &settings.local_model);
+    }
+}
+
+fn prewarm_local_ai(settings: &Settings) {
+    prewarm_local_ai_with(
+        settings,
+        uses_builtin_local_ai(settings),
+        |s| {
+            if crate::local_llm::is_installed(&s.local_ai_model_id) {
+                Some(s.local_ai_model_id.clone())
+            } else {
+                crate::local_llm::any_installed_model_id().map(str::to_owned)
+            }
+        },
+        |target_id, idle_secs| {
+            let _ = crate::local_llm::supervisor().ensure_ready(target_id, idle_secs);
+        },
+        |url, model| cleanup::prepare_local_model(url, model),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preclean_worker(
     core: Arc<Core>,
@@ -1805,19 +1876,7 @@ fn preclean_worker(
 
     // Verify the local model and pre-warm the active local AI backend while the user speaks so
     // Finish pays 0 ms cold load (and never warms Ollama when Built-in AI is active).
-    if uses_builtin_local_ai(&settings) {
-        let target_id = if crate::local_llm::is_installed(&settings.local_ai_model_id) {
-            Some(settings.local_ai_model_id.as_str())
-        } else {
-            crate::local_llm::any_installed_model_id()
-        };
-        if let Some(target_id) = target_id {
-            let _ = crate::local_llm::supervisor()
-                .ensure_ready(target_id, settings.local_ai_idle_unload_secs);
-        }
-    } else {
-        cleanup::prepare_local_model(&settings.ollama_url, &settings.local_model);
-    }
+    prewarm_local_ai(&settings);
     if !run_chunks || !settings.live_preview {
         return;
     }
@@ -2161,6 +2220,8 @@ struct SelectionCapture {
 enum SelectionCaptureErr {
     ModifiersHeld,
     ForegroundChanged,
+    ElevatedTarget,
+    PrivateSelection,
     Other(String),
 }
 
@@ -2217,6 +2278,12 @@ fn capture_command_selection(
         }
         Err(crate::command_mode::CopySelectionError::ForegroundChanged) => {
             Err(SelectionCaptureErr::ForegroundChanged)
+        }
+        Err(crate::command_mode::CopySelectionError::ElevatedTarget) => {
+            Err(SelectionCaptureErr::ElevatedTarget)
+        }
+        Err(crate::command_mode::CopySelectionError::PrivateSelection) => {
+            Err(SelectionCaptureErr::PrivateSelection)
         }
         Err(crate::command_mode::CopySelectionError::Other(msg)) => {
             let msg = match restore_warning {
@@ -2332,6 +2399,18 @@ where
                 .to_owned(),
             outcome: "Window changed",
         }),
+        Err(SelectionCaptureErr::ElevatedTarget) => Err(CommandAbort {
+            status: crate::command_mode::CopySelectionError::ElevatedTarget
+                .message()
+                .to_owned(),
+            outcome: "Elevated window",
+        }),
+        Err(SelectionCaptureErr::PrivateSelection) => Err(CommandAbort {
+            status: crate::command_mode::CopySelectionError::PrivateSelection
+                .message()
+                .to_owned(),
+            outcome: "Private text blocked",
+        }),
         Err(SelectionCaptureErr::Other(msg)) => Err(CommandAbort {
             status: msg,
             outcome: "Command Mode unavailable",
@@ -2414,24 +2493,22 @@ where
                 .to_owned(),
             outcome: "Window changed",
         }),
+        Err(SelectionCaptureErr::ElevatedTarget) => Err(CommandAbort {
+            status: crate::command_mode::CopySelectionError::ElevatedTarget
+                .message()
+                .to_owned(),
+            outcome: "Elevated window",
+        }),
+        Err(SelectionCaptureErr::PrivateSelection) => Err(CommandAbort {
+            status: crate::command_mode::CopySelectionError::PrivateSelection
+                .message()
+                .to_owned(),
+            outcome: "Private text blocked",
+        }),
         Err(SelectionCaptureErr::Other(msg)) => Err(CommandAbort {
             status: msg,
             outcome: "Processing failed",
         }),
-    }
-}
-
-fn finalize_command_replacement(
-    raw_output: &str,
-    original_selected: &str,
-    voice_command: &str,
-) -> Result<String, String> {
-    let cleaned =
-        crate::command_mode::clean_command_output_for(raw_output, original_selected, voice_command);
-    if cleaned.is_empty() {
-        Err("the model returned nothing".into())
-    } else {
-        Ok(cleaned)
     }
 }
 
@@ -3588,12 +3665,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let _ = std::thread::Builder::new()
                                 .name("live-preview".into())
                                 .spawn(move || live_preview(c, tap, gen, quiet));
-                            if !uses_builtin_local_ai(&s) {
-                                let (url, model) = (s.ollama_url.clone(), s.local_model.clone());
-                                let _ = std::thread::Builder::new()
-                                    .name("command-warm".into())
-                                    .spawn(move || cleanup::prepare_local_model(&url, &model));
-                            }
+                            let _ = std::thread::Builder::new()
+                                .name("command-warm".into())
+                                .spawn(move || prewarm_local_ai(&s));
                         }
                     }
                     Err(e) => {
@@ -3857,10 +3931,59 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 core.media_duck.resume(gen, auto_resume);
                 core.cue(Cue::Stop);
                 if let Some(cmd_ctx) = active_command.take() {
-                    process_command(&core, samples, held, target, recording_clipboard.take(), cmd_ctx);
-                    core.shared.lock().unwrap().live_text.clear();
-                    if core.stacked_queue.in_flight() == 0 {
-                        core.set_phase(Phase::Idle);
+                    let clip = recording_clipboard.take();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Some(prev) = core
+                        .command_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(Arc::clone(&cancel))
+                    {
+                        prev.store(true, Ordering::Release);
+                    }
+                    let worker_core = core.clone();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("command-mode".into())
+                        .spawn(move || {
+                            struct CommandWorkerGuard {
+                                core: Arc<Core>,
+                            }
+                            impl Drop for CommandWorkerGuard {
+                                fn drop(&mut self) {
+                                    *self
+                                        .core
+                                        .command_cancel
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = None;
+                                    {
+                                        let mut sh = self.core.shared.lock().unwrap();
+                                        sh.live_text.clear();
+                                        if sh.phase == Phase::Working
+                                            && self.core.stacked_queue.in_flight() == 0
+                                            && !self.core.controller_working.load(Ordering::SeqCst)
+                                        {
+                                            sh.phase = Phase::Idle;
+                                            sh.started = None;
+                                        }
+                                    }
+                                    self.core.repaint();
+                                }
+                            }
+                            let _guard = CommandWorkerGuard {
+                                core: worker_core.clone(),
+                            };
+                            process_command(&worker_core, samples, held, target, clip, cmd_ctx, cancel);
+                        });
+                    if spawn_res.is_err() {
+                        *core
+                            .command_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        recording_failed(&core, "Couldn't start Command Mode worker thread.".into());
+                        core.shared.lock().unwrap().live_text.clear();
+                        if core.stacked_queue.in_flight() == 0 {
+                            core.set_phase(Phase::Idle);
+                        }
                     }
                 } else if let Some(asst_ctx) = active_assistant.take() {
                     recording_clipboard = None;
@@ -3958,13 +4081,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
             }
             action @ (Cmd::Cancel | Cmd::CancelLantern { .. }) => {
-                let (may_cancel, gen) = {
+                let (may_cancel, gen, working_command) = {
                     let state = core.shared.lock().unwrap();
-                    let ok = state.phase == Phase::Recording && match action {
+                    let matches_gen = match action {
                         Cmd::CancelLantern { generation } => generation == state.rec_gen,
                         _ => true,
                     };
-                    (ok, state.rec_gen)
+                    let may_cancel = state.phase == Phase::Recording && matches_gen;
+                    let working_command = state.phase == Phase::Working && matches_gen;
+                    (may_cancel, state.rec_gen, working_command)
                 };
                 if may_cancel {
                     active_command = None;
@@ -3998,6 +4123,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.set_status("Recording discarded.");
                     core.set_outcome("Recording discarded", 1.5);
                     core.cue(Cue::Cancel);
+                } else if working_command {
+                    if let Some(flag) = core
+                        .command_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .cloned()
+                    {
+                        flag.store(true, Ordering::Release);
+                        core.set_status("Canceling Command Mode…");
+                        core.repaint();
+                    }
                 }
             }
             Cmd::StartMeeting { include_system_audio, reply } => {
@@ -4564,34 +4701,54 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             Cmd::SetLocalAiIdleUnloadSecs(secs) => {
                 crate::local_llm::supervisor().set_idle_unload_secs(secs);
             }
-            Cmd::RunTransform { version, recipe, one_off } => {
+            Cmd::RunTransform { version, recipe, one_off, cancel } => {
                 let text = {
                     let st = core.transform_state.lock().unwrap();
                     if !st.running || st.version != version { continue; }
                     st.input.clone()
                 };
+                if cancel.load(Ordering::Acquire) {
+                    core.finish_transform(version, Err("Edit canceled.".into()));
+                    continue;
+                }
                 let c = core.clone();
                 let s = core.settings();
                 let job = std::thread::Builder::new()
                     .name("run-transform".into())
                     .spawn(move || {
-                        let result = if text.trim().is_empty() {
+                        let result = if cancel.load(Ordering::Acquire) {
+                            Err("Edit canceled.".into())
+                        } else if text.trim().is_empty() {
                             Err("Select text to transform.".into())
                         } else if one_off && recipe.prompt.trim().is_empty() {
                             Err("Enter or dictate an edit instruction.".into())
                         } else {
-                            let output = run_transform_resolved(&s, &recipe, &text, &s.vocab, cleanup::LAB_TIMEOUT);
-                            if one_off && output.tier == TransformTier::Tier0Fallback {
-                                Err("Could not apply the instruction. Check your local AI model in Settings and try again.".into())
-                            } else {
-                                if !one_off && !c.preview {
-                                    let _io = c.transforms_io.lock().unwrap();
-                                    let mut fresh = crate::transforms::load_transforms();
-                                    if fresh.record_use(&recipe.id) {
-                                        let _ = crate::transforms::save_transforms(&fresh);
+                            let eff_vocab = load_effective_vocab_for_core(&c, &s.vocab);
+                            match run_transform_resolved(
+                                &s,
+                                &recipe,
+                                &text,
+                                &eff_vocab,
+                                cleanup::LAB_TIMEOUT,
+                                Some(&cancel),
+                            ) {
+                                Ok(output) => {
+                                    if cancel.load(Ordering::Acquire) {
+                                        Err("Edit canceled.".into())
+                                    } else if one_off && output.tier == TransformTier::Tier0Fallback {
+                                        Err("Could not apply the instruction. Check your local AI model in Settings and try again.".into())
+                                    } else {
+                                        if !one_off && !c.preview {
+                                            let _io = c.transforms_io.lock().unwrap();
+                                            let mut fresh = crate::transforms::load_transforms();
+                                            if fresh.record_use(&recipe.id) {
+                                                let _ = crate::transforms::save_transforms(&fresh);
+                                            }
+                                        }
+                                        Ok(output)
                                     }
                                 }
-                                Ok(output)
+                                Err(err) => Err(err),
                             }
                         };
                         c.finish_transform(version, result);
@@ -5132,32 +5289,37 @@ fn run_transform_resolved(
     input: &str,
     vocab: &str,
     timeout: Duration,
-) -> crate::transforms::TransformResult {
-    let resolved = resolve_local_endpoint_for_settings(s);
-    if !matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }) {
-        let (system, user) = crate::transforms::build_transform_prompt(recipe, input);
-        if let Ok(raw_out) = cleanup::run_resolved_local_chat(
-            &resolved,
-            &system,
-            &user,
-            timeout,
-            2048,
-            None,
-            false,
-            None,
-            None,
-        ) {
-            let cleaned = cleanup::strip_think(&raw_out).trim().to_owned();
-            if !cleaned.is_empty() {
-                return crate::transforms::TransformResult {
-                    output: cleaned,
-                    tier: crate::transforms::TransformTier::Tier1Llm,
-                    note: None,
-                };
-            }
-        }
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<crate::transforms::TransformResult, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Edit canceled.".into());
     }
-    crate::transforms::run_tier0_fallback(recipe, input, vocab)
+    let resolved = resolve_local_endpoint_for_settings(s);
+    if matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }) {
+        return Ok(crate::transforms::run_tier0_fallback(recipe, input, vocab));
+    }
+    let (system, user) = crate::transforms::build_transform_prompt(recipe, input);
+    let raw_out = cleanup::run_resolved_local_chat(
+        &resolved,
+        &system,
+        &user,
+        timeout,
+        2048,
+        None,
+        true,
+        cancel,
+        None,
+    )?;
+    let cleaned = cleanup::strip_think(&raw_out).trim().to_owned();
+    if cleaned.is_empty() {
+        Err("The local AI model returned an empty rewrite.".into())
+    } else {
+        Ok(crate::transforms::TransformResult {
+            output: cleaned,
+            tier: crate::transforms::TransformTier::Tier1Llm,
+            note: None,
+        })
+    }
 }
 
 fn expand_with_lazy_clipboard(
@@ -6286,9 +6448,17 @@ fn process_command(
     target: Option<Target>,
     mut clipboard: Option<u32>,
     cmd_ctx: ActiveCommand,
+    cancel: Arc<AtomicBool>,
 ) {
     let gen = core.shared.lock().unwrap().rec_gen;
     abandon_live_cache(core, gen);
+
+    if cancel.load(Ordering::Acquire) {
+        core.set_status("Command Mode canceled.");
+        core.set_outcome("Canceled", 1.5);
+        core.cue(Cue::Cancel);
+        return;
+    }
 
     if samples.is_empty() && held > Duration::from_millis(500) {
         recording_failed(core, "No audio arrived from the microphone.".into());
@@ -6331,13 +6501,21 @@ fn process_command(
         cmd_ctx.selected_text.unwrap_or_default()
     };
 
+    if cancel.load(Ordering::Acquire) {
+        core.set_status("Command Mode canceled.");
+        core.set_outcome("Canceled", 1.5);
+        core.cue(Cue::Cancel);
+        return;
+    }
+
+    let effective_vocab = load_effective_vocab_for_core(core, &s.vocab);
     core.set_status("Recognising voice command…");
     core.shared.lock().unwrap().live_note = "Finishing".into();
     let t0 = Instant::now();
     let voice_command = {
         let mut g = core.engine.lock().unwrap();
         match g.as_mut() {
-            Some(e) => e.transcribe(&samples, &s.vocab),
+            Some(e) => e.transcribe(&samples, &effective_vocab),
             None => Err("the speech engine isn't loaded".into()),
         }
     };
@@ -6349,6 +6527,12 @@ fn process_command(
             return;
         }
     };
+    if cancel.load(Ordering::Acquire) {
+        core.set_status("Command Mode canceled.");
+        core.set_outcome("Canceled", 1.5);
+        core.cue(Cue::Cancel);
+        return;
+    }
     if let Err(err) = crate::command_mode::validate_command_inputs(&selected, &voice_command) {
         let status = match &restore_warning {
             Some(warn) => format!("{} {warn}", err.message()),
@@ -6364,15 +6548,31 @@ fn process_command(
     core.shared.lock().unwrap().live_note = "Editing".into();
     core.repaint();
 
-    let replacement = match cleanup::run_command_mode(&s, &selected, &voice_command)
-        .and_then(|out| finalize_command_replacement(&out, &selected, &voice_command))
-    {
+    let replacement = match cleanup::run_command_mode(
+        &s,
+        &selected,
+        &voice_command,
+        &effective_vocab,
+        Some(&cancel),
+    ) {
         Ok(text) => text,
         Err(e) => {
-            recording_failed(core, format!("Command Mode failed: {e}."));
+            if cancel.load(Ordering::Acquire) {
+                core.set_status("Command Mode canceled.");
+                core.set_outcome("Canceled", 1.5);
+                core.cue(Cue::Cancel);
+            } else {
+                recording_failed(core, format!("Command Mode failed: {e}."));
+            }
             return;
         }
     };
+    if cancel.load(Ordering::Acquire) {
+        core.set_status("Command Mode canceled.");
+        core.set_outcome("Canceled", 1.5);
+        core.cue(Cue::Cancel);
+        return;
+    }
 
     let restore_clipboard = s.restore_clipboard;
     let copy = |text: &str| {
@@ -7164,7 +7364,8 @@ fn process_dictation_into_delivery(
             core.set_status(format!("Applying {}…", recipe.name));
             set_live_note_for_gen(core, gen, &recipe.name);
             core.repaint();
-            run_transform_resolved(&s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT)
+            run_transform_resolved(&s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT, None)
+                .unwrap_or_else(|_| crate::transforms::run_tier0_fallback(recipe, text, eff_vocab))
         },
     );
 
@@ -9385,18 +9586,95 @@ mod tests {
 
         // 10. Clean command output unwraps stray outer fence unless original or voice wants one.
         assert_eq!(
-            finalize_command_replacement("```\nHello!\n```", "hello", "make it formal").unwrap(),
+            crate::command_mode::clean_command_output_for("```\nHello!\n```", "hello", "make it formal"),
             "Hello!"
         );
         assert_eq!(
-            finalize_command_replacement(
+            crate::command_mode::clean_command_output_for(
                 "```rust\nfn main() {}\n```",
                 "fn main() {}",
                 "wrap this in a markdown code block"
-            )
-            .unwrap(),
+            ),
             "```rust\nfn main() {}\n```"
         );
+
+        // 11. Elevated UIPI targets and private clipboard selections abort with distinct outcomes.
+        let elev_err = prepare_command_start(Some(external), None, false, |_, _| {
+            Err(SelectionCaptureErr::ElevatedTarget)
+        })
+        .unwrap_err();
+        assert_eq!(elev_err.outcome, "Elevated window");
+        assert!(elev_err.status.contains("administrator"));
+
+        let priv_err = prepare_command_start(Some(external), None, false, |_, _| {
+            Err(SelectionCaptureErr::PrivateSelection)
+        })
+        .unwrap_err();
+        assert_eq!(priv_err.outcome, "Private text blocked");
+        assert!(priv_err.status.contains("private"));
+    }
+
+    #[test]
+    fn prewarm_local_ai_and_transform_errors_behave_honestly() {
+        let mut s = Settings::default();
+        s.local_ai_backend = LocalAiBackend::Auto;
+        s.ollama_url = "http://127.0.0.1:11434".into();
+        s.local_model = "qwen2.5:7b".into();
+        let mut warmed_builtin = None;
+        let mut warmed_ollama = false;
+        prewarm_local_ai_with(
+            &s,
+            true,
+            |_| Some("qwen3-4b".into()),
+            |id, _| warmed_builtin = Some(id.to_owned()),
+            |_, _| warmed_ollama = true,
+        );
+        assert_eq!(warmed_builtin.as_deref(), Some("qwen3-4b"));
+        assert!(!warmed_ollama, "Auto selecting Built-in AI must never pre-warm Ollama");
+
+        warmed_builtin = None;
+        prewarm_local_ai_with(
+            &s,
+            false,
+            |_| Some("qwen3-4b".into()),
+            |id, _| warmed_builtin = Some(id.to_owned()),
+            |_, _| warmed_ollama = true,
+        );
+        assert!(warmed_ollama);
+        assert!(warmed_builtin.is_none());
+
+        // run_transform_resolved propagates cancellation and errors instead of masking with Tier-0 fallback.
+        let recipe = crate::transforms::builtin_recipes().into_iter().next().unwrap();
+        let canceled = Arc::new(AtomicBool::new(true));
+        let err = run_transform_resolved(
+            &s,
+            &recipe,
+            "Hello world.",
+            "",
+            Duration::from_secs(5),
+            Some(&canceled),
+        )
+        .unwrap_err();
+        assert!(err.contains("canceled"));
+
+        let (core, _) = Core::new(Settings::default(), true);
+        let ver = core
+            .transform_state
+            .lock()
+            .unwrap()
+            .begin(recipe.id.clone(), "Test input".into());
+        assert!(core.transform_snapshot().running);
+        core.cancel_transform();
+        let snap = core.transform_snapshot();
+        assert!(!snap.running);
+        assert_eq!(snap.version, ver.wrapping_add(1));
+        assert!(matches!(snap.result, Some(Err(ref m)) if m.contains("canceled")));
+
+        // Active command mode worker blocks both engine reloads and stacked dictation starts.
+        *core.command_cancel.lock().unwrap() = Some(Arc::new(AtomicBool::new(false)));
+        assert!(!core.can_reload_engine());
+        assert!(!core.can_accept_stacked_start());
+        *core.command_cancel.lock().unwrap() = None;
     }
 
     #[test]
@@ -9607,6 +9885,8 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            command_cancel: Mutex::new(None),
+            transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
@@ -9905,6 +10185,8 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            command_cancel: Mutex::new(None),
+            transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
@@ -10029,6 +10311,8 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            command_cancel: Mutex::new(None),
+            transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
@@ -11456,6 +11740,8 @@ mod tests {
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
             assistant_cancel: Mutex::new(None),
+            command_cancel: Mutex::new(None),
+            transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),

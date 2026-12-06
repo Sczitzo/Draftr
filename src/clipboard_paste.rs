@@ -1789,6 +1789,12 @@ where
     }
 }
 
+/// Returns `true` when the currently open clipboard carries a foreign privacy marker.
+pub(crate) fn is_foreign_private_clipboard_currently_open() -> bool {
+    let owner = ensure_owner().unwrap_or(std::ptr::null_mut());
+    is_foreign_private_clipboard_open(owner)
+}
+
 /// Snapshot the current Windows clipboard before Command Mode invokes `Ctrl+C`.
 /// Refuses to proceed if a prior paste recovery is pending, if the clipboard carries a
 /// foreign privacy marker, or if `restore_clipboard` is enabled and the clipboard contains

@@ -1421,6 +1421,29 @@ mod imp {
         (is_taskmgr, elev)
     }
 
+    pub(crate) fn is_hwnd_uipi_blocked(hwnd: isize) -> bool {
+        if hwnd == 0 || is_current_process_elevated() != Some(false) {
+            return false;
+        }
+        let mut pid = 0u32;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid) };
+        if thread == 0 || pid == 0 {
+            return false;
+        }
+        let target = Target {
+            window: hwnd,
+            pid,
+            focus_pid: pid,
+            thread,
+            focus: hwnd,
+        };
+        is_uipi_blocked_target_with(Some(false), target, std::process::id(), inspect_process_uipi)
+    }
+
+    pub(crate) fn is_foreign_private_clipboard_open_now() -> bool {
+        super::clipboard_paste::is_foreign_private_clipboard_currently_open()
+    }
+
     fn check_target_uipi(target: Target) -> Result<(), DeliveryError> {
         if is_uipi_blocked_target_with(
             is_current_process_elevated(),
@@ -2066,6 +2089,12 @@ mod imp {
         None
     }
     pub(crate) fn is_escape_down() -> bool {
+        false
+    }
+    pub(crate) fn is_hwnd_uipi_blocked(_hwnd: isize) -> bool {
+        false
+    }
+    pub(crate) fn is_foreign_private_clipboard_open_now() -> bool {
         false
     }
     pub fn single_instance() -> bool {
