@@ -6483,7 +6483,7 @@ impl DraftrApp {
         let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
-            || voice_modal_open
+            || (voice_modal_open && !ctx.memory(|m| m.any_popup_open()))
             || self.desk_more_open
             || self.compact_more_open
             || self.palette_open
@@ -14072,10 +14072,11 @@ mod close_policy_tests {
             StyleLevel::Formal,
         );
         assert!(!app.style_profile.config_for(StyleCategory::Other).keep_contractions);
-        // Tab moves from style_level_seg to Fine-tune disclosure, and Enter opens it.
+        // Tab moves from style_level_seg directly to the Fine-tune disclosure header Button (with focus ring), and Enter opens it.
+        let mut fine_tune_focused_tree: Option<eframe::egui::accesskit::TreeUpdate> = None;
         for key in [Key::Tab, Key::Enter] {
             style_t += 0.1;
-            let _ = style_ctx.run(
+            let tab_out = style_ctx.run(
                 eframe::egui::RawInput {
                     time: Some(style_t),
                     screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -14096,10 +14097,49 @@ mod close_policy_tests {
                     app.handle_actions(ctx, actions);
                 },
             );
+            if key == Key::Tab {
+                fine_tune_focused_tree = tab_out.platform_output.accesskit_update;
+            }
+        }
+        if let Some(tree) = fine_tune_focused_tree {
+            let focused_node = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+            assert!(
+                focused_node.is_some_and(|(_, n)| {
+                    n.role() == eframe::egui::accesskit::Role::Button
+                        && n.label() == Some("Fine-tune")
+                }),
+                "Single Tab from style_level_seg must focus the Fine-tune Button header directly, got focus={:?}",
+                focused_node.map(|(_, n)| (n.role(), n.label()))
+            );
         }
         assert!(app.settings_ui.style_ui.fine_tune_open, "Tab + Enter must toggle Fine-tune disclosure");
         app.settings_ui.style_ui.fine_tune_open = false;
         app.settings_ui.style_ui.tone_comparison.open = false;
+
+        // With an open ComboBox popup in Voice Modal 1, DraftrApp::shortcuts() must not steal Esc to close Modal 1.
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
+        app.settings_ui.voice_modal = 1;
+        style_ctx.memory_mut(|m| m.open_popup(Id::new("app_shortcuts_voice_popup")));
+        let _ = style_ctx.run(
+            eframe::egui::RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        assert_eq!(
+            app.settings_ui.voice_modal, 1,
+            "app.shortcuts Esc must yield when a popup inside Voice modal is open"
+        );
+        style_ctx.memory_mut(|m| m.close_popup());
+        app.settings_ui.voice_modal = 0;
 
         app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("snippets".into()));
         assert_eq!(app.page, super::Page::Dictionary);

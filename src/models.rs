@@ -1799,19 +1799,28 @@ impl BenchmarkManager {
     }
 
     #[allow(dead_code)]
+    fn ollama_prompt_lab_benchmark_settings(settings: &Settings, model: &str) -> Settings {
+        let mut bench_settings = settings.clone();
+        bench_settings.local_ai_backend = storage::LocalAiBackend::Ollama;
+        bench_settings.local_model = model.to_owned();
+        bench_settings
+    }
+
+    #[allow(dead_code)]
     pub fn run_prompt_lab_cases_for_model(
         &self,
         settings: &Settings,
         model: &str,
     ) -> Result<(u32, u32), String> {
-        cleanup::ollama_warm_models(&settings.ollama_url, &[model]);
+        let bench_settings = Self::ollama_prompt_lab_benchmark_settings(settings, model);
+        cleanup::ollama_warm_models(&bench_settings.ollama_url, &[model]);
         let mut passed = 0u32;
         let total = PROMPT_LAB_BENCHMARK_CASES.len() as u32;
         for case in PROMPT_LAB_BENCHMARK_CASES {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("Benchmark canceled.".into());
             }
-            let target = cleanup::resolve_prompt_target(settings.prompt_target, case.draft);
+            let target = cleanup::resolve_prompt_target(bench_settings.prompt_target, case.draft);
             let (system, json_output) = match case.kind {
                 PromptLabBenchKind::Assess => (cleanup::assess_system(target), true),
                 PromptLabBenchKind::Engineer => (cleanup::engineer_system(target), false),
@@ -1820,7 +1829,7 @@ impl BenchmarkManager {
             let out = cleanup::run_prompt_stage_cancelable(
                 storage::PromptProvider::Local,
                 model,
-                settings,
+                &bench_settings,
                 system,
                 &user_prompt,
                 json_output,
@@ -3278,5 +3287,23 @@ mod tests {
         assert!(!preview_summary.active_speech_label.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prompt_lab_benchmark_settings_force_ollama_even_when_builtin_is_selected() {
+        let s = Settings {
+            local_ai_backend: storage::LocalAiBackend::BuiltIn,
+            ollama_url: "http://127.0.0.1:11434".into(),
+            local_model: "qwen3:8b".into(),
+            engine_local_model: String::new(),
+            judge_local_model: String::new(),
+            ..Settings::default()
+        };
+        let bench_s = BenchmarkManager::ollama_prompt_lab_benchmark_settings(&s, "qwen3:8b");
+        assert_eq!(bench_s.local_ai_backend, storage::LocalAiBackend::Ollama);
+        assert!(matches!(
+            cleanup::test_resolve_local_endpoint_forcing_ollama_stub(&bench_s, None),
+            cleanup::ResolvedLocalEndpoint::Ollama { ref model, .. } if model == "qwen3:8b"
+        ));
     }
 }

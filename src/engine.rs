@@ -1602,7 +1602,14 @@ fn uses_builtin_local_ai_with(
     }
 }
 
-fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::app_tone::TonePreset) {
+fn preclean_worker(
+    core: Arc<Core>,
+    gen: u64,
+    settings: Settings,
+    tone: crate::app_tone::TonePreset,
+    effective_vocab: String,
+    run_chunks: bool,
+) {
     struct PrecleanGuard {
         core: Arc<Core>,
         gen: u64,
@@ -1635,7 +1642,7 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
     } else {
         cleanup::prepare_local_model(&settings.ollama_url, &settings.local_model);
     }
-    if !settings.live_preview {
+    if !run_chunks || !settings.live_preview {
         return;
     }
     let (lock, cvar) = &core.live_cache;
@@ -1669,8 +1676,8 @@ fn preclean_worker(core: Arc<Core>, gen: u64, settings: Settings, tone: crate::a
         let outcome = if !ends_sentence(&raw) || has_cross_chunk_command(&raw) {
             PieceClean::Skipped
         } else {
-            match clean_transcript_outcome(&settings, &raw, tone, |text| {
-                clean_dictation_resolved(&settings, text, tone, None, &settings.vocab)
+            match clean_transcript_outcome_with_vocab(&settings, &raw, tone, &effective_vocab, |text| {
+                clean_dictation_resolved(&settings, text, tone, None, &effective_vocab)
             }) {
                 TranscriptResult::Discarded => PieceClean::Skipped,
                 TranscriptResult::Deliver { cleaned, note } if note.is_empty() => {
@@ -2297,15 +2304,6 @@ fn resolve_target_tone_with(
     read_browser_title: impl FnOnce() -> Option<String>,
 ) -> crate::app_tone::TonePreset {
     resolve_target_tone_with_source(settings, is_ours, app_name, read_browser_title).0
-}
-
-fn resolve_target_tone(settings: &Settings, target: Option<Target>) -> crate::app_tone::TonePreset {
-    resolve_target_tone_with(
-        settings,
-        target.is_some_and(Target::is_ours),
-        target.and_then(Target::app_name),
-        || target.and_then(Target::browser_tone_title),
-    )
 }
 
 fn resolve_finish_browser_title_and_tone(
@@ -3108,13 +3106,71 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 }
                 let s = core.settings();
-                let tone = resolve_target_tone(&s, target);
                 let clipboard = crate::winput::clipboard_sequence();
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
                         active_command = None;
                         active_assistant = None;
                         recording_clipboard = clipboard;
+                        let to_workspace = s.effective_destination() == Destination::Workspace;
+                        let is_ours = target.is_some_and(Target::is_ours);
+                        let app_name = target.and_then(Target::app_name);
+                        let (preclean_tone, preclean_vocab, run_preclean_chunks) =
+                            if !core.preview && s.cleanup {
+                                let (browser_title, tone, tone_source) =
+                                    resolve_finish_browser_title_and_tone(
+                                        &s,
+                                        to_workspace,
+                                        is_ours,
+                                        app_name.as_deref(),
+                                        || target.and_then(Target::browser_tone_title),
+                                    );
+                                let (dict_store, _) = {
+                                    let _io = core.dictionary_io.lock().unwrap();
+                                    crate::dictionary::load()
+                                };
+                                let (style_store, transform_store) = if s.dictation_only {
+                                    (None, None)
+                                } else {
+                                    (
+                                        Some(crate::style_profile::load_style_profile()),
+                                        Some(crate::transforms::load_transforms()),
+                                    )
+                                };
+                                let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
+                                let dict_has_rules =
+                                    dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
+                                let auto_recipe_active = !to_workspace
+                                    && !s.dictation_only
+                                    && app_name.as_deref().is_some_and(|app| {
+                                        transform_store
+                                            .as_ref()
+                                            .and_then(|store| store.match_auto_apply(app))
+                                            .is_some()
+                                    });
+                                let policy = resolve_writing_policy(
+                                    &s,
+                                    to_workspace,
+                                    app_name.as_deref(),
+                                    browser_title.as_deref(),
+                                    tone,
+                                    tone_source,
+                                    (!s.dictation_only).then_some(style_store.as_ref()).flatten(),
+                                );
+                                let run_chunks = preclean_chunk_eligible(
+                                    &s,
+                                    dict_has_rules,
+                                    auto_recipe_active,
+                                    policy.style_prompt_block.is_some(),
+                                );
+                                (policy.effective_tone, effective_vocab, run_chunks)
+                            } else {
+                                (
+                                    crate::app_tone::TonePreset::Default,
+                                    s.vocab.clone(),
+                                    false,
+                                )
+                            };
                         let gen = {
                             let mut sh = core.shared.lock().unwrap();
                             sh.last_target = target;
@@ -3131,17 +3187,17 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let (lock, cvar) = &core.live_cache;
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
-                                vocab: s.vocab.clone(),
+                                vocab: preclean_vocab.clone(),
                                 speech_language: s.speech_language.clone(),
                                 cleanup: s.cleanup,
                                 style: s.style,
-                                tone,
+                                tone: preclean_tone,
                                 quiet_mode: s.quiet_mode,
                                 local_ai_backend: s.local_ai_backend,
                                 local_ai_model_id: s.local_ai_model_id.clone(),
                                 local_model: s.local_model.clone(),
                                 ollama_url: s.ollama_url.clone(),
-                                preclean_active: !core.preview && s.cleanup && s.live_preview,
+                                preclean_active: run_preclean_chunks,
                                 ..LiveCache::default()
                             };
                             cvar.notify_all();
@@ -3162,7 +3218,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 let c = core.clone();
                                 if std::thread::Builder::new()
                                     .name("live-preclean".into())
-                                    .spawn(move || preclean_worker(c, gen, s, tone))
+                                    .spawn(move || {
+                                        preclean_worker(
+                                            c,
+                                            gen,
+                                            s,
+                                            preclean_tone,
+                                            preclean_vocab,
+                                            run_preclean_chunks,
+                                        )
+                                    })
                                     .is_err()
                                 {
                                     let (lock, cvar) = &core.live_cache;
@@ -4967,10 +5032,16 @@ fn resolve_writing_policy(
 
     let cfg = store.config_for(cat);
     if !settings.cleanup {
+        let final_cfg = match tone_source {
+            crate::app_tone::ToneMatchSource::ExplicitRule => {
+                explicit_tone_switch_config(cat, tone, cfg.auto_cleanup)
+            }
+            _ => cfg,
+        };
         return ResolvedWritingPolicy {
             effective_tone: TonePreset::Default,
             style_prompt_block: None,
-            final_switch_config: Some(cfg),
+            final_switch_config: Some(final_cfg),
         };
     }
 
@@ -5019,6 +5090,15 @@ fn resolve_writing_policy(
             final_switch_config: Some(cfg),
         },
     }
+}
+
+fn preclean_chunk_eligible(
+    s: &Settings,
+    dict_has_rules: bool,
+    auto_recipe_active: bool,
+    has_style_prompt_block: bool,
+) -> bool {
+    s.cleanup && s.live_preview && !dict_has_rules && !auto_recipe_active && !has_style_prompt_block
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5389,13 +5469,24 @@ fn clean_transcript_with_tone(
     }
 }
 
+#[cfg(test)]
 fn clean_transcript_outcome(
     settings: &Settings,
     raw: &str,
     tone: crate::app_tone::TonePreset,
     clean: impl FnOnce(&str) -> Result<String, String>,
 ) -> TranscriptResult {
-    let prepared = crate::formatting::prepare_dictation(raw, &settings.vocab);
+    clean_transcript_outcome_with_vocab(settings, raw, tone, &settings.vocab, clean)
+}
+
+fn clean_transcript_outcome_with_vocab(
+    settings: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    vocab: &str,
+    clean: impl FnOnce(&str) -> Result<String, String>,
+) -> TranscriptResult {
+    let prepared = crate::formatting::prepare_dictation(raw, vocab);
     if prepared.discarded {
         return TranscriptResult::Discarded;
     }
@@ -5411,7 +5502,7 @@ fn clean_transcript_outcome(
         };
     }
     if tone == crate::app_tone::TonePreset::Default
-        && is_already_clean_short(settings, &prepared.corrected, &settings.vocab)
+        && is_already_clean_short(settings, &prepared.corrected, vocab)
     {
         let cleaned = prepared.local_fallback().unwrap_or_default().to_owned();
         return TranscriptResult::Deliver {
@@ -5426,7 +5517,7 @@ fn clean_transcript_outcome(
             if prepared.is_safe_output_for_style(&text, settings.style, &preserved_triggers) =>
         {
             let (stripped, did_strip) =
-                crate::formatting::strip_vocal_fillers(&text, &settings.vocab);
+                crate::formatting::strip_vocal_fillers(&text, vocab);
             let final_text = if did_strip
                 && prepared.is_safe_output_for_style(&stripped, settings.style, &preserved_triggers)
             {
@@ -5446,7 +5537,7 @@ fn clean_transcript_outcome(
         .local_fallback()
         .unwrap_or(&prepared.corrected);
     let (stripped_fallback, stripped_changed) =
-        crate::formatting::strip_vocal_fillers(fallback_base, &settings.vocab);
+        crate::formatting::strip_vocal_fillers(fallback_base, vocab);
     if stripped_changed {
         let fallback_note = if prepared.local_list.is_some() {
             " List formatted on this computer.".into()
@@ -5745,6 +5836,7 @@ fn assemble_precleaned(
         committed,
         tail_raw,
         crate::app_tone::TonePreset::Default,
+        &settings.vocab,
         clean_tail,
     )
 }
@@ -5755,9 +5847,10 @@ fn assemble_precleaned_with_tone(
     committed: &[CommittedPiece],
     tail_raw: &str,
     tone: crate::app_tone::TonePreset,
+    vocab: &str,
     clean_tail: impl FnOnce(&str) -> Result<String, String>,
 ) -> Option<(String, String)> {
-    let prepared = crate::formatting::prepare_dictation(raw, &settings.vocab);
+    let prepared = crate::formatting::prepare_dictation(raw, vocab);
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
@@ -5790,7 +5883,7 @@ fn assemble_precleaned_with_tone(
         String::new()
     } else {
         let (tail_cleaned, tail_note) =
-            match clean_transcript_outcome(settings, tail_raw, tone, clean_tail) {
+            match clean_transcript_outcome_with_vocab(settings, tail_raw, tone, vocab, clean_tail) {
                 TranscriptResult::Discarded => return None,
                 TranscriptResult::Deliver { cleaned, note } => (cleaned, note),
             };
@@ -6526,7 +6619,7 @@ fn process_dictation_into_delivery(
                 && cache.local_ai_model_id == s.local_ai_model_id
                 && cache.local_model == s.local_model
                 && cache.ollama_url == s.ollama_url
-                && cache.vocab == s.vocab;
+                && cache.vocab == effective_vocab;
             if same_cleanup {
                 let deadline = Instant::now() + cleanup::CLEANUP_TIMEOUT;
                 while cache.gen == gen
@@ -6563,6 +6656,7 @@ fn process_dictation_into_delivery(
                 &pieces,
                 &transcript.tail_raw,
                 policy.effective_tone,
+                &effective_vocab,
                 |text| {
                     core.set_status("Formatting…");
                     set_live_note_for_gen(core, gen, "Formatting");
@@ -11421,5 +11515,98 @@ mod tests {
         let eff_vocab = merge_effective_vocab("", &dict_entries);
         assert!(is_already_clean_short(&settings, "Check the build.", &eff_vocab));
         assert!(!is_already_clean_short(&settings, "Check Draftr now.", &eff_vocab));
+
+        // 6. AI cleanup OFF still honors ExplicitRule app overrides over StyleCategory switches.
+        let mut cleanup_off_outlook = outlook_casual_settings.clone();
+        cleanup_off_outlook.cleanup = false;
+        let out_off_explicit = run_dictation_pipeline_with(
+            &cleanup_off_outlook,
+            "We can't ship yet.",
+            TonePreset::Casual,
+            ToneMatchSource::ExplicitRule,
+            Some("OUTLOOK.EXE"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |_, _, _| panic!("cleanup=false must not call AI"),
+            |_, _, _| panic!("cleanup=false must not run AI transform"),
+        );
+        match out_off_explicit {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(
+                    cleaned, "We can't ship yet",
+                    "explicit Outlook->Casual with AI cleanup OFF must keep contractions and drop period"
+                );
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+        let mut cleanup_off_default = outlook_default_settings.clone();
+        cleanup_off_default.cleanup = false;
+        let out_off_default = run_dictation_pipeline_with(
+            &cleanup_off_default,
+            "We can't ship yet",
+            TonePreset::Default,
+            ToneMatchSource::ExplicitRule,
+            Some("OUTLOOK.EXE"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |_, _, _| panic!("cleanup=false must not call AI"),
+            |_, _, _| panic!("cleanup=false must not run AI transform"),
+        );
+        match out_off_default {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                // Default rule suppresses custom VeryCasual Email switches and keeps Email default (Formal).
+                assert_eq!(cleaned, "We cannot ship yet.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 7. preclean_chunk_eligible blocks wasted worker chunks whenever dict rules, auto recipe, or style prompt are active.
+        assert!(preclean_chunk_eligible(&settings, false, false, false));
+        assert!(!preclean_chunk_eligible(&settings, true, false, false));
+        assert!(!preclean_chunk_eligible(&settings, false, true, false));
+        assert!(!preclean_chunk_eligible(&settings, false, false, true));
+
+        // 8. Dictionary-saved filler word `"um"` survives live preclean tail & fallback assembly when settings.vocab is empty.
+        let um_entries = vec![DictionaryEntry {
+            id: 2,
+            wrong: String::new(),
+            right: "um".into(),
+            source: DictSource::Manual,
+            ..DictionaryEntry::default()
+        }];
+        let um_vocab = merge_effective_vocab("", &um_entries);
+        let committed_um = vec![CommittedPiece {
+            raw: "Say um please.".into(),
+            cleaned: PieceClean::Done("Say um please.".into(), String::new()),
+            sample_end: 0,
+        }];
+        let (assembled_um, _) = assemble_precleaned_with_tone(
+            &settings,
+            "Say um please. send um now.",
+            &committed_um,
+            "send um now.",
+            TonePreset::Default,
+            &um_vocab,
+            |_| Ok("Send um now.".into()),
+        )
+        .expect("precleaned assembly with Dictionary-saved 'um' must succeed");
+        assert_eq!(
+            assembled_um, "Say um please. Send um now.",
+            "Dictionary-saved 'um' must not be stripped in live preclean assembly: {assembled_um:?}"
+        );
     }
 }

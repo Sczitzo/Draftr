@@ -1842,10 +1842,10 @@ pub(super) fn render_style_tone_and_preferences(
                                 .color(p.muted),
                         )
                         .wrap()
-                        .sense(Sense::click()),
+                        .sense(Sense::hover()),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if summary_resp.clicked() {
+                if summary_resp.hovered() && ui.input(|i| i.pointer.primary_clicked()) {
                     fine_tune_body_toggled = true;
                 }
                 return;
@@ -2012,10 +2012,10 @@ pub(super) fn render_style_tone_and_preferences(
                     .add(
                         Label::new(RichText::new(summary).size(12.0).color(p.muted))
                             .wrap()
-                            .sense(Sense::click()),
+                            .sense(Sense::hover()),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if summary_resp.clicked() {
+                if summary_resp.hovered() && ui.input(|i| i.pointer.primary_clicked()) {
                     samples_body_toggled = true;
                 }
                 return;

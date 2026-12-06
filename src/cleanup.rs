@@ -1161,21 +1161,52 @@ fn ollama_chat_with_options(
         return Err("Request canceled.".into());
     }
     let url = local_ollama_url(url)?;
+    ollama_chat_at_base_url(
+        url,
+        model,
+        system,
+        prompt,
+        timeout,
+        allow_cached_verify,
+        json_format,
+        max_predict,
+        stream_idle_timeout,
+        cancel,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ollama_chat_at_base_url(
+    url: &str,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    allow_cached_verify: bool,
+    json_format: Option<Value>,
+    max_predict: u32,
+    stream_idle_timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
+    if is_cancelled(cancel) {
+        return Err("Request canceled.".into());
+    }
     check_local_context_budget(system, prompt, max_predict)?;
     let start = Instant::now();
     let deadline = start + timeout;
     let stream = stream_idle_timeout.is_some();
     let agent = if stream { local_streaming_agent() } else { local_agent() };
     check_local_model(agent, url, model, timeout, allow_cached_verify)?;
-    if is_cancelled(cancel) {
-        return Err("Request canceled.".into());
-    }
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or("The local model check used the available time")?;
-
-    let send_chat = |include_think_false: bool| -> Result<ureq::Response, ureq::Error> {
+    let send_chat = |include_think_false: bool| -> Result<Result<ureq::Response, ureq::Error>, String> {
+        if is_cancelled(cancel) {
+            return Err("Request canceled.".into());
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or("The local model check used the available time")?;
         let body = ollama_chat_payload(
             model,
             system,
@@ -1186,7 +1217,7 @@ fn ollama_chat_with_options(
             include_think_false,
         );
         let chat_url = format!("{url}/api/chat");
-        if let Some(idle_timeout) = stream_idle_timeout {
+        let resp = if let Some(idle_timeout) = stream_idle_timeout {
             // Avoid `.timeout(remaining)` on streaming requests: ureq 2.12.1 overwrites the
             // socket read timeout with the full deadline, defeating the idle limit.
             let scoped;
@@ -1200,15 +1231,16 @@ fn ollama_chat_with_options(
             stream_agent.post(&chat_url).send_json(body)
         } else {
             agent.post(&chat_url).timeout(remaining).send_json(body)
-        }
+        };
+        Ok(resp)
     };
 
-    let resp = match send_chat(true) {
+    let resp = match send_chat(true)? {
         Ok(r) => r,
         Err(ureq::Error::Status(400, r)) if is_reasoning_local_model(model) => {
-            let err_body = r.into_string().unwrap_or_default();
+            let err_body = read_bounded_ureq_body(r, 16 * 1024);
             if err_body.to_ascii_lowercase().contains("think") {
-                send_chat(false).map_err(|e| {
+                send_chat(false)?.map_err(|e| {
                     if is_cancelled(cancel) {
                         return "Request canceled.".into();
                     }
@@ -1710,6 +1742,22 @@ pub fn resolve_local_endpoint_for_settings(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn test_resolve_local_endpoint_forcing_ollama_stub(
+    s: &Settings,
+    override_ollama_model: Option<&str>,
+) -> ResolvedLocalEndpoint {
+    resolve_local_endpoint_for_settings_with(
+        s,
+        override_ollama_model,
+        |_, _| Err("builtin disabled in test".into()),
+        |ollama_url, ollama_model| ResolvedLocalEndpoint::Ollama {
+            url: ollama_url.to_owned(),
+            model: ollama_model.to_owned(),
+        },
+    )
+}
+
 fn resolve_local_endpoint_for_settings_with(
     s: &Settings,
     override_ollama_model: Option<&str>,
@@ -1954,6 +2002,15 @@ pub(crate) fn warm_ollama_for_comparison(
 ) -> Result<(), String> {
     let ResolvedLocalEndpoint::Ollama { url, model } = resolved else { return Ok(()) };
     let url = local_ollama_url(url)?;
+    warm_ollama_at_base_url(url, model, deadline, cancel)
+}
+
+fn warm_ollama_at_base_url(
+    url: &str,
+    model: &str,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
     loop {
         if is_cancelled(Some(cancel)) {
             return Err("Comparison canceled.".into());
@@ -1962,8 +2019,37 @@ pub(crate) fn warm_ollama_for_comparison(
         if remaining.is_zero() {
             return Err("The local model took too long to load.".into());
         }
-        if let Some(_guard) = WarmGuard::try_begin(url, model) {
-            return request_ollama_warm(url, model, remaining);
+        if let Some(guard) = WarmGuard::try_begin(url, model) {
+            let url_owned = url.to_owned();
+            let model_owned = model.to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawn_res = std::thread::Builder::new()
+                .name("tone-cmp-warm".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let res = request_ollama_warm(&url_owned, &model_owned, remaining);
+                    let _ = tx.send(res);
+                });
+            if let Err(e) = spawn_res {
+                return Err(format!("Could not start local model warm worker: {e}"));
+            }
+            loop {
+                if is_cancelled(Some(cancel)) {
+                    return Err("Comparison canceled.".into());
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err("The local model took too long to load.".into());
+                }
+                let wait = Duration::from_millis(50).min(rem);
+                match rx.recv_timeout(wait) {
+                    Ok(res) => return res,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("The local model warm worker stopped unexpectedly.".into());
+                    }
+                }
+            }
         }
         // Recording may already be warming this model.
         std::thread::sleep(Duration::from_millis(80).min(remaining));
@@ -4250,15 +4336,15 @@ pub(crate) fn ask_screen_assistant_ollama(
     let agent = if stream { local_streaming_agent() } else { local_agent() };
     check_local_model(agent, base_url, model, timeout, true)
         .map_err(|e| translate_ollama_vision_error(&e))?;
-    if is_cancelled(cancel) {
-        return Err("Request canceled.".into());
-    }
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or("The local model check used the available time")?;
     let chat_url = format!("{base_url}/api/chat");
-    let send_vision = |disable_think: bool| -> Result<ureq::Response, ureq::Error> {
+    let send_vision = |disable_think: bool| -> Result<Result<ureq::Response, ureq::Error>, String> {
+        if is_cancelled(cancel) {
+            return Err("Request canceled.".into());
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or("The local model check used the available time")?;
         let payload = ollama_vision_payload(
             model,
             system,
@@ -4267,7 +4353,7 @@ pub(crate) fn ask_screen_assistant_ollama(
             stream,
             disable_think,
         );
-        if stream {
+        let resp = if stream {
             let scoped;
             let stream_agent = if remaining < STREAM_READ_TIMEOUT {
                 scoped = build_local_streaming_agent(remaining);
@@ -4278,21 +4364,23 @@ pub(crate) fn ask_screen_assistant_ollama(
             stream_agent.post(&chat_url).send_json(payload)
         } else {
             agent.post(&chat_url).timeout(remaining).send_json(payload)
-        }
+        };
+        Ok(resp)
     };
-    let resp = match send_vision(true) {
+    let resp = match send_vision(true)? {
         Ok(r) => Ok(r),
         Err(ureq::Error::Status(400, r)) => {
-            let err_body = r.into_string().unwrap_or_default();
+            let err_body = read_bounded_ureq_body(r, 16 * 1024);
             if err_body.to_ascii_lowercase().contains("think") {
-                send_vision(false)
+                send_vision(false)?
             } else {
                 if is_cancelled(cancel) {
                     return Err("Request canceled.".into());
                 }
                 invalidate_verified(base_url, Some(model));
+                let snippet: String = err_body.chars().take(160).collect();
                 return Err(translate_ollama_vision_error(&format!(
-                    "the model service answered 400: {err_body}"
+                    "the model service answered 400: {snippet}"
                 )));
             }
         }
@@ -7393,5 +7481,92 @@ mod local_tests {
         let _ = chunk_srv.join();
         assert_eq!(hdr_res.unwrap(), "Slow headers ok.");
         assert_eq!(chk_res.unwrap(), "Chunked pause ok.");
+    }
+
+    #[test]
+    fn warm_ollama_for_comparison_cancels_promptly_while_server_stalls_and_400_is_bounded() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = stall_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let res = warm_ollama_at_base_url(
+            &format!("http://{stall_addr}"),
+            "qwen3:8b",
+            started + Duration::from_secs(15),
+            &cancel,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(res.err().as_deref(), Some("Comparison canceled."));
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "warm_ollama_at_base_url must abort promptly on cancel: {elapsed:?}"
+        );
+        let _ = stall_srv.join();
+
+        // HTTP 400 error body from local Ollama is bounded to <= 16 KB (and truncated in message).
+        let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = err_listener.accept() else { break };
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let req_s = String::from_utf8_lossy(&req);
+                if req_s.contains("POST /api/show") {
+                    let body = r#"{"details":{"family":"qwen3"}}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                } else {
+                    let big_body = "x".repeat(32 * 1024);
+                    let hdr = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        big_body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(big_body.as_bytes());
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let url = format!("http://{err_addr}");
+        let err = ollama_chat_at_base_url(
+            &url,
+            "qwen3:8b",
+            "Sys",
+            "User",
+            Duration::from_secs(5),
+            true,
+            None,
+            64,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("the model service answered 400: "));
+        assert!(err.len() < 240);
+        let _ = err_srv.join();
     }
 }

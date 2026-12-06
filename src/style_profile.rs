@@ -955,12 +955,40 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
             );
         let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's") && {
             let rest = input[tok_end..].trim_start_matches([' ', '\t']);
-            let next_word: String = rest
-                .chars()
-                .take_while(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
-                .collect::<String>()
-                .to_lowercase();
-            matches!(next_word.as_str(), "been" | "got" | "gotten" | "had")
+            let mut next_end = 0usize;
+            for (idx, c) in rest.char_indices() {
+                if c.is_alphabetic() || matches!(c, '\'' | '’') {
+                    next_end = idx + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let next_word = rest[..next_end].to_lowercase();
+            let direct_participle = matches!(next_word.as_str(), "been" | "got" | "gotten" | "had");
+            let adverb_then_participle = matches!(
+                next_word.as_str(),
+                "already"
+                    | "not"
+                    | "never"
+                    | "just"
+                    | "always"
+                    | "also"
+                    | "still"
+                    | "only"
+                    | "even"
+                    | "really"
+                    | "barely"
+                    | "hardly"
+            ) && {
+                let after_first = rest[next_end..].trim_start_matches([' ', '\t']);
+                let second_word: String = after_first
+                    .chars()
+                    .take_while(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
+                    .collect::<String>()
+                    .to_lowercase();
+                matches!(second_word.as_str(), "been" | "got" | "gotten" | "had")
+            };
+            direct_participle || adverb_then_participle
         };
         if has_outer_quote_or_backtick
             || formatting::is_protected_span(input, &protected, s, tok_end)
@@ -1556,6 +1584,29 @@ mod tests {
         assert_eq!(
             apply_style_switches("cargo test --locked\nPlease check the output", &code_excited),
             "cargo test --locked\nPlease check the output!"
+        );
+
+        // Intervening adverbs before past participles must not expand `'s` -> ` is`,
+        // while ordinary copula (`It's not ready.`) still expands cleanly.
+        assert_eq!(
+            apply_style_switches("It's already been sent.", &email_formal),
+            "It's already been sent."
+        );
+        assert_eq!(
+            apply_style_switches("It's not been verified.", &email_formal),
+            "It's not been verified."
+        );
+        assert_eq!(
+            apply_style_switches("That's never been tested.", &email_formal),
+            "That's never been tested."
+        );
+        assert_eq!(
+            apply_style_switches("It's ready.", &email_formal),
+            "It is ready."
+        );
+        assert_eq!(
+            apply_style_switches("It's not ready.", &email_formal),
+            "It is not ready."
         );
     }
 }

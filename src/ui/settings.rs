@@ -3277,7 +3277,9 @@ fn render_voice_modals(
     prev_modal: u8,
     opener_id: Id,
 ) {
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if !ctx.memory(|m| m.any_popup_open())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         state.voice_modal = 0;
         ctx.data_mut(|d| {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
@@ -3299,6 +3301,14 @@ fn render_voice_modals(
                 state.voice_modal = 0;
             }
         });
+    if state.voice_modal == 0 {
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        });
+        ctx.memory_mut(|m| m.request_focus(opener_id));
+        return;
+    }
 
     let modal_kind = state.voice_modal;
     let focus_ids_key = Id::new(("voice_modal_focus_ids", modal_kind));
@@ -7945,6 +7955,117 @@ mod tests {
             Some(opener_id),
             "Done close must restore focus to triggering Change button"
         );
+
+        // Re-open Modal 1: clicking the dimmed scrim must NOT flash Modal 2 on the dismiss frame,
+        // and Esc with an open ComboBox popup closes only the popup first.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 1);
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+
+        // Click on the top-left corner of the scrim outside Modal 1.
+        let scrim_pos = egui::pos2(6.0, 6.0);
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![
+                Event::PointerMoved(scrim_pos),
+                Event::PointerButton {
+                    pos: scrim_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let (scrim_release_out, _) = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::PointerButton {
+                pos: scrim_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let mut scrim_texts = Vec::new();
+        scrim_release_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_t(&c.shape, &mut scrim_texts));
+        assert!(
+            !scrim_texts.iter().any(|(t, _)| t == "AI writing model & benchmarks"),
+            "Scrim dismiss of Modal 1 must return early without flashing Modal 2"
+        );
+        assert_eq!(kb_state.voice_modal, 0);
+        assert_eq!(
+            kb_ctx.memory(|m| m.focused()),
+            Some(opener_id),
+            "Scrim dismiss must restore focus to opener"
+        );
+
+        // Open Modal 1 and open its Speech engine / language popup; Esc must close popup without closing Modal 1.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        kb_ctx.memory_mut(|m| m.open_popup(egui::Id::new("voice_modal_test_popup")));
+        assert!(kb_ctx.memory(|m| m.any_popup_open()));
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            kb_state.voice_modal, 1,
+            "First Esc with an open ComboBox popup must leave Modal 1 open"
+        );
+        kb_ctx.memory_mut(|m| m.close_popup());
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(kb_state.voice_modal, 0, "Second Esc after popup closes must dismiss Modal 1");
 
         fn assert_no_overlap(texts: &[(String, egui::Rect)], a: &str, b: &str, ctx_lbl: &str) {
             let Some((_, ra)) = texts.iter().find(|(t, _)| t.contains(a)) else {

@@ -1675,6 +1675,10 @@ pub fn frame_titled_disclosure(
         margin: Some(margin),
         help: None,
     };
+    // Register the header toggle in egui's focus order before rendering body controls so Tab lands
+    // directly on the header disclosure button instead of traversing body widgets first.
+    ui.ctx()
+        .memory_mut(|m| m.interested_in_focus(toggle_id, ui.layer_id()));
     let (_card_rect, legend_rect) = frame_titled_ext(ui, p, &cfg, |ui| add(ui, is_open));
     let hit = legend_rect.expand2(vec2(4.0, 2.0));
     let resp = ui

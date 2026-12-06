@@ -540,6 +540,9 @@ impl LocalLlmSupervisor {
             secs
         };
         lock_unpoisoned(&self.state).idle_unload_secs = effective;
+        let (lock, cv) = &*self.stop_signal;
+        let _guard = lock_unpoisoned(lock);
+        cv.notify_all();
     }
 
     /// Invalidates the 5-second `runtime_installed` cache used by `status()`.
@@ -894,6 +897,13 @@ impl LocalLlmSupervisor {
             proc.terminate();
         }
         self.join_reapers();
+        {
+            // Re-assert stop signal after acquiring lifecycle_lock in case ensure_watchdog_running()
+            // reset it to false while holding lifecycle_lock before shutdown_blocking() acquired it.
+            let (lock, cv) = &*self.stop_signal;
+            *lock_unpoisoned(lock) = true;
+            cv.notify_all();
+        }
         if let Some(handle) = lock_unpoisoned(&self.watchdog_handle).take() {
             let _ = handle.join();
         }
@@ -1740,5 +1750,65 @@ mod tests {
         );
         drop(guard);
         sup.shutdown_blocking();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_idle_unload_secs_wakes_watchdog_and_shutdown_does_not_deadlock() {
+        let entry = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let sup = Arc::new(LocalLlmSupervisor::new());
+        sup.set_idle_unload_secs(300);
+        let (child, job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child,
+                _job: job,
+                model_id: entry.id.into(),
+                port: 50007,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(60)) {
+            *lock_unpoisoned(&sup.last_activity) = past;
+        }
+        sup.ensure_watchdog_running();
+        // Let the watchdog enter its 15 s condvar wait before lowering the threshold.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(sup.status().running);
+
+        let started = Instant::now();
+        sup.set_idle_unload_secs(30);
+        while sup.status().running && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !sup.status().running,
+            "watchdog must wake immediately when idle_unload_secs is lowered (< 2s vs 15s poll)"
+        );
+
+        // Also stress concurrent ensure_watchdog_running / shutdown_blocking on a background thread
+        // under a hard completion check to guard against stop_signal clobbering.
+        let sup2 = Arc::clone(&sup);
+        {
+            let _lifecycle = lock_unpoisoned(&sup2.lifecycle_lock);
+            let sup_exit = Arc::clone(&sup2);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let exit_handle = std::thread::spawn(move || {
+                sup_exit.shutdown_blocking();
+                let _ = done_tx.send(());
+            });
+            // Let shutdown_blocking set stop_signal = true and block on lifecycle_lock.
+            std::thread::sleep(Duration::from_millis(30));
+            // Simulate ensure_watchdog_running spawning while holding lifecycle_lock after shutdown set stop_signal.
+            sup2.ensure_watchdog_running();
+            drop(_lifecycle);
+            done_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("shutdown_blocking must re-assert stop_signal and never deadlock");
+            exit_handle.join().unwrap();
+        }
     }
 }
