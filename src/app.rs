@@ -384,6 +384,7 @@ enum PCmd {
     UnloadLocalAi,
     StartTour,
     OpenMicQuiz,
+    OpenAudioFile,
     Start,
     Finish,
     Cancel,
@@ -3382,16 +3383,27 @@ impl DraftrApp {
                 UiAction::ClearDictateSandbox => {
                     self.dictate_ui.sandbox_text.clear();
                 }
+                UiAction::ClearRecordingError => {
+                    self.core.shared.lock().unwrap().recording_error.clear();
+                    self.snap.recording_error.clear();
+                }
                 UiAction::OpenAudioFilePicker => {
                     if self.preview() {
                         self.toast("Audio file transcription disabled in preview mode");
                     } else if self.file_picker_rx.is_none() {
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         let repaint_ctx = ctx.clone();
+                        let owner_hwnd = Some(self.hwnd)
+                            .filter(|&h| h != 0)
+                            .or_else(|| {
+                                winput::capture_target()
+                                    .filter(|t| t.is_ours())
+                                    .map(|t| t.window())
+                            });
                         match std::thread::Builder::new()
                             .name("file-picker".into())
                             .spawn(move || {
-                                let picked = file_import::pick_audio_file();
+                                let picked = file_import::pick_audio_file_for_owner(owner_hwnd);
                                 let _ = tx.send(picked);
                                 repaint_ctx.request_repaint();
                             })
@@ -3439,6 +3451,21 @@ impl DraftrApp {
                         "Could not archive your current Prompt Lab draft; copy the imported transcript from recovery.",
                     );
                 }
+                UiAction::SendAudioImportToTransforms => {
+                    let text = self.file_import.transcript.trim().to_owned();
+                    if !self.settings.dictation_only && !text.is_empty() {
+                        if !self.transforms_ui.input_text.trim().is_empty() {
+                            self.retained.push((
+                                self.transforms_ui.input_text.clone(),
+                                "Replaced in Rewrite text by imported audio transcript.".into(),
+                            ));
+                        }
+                        self.transforms_ui.editor.replace_draft();
+                        self.transforms_ui.input_text = text;
+                        self.switch_page(Page::Transforms);
+                        self.toast("Sent transcript to Rewrite text");
+                    }
+                }
                 UiAction::SaveAudioImportToMeetings => {
                     let text = self.file_import.transcript.trim().to_owned();
                     if !text.is_empty() {
@@ -3452,6 +3479,40 @@ impl DraftrApp {
                             }
                             Err(msg) => self.toast(msg),
                         }
+                    }
+                }
+                UiAction::SaveAudioImportToScratchpad => {
+                    let text = self.file_import.transcript.trim().to_owned();
+                    if !self.settings.dictation_only && !text.is_empty() {
+                        let title = if self.file_import.file_name.trim().is_empty() {
+                            "Imported audio transcript".to_owned()
+                        } else {
+                            self.file_import.file_name.trim().to_owned()
+                        };
+                        let now_unix = storage::now_unix();
+                        let created_id = self
+                            .scratchpad
+                            .create_note(
+                                &title,
+                                &text,
+                                self.scratchpad_ui.selected_folder_id.clone(),
+                                "file_import",
+                                now_unix,
+                            )
+                            .id;
+                        self.scratchpad_ui.selected_note_id = Some(created_id);
+                        self.scratchpad_ui.editor_title = title;
+                        self.scratchpad_ui.editor_body = text;
+                        self.scratchpad_ui.dirty = false;
+                        self.scratchpad_ui.error = None;
+                        if !self.preview() {
+                            if let Err(e) = scratchpad::save_scratchpad(&self.scratchpad) {
+                                self.scratchpad_ui.error = Some(format!("Could not save note: {e}"));
+                            }
+                        }
+                        self.refresh_unified_tasks();
+                        self.switch_page(Page::Scratchpad);
+                        self.toast("Saved transcript to Scratchpad");
                     }
                 }
                 UiAction::AcceptVocabSuggestion(word) => {
@@ -6468,12 +6529,15 @@ impl DraftrApp {
             || self.compact_more_open
             || self.palette_open
             || self.snap.phase == Phase::Recording
+            || self.file_import.active
             || self.core.tts_speaking()
             || confirm_clear_open
             || has_lab_overlay;
         let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
         let any_multiline_focused = Self::is_any_multiline_focused(ctx);
         let can_find = full_ws
+            && !self.tour_state.active
+            && !self.mic_quiz.open
             && !self.palette_open
             && !voice_modal_open
             && matches!(self.page, Page::Insights | Page::Meetings);
@@ -6516,7 +6580,11 @@ impl DraftrApp {
             l,
             esc,
         ) = ctx.input_mut(|i| {
-            let nav_ok = !any_multiline_focused && !self.palette_open && !voice_modal_open;
+            let nav_ok = !any_multiline_focused
+                && !self.tour_state.active
+                && !self.mic_quiz.open
+                && !self.palette_open
+                && !voice_modal_open;
             (
                 nav_ok && i.consume_key(c, Key::Num1),
                 nav_ok && i.consume_key(c, Key::Num2),
@@ -6543,27 +6611,41 @@ impl DraftrApp {
                     && i.consume_key(Modifiers::NONE, Key::Z),
                 full_ws
                     && !any_multiline_focused
+                    && !self.tour_state.active
+                    && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::B),
-                !any_multiline_focused && !voice_modal_open && i.consume_key(c, Key::K),
+                !any_multiline_focused
+                    && !self.tour_state.active
+                    && !self.mic_quiz.open
+                    && !voice_modal_open
+                    && i.consume_key(c, Key::K),
                 can_find && i.consume_key(c, Key::F),
                 full_ws
+                    && !self.tour_state.active
+                    && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
                 full_ws
+                    && !self.tour_state.active
+                    && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && !non_draft_multiline_focused
                     && (i.consume_key(c, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)),
                 !any_multiline_focused
+                    && !self.tour_state.active
+                    && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::T),
                 full_ws
                     && !any_multiline_focused
+                    && !self.tour_state.active
+                    && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::L),
@@ -6688,6 +6770,11 @@ impl DraftrApp {
                 self.history_ui.confirm_clear = false;
             } else if voice_modal_open {
                 self.settings_ui.voice_modal = 0;
+            } else if self.file_import.active {
+                self.core.cancel_file_import();
+                if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
+                    self.file_import = fi;
+                }
             }
         }
     }
@@ -7398,7 +7485,8 @@ impl DraftrApp {
                     }
                     if win_w >= 760.0 {
                         ui.add_space(6.0);
-                        ui::widgets::badge(ui, p, "Ready", Some(p.green));
+                        let (status_lbl, status_col) = self.shell_status_badge(p);
+                        ui::widgets::badge(ui, p, status_lbl, Some(status_col));
                     }
                     ui.add_space(8.0);
                     let left_w = ui.available_width().max(120.0);
@@ -8246,7 +8334,25 @@ impl DraftrApp {
         }
     }
 
+    fn shell_status_badge(&self, p: &Palette) -> (&'static str, Color32) {
+        if self.snap.phase == Phase::Recording || self.demo_recording {
+            ("Listening", p.rec)
+        } else if self.snap.phase == Phase::Working {
+            ("Working", p.amber)
+        } else if self.file_import.active {
+            ("Transcribing", p.accent)
+        } else {
+            match &self.snap.engine {
+                EngineState::Loading => ("Loading", p.amber),
+                EngineState::Unavailable(_) => ("Offline", p.rec),
+                EngineState::Ready(_) => ("Ready", p.green),
+            }
+        }
+    }
+
     fn render_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
+        self.dictate_ui.hands_free = self.snap_hands_free;
+        self.dictate_ui.file_picker_open = self.file_picker_rx.is_some();
         if self.settings.dictation_only {
             return self.render_dictation_only_shell(ctx, p);
         }
@@ -8281,7 +8387,8 @@ impl DraftrApp {
                                 self.render_live_meeting_pill_rtl(ui, p, nav.show_wordmark, &mut actions);
                             } else if win_w >= 820.0 {
                                 ui.add_space(6.0);
-                                ui::widgets::badge(ui, p, "Ready", Some(p.green));
+                                let (status_lbl, status_col) = self.shell_status_badge(p);
+                                ui::widgets::badge(ui, p, status_lbl, Some(status_col));
                             }
                             ui.add_space(8.0);
                             let left_w = ui.available_width().max(120.0);
@@ -8722,7 +8829,8 @@ impl DraftrApp {
                                     self.render_live_meeting_pill_rtl(ui, p, false, &mut actions);
                                 } else {
                                     ui.add_space(6.0);
-                                    ui::widgets::badge(ui, p, "Ready", Some(p.green));
+                                    let (status_lbl, status_col) = self.shell_status_badge(p);
+                                    ui::widgets::badge(ui, p, status_lbl, Some(status_col));
                                 }
                             });
                         });
@@ -9478,6 +9586,7 @@ impl DraftrApp {
             cmds.push(("Action", "Start Guided Tour".into(), PCmd::StartTour));
         }
         cmds.push(("Action", "Open Mic / Quiet-Room Quiz".into(), PCmd::OpenMicQuiz));
+        cmds.push(("Action", "Transcribe audio file…".into(), PCmd::OpenAudioFile));
         if !dict_only {
             cmds.push(("Action", "Toggle Sidebar Collapse (Ctrl+B)".into(), PCmd::ToggleSidebar));
         }
@@ -9749,6 +9858,9 @@ impl DraftrApp {
                 }
                 PCmd::OpenMicQuiz => {
                     self.handle_actions(ctx, vec![UiAction::MicQuizOpen]);
+                }
+                PCmd::OpenAudioFile => {
+                    self.handle_actions(ctx, vec![UiAction::OpenAudioFilePicker]);
                 }
                 PCmd::Start => self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true }),
                 PCmd::StartAssistant => self.core.send(Cmd::StartAssistant { target: winput::capture_target(), hands_free: true }),
@@ -10694,16 +10806,95 @@ impl eframe::App for DraftrApp {
             }
         }
         self.poll_lab_folder_picker(&mut actions);
-        if !self.settings.dictation_only {
-            if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-                if self.page == Page::Lab && path.is_dir() {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) && !self.preview() {
+            let screen = ctx.screen_rect();
+            let lab_dir = !self.settings.dictation_only && self.page == Page::Lab;
+            let (title, sub) = if lab_dir {
+                (
+                    "Drop project folder or audio file",
+                    format!("Attach a project folder in Prompt Lab, or transcribe {}", file_import::supported_extensions_display()),
+                )
+            } else {
+                (
+                    "Drop audio file to transcribe locally",
+                    format!("Supported: {}", file_import::supported_extensions_display()),
+                )
+            };
+            egui::Area::new(egui::Id::new("draftr_file_dropzone_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::ZERO,
+                        Color32::from_black_alpha(150),
+                    );
+                    let card_rect = rect.shrink2(vec2(28.0, 28.0));
+                    ui.painter().rect_filled(card_rect, CornerRadius::same(16), p.surface);
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        CornerRadius::same(16),
+                        Stroke::new(2.0_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        card_rect.center() - vec2(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        title,
+                        egui::FontId::proportional(17.0),
+                        p.fg,
+                    );
+                    ui.painter().text(
+                        card_rect.center() + vec2(0.0, 14.0),
+                        egui::Align2::CENTER_CENTER,
+                        sub,
+                        egui::FontId::proportional(12.5),
+                        p.muted,
+                    );
+                });
+        }
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            if !self.settings.dictation_only && self.page == Page::Lab {
+                if let Some(dir) = dropped_paths.iter().find(|p| p.is_dir()).cloned() {
                     actions.push(UiAction::LabSetProjectFolder(Some(
-                        path.to_string_lossy().into_owned(),
+                        dir.to_string_lossy().into_owned(),
                     )));
-                } else if file_import::is_supported_audio_path(&path) {
-                    actions.push(UiAction::ImportAudioFile(path));
                 } else {
-                    self.toast("Drop a supported audio file (.wav, .mp3, .m4a, .mp4, .flac, .wma, .aac).");
+                    let audio: Vec<PathBuf> = dropped_paths
+                        .into_iter()
+                        .filter(|p| file_import::is_supported_audio_path(p))
+                        .collect();
+                    if let Some(first) = audio.first().cloned() {
+                        if audio.len() > 1 {
+                            let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "audio file".into());
+                            self.toast(format!("Transcribing {name} — 1 file at a time ({} skipped).", audio.len() - 1));
+                        }
+                        actions.push(UiAction::ImportAudioFile(first));
+                    } else {
+                        self.toast(format!("Drop a supported audio file ({}).", file_import::supported_extensions_display()));
+                    }
+                }
+            } else {
+                let audio: Vec<PathBuf> = dropped_paths
+                    .into_iter()
+                    .filter(|p| file_import::is_supported_audio_path(p))
+                    .collect();
+                if let Some(first) = audio.first().cloned() {
+                    if audio.len() > 1 {
+                        let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "audio file".into());
+                        self.toast(format!("Transcribing {name} — 1 file at a time ({} skipped).", audio.len() - 1));
+                    }
+                    actions.push(UiAction::ImportAudioFile(first));
+                } else {
+                    self.toast(format!("Drop a supported audio file ({}).", file_import::supported_extensions_display()));
                 }
             }
         }
@@ -10726,7 +10917,6 @@ impl eframe::App for DraftrApp {
             || self.meeting_ui.active
             || self.meeting_ui.summarizing
             || self.file_import.active
-            || self.file_picker_rx.is_some()
             || self.lab_folder_picker_rx.is_some()
             || self.lab_ui.project_scanning
             || self.installer.is_active()
@@ -16002,6 +16192,117 @@ mod close_policy_tests {
 
         assert_eq!(app.dictate_ui.sandbox_text, "Mic check one two");
         assert_eq!(app.lab_ui.draft, "Keep Prompt Lab draft untouched");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn mic_quiz_modal_blocks_global_shortcuts_and_esc_cancels_file_import() {
+        use super::Page;
+        use eframe::egui::{self, Event, Key, Modifiers};
+
+        let path = test_profile("mic-quiz-shortcut-guard");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+
+        let press = |app: &mut super::DraftrApp, key: Key, modifiers: Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0))),
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.shortcuts(ctx),
+            );
+        };
+
+        app.mic_quiz.open = true;
+        let theme_before = app.settings.theme;
+        let layout_before = app.settings.layout;
+        let sidebar_before = app.settings.sidebar_collapsed;
+        press(&mut app, Key::Num2, Modifiers::COMMAND);
+        press(&mut app, Key::K, Modifiers::COMMAND);
+        press(&mut app, Key::B, Modifiers::COMMAND);
+        press(&mut app, Key::T, Modifiers::COMMAND);
+        press(&mut app, Key::L, Modifiers::COMMAND);
+        assert_eq!(app.page, Page::Dictate, "Mic Quiz modal must block Ctrl+2 navigation");
+        assert!(!app.palette_open, "Mic Quiz modal must block Ctrl+K palette");
+        assert_eq!(app.settings.sidebar_collapsed, sidebar_before, "Mic Quiz modal must block Ctrl+B");
+        assert_eq!(app.settings.theme, theme_before, "Mic Quiz modal must block Ctrl+T");
+        assert_eq!(app.settings.layout, layout_before, "Mic Quiz modal must block Ctrl+L");
+        app.mic_quiz.open = false;
+
+        // Esc cancels an active audio file import.
+        {
+            let mut fi = app.core.file_import.lock().unwrap();
+            fi.active = true;
+            fi.status = "Transcribing sample.wav locally…".into();
+        }
+        app.file_import = app.core.file_import_snapshot();
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(
+            app.core.file_import.lock().unwrap().cancel.load(std::sync::atomic::Ordering::Acquire),
+            "Esc must cancel active audio file import"
+        );
+        assert_eq!(app.file_import.status, "Canceling…");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn shell_status_badge_and_palette_audio_import_work_across_modes() {
+        use super::{EngineState, Page, Phase, UiAction};
+        let path = test_profile("shell-status-badge-palette");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        let ctx = eframe::egui::Context::default();
+        let p = app.settings.theme.palette();
+
+        assert_eq!(app.shell_status_badge(&p).0, "Ready");
+        app.snap.engine = EngineState::Loading;
+        assert_eq!(app.shell_status_badge(&p).0, "Loading");
+        app.snap.engine = EngineState::Unavailable("missing".into());
+        assert_eq!(app.shell_status_badge(&p).0, "Offline");
+        app.snap.engine = EngineState::Ready("Parakeet".into());
+        app.file_import.active = true;
+        assert_eq!(app.shell_status_badge(&p).0, "Transcribing");
+        app.snap.phase = Phase::Working;
+        assert_eq!(app.shell_status_badge(&p).0, "Working");
+        app.snap.phase = Phase::Recording;
+        assert_eq!(app.shell_status_badge(&p).0, "Listening");
+        app.snap.phase = Phase::Idle;
+        app.file_import.active = false;
+
+        // Command Palette includes "Transcribe audio file…" in both Full Workspace and Dictation Only.
+        for dict_only in [false, true] {
+            app.settings.dictation_only = dict_only;
+            let cmds = app.build_palette_commands();
+            assert!(
+                cmds.iter().any(|(_, lbl, c)| matches!(c, super::PCmd::OpenAudioFile) && lbl.contains("audio file")),
+                "dict_only={dict_only}: Command Palette must include Transcribe audio file…"
+            );
+        }
+
+        // SendAudioImportToTransforms and SaveAudioImportToScratchpad transfer non-empty transcript cleanly.
+        app.settings.dictation_only = false;
+        app.file_import.file_name = "standup.wav".into();
+        app.file_import.transcript = "Imported standup notes.".into();
+        app.transforms_ui.input_text = "Old rewrite draft".into();
+        app.handle_actions(&ctx, vec![UiAction::SendAudioImportToTransforms]);
+        assert_eq!(app.page, Page::Transforms);
+        assert_eq!(app.transforms_ui.input_text, "Imported standup notes.");
+        assert!(app.retained.iter().any(|(t, _)| t == "Old rewrite draft"));
+
+        app.handle_actions(&ctx, vec![UiAction::SaveAudioImportToScratchpad]);
+        assert_eq!(app.page, Page::Scratchpad);
+        assert_eq!(app.scratchpad_ui.editor_title, "standup.wav");
+        assert_eq!(app.scratchpad_ui.editor_body, "Imported standup notes.");
+
         remove_test_profile(&path);
     }
 

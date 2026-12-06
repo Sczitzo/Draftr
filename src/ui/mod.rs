@@ -370,11 +370,12 @@ pub struct ArchivedDraftItem {
     pub text: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct DictateUiState {
     pub sandbox_text: String,
     pub active_info_card_idx: usize,
+    pub hands_free: bool,
+    pub file_picker_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -796,13 +797,16 @@ pub enum UiAction {
     SendAssistantToLab,
     DismissAssistantReply,
     ClearDictateSandbox,
+    ClearRecordingError,
     OpenAudioFilePicker,
     ImportAudioFile(std::path::PathBuf),
     CancelAudioFileImport,
     ClearAudioFileImport,
     CopyAudioImport,
     SendAudioImportToLab,
+    SendAudioImportToTransforms,
     SaveAudioImportToMeetings,
+    SaveAudioImportToScratchpad,
     AcceptVocabSuggestion(String),
     DismissVocabSuggestion(String),
     ClearDismissedVocab,
