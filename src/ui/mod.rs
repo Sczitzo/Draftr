@@ -246,6 +246,7 @@ pub struct TransformsUiState {
     pub auto_apply_app_input: String,
     pub error: Option<String>,
     pub last_deleted_recipe: Option<crate::transforms::TransformRecipe>,
+    pub recipe_form_version: u64,
 }
 
 impl TransformsUiState {
@@ -253,7 +254,23 @@ impl TransformsUiState {
         self.creating_custom || self.editing_recipe.is_some()
     }
 
+    pub fn begin_create_custom(&mut self) {
+        self.close_recipe_form();
+        self.creating_custom = true;
+    }
+
+    pub fn begin_edit_recipe(&mut self, recipe: &crate::transforms::TransformRecipe) {
+        self.recipe_form_version = self.recipe_form_version.wrapping_add(1);
+        self.creating_custom = false;
+        self.editing_recipe = Some(recipe.id.clone());
+        self.custom_name.clone_from(&recipe.name);
+        self.custom_desc.clone_from(&recipe.description);
+        self.custom_prompt.clone_from(&recipe.prompt);
+        self.error = None;
+    }
+
     pub fn close_recipe_form(&mut self) {
+        self.recipe_form_version = self.recipe_form_version.wrapping_add(1);
         self.creating_custom = false;
         self.editing_recipe = None;
         self.custom_name.clear();

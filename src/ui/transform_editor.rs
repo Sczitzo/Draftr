@@ -895,7 +895,12 @@ impl TransformEditor {
     ) {
         let ctx = ui.ctx().clone();
         let id = Id::new(EDITOR);
-        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        let handles_esc = !ctx.memory(|m| m.any_popup_open())
+            && (self.toolbar_menu.is_some()
+                || self.instruction.is_some()
+                || self.pending.is_some()
+                || (self.manage_recipes && state.recipe_form_open()));
+        if handles_esc && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             if let Some(menu) = self.toolbar_menu.take() {
                 if menu.target.matches(&ctx, &state.input_text) {
                     select(&ctx, &state.input_text, menu.target.range);

@@ -490,17 +490,11 @@ pub(super) fn render_recipe_management(
                 actions.push(UiAction::TransformToggleFavorite(recipe.id.clone()));
             }
             if widgets::secondary_btn(ui, p, "Edit recipe", true).clicked() {
-                state.editing_recipe = Some(recipe.id.clone());
-                state.custom_name.clone_from(&recipe.name);
-                state.custom_desc.clone_from(&recipe.description);
-                state.custom_prompt.clone_from(&recipe.prompt);
-                state.error = None;
+                state.begin_edit_recipe(recipe);
             }
         }
         if widgets::secondary_btn(ui, p, "+ Create custom", true).clicked() {
-            state.close_recipe_form();
-            state.creating_custom = true;
-            state.error = None;
+            state.begin_create_custom();
         }
     });
     if let Some(recipe) = view.transforms.get(&state.selected_recipe_id) {

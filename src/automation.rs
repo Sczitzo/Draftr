@@ -1638,9 +1638,12 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     Err(reason) => {
                         let mut fallback =
                             transforms::run_tier0_fallback(recipe, text, &effective_vocab);
-                        fallback.note = Some(format!(
-                            "Local AI failed ({reason}) — fell back to basic formatting."
-                        ));
+                        let outcome = if fallback.output == text {
+                            "left text unchanged."
+                        } else {
+                            "fell back to basic formatting."
+                        };
+                        fallback.note = Some(format!("Local AI failed ({reason}) — {outcome}"));
                         fallback
                     }
                 }
@@ -2078,7 +2081,22 @@ mod tests {
         assert_eq!(failed_llm["tier"], "tier0_fallback");
         assert!(failed_llm["note"]
             .as_str()
-            .is_some_and(|n| n.contains("Local AI failed")));
+            .is_some_and(|n| n.contains("Local AI failed") && n.contains("fell back to basic formatting")));
+
+        let unchanged_llm = execute_tool(
+            &llm_ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "fix-grammar",
+                "text": "Keep this text identical."
+            }),
+        )
+        .unwrap();
+        assert_eq!(unchanged_llm["output"], "Keep this text identical.");
+        assert!(unchanged_llm["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Local AI failed") && n.contains("left text unchanged.")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

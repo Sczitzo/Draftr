@@ -369,7 +369,7 @@ enum FocusedDraftrField {
     ScratchpadEditor,
     TransformDraft(u64),
     TransformInstruction(u64),
-    TransformRecipePrompt,
+    TransformRecipePrompt(u64),
     HistorySearch,
     MeetingsSearch,
 }
@@ -3167,6 +3167,10 @@ impl DraftrApp {
             self.transforms_ui.editor.reject("Highlight some text to edit.");
             return;
         };
+        if text.len() > crate::command_mode::MAX_SELECTION_BYTES {
+            self.transforms_ui.editor.reject("Selection is too long to rewrite (limit 64,000 bytes).");
+            return;
+        }
         let (completion, label) = match rewrite {
             Rewrite::Recipe(id) => {
                 let Some(recipe) = self.transforms.get(&id).cloned() else {
@@ -3176,10 +3180,16 @@ impl DraftrApp {
                 let label = recipe.name.clone();
                 (self.core.run_transform(recipe, text.to_owned()), label)
             }
-            Rewrite::Instruction(instruction) => (
-                self.core.run_transform_instruction(instruction, text.to_owned()),
-                "custom edit".to_owned(),
-            ),
+            Rewrite::Instruction(instruction) => {
+                if instruction.len() > crate::command_mode::MAX_SELECTION_BYTES {
+                    self.transforms_ui.editor.reject("Instruction is too long (limit 64,000 bytes).");
+                    return;
+                }
+                (
+                    self.core.run_transform_instruction(instruction, text.to_owned()),
+                    "custom edit".to_owned(),
+                )
+            }
         };
         self.transforms_ui.editor.start(target, completion, label);
         self.transform_run = self.core.transform_snapshot();
@@ -9945,7 +9955,7 @@ impl DraftrApp {
             && self.transforms_ui.recipe_form_open()
             && fid == egui::Id::new(ui::transform_editor::RECIPE_PROMPT)
         {
-            FocusedDraftrField::TransformRecipePrompt
+            FocusedDraftrField::TransformRecipePrompt(self.transforms_ui.recipe_form_version)
         } else if fid == egui::Id::new(ui::meetings_history::HISTORY_SEARCH_ID) {
             FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
@@ -9991,10 +10001,11 @@ impl DraftrApp {
                 }
                 return true;
             }
-            FocusedDraftrField::TransformRecipePrompt => {
+            FocusedDraftrField::TransformRecipePrompt(version) => {
                 if self.page == Page::Transforms
                     && self.transforms_ui.editor.manage_recipes
                     && self.transforms_ui.recipe_form_open()
+                    && self.transforms_ui.recipe_form_version == version
                 {
                     append_block_text(&mut self.transforms_ui.custom_prompt, trimmed);
                 } else {
@@ -11231,10 +11242,6 @@ impl eframe::App for DraftrApp {
                 let focus = self.page == Page::Transforms
                     && ctx.memory(|m| m.has_focus(egui::Id::new(ui::TRANSFORMS_INPUT_ID)));
                 self.transforms_ui.editor.complete(ctx, &mut self.transforms_ui.input_text, &tf_snap, focus);
-                if !self.preview() && !tf_snap.recipe_id.is_empty() {
-                    let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                    self.transforms = transforms::load_transforms();
-                }
             }
         }
         self.transform_run = tf_snap;
@@ -17359,15 +17366,67 @@ mod close_policy_tests {
         assert!(!app.transforms.get("make-concise").unwrap().is_definition_edited());
 
         app.transforms_ui.editor.manage_recipes = true;
-        app.transforms_ui.creating_custom = true;
+        app.transforms_ui.begin_create_custom();
         let _ = frame(&mut app, vec![]);
         ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::ui::transform_editor::RECIPE_PROMPT)));
         let _ = frame(&mut app, vec![]);
-        assert_eq!(app.focused_draftr_field, FocusedDraftrField::TransformRecipePrompt);
+        let expected_ver = app.transforms_ui.recipe_form_version;
+        assert_eq!(app.focused_draftr_field, FocusedDraftrField::TransformRecipePrompt(expected_ver));
         assert!(app.route_focused_in_app_dictation("Make bullets concise."));
         assert!(app.transforms_ui.custom_prompt.contains("Make bullets concise."));
 
+        // Opening another recipe form invalidates stale TransformRecipePrompt dictation.
+        let recipe_clone = app.transforms.get("make-concise").unwrap().clone();
+        app.transforms_ui.begin_edit_recipe(&recipe_clone);
+        assert!(app.route_focused_in_app_dictation("Should go to retained."));
+        assert!(!app.transforms_ui.custom_prompt.contains("Should go to retained."));
+        assert!(app.retained.iter().any(|(text, _)| text == "Should go to retained."));
+
+        // Open popups keep Esc when recipe form is open.
+        let popup_id = egui::Id::new("preview-manage-recipe-popup");
+        ctx.memory_mut(|m| m.open_popup(popup_id));
+        let _ = frame(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.transforms_ui.recipe_form_open(), "Esc should not close recipe form while a popup is open");
+        ctx.memory_mut(|m| m.close_popup());
+
+        // Oversized selection and instruction are rejected before queueing a transform.
+        let huge = "a".repeat(crate::command_mode::MAX_SELECTION_BYTES + 1);
+        let run_ver_before = app.core.transform_snapshot().version;
+        app.transforms_ui.input_text = huge.clone();
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::TransformRewrite {
+                target: crate::ui::transform_editor::EditTarget {
+                    draft: huge.clone(),
+                    range: 0..huge.len(),
+                },
+                rewrite: crate::ui::transform_editor::Rewrite::Recipe("make-concise".into()),
+            }],
+        );
+        assert_eq!(app.core.transform_snapshot().version, run_ver_before);
+
         app.transforms_ui.input_text = "Short sample paragraph.".into();
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::TransformRewrite {
+                target: crate::ui::transform_editor::EditTarget {
+                    draft: app.transforms_ui.input_text.clone(),
+                    range: 0..5,
+                },
+                rewrite: crate::ui::transform_editor::Rewrite::Instruction(huge),
+            }],
+        );
+        assert_eq!(app.core.transform_snapshot().version, run_ver_before);
+
         let target = crate::ui::transform_editor::EditTarget {
             draft: app.transforms_ui.input_text.clone(),
             range: 0..5,
@@ -17388,7 +17447,7 @@ mod close_policy_tests {
                 modifiers: Modifiers::NONE,
             }],
         );
-        assert!(!app.transforms_ui.creating_custom);
+        assert!(!app.transforms_ui.recipe_form_open());
 
         remove_test_profile(&path);
     }

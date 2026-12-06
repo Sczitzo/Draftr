@@ -422,6 +422,14 @@ impl TransformStore {
         recipe.description = description;
         recipe.prompt = prompt;
         recipe.definition_edited = false;
+        let claimed: Vec<String> = self
+            .recipes
+            .iter()
+            .flat_map(|r| r.auto_apply_apps.iter().cloned())
+            .collect();
+        recipe
+            .auto_apply_apps
+            .retain(|app| !claimed.iter().any(|existing| crate::app_tone::same_app_rule(existing, app)));
         self.recipes.push(recipe);
         Ok(())
     }
@@ -972,5 +980,24 @@ mod tests {
             run_tier0_fallback(casual, "I'm on my way.", "").output,
             "I'm on my way"
         );
+    }
+
+    #[test]
+    fn restore_custom_drops_auto_apply_apps_reassigned_after_deletion() {
+        let mut store = TransformStore::default();
+        let id_a = store
+            .add_custom("Custom A", "Desc", "Rewrite text clearly.")
+            .unwrap()
+            .id
+            .clone();
+        store.add_auto_apply_app(&id_a, "Slack").unwrap();
+        store.add_auto_apply_app(&id_a, "Outlook").unwrap();
+        let deleted = store.get(&id_a).unwrap().clone();
+        assert!(store.delete_custom(&id_a));
+
+        store.add_auto_apply_app("make-concise", "slack.exe").unwrap();
+        store.restore_custom(deleted).unwrap();
+        let restored = store.get(&id_a).unwrap();
+        assert_eq!(restored.auto_apply_apps, vec!["Outlook"]);
     }
 }

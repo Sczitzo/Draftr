@@ -1430,12 +1430,38 @@ mod imp {
         if thread == 0 || pid == 0 {
             return false;
         }
+        let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let mut focus = if unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 {
+            info.hwndFocus
+        } else {
+            null_mut()
+        };
+        if focus.is_null() {
+            let mut fg_info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+            fg_info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if unsafe { GetGUIThreadInfo(0, &mut fg_info) } != 0
+                && !fg_info.hwndFocus.is_null()
+                && (fg_info.hwndFocus == hwnd as HWND
+                    || unsafe { IsChild(hwnd as HWND, fg_info.hwndFocus) } != 0)
+            {
+                focus = fg_info.hwndFocus;
+            }
+        }
+        let mut focus_pid = pid;
+        if !focus.is_null() {
+            let mut fpid = 0u32;
+            let fthread = unsafe { GetWindowThreadProcessId(focus, &mut fpid) };
+            if fthread != 0 && fpid != 0 {
+                focus_pid = fpid;
+            }
+        }
         let target = Target {
             window: hwnd,
             pid,
-            focus_pid: pid,
+            focus_pid,
             thread,
-            focus: hwnd,
+            focus: if focus.is_null() { hwnd } else { focus as isize },
         };
         is_uipi_blocked_target_with(Some(false), target, std::process::id(), inspect_process_uipi)
     }

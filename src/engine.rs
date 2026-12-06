@@ -2249,6 +2249,10 @@ fn capture_command_selection(
             "Resolve clipboard recovery in Draftr before using Command Mode.".into(),
         ));
     }
+    #[cfg(windows)]
+    if expected_hwnd.is_some_and(crate::winput::is_hwnd_uipi_blocked) {
+        return Err(SelectionCaptureErr::ElevatedTarget);
+    }
     let snap = crate::winput::snapshot_clipboard_for_command(restore_clipboard)
         .map_err(SelectionCaptureErr::Other)?;
     let seq_before = crate::winput::clipboard_sequence();
@@ -4711,7 +4715,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         Err("Could not apply the instruction. Check your local AI model in Settings and try again.".into())
                                     } else {
                                         if !one_off && !c.preview {
-                                            let _io = c.transforms_io.lock().unwrap();
+                                            let _io = c.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
                                             if let Ok((_, true)) = crate::transforms::mutate_transforms(|fresh| {
                                                 Ok(fresh.record_use(&recipe.id))
                                             }) {
@@ -7020,7 +7024,7 @@ fn record_pipeline_side_effects_in(
     }
 
     if let Some(recipe_id) = matched_transform_id.as_deref() {
-        let _io = core.transforms_io.lock().unwrap();
+        let _io = core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok((_, true)) = crate::transforms::mutate_transforms(|store| Ok(store.record_use(recipe_id))) {
             core.emit(UiEvent::TransformsUpdated);
         }
