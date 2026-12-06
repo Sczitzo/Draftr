@@ -23,6 +23,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.12.0",
+        date: "December 2026",
+        summary: "2-tier Insights cockpit with 7d/30d/All drill-downs, one-at-a-time Vocabulary Triage card, unified dictionary sync, and 18-theme AA badge contrast",
+        highlights: &[
+            ReleaseHighlight {
+                title: "2-tier Insights cockpit with 7d, 30d, and All drill-downs",
+                detail: "Opens with 4 headline KPIs and an expandable All 8 charts strip, clickable chart, heatmap, and fix drill-downs into History, and scoped PNG export.",
+            },
+            ReleaseHighlight {
+                title: "One-at-a-time Vocabulary Triage card",
+                detail: "Review pending post-paste corrections and spoken terms right inside Insights -> Overview with Add (Y), Ignore (N), Undo (Z), See uses, and Reset ignored.",
+            },
+            ReleaseHighlight {
+                title: "Unified Vocabulary sync and 18-theme contrast polish",
+                detail: "Keeps dictionary.json and settings.vocab atomically synced across Dictate, Insights, CLI, and MCP without clobbering background updates, with WCAG AA badges across all 18 themes.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.11.0",
         date: "December 2026",
         summary: "Attach local project folders to Prompt Lab with live context preview, theme-tinted brand icons, and a cleaner collapsed sidebar",

@@ -54,7 +54,7 @@ Prefer a manual download? Grab the **`-windows-x64.zip`** archive from the [late
 
 ## Compare Alternatives
 
-| Capability / Metric | Draftr (`v1.4.3` tested / `v1.11.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
+| Capability / Metric | Draftr (`v1.4.3` tested / `v1.12.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
 | --- | --- | --- | --- | --- | --- |
 | **Platform** | Windows 10/11 (x64) | Windows, macOS, iOS | Windows, macOS, iOS | Windows, macOS, iOS | Windows 11 |
 | **Offline speech-to-text** | Yes (bundled CPU engine) | No (cloud required) | Yes (local model download) | No (cloud required) | Yes (built-in OS packs) |
@@ -120,7 +120,7 @@ draftr/
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 18 WCAG-AA themes
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker (check_mechanics.py) & Windows benchmark harness
-├── docs/images/readme/ # Refreshed v1.11.0+ screenshots and animated GIFs
+├── docs/images/readme/ # Refreshed v1.12.0 screenshots and animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # CI workflow, PR template, and structured bug/feature issue forms
 ```
@@ -131,7 +131,7 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The screenshots below are captured from Draftr `v1.11.0` in the flagship **Classic blueprint** theme with sample workspace data.
+The screenshots below are captured from Draftr `v1.12.0` in the flagship **Classic blueprint** theme with sample workspace data.
 
 ### Voice typing & Lantern
 

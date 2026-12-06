@@ -4,7 +4,7 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.12.0] - 2026-12-05
 
 ### Added
 - **2-tier Insights cockpit & `7d | 30d | All` window selector:** Opens with 4 high-signal KPIs (`Total Words`, `Dictation Speed`, `Clean Rate`, `Time Saved`) plus a `SYSTEM & ACTIVITY` strip with expandable `All 8 charts`, clickable chart/heatmap/fix drill-downs into **History**, and consistent `7d`, `30d`, and `All` scoping.
@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Unified Vocabulary source of truth & background persistence:** Synced `dictionary.json` and `settings.vocab` atomically across Dictate, Insights Triage, CLI, and MCP without clobbering background dictionary hits or auto-learned suggestions, and enforced `>= 4.5:1` WCAG AA badge contrast across all 18 themes.
+
+[Release v1.12.0](https://github.com/Sczitzo/draftr/releases/tag/v1.12.0)
 
 ## [1.11.0] - 2026-12-05
 

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.11.x` | Yes |
-| `< 1.11` | Please update via Draftr's in-app updater or the [latest release](https://github.com/Sczitzo/draftr/releases/latest) |
+| `1.12.x` | Yes |
+| `< 1.12` | Please update via Draftr's in-app updater or the [latest release](https://github.com/Sczitzo/draftr/releases/latest) |
 
 ## Reporting a Vulnerability
 
