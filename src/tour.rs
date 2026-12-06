@@ -280,6 +280,7 @@ impl TourState {
         }
 
         // Known secondary spotlight targets across the app.
+        let audio_drop_body;
         let (canonical_target, page, section, title, body): (
             Option<&'static str>,
             Option<Page>,
@@ -301,13 +302,19 @@ impl TourState {
                 "Quiet / Whisper Mode",
                 "Boost microphone sensitivity for soft late-night dictation without waking the room.",
             ),
-            "dictate.audio_drop" | "audio_drop" => (
-                Some("dictate.audio_drop"),
-                Some(Page::Dictate),
-                None,
-                "Audio File Drop Zone",
-                "Drop any .wav, .mp3, .m4a, .mp4, or .flac recording here to transcribe locally.",
-            ),
+            "dictate.audio_drop" | "audio_drop" => {
+                audio_drop_body = format!(
+                    "Drop any {} recording here to transcribe locally.",
+                    crate::file_import::supported_extensions_display()
+                );
+                (
+                    Some("dictate.audio_drop"),
+                    Some(Page::Dictate),
+                    None,
+                    "Audio File Drop Zone",
+                    audio_drop_body.as_str(),
+                )
+            }
             "settings.local_ai" | "local_ai" => (
                 Some("settings.local_ai"),
                 Some(Page::Settings),

@@ -941,8 +941,8 @@ impl Core {
                         if fi.gen == my_gen && fi.active {
                             fi.progress = prog.progress;
                             fi.duration_secs = prog.duration_secs;
-                            if !prog.partial_text.is_empty() {
-                                fi.transcript = prog.partial_text;
+                            if let Some(partial_text) = prog.partial_text {
+                                fi.transcript = partial_text;
                             }
                         }
                         drop(fi);

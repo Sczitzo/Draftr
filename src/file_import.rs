@@ -8,20 +8,144 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Extensions highlighted in the file picker and drag-and-drop hints.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "mp4", "flac", "wma", "aac"];
+
+/// Human-readable comma-separated extension list derived from [`SUPPORTED_EXTENSIONS`].
+pub fn supported_extensions_display() -> String {
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Semicolon-separated wildcard glob filter derived from [`SUPPORTED_EXTENSIONS`].
+pub fn supported_extensions_glob() -> String {
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .map(|ext| format!("*.{ext}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Format a duration in seconds concisely for import/status labels (`42s`, `15m 00s`, `1h 05m`).
+pub fn format_duration_brief(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{h}h {m:02}m")
+        } else {
+            format!("{h}h {m:02}m {s:02}s")
+        }
+    }
+}
 
 /// Maximum seconds per transcription chunk (matches live meeting chunking).
 const IMPORT_CHUNK_SECS: usize = 25;
 /// Bounded WAV read frame batch (~4096 frames per read).
 const WAV_READ_FRAMES: usize = 4096;
+/// Sanity bounds for untrusted audio headers (prevents 1 Hz resampler OOM / 65 KiB block_align DoS).
+const MIN_AUDIO_SAMPLE_RATE: u32 = 4_000;
+const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
+const MAX_AUDIO_CHANNELS: usize = 16;
+const MAX_WAV_BLOCK_ALIGN: usize = 512;
+const MAX_WAV_BATCH_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleEncoding {
+    Pcm8,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Float32,
+    Float64,
+}
+
+fn decode_frames_to_mono(
+    bytes: &[u8],
+    encoding: SampleEncoding,
+    channels: usize,
+    frame_bytes: usize,
+    mono: &mut Vec<f32>,
+) {
+    mono.clear();
+    if channels == 0 || frame_bytes == 0 {
+        return;
+    }
+    let bps = match encoding {
+        SampleEncoding::Pcm8 => 1,
+        SampleEncoding::Pcm16 => 2,
+        SampleEncoding::Pcm24 => 3,
+        SampleEncoding::Pcm32 | SampleEncoding::Float32 => 4,
+        SampleEncoding::Float64 => 8,
+    };
+    if frame_bytes < channels.saturating_mul(bps) {
+        return;
+    }
+    for frame in bytes.chunks_exact(frame_bytes) {
+        let mut sum = 0.0f32;
+        for ch in 0..channels {
+            let off = ch * bps;
+            let s = match encoding {
+                SampleEncoding::Pcm8 => (frame[off] as f32 - 128.0) / 128.0,
+                SampleEncoding::Pcm16 => {
+                    i16::from_le_bytes([frame[off], frame[off + 1]]) as f32 / 32768.0
+                }
+                SampleEncoding::Pcm24 => {
+                    let b0 = frame[off] as i32;
+                    let b1 = frame[off + 1] as i32;
+                    let b2 = (frame[off + 2] as i8) as i32;
+                    ((b0 | (b1 << 8) | (b2 << 16)) as f32) / 8_388_608.0
+                }
+                SampleEncoding::Pcm32 => {
+                    i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]])
+                        as f32
+                        / 2_147_483_648.0
+                }
+                SampleEncoding::Float32 => {
+                    let v = f32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    if v.is_finite() { v } else { 0.0 }
+                }
+                SampleEncoding::Float64 => {
+                    let v = f64::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                        frame[off + 4],
+                        frame[off + 5],
+                        frame[off + 6],
+                        frame[off + 7],
+                    ]) as f32;
+                    if v.is_finite() { v } else { 0.0 }
+                }
+            };
+            sum += s;
+        }
+        mono.push((sum / channels as f32).clamp(-1.0, 1.0));
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct FileTranscribeProgress {
     pub progress: f32,
     pub duration_secs: u64,
-    pub partial_text: String,
+    pub partial_text: Option<String>,
+    pub transcribing_tail: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,16 +188,6 @@ fn decode_wav_stream(
         return Err(WavDecodeError::UnsupportedTag("Not a RIFF/WAVE container.".into()));
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SampleEncoding {
-        Pcm8,
-        Pcm16,
-        Pcm24,
-        Pcm32,
-        Float32,
-        Float64,
-    }
-
     struct Fmt {
         encoding: SampleEncoding,
         channels: usize,
@@ -114,8 +228,15 @@ fn decode_wav_stream(
             let sample_rate = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
             let block_align = u16::from_le_bytes([buf[12], buf[13]]) as usize;
             let bits = u16::from_le_bytes([buf[14], buf[15]]);
-            if channels == 0 || sample_rate == 0 || block_align == 0 {
-                return Err(WavDecodeError::Fatal("WAV header has zero channels, rate, or frame size.".into()));
+            if channels == 0
+                || channels > MAX_AUDIO_CHANNELS
+                || !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate)
+                || block_align == 0
+                || block_align > MAX_WAV_BLOCK_ALIGN
+            {
+                return Err(WavDecodeError::Fatal(
+                    "WAV header has unsupported channels, sample rate, or frame size.".into(),
+                ));
             }
             let eff_tag = if tag == 0xFFFE && buf.len() >= 40 {
                 // WAVE_FORMAT_EXTENSIBLE: KSDATAFORMAT_SUBTYPE_PCM (1) or IEEE_FLOAT (3)
@@ -169,18 +290,17 @@ fn decode_wav_stream(
             };
             let duration_secs = data_bytes / (f.block_align as u64 * f.sample_rate as u64).max(1);
             let mut remaining = data_bytes;
-            let batch_bytes = WAV_READ_FRAMES.saturating_mul(f.block_align).max(f.block_align);
+            let max_frames = (MAX_WAV_BATCH_BYTES / f.block_align).clamp(1, WAV_READ_FRAMES);
+            let mut batch_bytes = max_frames * f.block_align;
+            if avail_bytes > 0 {
+                let avail_capped = avail_bytes.min(batch_bytes as u64) as usize;
+                let rounded = avail_capped.div_ceil(f.block_align) * f.block_align;
+                batch_bytes = rounded.clamp(f.block_align, batch_bytes);
+            }
             let mut raw = vec![0u8; batch_bytes];
-            let mut mono = Vec::with_capacity(WAV_READ_FRAMES);
-            let mut resampled = Vec::with_capacity(WAV_READ_FRAMES);
+            let mut mono = Vec::with_capacity(batch_bytes / f.block_align);
+            let mut resampled = Vec::with_capacity(batch_bytes / f.block_align);
             let mut resampler = StreamResampler::new(f.sample_rate, SAMPLE_RATE as u32);
-            let bytes_per_sample = match f.encoding {
-                SampleEncoding::Pcm8 => 1,
-                SampleEncoding::Pcm16 => 2,
-                SampleEncoding::Pcm24 => 3,
-                SampleEncoding::Pcm32 | SampleEncoding::Float32 => 4,
-                SampleEncoding::Float64 => 8,
-            };
 
             while remaining >= f.block_align as u64 {
                 if cancel.load(Ordering::Acquire) {
@@ -205,54 +325,7 @@ fn decode_wav_stream(
                 if usable == 0 {
                     return Err(WavDecodeError::Fatal("WAV file ended unexpectedly.".into()));
                 }
-                mono.clear();
-                for frame in raw[..usable].chunks_exact(f.block_align) {
-                    let mut sum = 0.0f32;
-                    for ch in 0..f.channels {
-                        let off = ch * bytes_per_sample;
-                        let s = match f.encoding {
-                            SampleEncoding::Pcm8 => (frame[off] as f32 - 128.0) / 128.0,
-                            SampleEncoding::Pcm16 => {
-                                i16::from_le_bytes([frame[off], frame[off + 1]]) as f32 / 32768.0
-                            }
-                            SampleEncoding::Pcm24 => {
-                                let b0 = frame[off] as i32;
-                                let b1 = frame[off + 1] as i32;
-                                let b2 = (frame[off + 2] as i8) as i32;
-                                ((b0 | (b1 << 8) | (b2 << 16)) as f32) / 8_388_608.0
-                            }
-                            SampleEncoding::Pcm32 => {
-                                i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]])
-                                    as f32
-                                    / 2_147_483_648.0
-                            }
-                            SampleEncoding::Float32 => {
-                                let v = f32::from_le_bytes([
-                                    frame[off],
-                                    frame[off + 1],
-                                    frame[off + 2],
-                                    frame[off + 3],
-                                ]);
-                                if v.is_finite() { v } else { 0.0 }
-                            }
-                            SampleEncoding::Float64 => {
-                                let v = f64::from_le_bytes([
-                                    frame[off],
-                                    frame[off + 1],
-                                    frame[off + 2],
-                                    frame[off + 3],
-                                    frame[off + 4],
-                                    frame[off + 5],
-                                    frame[off + 6],
-                                    frame[off + 7],
-                                ]) as f32;
-                                if v.is_finite() { v } else { 0.0 }
-                            }
-                        };
-                        sum += s;
-                    }
-                    mono.push((sum / f.channels as f32).clamp(-1.0, 1.0));
-                }
+                decode_frames_to_mono(&raw[..usable], f.encoding, f.channels, f.block_align, &mut mono);
                 resampled.clear();
                 resampler.push(&mono, &mut resampled);
                 total_samples_16k += resampled.len() as u64;
@@ -288,20 +361,25 @@ fn decode_wav_stream(
 /// Decodes a local WAV file into 16 kHz mono `f32` samples (capped at 30 seconds).
 pub(crate) fn decode_wav_to_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
     const MAX_SAMPLES: usize = SAMPLE_RATE * 30;
+    const CAP_SENTINEL: &str = "__draftr_wav_cap_reached__";
     let cancel = AtomicBool::new(false);
     let mut out = Vec::new();
-    decode_wav_stream(path, &cancel, |chunk, _, _| {
+    let res = decode_wav_stream(path, &cancel, |chunk, _, _| {
         let remain = MAX_SAMPLES.saturating_sub(out.len());
         if remain > 0 {
             let take = chunk.len().min(remain);
             out.extend_from_slice(&chunk[..take]);
         }
+        if out.len() >= MAX_SAMPLES {
+            return Err(CAP_SENTINEL.to_owned());
+        }
         Ok(())
-    })
-    .map_err(|e| match e {
-        WavDecodeError::UnsupportedTag(msg) | WavDecodeError::Fatal(msg) => msg,
-    })?;
-    Ok(out)
+    });
+    match res {
+        Ok(_) => Ok(out),
+        Err(WavDecodeError::Fatal(msg)) if msg == CAP_SENTINEL => Ok(out),
+        Err(WavDecodeError::UnsupportedTag(msg) | WavDecodeError::Fatal(msg)) => Err(msg),
+    }
 }
 
 fn decode_audio_stream(
@@ -348,10 +426,22 @@ pub fn transcribe_file_streaming(
 ) -> Result<FileTranscribeOutcome, String> {
     let max_chunk_samples = IMPORT_CHUNK_SECS * SAMPLE_RATE;
     let mut carry: Vec<f32> = Vec::with_capacity(max_chunk_samples + SAMPLE_RATE * 2);
-    let mut parts: Vec<String> = Vec::new();
+    let mut joined = String::new();
     let mut last_duration_secs = 0u64;
     let mut last_progress = 0.0f32;
+    let mut last_reported_progress = -1.0f32;
+    let mut last_report_at = Instant::now() - Duration::from_secs(1);
     let mut total_samples_16k = 0u64;
+
+    let append_part = |acc: &mut String, part: &str| {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            if !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push_str(trimmed);
+        }
+    };
 
     let decode_res = decode_audio_stream(path, cancel, |samples, progress, dur_secs| {
         total_samples_16k += samples.len() as u64;
@@ -359,47 +449,62 @@ pub fn transcribe_file_streaming(
         last_progress = progress;
         carry.extend_from_slice(samples);
 
-        while let Some((chunk, tail)) = split_next_quiet_chunk_16k(&carry, IMPORT_CHUNK_SECS) {
+        while let Some((chunk, _)) = split_next_quiet_chunk_16k(&carry, IMPORT_CHUNK_SECS) {
             if cancel.load(Ordering::Acquire) {
                 return Err("Cancelled.".into());
             }
+            let cut = chunk.len();
             let chunk_owned = chunk.to_vec();
-            let tail_owned = tail.to_vec();
+            carry.drain(..cut);
+            let mut text_changed = false;
             if peak_window_rms(&chunk_owned) >= 1e-4 {
                 let text = transcribe_chunk(&chunk_owned)?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed.to_owned());
-                }
+                let before_len = joined.len();
+                append_part(&mut joined, &text);
+                text_changed = joined.len() != before_len;
             }
-            carry = tail_owned;
+            let scaled = (last_progress * 0.85).clamp(0.0, 0.85);
+            last_reported_progress = scaled;
+            last_report_at = Instant::now();
             on_progress(FileTranscribeProgress {
-                progress: last_progress,
+                progress: scaled,
                 duration_secs: last_duration_secs,
-                partial_text: parts.join(" "),
+                partial_text: text_changed.then(|| joined.clone()),
+                transcribing_tail: false,
             });
         }
-        on_progress(FileTranscribeProgress {
-            progress: last_progress,
-            duration_secs: last_duration_secs,
-            partial_text: parts.join(" "),
-        });
+        let scaled = if joined.is_empty() {
+            (last_progress * 0.25).clamp(0.0, 0.25)
+        } else {
+            (last_progress * 0.85).clamp(0.0, 0.85)
+        };
+        if (scaled - last_reported_progress).abs() >= 0.01
+            || last_report_at.elapsed() >= Duration::from_millis(100)
+        {
+            last_reported_progress = scaled;
+            last_report_at = Instant::now();
+            on_progress(FileTranscribeProgress {
+                progress: scaled,
+                duration_secs: last_duration_secs,
+                partial_text: None,
+                transcribing_tail: false,
+            });
+        }
         Ok(())
     });
 
     if let Err(err) = decode_res {
-        let partial_text = parts.join(" ");
         if cancel.load(Ordering::Acquire) {
             return Ok(FileTranscribeOutcome {
-                text: partial_text.clone(),
+                partial: !joined.is_empty(),
+                text: joined,
                 duration_secs: last_duration_secs,
-                partial: !partial_text.is_empty(),
                 cancelled: true,
             });
         }
-        if !partial_text.is_empty() {
+        if !joined.is_empty() {
             return Ok(FileTranscribeOutcome {
-                text: partial_text,
+                text: joined,
                 duration_secs: last_duration_secs,
                 partial: true,
                 cancelled: false,
@@ -411,18 +516,21 @@ pub fn transcribe_file_streaming(
     let decoded_secs = decode_res.unwrap_or(0);
     let final_dur = last_duration_secs.max(decoded_secs).max(total_samples_16k / SAMPLE_RATE as u64);
     if !carry.is_empty() && !cancel.load(Ordering::Acquire) && peak_window_rms(&carry) >= 1e-4 {
+        let tail_progress = if joined.is_empty() { 0.35 } else { 0.90 };
+        on_progress(FileTranscribeProgress {
+            progress: tail_progress,
+            duration_secs: final_dur,
+            partial_text: None,
+            transcribing_tail: true,
+        });
         match transcribe_chunk(&carry) {
             Ok(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed.to_owned());
-                }
+                append_part(&mut joined, &text);
             }
             Err(e) => {
-                let partial_text = parts.join(" ");
-                if !partial_text.is_empty() {
+                if !joined.is_empty() {
                     return Ok(FileTranscribeOutcome {
-                        text: partial_text,
+                        text: joined,
                         duration_secs: final_dur,
                         partial: true,
                         cancelled: false,
@@ -434,17 +542,28 @@ pub fn transcribe_file_streaming(
     }
 
     let cancelled = cancel.load(Ordering::Acquire);
+    let partial = cancelled && !joined.is_empty();
     Ok(FileTranscribeOutcome {
-        text: parts.join(" "),
+        text: joined,
         duration_secs: final_dur,
-        partial: cancelled && !parts.is_empty(),
+        partial,
         cancelled,
     })
 }
 
 #[cfg(windows)]
+pub fn pick_audio_file_for_owner(owner_hwnd: Option<isize>) -> Option<PathBuf> {
+    win_mf::pick_audio_file_sta(owner_hwnd)
+}
+
+#[cfg(not(windows))]
+pub fn pick_audio_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
 pub fn pick_audio_file() -> Option<PathBuf> {
-    win_mf::pick_audio_file_sta()
+    win_mf::pick_audio_file_sta(None)
 }
 
 #[cfg(not(windows))]
@@ -500,12 +619,16 @@ pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> R
 
 #[cfg(windows)]
 mod win_mf {
-    use super::{AtomicBool, Ordering, Path, PathBuf, StreamResampler, SAMPLE_RATE};
+    use super::{
+        decode_frames_to_mono, supported_extensions_glob, AtomicBool, MAX_AUDIO_CHANNELS,
+        MAX_AUDIO_SAMPLE_RATE, MIN_AUDIO_SAMPLE_RATE, Ordering, Path, PathBuf, SampleEncoding,
+        StreamResampler, SAMPLE_RATE,
+    };
     use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use std::ffi::c_void;
     use std::sync::OnceLock;
     use windows::core::{Interface, HSTRING, HRESULT, PCWSTR, PROPVARIANT, PWSTR};
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
     use windows::Win32::Media::MediaFoundation::{
         IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MFAudioFormat_Float,
         MFAudioFormat_PCM, MFMediaType_Audio, MFSTARTUP_NOSOCKET, MF_E_TOPO_CODEC_NOT_FOUND,
@@ -686,11 +809,11 @@ mod win_mf {
     }
 
     #[derive(Clone, Copy)]
-    struct AudioFormat {
-        sample_rate: u32,
-        channels: usize,
-        bits: u32,
-        is_float: bool,
+    pub(super) struct AudioFormat {
+        pub(super) sample_rate: u32,
+        pub(super) channels: usize,
+        pub(super) bits: u32,
+        pub(super) is_float: bool,
     }
 
     fn read_audio_format(media_type: &IMFMediaType) -> Result<AudioFormat, String> {
@@ -706,8 +829,18 @@ mod win_mf {
             unsafe { media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.map_err(format_mf_error)? as usize;
         let bits = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) }
             .unwrap_or(if is_float { 32 } else { 16 });
-        if sample_rate == 0 || channels == 0 {
-            return Err("Audio stream reported zero sample rate or channels.".into());
+        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate)
+            || channels == 0
+            || channels > MAX_AUDIO_CHANNELS
+        {
+            return Err("Audio stream reported unsupported sample rate or channel count.".into());
+        }
+        let valid_bits = match (is_float, bits) {
+            (true, 32 | 64) | (false, 8 | 16 | 24 | 32) => true,
+            _ => false,
+        };
+        if !valid_bits {
+            return Err(format!("Decoder returned unsupported {bits}-bit audio format."));
         }
         Ok(AudioFormat {
             sample_rate,
@@ -733,6 +866,9 @@ mod win_mf {
                 .map_err(format_mf_error)?;
             req_float
                 .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)
+                .map_err(format_mf_error)?;
+            req_float
+                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)
                 .map_err(format_mf_error)?;
         }
         let set_float = unsafe {
@@ -796,45 +932,22 @@ mod win_mf {
         propvariant_to_i64(&pv).filter(|&val| val > 0)
     }
 
-    fn bytes_to_mono_f32(bytes: &[u8], fmt: AudioFormat, mono: &mut Vec<f32>) {
-        mono.clear();
-        let bps = (fmt.bits / 8).max(1) as usize;
-        let frame_bytes = fmt.channels.saturating_mul(bps);
-        if frame_bytes == 0 {
-            return;
-        }
-        for frame in bytes.chunks_exact(frame_bytes) {
-            let mut sum = 0.0f32;
-            for ch in 0..fmt.channels {
-                let off = ch * bps;
-                let s = if fmt.is_float && bps == 4 {
-                    let v = f32::from_le_bytes([
-                        frame[off],
-                        frame[off + 1],
-                        frame[off + 2],
-                        frame[off + 3],
-                    ]);
-                    if v.is_finite() { v } else { 0.0 }
-                } else if !fmt.is_float && bps == 2 {
-                    i16::from_le_bytes([frame[off], frame[off + 1]]) as f32 / 32768.0
-                } else if !fmt.is_float && bps == 3 {
-                    let b0 = frame[off] as i32;
-                    let b1 = frame[off + 1] as i32;
-                    let b2 = (frame[off + 2] as i8) as i32;
-                    ((b0 | (b1 << 8) | (b2 << 16)) as f32) / 8_388_608.0
-                } else if !fmt.is_float && bps == 4 {
-                    i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]])
-                        as f32
-                        / 2_147_483_648.0
-                } else if !fmt.is_float && bps == 1 {
-                    (frame[off] as f32 - 128.0) / 128.0
-                } else {
-                    0.0
-                };
-                sum += s;
+    pub(super) fn bytes_to_mono_f32(bytes: &[u8], fmt: AudioFormat, mono: &mut Vec<f32>) {
+        let encoding = match (fmt.is_float, fmt.bits) {
+            (true, 32) => SampleEncoding::Float32,
+            (true, 64) => SampleEncoding::Float64,
+            (false, 8) => SampleEncoding::Pcm8,
+            (false, 16) => SampleEncoding::Pcm16,
+            (false, 24) => SampleEncoding::Pcm24,
+            (false, 32) => SampleEncoding::Pcm32,
+            _ => {
+                mono.clear();
+                return;
             }
-            mono.push((sum / fmt.channels as f32).clamp(-1.0, 1.0));
-        }
+        };
+        let bps = (fmt.bits / 8) as usize;
+        let frame_bytes = fmt.channels.saturating_mul(bps);
+        decode_frames_to_mono(bytes, encoding, fmt.channels, frame_bytes, mono);
     }
 
     pub(super) fn decode_mf_stream(
@@ -944,6 +1057,7 @@ mod win_mf {
         extra_opts: FILEOPENDIALOGOPTIONS,
         title: &str,
         filters: &[COMDLG_FILTERSPEC],
+        owner_hwnd: Option<isize>,
     ) -> Option<PathBuf> {
         let _com = ComGuard::init_sta().ok()?;
         let dialog: IFileOpenDialog =
@@ -959,7 +1073,13 @@ mod win_mf {
             }
             let _ = dialog.SetTitle(&HSTRING::from(title));
         }
-        if unsafe { dialog.Show(None) }.is_err() {
+        let show_res = unsafe {
+            match owner_hwnd.filter(|&h| h != 0) {
+                Some(h) => dialog.Show(HWND(h as *mut c_void)),
+                None => dialog.Show(None),
+            }
+        };
+        if show_res.is_err() {
             return None;
         }
         let item = unsafe { dialog.GetResult() }.ok()?;
@@ -972,12 +1092,12 @@ mod win_mf {
         Some(PathBuf::from(String::from_utf16_lossy(slice)))
     }
 
-    pub(super) fn pick_audio_file_sta() -> Option<PathBuf> {
+    pub(super) fn pick_audio_file_sta(owner_hwnd: Option<isize>) -> Option<PathBuf> {
         let name1: Vec<u16> = "Audio & Video files"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let spec1: Vec<u16> = "*.wav;*.mp3;*.m4a;*.mp4;*.flac;*.wma;*.aac"
+        let spec1: Vec<u16> = supported_extensions_glob()
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -996,11 +1116,16 @@ mod win_mf {
                 pszSpec: PCWSTR(spec2.as_ptr()),
             },
         ];
-        show_open_dialog_sta(FOS_FILEMUSTEXIST, "Open audio file to transcribe", &filters)
+        show_open_dialog_sta(
+            FOS_FILEMUSTEXIST,
+            "Open audio file to transcribe",
+            &filters,
+            owner_hwnd,
+        )
     }
 
     pub(super) fn pick_folder_sta(title: &str) -> Option<PathBuf> {
-        show_open_dialog_sta(FOS_PICKFOLDERS, title, &[])
+        show_open_dialog_sta(FOS_PICKFOLDERS, title, &[], None)
     }
 }
 
@@ -1310,5 +1435,152 @@ mod tests {
         .unwrap();
         assert!(samples.len() >= 15_000, "expected ~16000 samples, got {}", samples.len());
         assert_eq!(secs, 1);
+    }
+
+    #[test]
+    fn rejects_untrusted_wav_headers_and_bounds_buffer() {
+        let cancel = AtomicBool::new(false);
+        let path_low_rate = temp_wav_path("low_rate");
+        let _g1 = TempFileGuard(path_low_rate.clone());
+        write_wav_bytes(&path_low_rate, 1, 1, 1, 8, None, &[128u8; 64]);
+        assert!(
+            decode_wav_stream(&path_low_rate, &cancel, |_, _, _| Ok(())).is_err(),
+            "sample_rate = 1 Hz must be rejected"
+        );
+
+        let path_high_ch = temp_wav_path("high_ch");
+        let _g2 = TempFileGuard(path_high_ch.clone());
+        write_wav_bytes(&path_high_ch, 1, 32, 16_000, 16, None, &[0u8; 64]);
+        assert!(
+            decode_wav_stream(&path_high_ch, &cancel, |_, _, _| Ok(())).is_err(),
+            "channels = 32 must be rejected"
+        );
+
+        let path_huge_align = temp_wav_path("huge_align");
+        let _g3 = TempFileGuard(path_huge_align.clone());
+        // Craft header claiming block_align = 65535
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVEfmt ");
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&16_000u32.to_le_bytes());
+        body.extend_from_slice(&32_000u32.to_le_bytes());
+        body.extend_from_slice(&65535u16.to_le_bytes());
+        body.extend_from_slice(&16u16.to_le_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&100u32.to_le_bytes());
+        let mut full = Vec::with_capacity(8 + body.len());
+        full.extend_from_slice(b"RIFF");
+        full.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        full.extend_from_slice(&body);
+        std::fs::write(&path_huge_align, full).unwrap();
+        assert!(
+            decode_wav_stream(&path_huge_align, &cancel, |_, _, _| Ok(())).is_err(),
+            "block_align = 65535 must be rejected"
+        );
+    }
+
+    #[test]
+    fn decode_wav_to_16k_mono_short_circuits_at_30s() {
+        let path = temp_wav_path("short_circuit_30s");
+        let _guard = TempFileGuard(path.clone());
+        // Write 35s header, but only 31s of audio bytes (truncated at 31s).
+        // If decode_wav_to_16k_mono short-circuits at 30s, it succeeds without hitting the truncation!
+        let actual_samples = SAMPLE_RATE * 31;
+        let data = vec![0u8; actual_samples * 2];
+        write_wav_bytes(&path, 1, 1, 16_000, 16, None, &data);
+        let mut raw = std::fs::read(&path).unwrap();
+        let data_len_offset = raw.len() - data.len() - 4;
+        let claimed_bytes = (SAMPLE_RATE * 35 * 2) as u32;
+        raw[data_len_offset..data_len_offset + 4].copy_from_slice(&claimed_bytes.to_le_bytes());
+        std::fs::write(&path, raw).unwrap();
+
+        let out = decode_wav_to_16k_mono(&path).expect("must stop at 30s without hitting truncated tail");
+        assert_eq!(out.len(), SAMPLE_RATE * 30);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_mf_bytes_to_mono_decodes_float64() {
+        let fmt = win_mf::AudioFormat {
+            sample_rate: 16_000,
+            channels: 1,
+            bits: 64,
+            is_float: true,
+        };
+        let bytes: Vec<u8> = [0.25f64, -0.5f64]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        let mut mono = Vec::new();
+        win_mf::bytes_to_mono_f32(&bytes, fmt, &mut mono);
+        assert_eq!(mono.len(), 2);
+        assert!((mono[0] - 0.25).abs() < 1e-6 && (mono[1] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn streaming_progress_holds_below_100_until_final_chunk() {
+        let path = temp_wav_path("short_clip_prog");
+        let _guard = TempFileGuard(path.clone());
+        let total = 3 * SAMPLE_RATE;
+        let mut data = Vec::with_capacity(total * 2);
+        for i in 0..total {
+            let v = ((i as f32 * 0.08).sin() * 0.35 * 32767.0) as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        write_wav_bytes(&path, 1, 1, 16_000, 16, None, &data);
+
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mut saw_tail_stage = false;
+        let out = transcribe_file_streaming(
+            &path,
+            &cancel,
+            |_chunk| Ok("Hello world".into()),
+            |prog| {
+                seen.push(prog.progress);
+                if prog.transcribing_tail {
+                    saw_tail_stage = true;
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out.text, "Hello world");
+        assert!(saw_tail_stage, "final <25s tail must report transcribing_tail = true");
+        assert!(
+            seen.iter().all(|&p| p < 0.99),
+            "progress for <25s clip must not jump to 1.0 before final transcription finishes: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn format_duration_brief_and_supported_extensions_helpers() {
+        assert_eq!(format_duration_brief(0), "0s");
+        assert_eq!(format_duration_brief(42), "42s");
+        assert_eq!(format_duration_brief(900), "15m 00s");
+        assert_eq!(format_duration_brief(3912), "1h 05m 12s");
+        assert_eq!(format_duration_brief(3600), "1h 00m");
+        assert!(supported_extensions_display().contains(".wma, .aac"));
+        assert!(supported_extensions_glob().contains("*.wma;*.aac"));
+    }
+
+    #[test]
+    fn decode_frames_to_mono_handles_all_encodings_including_float64() {
+        let mut out = Vec::new();
+        // Stereo 64-bit float: (0.5, -0.25) -> mono 0.125
+        let bytes: Vec<u8> = [0.5f64, -0.25f64].into_iter().flat_map(f64::to_le_bytes).collect();
+        decode_frames_to_mono(&bytes, SampleEncoding::Float64, 2, 16, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.125).abs() < 1e-6);
+
+        // Stereo 16-bit PCM: (16384, 16384) -> mono ~0.5
+        let bytes16: Vec<u8> = [16_384i16, 16_384i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        decode_frames_to_mono(&bytes16, SampleEncoding::Pcm16, 2, 4, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.5).abs() < 1e-3);
     }
 }

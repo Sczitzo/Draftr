@@ -74,10 +74,23 @@ impl Speech {
     }
 
     pub fn transcribe(&mut self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        self.transcribe_cancelable(samples, vocab, None)
+    }
+
+    pub fn transcribe_cancelable(
+        &mut self,
+        samples: &[f32],
+        vocab: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, String> {
+        let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         match self {
             Speech::Dll(e) => {
                 let mut parts = Vec::new();
                 for chunk in split_chunks(samples) {
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     if rms(chunk) < 1e-4 {
                         continue;
                     }
@@ -88,8 +101,11 @@ impl Speech {
                 }
                 Ok(parts.join(" "))
             }
-            Speech::WhisperServer(srv) => srv.transcribe(samples, vocab),
+            Speech::WhisperServer(srv) => srv.transcribe_cancelable(samples, vocab, cancel),
             Speech::Cli { exe, model, threads, language } => {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
                 run_cli(exe, model, *threads, language, samples, vocab)
             }
         }
@@ -1314,6 +1330,16 @@ impl WhisperServerEngine {
     }
 
     pub fn transcribe(&mut self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        self.transcribe_cancelable(samples, vocab, None)
+    }
+
+    pub fn transcribe_cancelable(
+        &mut self,
+        samples: &[f32],
+        vocab: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, String> {
+        let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         let prompt = bounded_whisper_prompt(vocab);
         let mut parts = Vec::new();
         for chunk in split_chunks_max(
@@ -1321,12 +1347,18 @@ impl WhisperServerEngine {
             WHISPER_SERVER_MAX_CHUNK_SAMPLES,
             WHISPER_SERVER_SEARCH_MIN_SAMPLES,
         ) {
+            if is_canceled() {
+                return Err("Cancelled.".into());
+            }
             if rms(chunk) < 1e-4 {
                 continue;
             }
             let text = match self.infer_chunk(chunk, &prompt) {
                 Ok(t) => t,
                 Err((true, err)) => {
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     crate::diagnostics::record_event(
                         "whisper-server",
                         &format!("Worker failed ({err}), respawning"),
@@ -1339,6 +1371,9 @@ impl WhisperServerEngine {
                         &self.language,
                     )?;
                     *self = fresh;
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     self.infer_chunk(chunk, &prompt).map_err(|(_, e)| e)?
                 }
                 Err((false, err)) => return Err(err),
@@ -1537,6 +1572,21 @@ mod tests {
         for c in chunks {
             assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
         }
+    }
+
+    #[test]
+    fn transcribe_cancelable_stops_immediately_when_canceled() {
+        let mut speech = Speech::Cli {
+            exe: PathBuf::from("nonexistent_whisper_cli.exe"),
+            model: PathBuf::from("nonexistent.bin"),
+            threads: 1,
+            language: "en".into(),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = speech
+            .transcribe_cancelable(&[0.2f32; 1600], "", Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err, "Cancelled.");
     }
 
     #[cfg(windows)]
