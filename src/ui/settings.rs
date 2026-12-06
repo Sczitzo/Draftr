@@ -3109,12 +3109,10 @@ fn render_voice_ai(
     let opener_id = ui
         .ctx()
         .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
-        .unwrap_or_else(|| {
-            if state.voice_modal == 1 || (state.voice_modal == 0 && prev_modal == 1) {
-                change_speech_id
-            } else {
-                change_ai_id
-            }
+        .unwrap_or(if state.voice_modal == 1 || (state.voice_modal == 0 && prev_modal == 1) {
+            change_speech_id
+        } else {
+            change_ai_id
         });
     if state.voice_modal != 0 {
         render_voice_modals(ui.ctx(), p, view, state, actions, prev_modal, opener_id);
@@ -3604,7 +3602,7 @@ fn render_voice_modals(
                                         (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
                                         (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
                                     ];
-                                    let w = ui.available_width().min(160.0).max(80.0);
+                                    let w = ui.available_width().clamp(80.0, 160.0);
                                     let mut changed = false;
                                     let combo = widgets::bounded_combo(
                                         ui,

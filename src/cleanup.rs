@@ -1511,11 +1511,42 @@ pub fn local_openai_compat_stream(
     cancel: Option<&Arc<AtomicBool>>,
     on_chunk: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
+    local_openai_compat_stream_with(
+        &endpoint.base_url,
+        &endpoint.api_key,
+        &endpoint.model_id,
+        endpoint.disable_thinking,
+        system,
+        prompt,
+        timeout,
+        max_tokens,
+        json_schema,
+        idle_timeout,
+        cancel,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_openai_compat_stream_with(
+    base_url: &str,
+    api_key: &str,
+    model_id: &str,
+    disable_thinking: bool,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    max_tokens: u32,
+    json_schema: Option<(&str, Value)>,
+    idle_timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, String> {
     if is_cancelled(cancel) {
         return Err("Request canceled.".into());
     }
-    let base = validate_loopback_base_url(&endpoint.base_url)?;
-    if endpoint.api_key.trim().is_empty() {
+    let base = validate_loopback_base_url(base_url)?;
+    if api_key.trim().is_empty() {
         return Err("Built-in local AI endpoint is missing its authentication token.".into());
     }
     check_local_context_budget(system, prompt, max_tokens)?;
@@ -1525,16 +1556,16 @@ pub fn local_openai_compat_stream(
         .filter(|d| !d.is_zero())
         .ok_or_else(|| "the model took too long".to_string())?;
     let payload = local_openai_compat_payload(
-        &endpoint.model_id,
+        model_id,
         system,
         prompt,
         max_tokens,
         json_schema,
         true,
-        endpoint.disable_thinking,
+        disable_thinking,
     );
     let url = format!("{base}/v1/chat/completions");
-    let auth = format!("Bearer {}", endpoint.api_key);
+    let auth = format!("Bearer {api_key}");
     // Avoid `.timeout(remaining)` on streaming requests (ureq 2.12 overwrites the socket read
     // timeout with the full deadline); bound socket reads by the configured idle limit.
     let scoped;
@@ -1553,12 +1584,12 @@ pub fn local_openai_compat_stream(
             if is_cancelled(cancel) {
                 "Request canceled.".into()
             } else {
-                local_compat_error(e, &endpoint.api_key)
+                local_compat_error(e, api_key)
             }
         })?;
     let mut reader = BufReader::new(resp.into_reader());
     read_openai_compat_sse_stream(&mut reader, deadline, cancel, on_chunk)
-        .map_err(|e| scrub_secret(&e, &endpoint.api_key))
+        .map_err(|e| scrub_secret(&e, api_key))
 }
 
 /// Resolution result for unified local AI routing: Built-in `llama-server.exe` → Ollama →
@@ -1741,8 +1772,6 @@ pub fn run_resolved_local_chat(
     )
 }
 
-pub(crate) const TONE_COMPARISON_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub(crate) fn run_tone_comparison_chat(
     resolved: &ResolvedLocalEndpoint,
     system: &str,
@@ -1750,18 +1779,106 @@ pub(crate) fn run_tone_comparison_chat(
     timeout: Duration,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    // Bound each socket read so cancellation wakes promptly without cutting off slow warm startups.
-    run_local_chat_with_idle_limit(
-        resolved,
-        system,
-        prompt,
-        timeout,
-        768,
-        None,
-        Some(TONE_COMPARISON_READ_TIMEOUT.min(timeout)),
-        Some(cancel),
-        None,
-    )
+    if cancel.load(Ordering::Acquire) {
+        return Err("Tone comparison was canceled.".into());
+    }
+    enum ToneTarget {
+        BuiltIn {
+            base_url: String,
+            api_key: String,
+            model_id: String,
+            disable_thinking: bool,
+        },
+        Ollama {
+            url: String,
+            model: String,
+        },
+        DeterministicFallback {
+            reason: String,
+        },
+    }
+    let target = match resolved {
+        ResolvedLocalEndpoint::BuiltIn(ep) => ToneTarget::BuiltIn {
+            base_url: ep.base_url.clone(),
+            api_key: ep.api_key.clone(),
+            model_id: ep.model_id.clone(),
+            disable_thinking: ep.disable_thinking,
+        },
+        ResolvedLocalEndpoint::Ollama { url, model } => ToneTarget::Ollama {
+            url: url.clone(),
+            model: model.clone(),
+        },
+        ResolvedLocalEndpoint::DeterministicFallback { reason } => ToneTarget::DeterministicFallback {
+            reason: reason.clone(),
+        },
+    };
+    let system_owned = system.to_owned();
+    let prompt_owned = prompt.to_owned();
+    let cancel_bg = Arc::clone(cancel);
+    let stream_idle = STREAM_READ_TIMEOUT.min(timeout);
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("tone-cmp-req".into())
+        .spawn(move || {
+            let result = match target {
+                ToneTarget::BuiltIn {
+                    base_url,
+                    api_key,
+                    model_id,
+                    disable_thinking,
+                } => local_openai_compat_stream_with(
+                    &base_url,
+                    &api_key,
+                    &model_id,
+                    disable_thinking,
+                    &system_owned,
+                    &prompt_owned,
+                    timeout,
+                    768,
+                    None,
+                    stream_idle,
+                    Some(&cancel_bg),
+                    None,
+                ),
+                ToneTarget::Ollama { url, model } => ollama_chat_with_options(
+                    &url,
+                    &model,
+                    &system_owned,
+                    &prompt_owned,
+                    timeout,
+                    true,
+                    None,
+                    768,
+                    Some(stream_idle),
+                    Some(&cancel_bg),
+                    None,
+                ),
+                ToneTarget::DeterministicFallback { reason } => Err(reason),
+            };
+            let _ = tx.send(result);
+        });
+    if let Err(e) = spawn_res {
+        return Err(format!("Could not start tone comparison worker: {e}"));
+    }
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Tone comparison was canceled.".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("The comparison timed out.".into());
+        }
+        let wait = Duration::from_millis(50).min(deadline - now);
+        match rx.recv_timeout(wait) {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("The tone comparison worker stopped unexpectedly.".into());
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3159,6 +3276,18 @@ pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &st
 }
 
 #[cfg(test)]
+fn is_prompt_stage_pinned(settings: &Settings, trimmed_model: &str, json_output: bool) -> bool {
+    let engine_pinned = !json_output
+        && !settings.engine_local_model.trim().is_empty()
+        && trimmed_model == settings.engine_local_model.trim();
+    let judge_pinned = json_output
+        && !settings.judge_local_model.trim().is_empty()
+        && trimmed_model == settings.judge_local_model.trim();
+    let explicit_other_model = !trimmed_model.is_empty()
+        && trimmed_model != settings.local_model.trim();
+    engine_pinned || judge_pinned || explicit_other_model
+}
+
 pub fn run_prompt_stage(
     provider: PromptProvider,
     model: &str,
@@ -3201,13 +3330,7 @@ pub fn run_prompt_stage_cancelable(
         let max_predict = if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS };
         let stream = !json_output;
         let trimmed_model = model.trim();
-        let engine_pinned = !settings.engine_local_model.trim().is_empty()
-            && trimmed_model == settings.engine_local_model.trim();
-        let judge_pinned = !settings.judge_local_model.trim().is_empty()
-            && trimmed_model == settings.judge_local_model.trim();
-        let explicit_other_model = !trimmed_model.is_empty()
-            && trimmed_model != settings.local_model.trim();
-        let resolved = if engine_pinned || judge_pinned || explicit_other_model {
+        let resolved = if is_prompt_stage_pinned(settings, trimmed_model, json_output) {
             resolve_local_endpoint(
                 false,
                 &settings.ollama_url,
@@ -3235,21 +3358,18 @@ pub fn run_prompt_stage_cancelable(
                 "The local model took too long. Try again or choose a faster model.".into()
             } else if error.contains("stopped before finishing") {
                 "The local model reached its output limit before finishing. Try a shorter draft or another model.".into()
-            } else if error.contains("context window") {
-                error
-            } else if error.starts_with("Built-in local AI")
+            } else if error.contains("context window")
+                || error.starts_with("Built-in local AI")
                 || error.starts_with("Selected local AI")
                 || error.starts_with("Unknown built-in local AI")
                 || error.starts_with("No local AI model is ready")
-            {
-                error
-            } else if error.contains("verify") || error.contains("read the selected") || error.contains("isn't running") {
-                "Start Ollama and select an installed local model, then try again.".into()
-            } else if error.starts_with("Choose a model stored")
+                || error.starts_with("Choose a model stored")
                 || error.starts_with("Ollama must run locally")
                 || error.starts_with("the model service answered ")
             {
                 error
+            } else if error.contains("verify") || error.contains("read the selected") || error.contains("isn't running") {
+                "Start Ollama and select an installed local model, then try again.".into()
             } else {
                 format!("Local AI could not complete the request ({error}).")
             }
@@ -6922,6 +7042,7 @@ mod local_tests {
     }
 
     #[test]
+    #[allow(clippy::result_large_err)]
     fn shared_local_routing_error_formatting_bounded_body_and_retry_fail_fast() {
         use std::io::Write;
         use std::net::{Shutdown, TcpListener};
@@ -7016,11 +7137,40 @@ mod local_tests {
             &cloud_tag_settings,
             "System",
             "Draft",
-            false,
+            true,
             || false,
         )
         .unwrap_err();
         assert!(cloud_tag_err.contains("Choose a model stored"), "got: {cloud_tag_err}");
+
+        // Writer pin matching `local_model` must NOT hijack unpinned Checker stage onto Ollama.
+        let writer_only_pin_settings = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::BuiltIn,
+            local_model: "shared-model".into(),
+            engine_local_model: "shared-model".into(),
+            judge_local_model: String::new(),
+            ollama_url: "https://example.invalid".into(),
+            ..Settings::default()
+        };
+        let writer_pinned_err = run_prompt_stage(
+            PromptProvider::Local,
+            "shared-model",
+            &writer_only_pin_settings,
+            "System",
+            "Draft",
+            false,
+            || false,
+        )
+        .unwrap_err();
+        assert!(
+            writer_pinned_err.contains("must run locally"),
+            "Writer stage should stay pinned to Ollama: {writer_pinned_err}"
+        );
+        assert!(is_prompt_stage_pinned(&writer_only_pin_settings, "shared-model", false));
+        assert!(
+            !is_prompt_stage_pinned(&writer_only_pin_settings, "shared-model", true),
+            "Unpinned Checker must route via resolve_local_endpoint_for_settings even when engine_local_model == local_model"
+        );
 
         // `run_resolved_local_chat` executes against BuiltIn OpenAI-compatible loopback endpoint.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7162,5 +7312,86 @@ mod local_tests {
             elapsed < Duration::from_millis(900),
             "must fail fast instead of sleeping remaining deadline: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn tone_comparison_chat_survives_slow_headers_and_chunked_pauses_over_five_seconds() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+
+        let header_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let header_addr = header_listener.local_addr().unwrap();
+        let chunk_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+
+        let header_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = header_listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                std::thread::sleep(Duration::from_millis(5200));
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Slow headers ok.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let chunk_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = chunk_listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                let c1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"Chunked \"}}]}\n\n";
+                let _ = stream.write_all(format!("{:x}\r\n", c1.len()).as_bytes());
+                let _ = stream.write_all(c1);
+                let _ = stream.write_all(b"\r\n");
+                let _ = stream.flush();
+
+                std::thread::sleep(Duration::from_millis(5200));
+
+                let c2 = b"data: {\"choices\":[{\"delta\":{\"content\":\"pause ok.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let _ = stream.write_all(format!("{:x}\r\n", c2.len()).as_bytes());
+                let _ = stream.write_all(c2);
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let (hdr_res, chk_res) = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let ep = ResolvedLocalEndpoint::BuiltIn(crate::local_llm::LocalLlmEndpoint::for_test(
+                    format!("http://{header_addr}"),
+                    "k",
+                    "qwen2.5-1.5b",
+                    false,
+                ));
+                let cancel = Arc::new(AtomicBool::new(false));
+                run_tone_comparison_chat(&ep, "Sys", "User", Duration::from_secs(30), &cancel)
+            });
+            let c = s.spawn(|| {
+                let ep = ResolvedLocalEndpoint::BuiltIn(crate::local_llm::LocalLlmEndpoint::for_test(
+                    format!("http://{chunk_addr}"),
+                    "k",
+                    "qwen2.5-1.5b",
+                    false,
+                ));
+                let cancel = Arc::new(AtomicBool::new(false));
+                run_tone_comparison_chat(&ep, "Sys", "User", Duration::from_secs(30), &cancel)
+            });
+            (h.join().unwrap(), c.join().unwrap())
+        });
+
+        let _ = header_srv.join();
+        let _ = chunk_srv.join();
+        assert_eq!(hdr_res.unwrap(), "Slow headers ok.");
+        assert_eq!(chk_res.unwrap(), "Chunked pause ok.");
     }
 }

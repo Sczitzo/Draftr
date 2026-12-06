@@ -10445,11 +10445,33 @@ mod tests {
 
         let started = Instant::now();
         let deadline = started + Duration::from_secs(60);
+        let direct_err = cleanup::run_tone_comparison_chat(
+            &resolved,
+            "Rewrite",
+            "Hello there.",
+            Duration::from_secs(60),
+            &cancel,
+        )
+        .unwrap_err();
+        let direct_elapsed = started.elapsed();
+        assert_eq!(direct_err, "Tone comparison was canceled.");
+        assert!(
+            direct_elapsed < Duration::from_secs(2),
+            "run_tone_comparison_chat must return promptly on cancel without waiting for read timeout, took {direct_elapsed:?}"
+        );
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_bg = Arc::clone(&cancel2);
+        let killer2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel2_bg.store(true, Ordering::Release);
+        });
+        let started2 = Instant::now();
         let mut reported = Vec::new();
         run_tone_comparison_levels(
             true,
             "Hello there.",
-            &cancel,
+            &cancel2,
             deadline,
             |_level, system, remaining| {
                 cleanup::run_tone_comparison_chat(
@@ -10457,15 +10479,16 @@ mod tests {
                     system,
                     "Hello there.",
                     remaining,
-                    &cancel,
+                    &cancel2,
                 )
             },
             |level, res| reported.push((level, res)),
         );
-        let elapsed = started.elapsed();
+        let elapsed = started2.elapsed();
 
         stop_server.store(true, Ordering::Release);
         let _ = killer.join();
+        let _ = killer2.join();
         let _ = server.join();
 
         assert!(
@@ -10473,8 +10496,8 @@ mod tests {
             "canceled comparison should not report stale rows: {reported:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(8),
-            "tone comparison cancellation should interrupt hanging stream within bounded read timeout, took {elapsed:?}"
+            elapsed < Duration::from_secs(2),
+            "tone comparison cancellation should interrupt hanging stream promptly (< 2s), took {elapsed:?}"
         );
     }
 

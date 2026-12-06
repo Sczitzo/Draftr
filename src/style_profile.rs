@@ -781,6 +781,33 @@ fn ends_with_standard_dot_abbrev(text: &str) -> bool {
     false
 }
 
+fn trailing_cli_segment<'a>(
+    text: &'a str,
+    protected: &[(usize, usize)],
+) -> (&'a str, Vec<(usize, usize)>) {
+    let after_nl = text.rfind('\n').map_or(0, |i| i + 1);
+    let mut seg_start = after_nl;
+    let bytes = text.as_bytes();
+    for (rel_idx, ch) in text[after_nl..].char_indices() {
+        let idx = after_nl + rel_idx;
+        if matches!(ch, '.' | '!' | '?')
+            && bytes.get(idx + 1).is_some_and(|b| b.is_ascii_whitespace())
+            && !formatting::is_protected_span(text, protected, idx, idx + 1)
+        {
+            seg_start = idx + 1;
+        }
+    }
+    let rest = &text[seg_start..];
+    let trimmed = rest.trim_start();
+    let trimmed_start = seg_start + (rest.len() - trimmed.len());
+    let shifted_protected = protected
+        .iter()
+        .filter(|&&(_rs, re)| re > trimmed_start)
+        .map(|&(rs, re)| (rs.saturating_sub(trimmed_start), re - trimmed_start))
+        .collect();
+    (trimmed, shifted_protected)
+}
+
 fn ends_with_protected_terminal(
     text: &str,
     category: StyleCategory,
@@ -802,10 +829,11 @@ fn ends_with_protected_terminal(
     if ends_with_standard_dot_abbrev(text) {
         return true;
     }
-    if category == StyleCategory::CodeAndTechnical
-        && is_cli_or_technical_command_start(text, protected)
-    {
-        return true;
+    if category == StyleCategory::CodeAndTechnical {
+        let (tail, tail_protected) = trailing_cli_segment(text, protected);
+        if is_cli_or_technical_command_start(tail, &tail_protected) {
+            return true;
+        }
     }
     false
 }
@@ -926,7 +954,7 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
                 Some('"' | '\'' | '”' | '’' | '`')
             );
         let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's") && {
-            let rest = input[tok_end..].trim_start_matches(|c: char| c == ' ' || c == '\t');
+            let rest = input[tok_end..].trim_start_matches([' ', '\t']);
             let next_word: String = rest
                 .chars()
                 .take_while(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
@@ -1490,5 +1518,44 @@ mod tests {
         );
         assert!(!excited_clean.contains("Preferences:"));
         assert!(!excited_clean.contains("exclamation punctuation"));
+    }
+
+    #[test]
+    fn quote_and_cli_trailing_prose_protections_handle_c1_and_c2_cases() {
+        let email_formal = CategoryStyleConfig::default_for(StyleCategory::Email);
+        assert_eq!(
+            apply_style_switches("'we don't know'", &email_formal),
+            "'we don't know'"
+        );
+        assert_eq!(
+            apply_style_switches("‘we don’t know’", &email_formal),
+            "‘we don’t know’"
+        );
+        assert_eq!(
+            apply_style_switches("\"He said \"why don't we go\"\"", &email_formal),
+            "\"He said \"why don't we go\"\""
+        );
+        assert_eq!(
+            apply_style_switches("\"He said\" don't \"go\"", &email_formal),
+            "\"He said\" do not \"go\""
+        );
+
+        let mut code_formal = CategoryStyleConfig::default_for(StyleCategory::CodeAndTechnical);
+        code_formal.level = StyleLevel::Formal;
+        assert_eq!(
+            apply_style_switches("cargo test --locked", &code_formal),
+            "cargo test --locked"
+        );
+        assert_eq!(
+            apply_style_switches("cargo test --locked. Please check the output", &code_formal),
+            "cargo test --locked. Please check the output."
+        );
+
+        let mut code_excited = CategoryStyleConfig::default_for(StyleCategory::CodeAndTechnical);
+        code_excited.level = StyleLevel::Excited;
+        assert_eq!(
+            apply_style_switches("cargo test --locked\nPlease check the output", &code_excited),
+            "cargo test --locked\nPlease check the output!"
+        );
     }
 }

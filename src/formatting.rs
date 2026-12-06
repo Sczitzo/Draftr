@@ -4304,6 +4304,42 @@ pub(crate) fn apply_self_corrections(raw: &str) -> String {
     apply_self_corrections_counted(raw).0
 }
 
+fn is_open_quote_boundary(prev: Option<char>, next: Option<char>) -> bool {
+    prev.is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | '[' | '{' | '<' | ':' | ',' | ';' | '—' | '–' | '-' | '"' | '\'' | '“' | '‘'
+            )
+    }) && next.is_some_and(|c| !c.is_whitespace())
+}
+
+fn is_close_quote_boundary(prev: Option<char>, next: Option<char>) -> bool {
+    prev.is_some_and(|c| !c.is_whitespace())
+        && next.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '”'
+                        | '’'
+                        | '—'
+                        | '–'
+                        | '-'
+                )
+        })
+}
+
 fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -> bool {
     let prefix = &text[..cmd_start];
     if prefix.chars().filter(|&c| c == '`').count() % 2 == 1
@@ -4320,6 +4356,84 @@ fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -
     let right = text[cmd_end..].trim_start().chars().next();
     if matches!(left, Some('\'' | '‘')) && matches!(right, Some('\'' | '’')) {
         return true;
+    }
+
+    let mut double_depth = 0usize;
+    let mut single_depth = 0usize;
+    let mut curly_single_depth = 0usize;
+
+    let step_quote_depths = |idx: usize,
+                             ch: char,
+                             dbl: &mut usize,
+                             sgl: &mut usize,
+                             csgl: &mut usize| {
+        let prev = text[..idx].chars().next_back();
+        let next = text[idx + ch.len_utf8()..].chars().next();
+        match ch {
+            '"' => {
+                if *dbl > 0 && is_close_quote_boundary(prev, next) {
+                    *dbl -= 1;
+                } else if is_open_quote_boundary(prev, next) {
+                    *dbl += 1;
+                }
+            }
+            '\'' => {
+                let is_contraction =
+                    prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+                if !is_contraction {
+                    if *sgl > 0 && is_close_quote_boundary(prev, next) {
+                        *sgl -= 1;
+                    } else if is_open_quote_boundary(prev, next) {
+                        *sgl += 1;
+                    }
+                }
+            }
+            '‘' => {
+                if is_open_quote_boundary(prev, next) {
+                    *csgl += 1;
+                }
+            }
+            '’' => {
+                let is_contraction =
+                    prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+                if !is_contraction && *csgl > 0 && is_close_quote_boundary(prev, next) {
+                    *csgl -= 1;
+                }
+            }
+            _ => {}
+        }
+    };
+
+    for (idx, ch) in prefix.char_indices() {
+        step_quote_depths(
+            idx,
+            ch,
+            &mut double_depth,
+            &mut single_depth,
+            &mut curly_single_depth,
+        );
+    }
+
+    if double_depth == 0 && single_depth == 0 && curly_single_depth == 0 {
+        return false;
+    }
+
+    let (mut dbl_after, mut sgl_after, mut csgl_after) =
+        (double_depth, single_depth, curly_single_depth);
+    for (rel_idx, ch) in text[cmd_end..].char_indices() {
+        step_quote_depths(
+            cmd_end + rel_idx,
+            ch,
+            &mut dbl_after,
+            &mut sgl_after,
+            &mut csgl_after,
+        );
+        if (double_depth > 0 && dbl_after < double_depth)
+            || (single_depth > 0 && sgl_after < single_depth)
+            || (curly_single_depth > 0 && csgl_after < curly_single_depth)
+        {
+            return true;
+        }
     }
     false
 }
@@ -6194,5 +6308,41 @@ mod tests {
         assert_eq!(vocab_ranges.len(), 2);
         assert!(vocab_ranges.iter().any(|&(s, e)| &sample[s..e] == "Draftr"));
         assert!(vocab_ranges.iter().any(|&(s, e)| &sample[s..e] == "um"));
+
+        for quoted_case in [
+            "'we don't know'",
+            "‘we don’t know’",
+            "\"He said \"why don't we go\"\"",
+        ] {
+            let needle = if quoted_case.contains("don’t") {
+                "don’t"
+            } else {
+                "don't"
+            };
+            let s = quoted_case.find(needle).unwrap();
+            let e = s + needle.len();
+            assert!(
+                is_protected_span(quoted_case, &collect_protected_ranges(quoted_case), s, e),
+                "expected quote-protected span in {quoted_case}"
+            );
+        }
+        for unquoted_case in [
+            "\"He said\" don't \"go\"",
+            "'unclosed single quote don't match",
+            "‘unclosed curly single don’t match",
+            "I think James' book don't fit here",
+        ] {
+            let needle = if unquoted_case.contains("don’t") {
+                "don’t"
+            } else {
+                "don't"
+            };
+            let s = unquoted_case.find(needle).unwrap();
+            let e = s + needle.len();
+            assert!(
+                !is_protected_span(unquoted_case, &collect_protected_ranges(unquoted_case), s, e),
+                "expected unquoted contraction in {unquoted_case}"
+            );
+        }
     }
 }
