@@ -2262,17 +2262,21 @@ pub(super) fn render_app_exceptions_card(
                     widgets::hline_soft(ui, p);
                     let ctx_cat = StyleCategory::from_app(&rule.app, None);
                     let ctx_level = view.style_profile.config_for(ctx_cat).level;
+                    let default_level = CategoryStyleConfig::default_for(ctx_cat).level;
+                    let overrides_custom_default =
+                        rule.tone == TonePreset::Default && ctx_level != default_level;
                     let (sub, sub_col) = if is_browser_app(&rule.app) {
                         (
                             "Browser-wide rule (overrides web apps across contexts)".to_owned(),
                             p.muted,
                         )
                     } else if view.settings.cleanup
-                        && app_tone_conflicts_with_level(rule.tone, ctx_level)
+                        && (app_tone_conflicts_with_level(rule.tone, ctx_level)
+                            || overrides_custom_default)
                     {
                         (
                             format!(
-                                "{} context · {} — AI tone and context level disagree; the AI gets both.",
+                                "{} context · {} — App exception overrides context style when AI cleanup is on.",
                                 ctx_cat.short_label(),
                                 ctx_level.display_label()
                             ),
@@ -3242,7 +3246,8 @@ mod tests {
             assert!(joined.contains("Fine-tune"));
             assert!(joined.contains("Previews instant local formatting; AI rewording also applies when dictating."));
             assert!(joined.contains("Handled by AI cleanup"));
-            assert!(joined.contains("AI tone and context level disagree; the AI gets both."));
+            assert!(joined.contains("App exception overrides context style when AI cleanup is on."));
+            assert!(!joined.contains("the AI gets both"));
             for (t, _) in &texts {
                 assert!(
                     !t.contains('\u{25b8}') && !t.contains('\u{25be}') && !t.contains('\u{2713}'),
@@ -3263,6 +3268,35 @@ mod tests {
             assert!(
                 tone_rect.right() < remove_rect.left(),
                 "App exception row must keep [Tone ▾] left of [×] at width={width}: tone={tone_rect:?}, remove={remove_rect:?}"
+            );
+        }
+
+        // Explicit `Default` rule with customized Email level also surfaces the override explanation.
+        {
+            let default_override_settings = Settings {
+                app_tone_rules: vec![AppToneRule {
+                    app: "Outlook".into(),
+                    tone: TonePreset::Default,
+                }],
+                ..settings_on.clone()
+            };
+            let mut email_custom_profile = profile.clone();
+            email_custom_profile.config_for_mut(StyleCategory::Email).level = StyleLevel::Casual;
+            let (ov_texts, _) = run_style(
+                &default_override_settings,
+                &email_custom_profile,
+                &mut state,
+                900.0,
+                Vec::new(),
+            );
+            let ov_joined: String = ov_texts
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                ov_joined.contains("Email context · Casual — App exception overrides context style when AI cleanup is on."),
+                "Expected explicit Default override copy in: {ov_joined}"
             );
         }
 

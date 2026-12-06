@@ -368,6 +368,7 @@ fn maybe_notify_gui(ctx: &AutomationContext) {
     }
 }
 
+#[cfg(test)]
 fn effective_ollama_url(settings: &Settings) -> &str {
     if matches!(settings.local_ai_backend, LocalAiBackend::BuiltIn) {
         ""
@@ -377,18 +378,7 @@ fn effective_ollama_url(settings: &Settings) -> &str {
 }
 
 fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<String> {
-    let prefer_builtin = !matches!(settings.local_ai_backend, LocalAiBackend::Ollama);
-    let model_id = if prefer_builtin {
-        settings.local_ai_model_id.as_str()
-    } else {
-        settings.local_model.as_str()
-    };
-    let resolved = cleanup::resolve_local_endpoint(
-        prefer_builtin,
-        effective_ollama_url(settings),
-        model_id,
-        settings.local_ai_idle_unload_secs,
-    );
+    let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
     match resolved {
         cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. } => None,
         _ => cleanup::run_resolved_local_chat(

@@ -274,10 +274,21 @@ pub fn classify_app(app_name: &str) -> AppCategory {
     AppCategory::Other
 }
 
-/// Classify an application name with an optional transient browser window title.
+/// Classify an application name with an optional transient browser window title,
+/// walking browser title segments right-to-left so trailing web app names (e.g. `Gmail`)
+/// win over page-title content (e.g. `Re: GitHub issue - Inbox - Gmail - Google Chrome`).
 pub fn classify_app_with_title(app_name: &str, browser_title: Option<&str>) -> AppCategory {
     if crate::app_tone::is_browser_app(app_name) {
         if let Some(title) = browser_title {
+            for seg in crate::app_tone::split_title_segments(title).into_iter().rev() {
+                if crate::app_tone::is_browser_app(seg) {
+                    continue;
+                }
+                let cat = classify_app(seg);
+                if cat != AppCategory::Other {
+                    return cat;
+                }
+            }
             let cat = classify_app(title);
             if cat != AppCategory::Other {
                 return cat;
@@ -3254,5 +3265,30 @@ mod tests {
         );
         assert_eq!(after_dismiss.triage_candidates.len(), 25);
         assert_eq!(after_dismiss.triage_total_count, 29);
+    }
+
+    #[test]
+    fn classify_app_with_title_walks_browser_segments_right_to_left() {
+        assert_eq!(
+            classify_app_with_title(
+                "Google Chrome",
+                Some("Re: GitHub issue - Inbox - Gmail - Google Chrome")
+            ),
+            AppCategory::Email
+        );
+        assert_eq!(
+            classify_app_with_title(
+                "Mozilla Firefox",
+                Some("Pull requests · org/repo · GitHub - Mozilla Firefox")
+            ),
+            AppCategory::CodeAndTerminal
+        );
+        assert_eq!(
+            classify_app_with_title(
+                "Microsoft Edge",
+                Some("Outlook thread - #general - Discord - Microsoft Edge")
+            ),
+            AppCategory::PersonalMessages
+        );
     }
 }

@@ -65,11 +65,21 @@ mod cleanup {
         DeterministicFallback { reason: String },
     }
 
+    #[allow(dead_code)]
     pub fn resolve_local_endpoint(
         _prefer_builtin: bool,
         _ollama_url: &str,
         _model_id: &str,
         _idle_secs: u64,
+    ) -> ResolvedLocalEndpoint {
+        ResolvedLocalEndpoint::DeterministicFallback {
+            reason: "CLI runs in instant offline Tier-0 mode.".into(),
+        }
+    }
+
+    pub fn resolve_local_endpoint_for_settings(
+        _s: &crate::storage::Settings,
+        _override_ollama_model: Option<&str>,
     ) -> ResolvedLocalEndpoint {
         ResolvedLocalEndpoint::DeterministicFallback {
             reason: "CLI runs in instant offline Tier-0 mode.".into(),

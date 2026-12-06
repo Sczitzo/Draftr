@@ -10780,22 +10780,7 @@ fn run_local_text_prompt(
     max_tokens: u32,
     timeout: Duration,
 ) -> Result<String, String> {
-    let prefer_builtin = settings.local_ai_backend != storage::LocalAiBackend::Ollama;
-    let model_id = match settings.local_ai_backend {
-        storage::LocalAiBackend::Ollama => settings.local_model.as_str(),
-        _ => settings.local_ai_model_id.as_str(),
-    };
-    let ollama_url = if settings.local_ai_backend == storage::LocalAiBackend::BuiltIn {
-        ""
-    } else {
-        settings.ollama_url.as_str()
-    };
-    let resolved = cleanup::resolve_local_endpoint(
-        prefer_builtin,
-        ollama_url,
-        model_id,
-        settings.local_ai_idle_unload_secs,
-    );
+    let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
     if matches!(
         resolved,
         cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }

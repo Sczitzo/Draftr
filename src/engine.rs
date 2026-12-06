@@ -2264,14 +2264,14 @@ fn record_ollama_models_probe(
     }
 }
 
-fn resolve_target_tone_with(
+fn resolve_target_tone_with_source(
     settings: &Settings,
     is_ours: bool,
     app_name: Option<String>,
     read_browser_title: impl FnOnce() -> Option<String>,
-) -> crate::app_tone::TonePreset {
+) -> (crate::app_tone::TonePreset, crate::app_tone::ToneMatchSource) {
     if settings.dictation_only || settings.effective_destination() == Destination::Workspace || is_ours {
-        return crate::app_tone::TonePreset::Default;
+        return (crate::app_tone::TonePreset::Default, crate::app_tone::ToneMatchSource::None);
     }
     let dest_app = app_name.unwrap_or_default();
     // Privacy invariant: read the window title transiently on the stack ONLY when
@@ -2282,12 +2282,21 @@ fn resolve_target_tone_with(
     } else {
         None
     };
-    crate::app_tone::resolve_tone_for_target(
+    crate::app_tone::resolve_tone_with_source(
         &dest_app,
         browser_title.as_deref(),
         &settings.app_tone_rules,
         settings.auto_app_tone,
     )
+}
+
+fn resolve_target_tone_with(
+    settings: &Settings,
+    is_ours: bool,
+    app_name: Option<String>,
+    read_browser_title: impl FnOnce() -> Option<String>,
+) -> crate::app_tone::TonePreset {
+    resolve_target_tone_with_source(settings, is_ours, app_name, read_browser_title).0
 }
 
 fn resolve_target_tone(settings: &Settings, target: Option<Target>) -> crate::app_tone::TonePreset {
@@ -2305,10 +2314,11 @@ fn resolve_finish_browser_title_and_tone(
     is_ours: bool,
     app_name: Option<&str>,
     read_browser_title: impl FnOnce() -> Option<String>,
-) -> (Option<String>, crate::app_tone::TonePreset) {
+) -> (Option<String>, crate::app_tone::TonePreset, crate::app_tone::ToneMatchSource) {
     // Privacy invariant: gate browser window title reads strictly on `auto_app_tone`
     // and read at most once per Finish pass for both tone and Style category.
     let can_read_browser_title = !to_workspace
+        && !is_ours
         && !settings.dictation_only
         && settings.auto_app_tone
         && app_name.is_some_and(crate::app_tone::is_browser_app);
@@ -2317,13 +2327,13 @@ fn resolve_finish_browser_title_and_tone(
     } else {
         None
     };
-    let tone = resolve_target_tone_with(
+    let (tone, source) = resolve_target_tone_with_source(
         settings,
         is_ours,
         app_name.map(str::to_owned),
         || browser_title.clone(),
     );
-    (browser_title, tone)
+    (browser_title, tone, source)
 }
 
 #[cfg(test)]
@@ -4468,7 +4478,7 @@ fn vocab_could_match_raw(vocab: &str, raw: &str) -> bool {
 /// Conservative fast-skip for already-clean short dictations under `Style::Clean`.
 /// Never skips when any spoken command, list/structure trigger, filler word, repeated word,
 /// capitalization/punctuation issue, or plausibly matching custom vocabulary term is present.
-fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
+fn is_already_clean_short(settings: &Settings, raw: &str, effective_vocab: &str) -> bool {
     if settings.style != crate::storage::Style::Clean {
         return false;
     }
@@ -4476,7 +4486,7 @@ fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
     if text.is_empty() || text.len() > 160 || text.contains(['\r', '\n']) {
         return false;
     }
-    if vocab_could_match_raw(&settings.vocab, text) {
+    if vocab_could_match_raw(effective_vocab, text) {
         return false;
     }
     let Some(first) = text.chars().next() else {
@@ -4488,7 +4498,7 @@ fn is_already_clean_short(settings: &Settings, raw: &str) -> bool {
     if text.contains("  ") || text.contains(" ,") || text.contains(" .") || text.contains(" ?") || text.contains(" !") {
         return false;
     }
-    if has_cross_chunk_command(text) || crate::formatting::spoken_list(text, &settings.vocab).is_some() {
+    if has_cross_chunk_command(text) || crate::formatting::spoken_list(text, effective_vocab).is_some() {
         return false;
     }
     let lower = text.to_ascii_lowercase();
@@ -4585,39 +4595,7 @@ enum PipelineOutcome {
 }
 
 fn resolve_local_endpoint_for_settings(s: &Settings) -> cleanup::ResolvedLocalEndpoint {
-    match s.local_ai_backend {
-        LocalAiBackend::BuiltIn => cleanup::resolve_local_endpoint(
-            true,
-            "",
-            &s.local_ai_model_id,
-            s.local_ai_idle_unload_secs,
-        ),
-        LocalAiBackend::Ollama => cleanup::resolve_local_endpoint(
-            false,
-            &s.ollama_url,
-            &s.local_model,
-            s.local_ai_idle_unload_secs,
-        ),
-        LocalAiBackend::Auto => {
-            if uses_builtin_local_ai(s) {
-                let built = cleanup::resolve_local_endpoint(
-                    true,
-                    "",
-                    &s.local_ai_model_id,
-                    s.local_ai_idle_unload_secs,
-                );
-                if matches!(built, cleanup::ResolvedLocalEndpoint::BuiltIn(_)) {
-                    return built;
-                }
-            }
-            cleanup::resolve_local_endpoint(
-                false,
-                &s.ollama_url,
-                &s.local_model,
-                s.local_ai_idle_unload_secs,
-            )
-        }
-    }
+    cleanup::resolve_local_endpoint_for_settings(s, None)
 }
 
 pub const TONE_COMPARISON_MAX_CHARS: usize = 600;
@@ -4908,6 +4886,165 @@ fn resolve_style_prompt_block(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedWritingPolicy {
+    effective_tone: crate::app_tone::TonePreset,
+    style_prompt_block: Option<String>,
+    final_switch_config: Option<crate::style_profile::CategoryStyleConfig>,
+}
+
+fn explicit_tone_switch_config(
+    cat: crate::style_profile::StyleCategory,
+    tone: crate::app_tone::TonePreset,
+    auto_cleanup: crate::style_profile::AutoCleanupLevel,
+) -> crate::style_profile::CategoryStyleConfig {
+    use crate::app_tone::TonePreset;
+    use crate::style_profile::{CategoryStyleConfig, StyleCategory, StyleLevel};
+
+    match tone {
+        TonePreset::Casual => CategoryStyleConfig {
+            category: cat,
+            level: StyleLevel::Casual,
+            auto_cleanup,
+            lowercase_start: false,
+            drop_trailing_period: true,
+            keep_contractions: true,
+        },
+        TonePreset::Polished => CategoryStyleConfig {
+            category: cat,
+            level: StyleLevel::Formal,
+            auto_cleanup,
+            lowercase_start: false,
+            drop_trailing_period: false,
+            keep_contractions: false,
+        },
+        TonePreset::Technical => CategoryStyleConfig {
+            category: StyleCategory::CodeAndTechnical,
+            level: StyleLevel::Neutral,
+            auto_cleanup,
+            lowercase_start: false,
+            drop_trailing_period: false,
+            keep_contractions: true,
+        },
+        TonePreset::Default => CategoryStyleConfig {
+            auto_cleanup,
+            ..CategoryStyleConfig::default_for(cat)
+        },
+    }
+}
+
+fn resolve_writing_policy(
+    settings: &Settings,
+    to_workspace: bool,
+    app_name: Option<&str>,
+    browser_title: Option<&str>,
+    tone: crate::app_tone::TonePreset,
+    tone_source: crate::app_tone::ToneMatchSource,
+    style_store: Option<&crate::style_profile::StyleProfileStore>,
+) -> ResolvedWritingPolicy {
+    use crate::app_tone::{ToneMatchSource, TonePreset};
+    use crate::style_profile::{CategoryStyleConfig, StyleCategory};
+
+    if settings.dictation_only || to_workspace {
+        return ResolvedWritingPolicy {
+            effective_tone: TonePreset::Default,
+            style_prompt_block: None,
+            final_switch_config: None,
+        };
+    }
+
+    let style_category = app_name
+        .filter(|a| !a.trim().is_empty())
+        .map(|a| StyleCategory::from_app(a, browser_title));
+
+    let (Some(store), Some(cat)) = (style_store, style_category) else {
+        return ResolvedWritingPolicy {
+            effective_tone: if settings.cleanup { tone } else { TonePreset::Default },
+            style_prompt_block: None,
+            final_switch_config: None,
+        };
+    };
+
+    let cfg = store.config_for(cat);
+    if !settings.cleanup {
+        return ResolvedWritingPolicy {
+            effective_tone: TonePreset::Default,
+            style_prompt_block: None,
+            final_switch_config: Some(cfg),
+        };
+    }
+
+    let default_cat = CategoryStyleConfig::default_for(cat);
+    let has_samples = !store.samples_for(cat).is_empty();
+    let llm_style_customized = cfg.level != default_cat.level
+        || cfg.lowercase_start != default_cat.lowercase_start
+        || cfg.drop_trailing_period != default_cat.drop_trailing_period
+        || cfg.keep_contractions != default_cat.keep_contractions;
+    let cat_has_custom_llm_or_samples = has_samples || llm_style_customized;
+
+    match tone_source {
+        ToneMatchSource::ExplicitRule => ResolvedWritingPolicy {
+            effective_tone: tone,
+            style_prompt_block: None,
+            final_switch_config: Some(explicit_tone_switch_config(cat, tone, cfg.auto_cleanup)),
+        },
+        ToneMatchSource::AutoMatch => {
+            if cat_has_custom_llm_or_samples {
+                ResolvedWritingPolicy {
+                    effective_tone: TonePreset::Default,
+                    style_prompt_block: Some(
+                        store.build_style_prompt_block_for_style(cat, settings.style),
+                    ),
+                    final_switch_config: Some(cfg),
+                }
+            } else {
+                ResolvedWritingPolicy {
+                    effective_tone: tone,
+                    style_prompt_block: None,
+                    final_switch_config: Some(CategoryStyleConfig {
+                        auto_cleanup: cfg.auto_cleanup,
+                        ..default_cat
+                    }),
+                }
+            }
+        }
+        ToneMatchSource::None => ResolvedWritingPolicy {
+            effective_tone: TonePreset::Default,
+            style_prompt_block: resolve_style_prompt_block(
+                true,
+                Some(store),
+                Some(cat),
+                settings.style,
+            ),
+            final_switch_config: Some(cfg),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_wait_for_preclean(
+    s: &Settings,
+    prepared_check: &crate::formatting::PreparedDictation,
+    dict_has_rules: bool,
+    preclean_eligible: bool,
+    committed_count: usize,
+    raw: &str,
+    auto_recipe_active: bool,
+    has_style_prompt_block: bool,
+) -> bool {
+    !prepared_check.discarded
+        && !dict_has_rules
+        && s.cleanup
+        && preclean_eligible
+        && committed_count > 0
+        && !prepared_check.self_corrected
+        && prepared_check.local_list.is_none()
+        && !has_cross_chunk_command(raw)
+        && !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
+        && !auto_recipe_active
+        && !has_style_prompt_block
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn run_dictation_pipeline(
@@ -4926,10 +5063,16 @@ fn run_dictation_pipeline(
     clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
     run_auto_transform: impl FnOnce(&crate::transforms::TransformRecipe, &str, &str) -> crate::transforms::TransformResult,
 ) -> PipelineOutcome {
+    let tone_source = if tone == crate::app_tone::TonePreset::Default {
+        crate::app_tone::ToneMatchSource::None
+    } else {
+        crate::app_tone::ToneMatchSource::ExplicitRule
+    };
     run_dictation_pipeline_with(
         settings,
         raw,
         tone,
+        tone_source,
         app_name,
         browser_title,
         to_workspace,
@@ -4950,6 +5093,7 @@ fn run_dictation_pipeline_with(
     settings: &Settings,
     raw: &str,
     tone: crate::app_tone::TonePreset,
+    tone_source: crate::app_tone::ToneMatchSource,
     app_name: Option<&str>,
     browser_title: Option<&str>,
     to_workspace: bool,
@@ -5040,18 +5184,16 @@ fn run_dictation_pipeline_with(
         if let Some(repaired) = repaired_pause {
             prepared.corrected = repaired;
         }
-        let style_category = (!to_workspace)
-            .then_some(app_name)
-            .flatten()
-            .filter(|a| !a.trim().is_empty())
-            .map(|a| crate::style_profile::StyleCategory::from_app(a, browser_title));
-
-        let style_prompt_block = resolve_style_prompt_block(
-            settings.cleanup,
+        let policy = resolve_writing_policy(
+            settings,
+            to_workspace,
+            app_name,
+            browser_title,
+            tone,
+            tone_source,
             style_store,
-            style_category,
-            settings.style,
         );
+        let style_prompt_block = policy.style_prompt_block.as_deref();
 
         let mut used_llm = false;
         if let Some((pc_cleaned, pc_note)) =
@@ -5066,10 +5208,10 @@ fn run_dictation_pipeline_with(
             used_llm = true;
         } else if !settings.cleanup {
             current_text = prepared.corrected.clone();
-        } else if tone == crate::app_tone::TonePreset::Default
+        } else if policy.effective_tone == crate::app_tone::TonePreset::Default
             && style_prompt_block.is_none()
             && !needs_context
-            && is_already_clean_short(settings, &prepared.corrected)
+            && is_already_clean_short(settings, &prepared.corrected, &effective_vocab)
         {
             current_text = prepared
                 .local_fallback()
@@ -5078,7 +5220,7 @@ fn run_dictation_pipeline_with(
         } else {
             let input = prepared.model_input();
             let preserved_triggers = matched_snippet_triggers(input, &settings.snippets);
-            match clean(input, style_prompt_block.as_deref(), &effective_vocab) {
+            match clean(input, style_prompt_block, &effective_vocab) {
                 Ok(text)
                     if (!check_pause || crate::formatting::keeps_short_followup(input, &text))
                         && prepared.is_safe_output_for_style(
@@ -5149,18 +5291,17 @@ fn run_dictation_pipeline_with(
         // - When LLM cleanup succeeded (`used_llm`), enforce the deterministic switches
         //   (contractions, casing, terminal punctuation) without re-running Tier-0
         //   auto-cleanup (AI cleanup already ran vocab-aware filler stripping).
-        if let (Some(store), Some(cat)) = (style_store, style_category) {
-            let cfg = store.config_for(cat);
+        if let Some(cfg) = policy.final_switch_config.as_ref() {
             let styled = if used_llm {
                 crate::style_profile::apply_style_switches_with_context(
                     &current_text,
-                    &cfg,
+                    cfg,
                     &effective_vocab,
                 )
             } else {
                 crate::style_profile::apply_deterministic_style_with_vocab(
                     &current_text,
-                    &cfg,
+                    cfg,
                     &effective_vocab,
                     false,
                 )
@@ -5270,7 +5411,7 @@ fn clean_transcript_outcome(
         };
     }
     if tone == crate::app_tone::TonePreset::Default
-        && is_already_clean_short(settings, &prepared.corrected)
+        && is_already_clean_short(settings, &prepared.corrected, &settings.vocab)
     {
         let cleaned = prepared.local_fallback().unwrap_or_default().to_owned();
         return TranscriptResult::Deliver {
@@ -6301,7 +6442,7 @@ fn process_dictation_into_delivery(
     let to_workspace = capture.in_app || s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
     let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
-    let (browser_title, tone) = resolve_finish_browser_title_and_tone(
+    let (browser_title, tone, tone_source) = resolve_finish_browser_title_and_tone(
         &s,
         to_workspace,
         target.is_some_and(Target::is_ours),
@@ -6341,26 +6482,45 @@ fn process_dictation_into_delivery(
         now_local: None,
     };
 
+    let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
+    let auto_recipe_active = !to_workspace
+        && !s.dictation_only
+        && app_name.as_deref().is_some_and(|app| {
+            transform_store
+                .as_ref()
+                .and_then(|store| store.match_auto_apply(app))
+                .is_some()
+        });
+    let policy = resolve_writing_policy(
+        &s,
+        to_workspace,
+        app_name.as_deref(),
+        browser_title.as_deref(),
+        tone,
+        tone_source,
+        (!s.dictation_only).then_some(style_store.as_ref()).flatten(),
+    );
+
     let mut precleaned_result = None;
     let dict_has_rules = dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
-    let prepared_check = crate::formatting::prepare_dictation(&raw, &s.vocab);
-    if !prepared_check.discarded
-        && !dict_has_rules
-        && s.cleanup
-        && transcript.preclean_eligible
-        && transcript.committed_count > 0
-        && !prepared_check.self_corrected
-        && prepared_check.local_list.is_none()
-        && !has_cross_chunk_command(&raw)
-        && !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
-    {
+    let prepared_check = crate::formatting::prepare_dictation(&raw, &effective_vocab);
+    if should_wait_for_preclean(
+        &s,
+        &prepared_check,
+        dict_has_rules,
+        transcript.preclean_eligible,
+        transcript.committed_count,
+        &raw,
+        auto_recipe_active,
+        policy.style_prompt_block.is_some(),
+    ) {
         let committed_pieces = {
             let (lock, cvar) = &core.live_cache;
             let mut cache = lock.lock().unwrap();
             let same_cleanup = cache.gen == gen
                 && cache.cleanup == s.cleanup
                 && cache.style == s.style
-                && cache.tone == tone
+                && cache.tone == policy.effective_tone
                 && cache.quiet_mode == s.quiet_mode
                 && cache.local_ai_backend == s.local_ai_backend
                 && cache.local_ai_model_id == s.local_ai_model_id
@@ -6402,12 +6562,12 @@ fn process_dictation_into_delivery(
                 &raw,
                 &pieces,
                 &transcript.tail_raw,
-                tone,
+                policy.effective_tone,
                 |text| {
                     core.set_status("Formatting…");
                     set_live_note_for_gen(core, gen, "Formatting");
                     core.repaint();
-                    clean_dictation_resolved(&s, text, tone, None, &s.vocab)
+                    clean_dictation_resolved(&s, text, policy.effective_tone, None, &effective_vocab)
                 },
             );
         }
@@ -6419,6 +6579,7 @@ fn process_dictation_into_delivery(
         &s,
         &raw,
         tone,
+        tone_source,
         app_name.as_deref(),
         browser_title.as_deref(),
         to_workspace,
@@ -6433,7 +6594,7 @@ fn process_dictation_into_delivery(
             core.set_status("Formatting…");
             set_live_note_for_gen(core, gen, "Formatting");
             core.repaint();
-            let cleaned = clean_dictation_resolved(&s, text, tone, style_block, eff_vocab)?;
+            let cleaned = clean_dictation_resolved(&s, text, policy.effective_tone, style_block, eff_vocab)?;
             if transcript.repaired_question_pause {
                 crate::formatting::keep_repaired_question_marks(text, cleaned)
             } else {
@@ -7603,7 +7764,7 @@ mod offline_flow {
             "Ship it!",
             "Open the dashboard and check recent activity.",
         ] {
-            assert!(is_already_clean_short(&clean_settings, clean_raw), "should fast-skip: {clean_raw}");
+            assert!(is_already_clean_short(&clean_settings, clean_raw, &clean_settings.vocab), "should fast-skip: {clean_raw}");
             let (out, note) = clean_transcript(&clean_settings, clean_raw, |_| {
                 panic!("clean short sentence should not call Ollama: {clean_raw}")
             });
@@ -7632,24 +7793,24 @@ mod offline_flow {
             "First sentence. second sentence.",
             "This is a much longer dictation that goes well past the short single-sentence fast-skip length limit so that Ollama always gets a chance to clean up structure and punctuation properly.",
         ] {
-            assert!(!is_already_clean_short(&clean_settings, must_clean), "must NOT fast-skip: {must_clean}");
+            assert!(!is_already_clean_short(&clean_settings, must_clean, &clean_settings.vocab), "must NOT fast-skip: {must_clean}");
         }
 
         // Tighten style never fast-skips; configured vocabulary only blocks fast-skip when a term
         // plausibly matches or is near a word in the transcript.
         let tighten = Settings { style: crate::storage::Style::Tighten, ..clean_settings.clone() };
-        assert!(!is_already_clean_short(&tighten, "Run the unit tests now."));
+        assert!(!is_already_clean_short(&tighten, "Run the unit tests now.", &tighten.vocab));
 
         let with_vocab = Settings {
             vocab: "Parakeet, AI, MCP, C#, GitHub Actions, Model Context Protocol Server".into(),
             ..clean_settings
         };
         assert!(
-            is_already_clean_short(&with_vocab, "Run the unit tests now."),
+            is_already_clean_short(&with_vocab, "Run the unit tests now.", &with_vocab.vocab),
             "unrelated clean sentence should still fast-skip when vocab is configured"
         );
         assert!(
-            is_already_clean_short(&with_vocab, "Wait a moment please."),
+            is_already_clean_short(&with_vocab, "Wait a moment please.", &with_vocab.vocab),
             "short vocab acronym 'AI' must not false-match inside 'Wait'"
         );
         for vocab_hit in [
@@ -7663,7 +7824,7 @@ mod offline_flow {
             "Check model context protocol saver.",
         ] {
             assert!(
-                !is_already_clean_short(&with_vocab, vocab_hit),
+                !is_already_clean_short(&with_vocab, vocab_hit, &with_vocab.vocab),
                 "vocab match/near-match must NOT fast-skip: {vocab_hit}"
             );
         }
@@ -7839,7 +8000,7 @@ mod offline_flow {
             style: crate::storage::Style::Clean,
             ..Settings::default()
         };
-        assert!(!is_already_clean_short(&clean_style, "Run uhhh the tests."));
+        assert!(!is_already_clean_short(&clean_style, "Run uhhh the tests.", &clean_style.vocab));
     }
 
     #[test]
@@ -10446,6 +10607,7 @@ mod tests {
             &settings,
             "Regular dictated sentence",
             crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
             Some("notepad.exe"),
             None,
             false,
@@ -10469,6 +10631,7 @@ mod tests {
             &settings,
             "paste link",
             crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
             Some("notepad.exe"),
             None,
             false,
@@ -10619,7 +10782,7 @@ mod tests {
             ..Settings::default()
         };
         let mut reads = 0usize;
-        let (title_off, tone_off) = resolve_finish_browser_title_and_tone(
+        let (title_off, tone_off, src_off) = resolve_finish_browser_title_and_tone(
             &auto_off,
             false,
             false,
@@ -10632,13 +10795,14 @@ mod tests {
         assert_eq!(reads, 0, "auto_app_tone=false must never read browser title");
         assert_eq!(title_off, None);
         assert_eq!(tone_off, TonePreset::Default);
+        assert_eq!(src_off, crate::app_tone::ToneMatchSource::None);
 
         let auto_on = Settings {
             auto_app_tone: true,
             ..auto_off
         };
         let mut on_reads = 0usize;
-        let (title_on, tone_on) = resolve_finish_browser_title_and_tone(
+        let (title_on, tone_on, src_on) = resolve_finish_browser_title_and_tone(
             &auto_on,
             false,
             false,
@@ -10651,18 +10815,20 @@ mod tests {
         assert_eq!(on_reads, 1, "auto_app_tone=true must read browser title at most once");
         assert_eq!(title_on.as_deref(), Some("Inbox - Gmail - Google Chrome"));
         assert_eq!(tone_on, TonePreset::Polished);
+        assert_eq!(src_on, crate::app_tone::ToneMatchSource::AutoMatch);
 
         // Even with auto_app_tone=true, workspace destination, dictation_only, is_ours (app_name=None), or non-browser apps must read 0 times.
         for (to_ws, dict_only, is_ours, app) in [
             (true, false, false, Some("chrome.exe")),
             (false, true, false, Some("chrome.exe")),
             (false, false, true, None),
+            (false, false, true, Some("chrome.exe")),
             (false, false, false, Some("notepad.exe")),
         ] {
             let mut s = auto_on.clone();
             s.dictation_only = dict_only;
             let mut extra_reads = 0usize;
-            let (title, tone) = resolve_finish_browser_title_and_tone(
+            let (title, tone, _) = resolve_finish_browser_title_and_tone(
                 &s,
                 to_ws,
                 is_ours,
@@ -10937,5 +11103,212 @@ mod tests {
                 PipelineOutcome::Discarded => panic!("unexpected discard"),
             }
         }
+    }
+
+    #[test]
+    fn unified_writing_policy_precedence_preclean_gate_and_merged_vocab_fast_skip() {
+        use crate::app_tone::{AppToneRule, ToneMatchSource, TonePreset};
+        use crate::dictionary::{DictSource, DictionaryEntry};
+        use crate::style_profile::{StyleCategory, StyleLevel, StyleProfileStore};
+
+        let mut store = StyleProfileStore::default();
+        store
+            .add_sample(StyleCategory::Email, "Dear colleague, please find attached.", 100)
+            .unwrap();
+        {
+            let cfg = store.config_for_mut(StyleCategory::Email);
+            cfg.level = StyleLevel::Formal;
+            cfg.keep_contractions = false;
+        }
+        {
+            let cfg = store.config_for_mut(StyleCategory::WorkMessages);
+            cfg.level = StyleLevel::Formal;
+            cfg.keep_contractions = false;
+        }
+
+        let settings = Settings {
+            cleanup: true,
+            auto_app_tone: true,
+            style: crate::storage::Style::Clean,
+            ..Settings::default()
+        };
+
+        // 1. Explicit Outlook -> Casual wins over Email (Formal + writing samples) at BOTH
+        //    LLM prompt (style_prompt_block == None, effective_tone == Casual) and final switches.
+        let outlook_casual_settings = Settings {
+            app_tone_rules: vec![AppToneRule {
+                app: "Outlook".into(),
+                tone: TonePreset::Casual,
+            }],
+            ..settings.clone()
+        };
+        let (_, tone1, src1) = resolve_finish_browser_title_and_tone(
+            &outlook_casual_settings,
+            false,
+            false,
+            Some("OUTLOOK.EXE"),
+            || None,
+        );
+        assert_eq!((tone1, src1), (TonePreset::Casual, ToneMatchSource::ExplicitRule));
+        let policy1 = resolve_writing_policy(
+            &outlook_casual_settings,
+            false,
+            Some("OUTLOOK.EXE"),
+            None,
+            tone1,
+            src1,
+            Some(&store),
+        );
+        assert_eq!(policy1.effective_tone, TonePreset::Casual);
+        assert_eq!(policy1.style_prompt_block, None);
+
+        let out1 = run_dictation_pipeline_with(
+            &outlook_casual_settings,
+            "Hey, we're ready.",
+            tone1,
+            src1,
+            Some("OUTLOOK.EXE"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |input, style_block, _| {
+                assert!(
+                    style_block.is_none(),
+                    "explicit AppToneRule must suppress conflicting Email prompt & samples: {style_block:?}"
+                );
+                Ok(input.to_owned())
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        match out1 {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                // Casual keeps contractions and drops trailing period (overriding Email Formal!).
+                assert_eq!(cleaned, "Hey, we're ready");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 2. Explicit Outlook -> Default suppresses AutoMatch, suppresses custom Email prompts/samples,
+        //    and applies CategoryStyleConfig::default_for(Email) at final switches.
+        let outlook_default_settings = Settings {
+            app_tone_rules: vec![AppToneRule {
+                app: "Outlook".into(),
+                tone: TonePreset::Default,
+            }],
+            ..settings.clone()
+        };
+        let (_, tone2, src2) = resolve_finish_browser_title_and_tone(
+            &outlook_default_settings,
+            false,
+            false,
+            Some("OUTLOOK.EXE"),
+            || None,
+        );
+        assert_eq!((tone2, src2), (TonePreset::Default, ToneMatchSource::ExplicitRule));
+        let out2 = run_dictation_pipeline_with(
+            &outlook_default_settings,
+            "We can't ship until it's verified",
+            tone2,
+            src2,
+            Some("OUTLOOK.EXE"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |input, style_block, _| {
+                assert!(
+                    style_block.is_none(),
+                    "explicit Default rule must suppress custom Email prompt & samples"
+                );
+                Ok(input.to_owned())
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        match out2 {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "We cannot ship until it is verified.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 3. Customized StyleCategory (WorkMessages -> Formal) wins over AutoMatch (Slack -> Casual)
+        //    when no explicit rule exists.
+        let (_, tone3, src3) = resolve_finish_browser_title_and_tone(
+            &settings,
+            false,
+            false,
+            Some("Slack.exe"),
+            || None,
+        );
+        assert_eq!((tone3, src3), (TonePreset::Casual, ToneMatchSource::AutoMatch));
+        let policy3 = resolve_writing_policy(
+            &settings,
+            false,
+            Some("Slack.exe"),
+            None,
+            tone3,
+            src3,
+            Some(&store),
+        );
+        assert_eq!(policy3.effective_tone, TonePreset::Default);
+        assert!(policy3.style_prompt_block.is_some());
+
+        let out3 = run_dictation_pipeline_with(
+            &settings,
+            "We can't ship yet",
+            tone3,
+            src3,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |input, style_block, _| {
+                assert!(style_block.is_some_and(|b| b.contains("Work Messages")));
+                Ok(input.to_owned())
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        match out3 {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert_eq!(cleaned, "We cannot ship yet.");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 4. `should_wait_for_preclean` returns false when auto_recipe or style_prompt_block is active
+        //    (preventing wasted up-to-15s waits and discarded tail LLM calls).
+        let prep = crate::formatting::prepare_dictation("Hello world.", "");
+        assert!(should_wait_for_preclean(&settings, &prep, false, true, 1, "Hello world.", false, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, false, true, 1, "Hello world.", true, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, false, true, 1, "Hello world.", false, true));
+
+        // 5. `is_already_clean_short` honors dictionary-merged `effective_vocab`.
+        let dict_entries = vec![DictionaryEntry {
+            id: 1,
+            wrong: String::new(),
+            right: "Draftr".into(),
+            source: DictSource::Manual,
+            ..DictionaryEntry::default()
+        }];
+        let eff_vocab = merge_effective_vocab("", &dict_entries);
+        assert!(is_already_clean_short(&settings, "Check the build.", &eff_vocab));
+        assert!(!is_already_clean_short(&settings, "Check Draftr now.", &eff_vocab));
     }
 }

@@ -54,6 +54,14 @@ impl TonePreset {
     }
 }
 
+/// How [`resolve_tone_with_source`] determined the active [`TonePreset`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneMatchSource {
+    ExplicitRule,
+    AutoMatch,
+    None,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppToneRule {
     pub app: String,
@@ -236,7 +244,7 @@ fn strip_notification_prefix(mut s: &str) -> &str {
 
 /// Splits a browser window title into trimmed segments across standard title
 /// separators (`" - "`, `" – "`, `" — "`, `" | "`, `" · "`, `" • "`).
-fn split_title_segments(title: &str) -> Vec<&str> {
+pub(crate) fn split_title_segments(title: &str) -> Vec<&str> {
     const SEPS: &[&str] = &[
         " - ",
         " \u{2013} ",
@@ -437,15 +445,30 @@ pub fn resolve_tone_for_target(
     rules: &[AppToneRule],
     auto_enabled: bool,
 ) -> TonePreset {
+    resolve_tone_with_source(app_name, browser_title, rules, auto_enabled).0
+}
+
+/// Resolves both the active [`TonePreset`] and whether it came from an explicit user
+/// [`AppToneRule`], built-in auto-matching, or no match (`ToneMatchSource::None`).
+///
+/// Even an explicit rule with `tone: TonePreset::Default` returns
+/// `(TonePreset::Default, ToneMatchSource::ExplicitRule)` so callers know `AutoMatch`
+/// was explicitly suppressed.
+pub fn resolve_tone_with_source(
+    app_name: &str,
+    browser_title: Option<&str>,
+    rules: &[AppToneRule],
+    auto_enabled: bool,
+) -> (TonePreset, ToneMatchSource) {
     let norm = normalize_app_name(app_name);
     if norm.is_empty() {
-        return TonePreset::Default;
+        return (TonePreset::Default, ToneMatchSource::None);
     }
 
     // Pass 1: exact case-insensitive user rule match.
     for rule in rules {
         if same_app_rule(&norm, &rule.app) {
-            return rule.tone;
+            return (rule.tone, ToneMatchSource::ExplicitRule);
         }
     }
 
@@ -461,27 +484,33 @@ pub fn resolve_tone_for_target(
         }
     }
     if let Some((_, tone)) = best_match {
-        return tone;
+        return (tone, ToneMatchSource::ExplicitRule);
     }
 
     if !auto_enabled {
-        return TonePreset::Default;
+        return (TonePreset::Default, ToneMatchSource::None);
     }
 
     if is_browser_app(app_name) {
-        return browser_title
+        let tone = browser_title
             .map(classify_browser_title)
             .unwrap_or(TonePreset::Default);
+        let source = if tone == TonePreset::Default {
+            ToneMatchSource::None
+        } else {
+            ToneMatchSource::AutoMatch
+        };
+        return (tone, source);
     }
 
     if matches_chat_app(&norm) {
-        TonePreset::Casual
+        (TonePreset::Casual, ToneMatchSource::AutoMatch)
     } else if matches_email_or_docs_app(&norm) {
-        TonePreset::Polished
+        (TonePreset::Polished, ToneMatchSource::AutoMatch)
     } else if matches_code_or_terminal_app(&norm) {
-        TonePreset::Technical
+        (TonePreset::Technical, ToneMatchSource::AutoMatch)
     } else {
-        TonePreset::Default
+        (TonePreset::Default, ToneMatchSource::None)
     }
 }
 
@@ -905,5 +934,50 @@ mod tests {
         assert!(!same_app_rule("Discord", "Slack"));
         assert!(!same_app_rule("", ".exe"));
         assert!(!same_app_rule(".exe", "   .exe"));
+    }
+
+    #[test]
+    fn resolve_tone_with_source_distinguishes_explicit_auto_and_none() {
+        let explicit_default = vec![AppToneRule {
+            app: "Outlook".into(),
+            tone: TonePreset::Default,
+        }];
+        assert_eq!(
+            resolve_tone_with_source("OUTLOOK.EXE", None, &explicit_default, true),
+            (TonePreset::Default, ToneMatchSource::ExplicitRule)
+        );
+        let explicit_casual = vec![AppToneRule {
+            app: "Outlook".into(),
+            tone: TonePreset::Casual,
+        }];
+        assert_eq!(
+            resolve_tone_with_source("OUTLOOK.EXE", None, &explicit_casual, true),
+            (TonePreset::Casual, ToneMatchSource::ExplicitRule)
+        );
+        assert_eq!(
+            resolve_tone_with_source("OUTLOOK.EXE", None, &explicit_casual, false),
+            (TonePreset::Casual, ToneMatchSource::ExplicitRule)
+        );
+        assert_eq!(
+            resolve_tone_with_source("Slack.exe", None, &[], true),
+            (TonePreset::Casual, ToneMatchSource::AutoMatch)
+        );
+        assert_eq!(
+            resolve_tone_with_source(
+                "Google Chrome",
+                Some("Re: GitHub issue - Inbox - Gmail - Google Chrome"),
+                &[],
+                true
+            ),
+            (TonePreset::Polished, ToneMatchSource::AutoMatch)
+        );
+        assert_eq!(
+            resolve_tone_with_source("Notepad.exe", None, &[], true),
+            (TonePreset::Default, ToneMatchSource::None)
+        );
+        assert_eq!(
+            resolve_tone_with_source("Slack.exe", None, &[], false),
+            (TonePreset::Default, ToneMatchSource::None)
+        );
     }
 }
