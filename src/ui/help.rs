@@ -149,8 +149,8 @@ pub fn render_help(
     ui.add_space(12.0);
 
     // 2. Interactive Deep-Link Feature Jump Directory
-    let query = state.search.trim().to_ascii_lowercase();
-    render_feature_jump_directory(ui, p, avail_w, &query, state, actions);
+    let query_tokens = crate::ui::query_tokens(&state.search);
+    render_feature_jump_directory(ui, p, avail_w, &query_tokens, state, actions);
     ui.add_space(12.0);
 
     // 3. Keyboard & Mouse Shortcuts Reference Table + 4. Privacy & Local Architecture Card
@@ -162,7 +162,7 @@ pub fn render_help(
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(left_w);
-                render_shortcuts_reference(ui, p, view, &query);
+                render_shortcuts_reference(ui, p, view, &query_tokens);
             });
             ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(right_w);
@@ -172,7 +172,7 @@ pub fn render_help(
             });
         });
     } else {
-        render_shortcuts_reference(ui, p, view, &query);
+        render_shortcuts_reference(ui, p, view, &query_tokens);
         ui.add_space(12.0);
         render_privacy_architecture_card(ui, p, actions);
         ui.add_space(12.0);
@@ -319,29 +319,29 @@ fn render_quick_start_hero(
     });
 }
 
-fn feature_matches(item: &FeatureJumpItem, query_lower: &str) -> bool {
-    if query_lower.is_empty() {
+fn feature_matches(item: &FeatureJumpItem, query_tokens: &[String]) -> bool {
+    if query_tokens.is_empty() {
         return true;
     }
     let hay = format!(
         "{} {} {} {}",
         item.group, item.title, item.body, item.anchor_id
     )
-    .to_ascii_lowercase();
-    query_lower.split_whitespace().all(|tok| hay.contains(tok))
+    .to_lowercase();
+    query_tokens.iter().all(|tok| hay.contains(tok))
 }
 
 fn render_feature_jump_directory(
     ui: &mut Ui,
     p: &Palette,
     avail_w: f32,
-    query_lower: &str,
+    query_tokens: &[String],
     state: &mut HelpUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let matches: Vec<&FeatureJumpItem> = FEATURE_JUMP_DIRECTORY
         .iter()
-        .filter(|item| feature_matches(item, query_lower))
+        .filter(|item| feature_matches(item, query_tokens))
         .collect();
     let count_badge = format!("{} features", matches.len());
 
@@ -473,7 +473,12 @@ fn render_feature_card(
     );
 }
 
-fn render_shortcuts_reference(ui: &mut Ui, p: &Palette, view: &UiView<'_>, query_lower: &str) {
+fn render_shortcuts_reference(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    query_tokens: &[String],
+) {
     let dictation_key = if view.hotkey_display.is_empty() {
         "Right Ctrl".to_owned()
     } else {
@@ -550,11 +555,11 @@ fn render_shortcuts_reference(ui: &mut Ui, p: &Palette, view: &UiView<'_>, query
     let filtered: Vec<&(String, &'static str, &'static str)> = rows
         .iter()
         .filter(|(k, name, desc)| {
-            if query_lower.is_empty() {
+            if query_tokens.is_empty() {
                 return true;
             }
-            let hay = format!("{k} {name} {desc}").to_ascii_lowercase();
-            query_lower.split_whitespace().all(|tok| hay.contains(tok))
+            let hay = format!("{k} {name} {desc}").to_lowercase();
+            query_tokens.iter().all(|tok| hay.contains(tok))
         })
         .collect();
 
@@ -676,7 +681,6 @@ mod tests {
     use crate::storage::Settings;
     use crate::theme::ThemeId;
     use crate::tour::TourState;
-    use crate::ui::ModelStatusSnapshot;
     use eframe::egui::{pos2, vec2, Event, Modifiers};
 
     fn test_egui_ctx() -> egui::Context {
@@ -735,76 +739,7 @@ mod tests {
         crate::theme::apply(&ctx, &p, 1.0);
 
         let settings = Settings::default();
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
-        let view = UiView {
-            page: Page::Help,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
-            tour_registry: &stores.tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
-        };
+        let view = crate::ui::make_test_view(Page::Help, &settings);
 
         fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match shape {

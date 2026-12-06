@@ -85,16 +85,7 @@ pub struct SnippetContext {
     pub now_local: Option<(i32, u32, u32, u32, u32, u32)>,
 }
 
-/// Detailed result of expanding spoken snippets in an utterance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SnippetResult {
-    pub text: String,
-    pub matched: bool,
-    pub standalone: bool,
-}
-
 /// Extended snippet expansion result including match statistics and optional safe HTML for `CF_HTML` pasting.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnippetExpandResult {
     pub text: String,
@@ -102,7 +93,6 @@ pub struct SnippetExpandResult {
     pub matched: bool,
     pub standalone: bool,
     pub count: u32,
-    pub matched_indices: Vec<usize>,
     pub matched_triggers: Vec<String>,
 }
 
@@ -575,18 +565,19 @@ fn has_allowed_scheme_prefix_raw(url_raw: &str, has_markers: bool, vars: &[Strin
             i += ch.len_utf8();
         }
     }
-    if prefix.len() > 8 || (prefix.len() == 8 && has_more_after_8) {
-        if prefix[..8].eq_ignore_ascii_case("https://") {
-            return true;
-        }
+    if (prefix.len() > 8 || (prefix.len() == 8 && has_more_after_8))
+        && prefix
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        return true;
     }
-    if prefix.len() > 7 || (prefix.len() == 7 && has_more_after_8) {
-        if prefix.is_char_boundary(7)
-            && (prefix[..7].eq_ignore_ascii_case("http://")
-                || prefix[..7].eq_ignore_ascii_case("mailto:"))
-        {
-            return true;
-        }
+    if (prefix.len() > 7 || (prefix.len() == 7 && has_more_after_8))
+        && prefix
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://") || s.eq_ignore_ascii_case("mailto:"))
+    {
+        return true;
     }
     false
 }
@@ -936,6 +927,7 @@ fn render_inline_slice(
     }
 }
 
+#[cfg(test)]
 fn render_inline_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     render_inline_slice(s, true, false, &[], &[], &mut out);
@@ -1069,6 +1061,7 @@ fn render_rich_html_snippet(template: &str, ctx: Option<&SnippetContext>, out: &
 ///
 /// All raw HTML characters (`&`, `<`, `>`, `"`, `'`) are escaped before formatting, and links
 /// are restricted strictly to `http://`, `https://`, and `mailto:` schemes.
+#[cfg(test)]
 pub fn markdown_to_simple_html(md: &str) -> String {
     if md.is_empty() {
         return String::new();
@@ -1127,26 +1120,6 @@ fn compile_trigger_regex(trigger: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
-/// Expands spoken snippet triggers inside `text` deterministically, returning both whether
-/// any snippet matched and whether the entire utterance was a single standalone trigger.
-///
-/// - Matches enabled triggers case-insensitively on whole-phrase boundaries (allowing whitespace or
-///   hyphens between multi-word trigger tokens).
-/// - Resolves overlapping triggers longest-first (tie-breaking by slice order).
-/// - Performs a single non-recursive pass so expansions never re-trigger snippets.
-/// - Strips automatic ASR trailing periods/commas on standalone triggers
-///   (e.g. `"my email."` or `"my email ."` -> `"cam@example.com"`), and preserves inline
-///   trailing punctuation unless the expansion is multiline or already ends with terminal
-///   punctuation.
-pub fn expand_snippets_detailed(text: &str, snippets: &[Snippet]) -> SnippetResult {
-    let res = expand_with_stats(text, snippets, None);
-    SnippetResult {
-        text: res.text,
-        matched: res.matched,
-        standalone: res.standalone,
-    }
-}
-
 /// Returns `true` when `template` contains an actual `{{clipboard}}` variable token
 /// (case-insensitive, respecting literal `{{` before `{{clipboard}}`).
 pub fn template_uses_clipboard(template: &str) -> bool {
@@ -1181,7 +1154,7 @@ pub fn text_may_trigger_clipboard_snippet(text: &str, snippets: &[Snippet]) -> b
 
 /// Expands enabled spoken snippet triggers inside `text`, optionally resolving dynamic template
 /// variables (`{{date}}`, `{{clipboard}}`, etc.) using `ctx`, returning match counts, matched
-/// snippet indices, and safe HTML when any matched snippet uses [`SnippetFormat::RichHtml`].
+/// snippet triggers, and safe HTML when any matched snippet uses [`SnippetFormat::RichHtml`].
 pub fn expand_with_stats(
     text: &str,
     snippets: &[Snippet],
@@ -1194,16 +1167,14 @@ pub fn expand_with_stats(
             matched: false,
             standalone: false,
             count: 0,
-            matched_indices: Vec::new(),
             matched_triggers: Vec::new(),
         };
     }
 
     // Collect valid, enabled snippets and sort longest trigger first (stable sort keeps original order on ties).
-    let mut ordered: Vec<(usize, usize, &str, &Snippet)> = snippets
+    let mut ordered: Vec<(usize, &str, &Snippet)> = snippets
         .iter()
-        .enumerate()
-        .filter_map(|(idx, s)| {
+        .filter_map(|s| {
             if !s.enabled {
                 return None;
             }
@@ -1221,7 +1192,7 @@ pub fn expand_with_stats(
                 return None;
             }
             let norm_len = char_sum + token_count.saturating_sub(1);
-            Some((norm_len, idx, trigger, s))
+            Some((norm_len, trigger, s))
         })
         .collect();
 
@@ -1232,7 +1203,6 @@ pub fn expand_with_stats(
             matched: false,
             standalone: false,
             count: 0,
-            matched_indices: Vec::new(),
             matched_triggers: Vec::new(),
         };
     }
@@ -1242,8 +1212,8 @@ pub fn expand_with_stats(
     let protected = crate::formatting::collect_protected_ranges(text);
 
     // Find all non-overlapping matches against the original text, longest trigger first.
-    let mut matches: Vec<(usize, usize, usize, &Snippet)> = Vec::new();
-    for &(_, idx, trigger, snippet) in &ordered {
+    let mut matches: Vec<(usize, usize, &Snippet)> = Vec::new();
+    for &(_, trigger, snippet) in &ordered {
         let Some(re) = compile_trigger_regex(trigger) else {
             continue;
         };
@@ -1256,9 +1226,9 @@ pub fn expand_with_stats(
             }
             let overlaps = matches
                 .iter()
-                .any(|&(ms, me, _, _)| start < me && end > ms);
+                .any(|&(ms, me, _)| start < me && end > ms);
             if !overlaps {
-                matches.push((start, end, idx, snippet));
+                matches.push((start, end, snippet));
             }
         }
     }
@@ -1270,12 +1240,11 @@ pub fn expand_with_stats(
             matched: false,
             standalone: false,
             count: 0,
-            matched_indices: Vec::new(),
             matched_triggers: Vec::new(),
         };
     }
 
-    matches.sort_by_key(|&(start, _, _, _)| start);
+    matches.sort_by_key(|&(start, _, _)| start);
 
     let resolve_expansion = |snippet: &Snippet| -> String {
         match ctx {
@@ -1286,7 +1255,7 @@ pub fn expand_with_stats(
 
     // Check if the entire utterance is a single standalone trigger (plus optional ASR trailing `.`/`,`).
     if matches.len() == 1 {
-        let (start, end, idx, snippet) = matches[0];
+        let (start, end, snippet) = matches[0];
         let expansion = resolve_expansion(snippet);
         let before = &text[..start];
         let after = &text[end..];
@@ -1325,7 +1294,6 @@ pub fn expand_with_stats(
                 matched: true,
                 standalone: true,
                 count: 1,
-                matched_indices: vec![idx],
                 matched_triggers: vec![snippet.trigger.clone()],
             };
         }
@@ -1355,7 +1323,6 @@ pub fn expand_with_stats(
                 matched: true,
                 standalone: true,
                 count: 1,
-                matched_indices: vec![idx],
                 matched_triggers: vec![snippet.trigger.clone()],
             };
         }
@@ -1370,17 +1337,16 @@ pub fn expand_with_stats(
     let may_emit_rich_html = text.len() <= MAX_HTML_INPUT_BYTES
         && ordered
             .iter()
-            .any(|(_, _, _, s)| s.format == SnippetFormat::RichHtml);
+            .any(|(_, _, s)| s.format == SnippetFormat::RichHtml);
 
     let mut out = String::with_capacity(text.len() + 32);
     let mut cursor = 0usize;
-    let mut matched_indices = Vec::with_capacity(matches.len());
     let mut matched_triggers = Vec::with_capacity(matches.len());
     let mut any_rich_html = false;
     let mut html_segments: Vec<HtmlSegment<'_>> = Vec::new();
     let mut html_input_bytes = 0usize;
 
-    for (start, end, idx, snippet) in matches {
+    for (start, end, snippet) in matches {
         if start < cursor {
             continue;
         }
@@ -1388,7 +1354,6 @@ pub fn expand_with_stats(
         if snippet.format == SnippetFormat::RichHtml {
             any_rich_html = true;
         }
-        matched_indices.push(idx);
         matched_triggers.push(snippet.trigger.clone());
         let plain_before = &text[cursor..start];
         out.push_str(plain_before);
@@ -1456,14 +1421,13 @@ pub fn expand_with_stats(
             }
             h
         });
-    let count = matched_indices.len() as u32;
+    let count = matched_triggers.len() as u32;
     SnippetExpandResult {
         text: out,
         html,
         matched: true,
         standalone: false,
         count,
-        matched_indices,
         matched_triggers,
     }
 }
@@ -1661,23 +1625,15 @@ mod tests {
         ];
 
         // Space before trailing punctuation on standalone triggers strips space + punctuation cleanly.
-        let email_res = expand_snippets_detailed("my email .", &snippets);
+        let email_res = expand_with_stats("my email .", &snippets, None);
         assert_eq!(
-            email_res,
-            SnippetResult {
-                text: "cam@example.com".into(),
-                matched: true,
-                standalone: true,
-            }
+            (&email_res.text, email_res.matched, email_res.standalone),
+            (&"cam@example.com".to_owned(), true, true)
         );
-        let sig_res = expand_snippets_detailed("my sig !", &snippets);
+        let sig_res = expand_with_stats("my sig !", &snippets, None);
         assert_eq!(
-            sig_res,
-            SnippetResult {
-                text: "Best regards,\nCam".into(),
-                matched: true,
-                standalone: true,
-            }
+            (&sig_res.text, sig_res.matched, sig_res.standalone),
+            (&"Best regards,\nCam".to_owned(), true, true)
         );
         // Trailing whitespace after stripped punctuation is still preserved.
         assert_eq!(
@@ -1690,14 +1646,10 @@ mod tests {
         );
 
         // Hyphenated spoken trigger matches multi-word trigger.
-        let follow_res = expand_snippets_detailed("Send a follow-up tomorrow.", &snippets);
+        let follow_res = expand_with_stats("Send a follow-up tomorrow.", &snippets, None);
         assert_eq!(
-            follow_res,
-            SnippetResult {
-                text: "Send a follow-up action item tomorrow.".into(),
-                matched: true,
-                standalone: false,
-            }
+            (&follow_res.text, follow_res.matched, follow_res.standalone),
+            (&"Send a follow-up action item tomorrow.".to_owned(), true, false)
         );
 
         // Internal whitespace normalized in validate_snippet and triggers_equal handles whitespace + Unicode case.
@@ -1710,34 +1662,22 @@ mod tests {
 
         // Non-standalone utterance whose expanded text happens to equal another snippet's expansion
         // MUST report standalone == false (avoiding false AI-cleanup skip).
-        let collision_res = expand_snippets_detailed("greet world", &snippets);
+        let collision_res = expand_with_stats("greet world", &snippets, None);
         assert_eq!(
-            collision_res,
-            SnippetResult {
-                text: "hello world".into(),
-                matched: true,
-                standalone: false,
-            }
+            (&collision_res.text, collision_res.matched, collision_res.standalone),
+            (&"hello world".to_owned(), true, false)
         );
 
         // Inline multiline and URL snippets expand with standalone == false (staying post-Ollama).
-        let inline_sig = expand_snippets_detailed("Thanks for the update. my sig !", &snippets);
+        let inline_sig = expand_with_stats("Thanks for the update. my sig !", &snippets, None);
         assert_eq!(
-            inline_sig,
-            SnippetResult {
-                text: "Thanks for the update. Best regards,\nCam".into(),
-                matched: true,
-                standalone: false,
-            }
+            (&inline_sig.text, inline_sig.matched, inline_sig.standalone),
+            (&"Thanks for the update. Best regards,\nCam".to_owned(), true, false)
         );
-        let inline_url = expand_snippets_detailed("Join via zoom link now.", &snippets);
+        let inline_url = expand_with_stats("Join via zoom link now.", &snippets, None);
         assert_eq!(
-            inline_url,
-            SnippetResult {
-                text: "Join via https://zoom.us/j/12345 now.".into(),
-                matched: true,
-                standalone: false,
-            }
+            (&inline_url.text, inline_url.matched, inline_url.standalone),
+            (&"Join via https://zoom.us/j/12345 now.".to_owned(), true, false)
         );
     }
 
@@ -1831,7 +1771,7 @@ mod tests {
         assert!(res.matched);
         assert!(!res.standalone);
         assert_eq!(res.count, 2);
-        assert_eq!(res.matched_indices, vec![0, 1]);
+        assert_eq!(res.matched_triggers, vec!["book call", "my sig"]);
         assert!(res.text.contains("2026-12-01"));
         let html = res.html.expect("RichHtml snippet must produce safe HTML");
         assert!(html.contains("<strong>Book a call:</strong>"));
@@ -1998,6 +1938,27 @@ mod tests {
         assert!(!split_html.contains("<script>"));
         assert!(split_html.contains("&lt;script&gt;"));
 
+        // Multi-byte UTF-8 inputs straddling byte 7 / byte 8 in [Docs]({{clipboard}}) and
+        // [Docs](日本語{{clipboard}}) must not panic on UTF-8 char boundaries.
+        let mut rich_jp_prefix = validate_snippet("jp link", "[Docs](日本語{{clipboard}})").unwrap();
+        rich_jp_prefix.format = SnippetFormat::RichHtml;
+        for sample in ["日本語test", "café_aé", "éééé", "aéééé"] {
+            let ctx_utf8 = SnippetContext {
+                clipboard: Some(sample.into()),
+                ..Default::default()
+            };
+            let res_plain_link =
+                expand_with_stats("clip link", std::slice::from_ref(&rich_link), Some(&ctx_utf8));
+            let html_plain = res_plain_link.html.expect("RichHtml emits escaped link text");
+            assert!(!html_plain.contains("<a "), "non-http UTF-8 URL must not link: {html_plain}");
+            assert!(html_plain.contains(sample), "escaped sample preserved: {html_plain}");
+
+            let res_jp = expand_with_stats("jp link", std::slice::from_ref(&rich_jp_prefix), Some(&ctx_utf8));
+            let html_jp = res_jp.html.expect("RichHtml emits escaped link text");
+            assert!(!html_jp.contains("<a "));
+            assert!(html_jp.contains("日本語"));
+        }
+
         // Legacy SnippetFormat::Markdown alone MUST return html: None.
         let md_only = expand_with_stats("legacy md", &[legacy_md.clone()], None);
         assert!(md_only.matched);
@@ -2140,12 +2101,12 @@ mod tests {
         assert!(triggers_equal("follow - up", "follow-up"));
 
         let hyphen_snippet = validate_snippet("follow-up", "action item").unwrap();
-        let res_space = expand_with_stats("Send a follow up tomorrow.", &[hyphen_snippet.clone()], None);
+        let res_space = expand_with_stats("Send a follow up tomorrow.", std::slice::from_ref(&hyphen_snippet), None);
         assert!(res_space.matched);
         assert_eq!(res_space.text, "Send a action item tomorrow.");
         assert_eq!(res_space.matched_triggers, vec!["follow-up"]);
 
-        let res_hyphen = expand_with_stats("follow-up.", &[hyphen_snippet.clone()], None);
+        let res_hyphen = expand_with_stats("follow-up.", std::slice::from_ref(&hyphen_snippet), None);
         assert!(res_hyphen.matched);
         assert!(res_hyphen.standalone);
         assert_eq!(res_hyphen.text, "action item");
@@ -2161,7 +2122,7 @@ mod tests {
             "Edit src/sig/mod.rs today.",
         ];
         for case in protected_cases {
-            let r = expand_with_stats(case, &[sig.clone()], None);
+            let r = expand_with_stats(case, std::slice::from_ref(&sig), None);
             assert!(!r.matched, "protected span must skip expansion for: {case}");
             assert_eq!(r.text, case);
             assert!(r.matched_triggers.is_empty());

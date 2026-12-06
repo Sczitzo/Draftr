@@ -77,11 +77,7 @@ pub fn filter_and_sort_dictionary<'a>(
     only_starred: bool,
     sort: DictionarySort,
 ) -> Vec<&'a DictionaryEntry> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = crate::ui::query_tokens(query);
 
     let mut keyed: Vec<(&'a DictionaryEntry, String, String)> = entries
         .iter()
@@ -132,11 +128,7 @@ pub fn filter_and_sort_dictionary<'a>(
 
 /// Filter voice snippets by tokenized search over trigger, expansion, and category.
 pub fn filter_snippets<'a>(snippets: &'a [Snippet], query: &str) -> Vec<(usize, &'a Snippet)> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = crate::ui::query_tokens(query);
 
     snippets
         .iter()
@@ -673,10 +665,10 @@ fn append_rich_inline_spans(
 
     while i < line.len() {
         let rest = &line[i..];
-        if rest.starts_with('[') {
-            if let Some(close_br_rel) = rest[1..].find(']') {
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some(close_br_rel) = after_open.find(']') {
                 let label_end = i + 1 + close_br_rel;
-                let label = &line[i + 1..label_end];
+                let label = &after_open[..close_br_rel];
                 if !label.is_empty()
                     && !label.contains('[')
                     && line.get(label_end + 1..).is_some_and(|s| s.starts_with('('))
@@ -699,10 +691,13 @@ fn append_rich_inline_spans(
                     }
                     if let Some(end_idx) = url_end {
                         let url = &line[url_start..end_idx];
-                        let scheme_ok = (url.len() > 8 && url[..8].eq_ignore_ascii_case("https://"))
+                        let scheme_ok = (url.len() > 8
+                            && url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
                             || (url.len() > 7
-                                && (url[..7].eq_ignore_ascii_case("http://")
-                                    || url[..7].eq_ignore_ascii_case("mailto:")));
+                                && url.get(..7).is_some_and(|p| {
+                                    p.eq_ignore_ascii_case("http://")
+                                        || p.eq_ignore_ascii_case("mailto:")
+                                }));
                         if scheme_ok && !url.chars().any(|c| c.is_whitespace() || c.is_control()) {
                             flush_plain(job, plain_start, i);
                             job.append(label, 0.0, link_fmt.clone());
@@ -713,11 +708,11 @@ fn append_rich_inline_spans(
                     }
                 }
             }
-        } else if rest.starts_with("***") {
-            if let Some(end_rel) = rest[3..].find("***") {
+        } else if let Some(after_stars) = rest.strip_prefix("***") {
+            if let Some(end_rel) = after_stars.find("***") {
                 if end_rel > 0 {
                     flush_plain(job, plain_start, i);
-                    job.append(&rest[3..3 + end_rel], 0.0, bold_italic_fmt.clone());
+                    job.append(&after_stars[..end_rel], 0.0, bold_italic_fmt.clone());
                     i += 3 + end_rel + 3;
                     plain_start = i;
                     continue;
@@ -726,11 +721,11 @@ fn append_rich_inline_spans(
             let run_end = rest.find(|c| c != '*').unwrap_or(rest.len());
             i += run_end;
             continue;
-        } else if rest.starts_with("**") {
-            if let Some(end_rel) = rest[2..].find("**") {
+        } else if let Some(after_stars) = rest.strip_prefix("**") {
+            if let Some(end_rel) = after_stars.find("**") {
                 if end_rel > 0 {
                     flush_plain(job, plain_start, i);
-                    job.append(&rest[2..2 + end_rel], 0.0, bold_fmt.clone());
+                    job.append(&after_stars[..end_rel], 0.0, bold_fmt.clone());
                     i += 2 + end_rel + 2;
                     plain_start = i;
                     continue;
@@ -739,11 +734,11 @@ fn append_rich_inline_spans(
             let run_end = rest.find(|c| c != '*').unwrap_or(rest.len());
             i += run_end;
             continue;
-        } else if rest.starts_with('*') {
-            if let Some(end_rel) = rest[1..].find('*') {
+        } else if let Some(after_star) = rest.strip_prefix('*') {
+            if let Some(end_rel) = after_star.find('*') {
                 if end_rel > 0 {
                     flush_plain(job, plain_start, i);
-                    job.append(&rest[1..1 + end_rel], 0.0, italic_fmt.clone());
+                    job.append(&after_star[..end_rel], 0.0, italic_fmt.clone());
                     i += 1 + end_rel + 1;
                     plain_start = i;
                     continue;
@@ -3222,15 +3217,12 @@ fn find_importable_history_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Page, Snap};
+    use crate::app::Page;
     use crate::dictionary::{AutoLearnSuggestion, DictSource, DictionaryEntry, DictionaryStore};
-    use crate::engine::{EngineState, FileImportSnapshot, Phase};
     use crate::storage::Settings;
     use crate::style_profile::{StyleCategory, StyleLevel};
     use crate::theme::ThemeId;
-    use crate::ui::{test_stores, HistoryStatsView, ModelStatusSnapshot};
-    use crate::updater::UpdateSnapshot;
-    use std::collections::VecDeque;
+    use crate::ui::{make_test_view, test_stores};
 
     fn linearize_channel(c: u8) -> f64 {
         let s = f64::from(c) / 255.0;
@@ -3558,24 +3550,6 @@ mod tests {
         ctx.set_fonts(fonts);
         let p = ThemeId::BlueprintPaper.palette();
         let settings = Settings::default();
-        let snap = Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: "Ready".into(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
 
         let mut dict_store = DictionaryStore::default();
@@ -3601,56 +3575,10 @@ mod tests {
             tour_registry.begin_frame();
             let mut actions = Vec::new();
             let view = UiView {
-                page: Page::Transforms,
-                settings: &settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
                 time_secs: 1.0,
                 dictionary: &dict_store,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..make_test_view(Page::Transforms, &settings)
             };
 
             let _ = ctx.run(
@@ -3698,56 +3626,10 @@ mod tests {
         tour_registry.begin_frame();
         let mut actions = Vec::new();
         let view = UiView {
-            page: Page::Dictionary,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
             time_secs: 2.0,
             dictionary: &dict_store,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..make_test_view(Page::Dictionary, &settings)
         };
         let _ = ctx.run(
             egui::RawInput {
@@ -3818,24 +3700,6 @@ mod tests {
         }
         ctx.set_fonts(fonts);
         let p = ThemeId::ClassicBlueprint.palette();
-        let snap = Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: "Ready".into(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
 
         // Test helper to run render_style_for_test and collect texts + actions.
@@ -3847,56 +3711,10 @@ mod tests {
             tour_registry.begin_frame();
             let mut actions = Vec::new();
             let view = UiView {
-                page: Page::Settings,
-                settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
                 time_secs: 1.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
                 style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..make_test_view(Page::Settings, settings)
             };
             let out = ctx.run(
                 egui::RawInput {
@@ -4309,56 +4127,11 @@ mod tests {
         };
         let mut hist_actions = Vec::new();
         let hist_view = UiView {
-            page: Page::Settings,
-            settings: &clean_settings_hist,
-            snap: &snap,
-            levels: &levels,
             history: &sample_history,
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
             time_secs: 1.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
             style_profile: &empty_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..make_test_view(Page::Settings, &clean_settings_hist)
         };
         let hist_out = ctx.run(
             egui::RawInput {
@@ -4420,24 +4193,6 @@ mod tests {
         }
         ctx.set_fonts(fonts);
         let p = ThemeId::ClassicBlueprint.palette();
-        let snap = Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: "Ready".into(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
 
         let run_dict = |settings: &Settings,
@@ -4448,56 +4203,10 @@ mod tests {
             tour_registry.begin_frame();
             let mut actions = Vec::new();
             let view = UiView {
-                page: Page::Dictionary,
-                settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
                 time_secs: 1.0,
                 dictionary: dict_store,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..make_test_view(Page::Dictionary, settings)
             };
             let out = ctx.run(
                 egui::RawInput {
@@ -4729,24 +4438,6 @@ mod tests {
         }
         ctx.set_fonts(fonts);
         let p = ThemeId::BlueprintPaper.palette();
-        let snap = Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: "Ready".into(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
 
         let run_snip = |settings: &Settings,
@@ -4756,56 +4447,9 @@ mod tests {
             tour_registry.begin_frame();
             let mut actions = Vec::new();
             let view = UiView {
-                page: Page::Dictionary,
-                settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
                 time_secs: 1.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..make_test_view(Page::Dictionary, settings)
             };
             let out = ctx.run(
                 egui::RawInput {
@@ -5027,76 +4671,11 @@ mod tests {
         ctx.set_fonts(fonts);
         let p = ThemeId::ClassicBlueprint.palette();
         let settings = Settings::default();
-        let snap = Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: "Ready".into(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
         let view = UiView {
-            page: Page::Dictionary,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
             time_secs: 1.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..make_test_view(Page::Dictionary, &settings)
         };
 
         for tab in [DictionaryTab::Dictionary, DictionaryTab::Snippets] {
@@ -5130,5 +4709,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rich_snippet_preview_handles_multibyte_utf8_urls_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+
+        let cases = [
+            "[label](日本語foo)",
+            "[label](éééé)",
+            "[label](https://日本語)",
+            "[ok](https://example.com/path)",
+        ];
+        for sample in cases {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(600.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_rich_snippet_preview(ui, &p, sample);
+                    });
+                },
+            );
+        }
+
+        let mut job = egui::text::LayoutJob::default();
+        let fmt = egui::TextFormat::simple(egui::FontId::proportional(12.5), p.fg);
+        append_rich_inline_spans("[label](日本語foo) and [label](éééé)", &mut job, &fmt, &fmt, &fmt, &fmt, &fmt);
+        assert!(job.text.contains("[label](日本語foo)"));
+        assert!(job.text.contains("[label](éééé)"));
     }
 }

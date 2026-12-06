@@ -2031,10 +2031,12 @@ mod tests {
         assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
 
         let dir = temp_data_dir("snippet-cap");
-        let mut seeded = Settings::default();
-        seeded.snippets = (0..snippets::MAX_SNIPPETS)
-            .map(|i| snippets::validate_snippet(&format!("trig{i}"), "body").unwrap())
-            .collect();
+        let seeded = Settings {
+            snippets: (0..snippets::MAX_SNIPPETS)
+                .map(|i| snippets::validate_snippet(&format!("trig{i}"), "body").unwrap())
+                .collect(),
+            ..Default::default()
+        };
         save_settings_in(&dir, &seeded).unwrap();
 
         let ctx = AutomationContext::for_dir(dir.clone(), Some(true));

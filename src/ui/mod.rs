@@ -792,9 +792,111 @@ impl Default for TestUiStores {
 }
 
 #[cfg(test)]
+struct TestUiViewDefaults {
+    snap: Snap,
+    levels: VecDeque<f32>,
+    history_stats: HistoryStatsView,
+    model_status: ModelStatusSnapshot,
+    update_status: crate::updater::UpdateSnapshot,
+    file_import: crate::engine::FileImportSnapshot,
+}
+
+#[cfg(test)]
+fn test_view_defaults() -> &'static TestUiViewDefaults {
+    static DEFAULTS: std::sync::OnceLock<TestUiViewDefaults> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| TestUiViewDefaults {
+        snap: Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        },
+        levels: VecDeque::new(),
+        history_stats: HistoryStatsView::default(),
+        model_status: ModelStatusSnapshot::default(),
+        update_status: crate::updater::UpdateSnapshot::default(),
+        file_import: crate::engine::FileImportSnapshot::default(),
+    })
+}
+
+/// Construct a default `UiView` for unit tests; override fields with struct update syntax.
+#[cfg(test)]
+pub(crate) fn make_test_view<'a>(page: Page, settings: &'a Settings) -> UiView<'a> {
+    let d = test_view_defaults();
+    let stores = test_stores();
+    UiView {
+        page,
+        settings,
+        snap: &d.snap,
+        levels: &d.levels,
+        history: &[],
+        history_stats: &d.history_stats,
+        favorites: &[],
+        vocab_suggestions: &[],
+        models: &[],
+        ollama_available: false,
+        mics: &[],
+        model_status: &d.model_status,
+        update_status: &d.update_status,
+        api_keys_present: (false, false, false),
+        elevenlabs_key_present: false,
+        hotkey_display: "Right Ctrl",
+        hotkey_parts: &[],
+        demo_recording: false,
+        demo_score_tooltip: false,
+        retained: &[],
+        clipboard_recovery: false,
+        assistant_reply: None,
+        assistant_speaking: false,
+        meeting_active: false,
+        file_import: &d.file_import,
+        toast: None,
+        time_secs: 0.0,
+        dictionary: &stores.dictionary,
+        folders: &stores.folders,
+        scratchpad: &stores.scratchpad,
+        tasks_store: &stores.tasks_store,
+        unified_tasks: &stores.unified_tasks,
+        transforms: &stores.transforms,
+        transform_run: &stores.transform_run,
+        style_profile: &stores.style_profile,
+        insights_report: &stores.insights_report,
+        voice_profile: &stores.voice_profile,
+        voice_profile_cache: &stores.voice_profile_cache,
+        meeting_templates: &stores.meeting_templates,
+        meeting_skills: &stores.meeting_skills,
+        meeting_qa: &stores.meeting_qa,
+        local_llm_status: &stores.local_llm_status,
+        installed_local_llm_ids: &stores.installed_local_llm_ids,
+        vibe_stats: &stores.vibe_stats,
+        active_call: None,
+        tour_registry: &stores.tour_registry,
+        checklist: &stores.checklist,
+        mic_quiz: &stores.mic_quiz,
+        stacked_in_flight: 0,
+        deeplink_os_registered: false,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_stores() -> &'static TestUiStores {
     static STORES: std::sync::OnceLock<TestUiStores> = std::sync::OnceLock::new();
     STORES.get_or_init(TestUiStores::default)
+}
+
+/// Tokenize a UI search/filter query into trimmed lowercase non-empty terms.
+pub(crate) fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 /// Actions emitted by UI screens and handled by `DraftrApp`.
@@ -1266,8 +1368,29 @@ pub(crate) fn provider_warning(
 
 #[cfg(test)]
 mod tests {
-    use super::{provider_warning, SettingsSection};
-    use crate::storage::PromptProvider;
+    use super::{make_test_view, provider_warning, query_tokens, SettingsSection};
+    use crate::app::Page;
+    use crate::storage::{PromptProvider, Settings};
+
+    #[test]
+    fn query_tokens_splits_trims_and_lowercases() {
+        assert!(query_tokens("   \t\n  ").is_empty());
+        assert_eq!(
+            query_tokens("  Quick   JUMP\tShortcuts "),
+            vec!["quick", "jump", "shortcuts"]
+        );
+        assert_eq!(query_tokens("CAFÉ  Ünicode"), vec!["café", "ünicode"]);
+    }
+
+    #[test]
+    fn make_test_view_populates_defaults_for_page_and_settings() {
+        let settings = Settings::default();
+        let view = make_test_view(Page::Help, &settings);
+        assert_eq!(view.page, Page::Help);
+        assert_eq!(view.hotkey_display, "Right Ctrl");
+        assert!(!view.ollama_available);
+        assert_eq!(view.stacked_in_flight, 0);
+    }
 
     #[test]
     fn provider_warning_flags_disabled_cloud_and_missing_env_keys() {

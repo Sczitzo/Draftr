@@ -1631,7 +1631,7 @@ mod tests {
 
         // Word-boundary truncation inside a long multi-word hint straddling 500 chars.
         let prefix = "Alpha";
-        let words: Vec<&str> = std::iter::repeat("kubernetes").take(60).collect();
+        let words: Vec<&str> = std::iter::repeat_n("kubernetes", 60).collect();
         let multi_word_vocab = format!("{prefix}, {}", words.join(" "));
         let bounded_words = bounded_whisper_prompt(&multi_word_vocab);
         assert!(bounded_words.chars().count() <= 500);

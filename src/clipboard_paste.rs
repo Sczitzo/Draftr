@@ -147,7 +147,6 @@ static PENDING: Mutex<Option<PendingRecovery>> = Mutex::new(None);
 static OWNER: Mutex<Option<OwnerState>> = Mutex::new(None);
 static PRIVACY_FORMATS: OnceLock<Option<[u32; 3]>> = OnceLock::new();
 static CF_HTML_FORMAT: OnceLock<Option<u32>> = OnceLock::new();
-#[allow(dead_code)]
 static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn cf_html_format() -> Option<u32> {
@@ -2158,28 +2157,28 @@ fn is_pid_autolearn_denylisted(pid: u32) -> bool {
     };
 
     if pid == 0 {
-        return false;
+        return true;
     }
     unsafe {
         let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if proc.is_null() {
-            return false;
+            return true;
         }
         let mut path = vec![0u16; 4096];
         let mut length = path.len() as u32;
         let ok = QueryFullProcessImageNameW(proc, 0, path.as_mut_ptr(), &mut length) != 0;
         CloseHandle(proc);
         if !ok || length == 0 {
-            return false;
+            return true;
         }
-        String::from_utf16(&path[..length as usize])
-            .ok()
-            .is_some_and(|p| is_autolearn_denylisted_exe(&p))
+        let Ok(p) = String::from_utf16(&path[..length as usize]) else {
+            return true;
+        };
+        is_autolearn_denylisted_exe(&p)
     }
 }
 
 /// Fail-closed check: returns `true` if `pid` is elevated (admin) or cannot be inspected.
-#[allow(dead_code)]
 fn is_target_elevated_or_unreadable(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
@@ -2217,7 +2216,6 @@ fn is_target_elevated_or_unreadable(pid: u32) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn is_foreground_still_target(target: Target) -> bool {
     if target.window == 0 {
         return false;
@@ -2467,7 +2465,7 @@ fn read_focused_uia_probe(target: Target, expected_runtime_id: &[i32]) -> UiaPro
 
 /// Extracts a bounded slice from `field_text` aligned around `pasted` so post-paste
 /// edit diffing works cleanly even inside multi-paragraph editors in `O(N)` time.
-#[allow(dead_code)]
+#[cfg(test)]
 fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String> {
     extract_relevant_edit_window_with(pasted, field_text, false)
 }
@@ -2635,7 +2633,6 @@ fn extract_relevant_edit_window_with(
 /// that probes the focused UIA element at `t + 6s` and `t + 12s`, aborts immediately if focus,
 /// process, password state, or `RuntimeId` changes, and invokes `on_candidates` with any
 /// `dictionary::extract_edit_candidates` matches.
-#[allow(dead_code)]
 pub fn spawn_post_paste_edit_observer<F>(
     target: Target,
     pasted_text: String,
@@ -3821,6 +3818,14 @@ mod tests {
                 "unexpectedly denylisted: {allowed}"
             );
         }
+        assert!(
+            is_pid_autolearn_denylisted(0),
+            "pid 0 must fail closed as unreadable/denylisted"
+        );
+        assert!(
+            !is_pid_autolearn_denylisted(std::process::id()),
+            "current non-denylisted process should not be denylisted"
+        );
     }
 
     #[test]

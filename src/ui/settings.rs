@@ -175,18 +175,19 @@ pub(crate) fn writing_settings_visible(section: SettingsSection, dictation_only:
 }
 
 fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: bool) -> bool {
-    if query_lower.is_empty() {
+    let tokens = crate::ui::query_tokens(query_lower);
+    if tokens.is_empty() {
         return true;
     }
-    let label = section.label().to_ascii_lowercase();
-    let keywords = section.keywords().to_ascii_lowercase();
+    let label = section.label().to_lowercase();
+    let keywords = section.keywords().to_lowercase();
     let writing_keywords = if section == SettingsSection::VoiceAi && !dictation_only {
         "writing preferences tone & style style dictation tone compare your own text explore five ai rewrites generate all five presets fine-tune lowercase first letter lowercase start drop final period drop trailing period keep contractions filler words auto cleanup level app exceptions auto-match by app app tone casual polished technical very casual excited writing samples saved samples formatting rules context personal work email code"
     } else {
         ""
     };
-    query_lower
-        .split_whitespace()
+    tokens
+        .iter()
         .all(|tok| label.contains(tok) || keywords.contains(tok) || writing_keywords.contains(tok))
 }
 
@@ -6149,10 +6150,6 @@ mod tests {
 
     #[test]
     fn tone_comparison_input_generates_only_for_valid_text_and_can_cancel() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
-
         fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
@@ -6175,76 +6172,7 @@ mod tests {
         ctx.set_fonts(fonts.clone());
         let palette = ThemeId::CadSlate.palette();
         let settings = Settings::default();
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
-        let view = UiView {
-            page: Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
-            tour_registry: &stores.tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
-        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
         let frame = |state: &mut StyleUiState, events| {
             let mut actions = Vec::new();
             let output = ctx.run(
@@ -6334,74 +6262,10 @@ mod tests {
             local_model: "qwen3.5:4b".into(),
             ..Settings::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
             models: &models,
             ollama_available: true,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &crate::ui::test_stores().dictionary,
-            folders: &crate::ui::test_stores().folders,
-            scratchpad: &crate::ui::test_stores().scratchpad,
-            tasks_store: &crate::ui::test_stores().tasks_store,
-            unified_tasks: &crate::ui::test_stores().unified_tasks,
-            transforms: &crate::ui::test_stores().transforms,
-            transform_run: &crate::ui::test_stores().transform_run,
-            style_profile: &crate::ui::test_stores().style_profile,
-            insights_report: &crate::ui::test_stores().insights_report,
-            voice_profile: &crate::ui::test_stores().voice_profile,
-            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-            meeting_templates: &crate::ui::test_stores().meeting_templates,
-            meeting_skills: &crate::ui::test_stores().meeting_skills,
-            meeting_qa: &crate::ui::test_stores().meeting_qa,
-            local_llm_status: &crate::ui::test_stores().local_llm_status,
-            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-            vibe_stats: &crate::ui::test_stores().vibe_stats,
-            active_call: None,
-            tour_registry: &crate::ui::test_stores().tour_registry,
-            checklist: &crate::ui::test_stores().checklist,
-            mic_quiz: &crate::ui::test_stores().mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
 
         let mut ui_state = SettingsUiState {
@@ -6527,74 +6391,10 @@ mod tests {
             cloud_enabled: true,
             ..Default::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
             ollama_available: true,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
             elevenlabs_key_present: true,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &crate::ui::test_stores().dictionary,
-            folders: &crate::ui::test_stores().folders,
-            scratchpad: &crate::ui::test_stores().scratchpad,
-            tasks_store: &crate::ui::test_stores().tasks_store,
-            unified_tasks: &crate::ui::test_stores().unified_tasks,
-            transforms: &crate::ui::test_stores().transforms,
-            transform_run: &crate::ui::test_stores().transform_run,
-            style_profile: &crate::ui::test_stores().style_profile,
-            insights_report: &crate::ui::test_stores().insights_report,
-            voice_profile: &crate::ui::test_stores().voice_profile,
-            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-            meeting_templates: &crate::ui::test_stores().meeting_templates,
-            meeting_skills: &crate::ui::test_stores().meeting_skills,
-            meeting_qa: &crate::ui::test_stores().meeting_qa,
-            local_llm_status: &crate::ui::test_stores().local_llm_status,
-            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-            vibe_stats: &crate::ui::test_stores().vibe_stats,
-            active_call: None,
-            tour_registry: &crate::ui::test_stores().tour_registry,
-            checklist: &crate::ui::test_stores().checklist,
-            mic_quiz: &crate::ui::test_stores().mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
             match shape {
@@ -6793,76 +6593,10 @@ mod tests {
             vibe_coding_roots: vec![r"C:\dev\draftr".into()],
             ..Default::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let tour_registry = crate::tour::TourRegistry::new();
-        let stores = crate::ui::test_stores();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
 
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
@@ -7037,11 +6771,8 @@ mod tests {
 
     #[test]
     fn zoom_slider_is_compact_previews_during_drag_and_commits_on_release() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
-        use crate::storage::{HistoryEntry, Settings};
+        use crate::storage::Settings;
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -7064,33 +6795,11 @@ mod tests {
         ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::ClassicBlueprint.palette();
-        let mut settings = Settings::default();
-        settings.layout = LayoutId::Sidebar;
-        settings.zoom = 1.0;
-
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
+        let mut settings = Settings {
+            layout: LayoutId::Sidebar,
+            zoom: 1.0,
+            ..Settings::default()
         };
-        let levels = VecDeque::new();
-        let history: Vec<HistoryEntry> = Vec::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let favorites = Vec::new();
-        let vocab_suggestions = Vec::new();
-        let models = Vec::new();
-        let mics = Vec::new();
-        let model_status = crate::ui::ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
 
         let mut ui_state = SettingsUiState {
             section: SettingsSection::Appearance,
@@ -7138,58 +6847,7 @@ mod tests {
                                     settings: &Settings,
                                     events: Vec<Event>,
                                     actions: &mut Vec<UiAction>| {
-            let view = UiView {
-                page: crate::app::Page::Settings,
-                settings,
-                snap: &snap,
-                levels: &levels,
-                history: &history,
-                history_stats: &history_stats,
-                favorites: &favorites,
-                vocab_suggestions: &vocab_suggestions,
-                models: &models,
-                ollama_available: false,
-                mics: &mics,
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
-                tour_registry: &stores.tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
-            };
+            let view = crate::ui::make_test_view(crate::app::Page::Settings, settings);
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 1600.0))),
@@ -7430,20 +7088,6 @@ mod tests {
             }],
             ..Settings::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = ModelStatusSnapshot {
             active_speech_id: PARAKEET_ID.into(),
             parakeet_installed: true,
@@ -7457,8 +7101,6 @@ mod tests {
             benchmark_progress: 0.5,
             ..Default::default()
         };
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let stores = crate::ui::test_stores();
         let mut builtin_status = stores.local_llm_status.clone();
         builtin_status.runtime_installed = true;
@@ -7466,56 +7108,12 @@ mod tests {
         builtin_installed_ids.insert("qwen2.5-1.5b".into());
         let tour_registry = crate::tour::TourRegistry::new();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
             ollama_available: true,
-            mics: &[],
             model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
             local_llm_status: &builtin_status,
             installed_local_llm_ids: &builtin_installed_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
 
         let mut ui_state = SettingsUiState {
@@ -8355,12 +7953,9 @@ mod tests {
 
     #[test]
     fn settings_general_long_microphone_name_never_overflows_across_layouts() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
         use crate::models::PARAKEET_ID;
         use crate::storage::{LocalAiBackend, Settings};
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -8380,28 +7975,11 @@ mod tests {
         crate::theme::apply(&ctx, &p, 1.0);
         let long_mic = "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)";
         let long_model = "qwen2.5-coder-32b-instruct-extremely-long-quant-tag:q4_K_M".to_owned();
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = ModelStatusSnapshot {
             active_speech_id: PARAKEET_ID.into(),
             parakeet_installed: true,
             ..Default::default()
         };
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
         let mics = vec![long_mic.to_owned()];
         let models = vec![long_model.clone()];
@@ -8452,56 +8030,13 @@ mod tests {
                 ..Settings::default()
             };
             let view = UiView {
-                page: crate::app::Page::Settings,
-                settings: &settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
                 models: &models,
                 ollama_available: true,
                 mics: &mics,
                 model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
                 hotkey_display: "Ctrl + Left Arrow",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
             };
             let mut ui_state = SettingsUiState {
                 section,
@@ -8787,15 +8322,13 @@ mod tests {
 
     #[test]
     fn model_modals_per_model_benchmarks_and_cloud_presets_render_cleanly() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
         use crate::models::{
             benchmark_key_builtin, benchmark_key_speech, BenchmarkRecord, SavedBenchmarks,
             PARAKEET_ID,
         };
         use crate::storage::{LocalAiBackend, PromptProvider, Settings};
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::{BTreeMap, HashSet, VecDeque};
+        use std::collections::{BTreeMap, HashSet};
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -8813,22 +8346,6 @@ mod tests {
         let stores = crate::ui::test_stores();
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
 
         let mut results = BTreeMap::new();
         results.insert(
@@ -8888,56 +8405,13 @@ mod tests {
         };
 
         let view = UiView {
-            page: Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
             models: &ollama_models,
             ollama_available: true,
-            mics: &[],
             model_status: &model_status,
-            update_status: &update_status,
             api_keys_present: (true, true, true),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
             local_llm_status: &running_status,
             installed_local_llm_ids: &builtin_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
-            tour_registry: &stores.tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
         };
 
         fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
@@ -9123,25 +8597,6 @@ mod tests {
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
-        let stores = crate::ui::test_stores();
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
-
         fn walk_shapes(
             shape: &egui::epaint::Shape,
             rects: &mut Vec<egui::Rect>,
@@ -9162,82 +8617,9 @@ mod tests {
                 _ => {}
             }
         }
-
-        fn make_test_view<'a>(
-            settings: &'a Settings,
-            snap: &'a crate::app::Snap,
-            levels: &'a std::collections::VecDeque<f32>,
-            history_stats: &'a crate::ui::HistoryStatsView,
-            model_status: &'a ModelStatusSnapshot,
-            update_status: &'a crate::updater::UpdateSnapshot,
-            file_import: &'a crate::engine::FileImportSnapshot,
-            stores: &'a crate::ui::TestUiStores,
-        ) -> UiView<'a> {
-            UiView {
-                page: Page::Settings,
-                settings,
-                snap,
-                levels,
-                history: &[],
-                history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status,
-                update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
-                tour_registry: &stores.tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
-            }
-        }
         macro_rules! make_view {
             ($settings:expr) => {
-                make_test_view(
-                    $settings,
-                    &snap,
-                    &levels,
-                    &history_stats,
-                    &model_status,
-                    &update_status,
-                    &file_import,
-                    stores,
-                )
+                crate::ui::make_test_view(Page::Settings, $settings)
             };
         }
 
@@ -9531,12 +8913,9 @@ mod tests {
 
     #[test]
     fn setup_strip_titles_sit_centered_on_bottom_notched_border_without_overlap() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
         use crate::models::PARAKEET_ID;
         use crate::storage::{LocalAiBackend, Settings};
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -9554,28 +8933,11 @@ mod tests {
 
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = ModelStatusSnapshot {
             active_speech_id: PARAKEET_ID.into(),
             parakeet_installed: true,
             ..Default::default()
         };
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
 
         #[derive(Clone, Copy, Debug)]
         struct NotchedBorder {
@@ -9641,56 +9003,9 @@ mod tests {
                 ..Settings::default()
             };
             let view = UiView {
-                page: crate::app::Page::Settings,
-                settings: &settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
                 model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
                 hotkey_display: "Ctrl + Left Arrow",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
-                tour_registry: &stores.tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
             };
             let mut ui_state = SettingsUiState::default();
             let mut actions = Vec::new();
@@ -10058,25 +9373,7 @@ mod tests {
         crate::theme::apply(&ctx, &p, 1.0);
 
         let mut settings = crate::storage::Settings::default();
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let tour_registry = crate::tour::TourRegistry::new();
-        let stores = crate::ui::test_stores();
 
         fn collect_shapes(
             shape: &egui::epaint::Shape,
@@ -10104,56 +9401,8 @@ mod tests {
             let mut actions = Vec::new();
             let mut scroll_y = 0.0_f32;
             let view = UiView {
-                page: crate::app::Page::Settings,
-                settings: s,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..crate::ui::make_test_view(crate::app::Page::Settings, s)
             };
             let out = ctx.run(
                 egui::RawInput {
@@ -10400,76 +9649,7 @@ mod tests {
             dictation_only: false,
             ..Default::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
-        let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
-            tour_registry: &stores.tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
-        };
+        let view = crate::ui::make_test_view(crate::app::Page::Settings, &settings);
 
         let out = ctx.run(
             egui::RawInput {

@@ -459,6 +459,9 @@ pub fn migrate_from_vocab_csv(store: &mut DictionaryStore, vocab: &str) -> usize
     let (_, unix) = now_stamp();
     let mut added = 0usize;
     for term in vocab_words(vocab) {
+        if store.entries.len() >= MAX_DICT_ENTRIES {
+            break;
+        }
         let norm = normalize_spaces(&term);
         if norm.is_empty() || norm.contains('\0') || norm.chars().count() > MAX_DICT_TERM_LEN {
             continue;
@@ -730,7 +733,7 @@ fn consonant_skeleton(s: &str) -> String {
                     'z' => 's',
                     _ => lc,
                 };
-                if out.chars().last() != Some(mapped) {
+                if !out.ends_with(mapped) {
                     out.push(mapped);
                 }
             }
@@ -1363,6 +1366,19 @@ mod tests {
         );
         assert_eq!(store.entries.len(), 1);
         assert_eq!(store.entries[0].right, "Parakeet");
+
+        // Migration enforces MAX_DICT_ENTRIES (2_000) uniformly.
+        let mut near_cap = DictionaryStore::default();
+        for i in 0..(MAX_DICT_ENTRIES - 1) {
+            near_cap
+                .add_entry("", &format!("Term{i}"), false, DictSource::Manual)
+                .unwrap();
+        }
+        assert_eq!(migrate_from_vocab_csv(&mut near_cap, "OneMore, OverflowOne, OverflowTwo"), 1);
+        assert_eq!(near_cap.entries.len(), MAX_DICT_ENTRIES);
+        assert!(near_cap.migrated_vocab);
+        assert!(near_cap.entries.iter().any(|e| e.right == "OneMore"));
+        assert!(!near_cap.entries.iter().any(|e| e.right == "OverflowOne"));
     }
 
     #[test]

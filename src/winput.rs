@@ -1580,7 +1580,6 @@ mod imp {
         }
     }
 
-    #[allow(dead_code)]
     pub fn paste_rich_html_and_restore(
         plain_text: &str,
         html_fragment: &str,

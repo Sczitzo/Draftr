@@ -770,7 +770,7 @@ fn build_exact_vocab_pattern(term: &str) -> String {
 
 fn starts_sentence_at(text: &str, start: usize) -> bool {
     let prefix = text[..start].trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '“' | '\'' | '‘' | '(' | '[')
+        matches!(c, ' ' | '\t') || matches!(c, '"' | '“' | '\'' | '‘' | '(' | '[')
     });
     prefix.is_empty() || prefix.ends_with(['.', '!', '?', '\n', '\r'])
 }
@@ -914,6 +914,7 @@ pub(crate) fn apply_vocab_postpass_with_exclusions(
         let effective_repl: std::borrow::Cow<'_, str> = if starts_sentence_at(text, s)
             && matched.chars().next().is_some_and(char::is_uppercase)
             && repl.chars().next().is_some_and(char::is_lowercase)
+            && !repl.chars().skip(1).any(char::is_uppercase)
         {
             std::borrow::Cow::Owned(capitalize_leading_word(repl))
         } else {
@@ -7028,6 +7029,25 @@ mod tests {
         );
         assert_eq!(prep_excl.corrected, "Acme uses api and GitHub.");
         assert_eq!(prep_excl.fixes.dictionary, 1);
+
+        // Newline-separated lines/paragraphs start a new sentence without stripping '\n'/'\r'.
+        assert_eq!(
+            apply_vocab_postpass("Agenda\n\nDraftr works.", "draftr").0,
+            "Agenda\n\nDraftr works."
+        );
+        assert_eq!(
+            apply_vocab_postpass("First line\n\"Draftr\" works.", "draftr").0,
+            "First line\n\"Draftr\" works."
+        );
+        assert_eq!(
+            apply_vocab_postpass("Hello.\n\n\"github\" works.", "github").0,
+            "Hello.\n\n\"github\" works."
+        );
+
+        // CamelCase brands starting lowercase must NOT be forced uppercase at sentence start.
+        let (iphone_out, iphone_count) = apply_vocab_postpass("Iphone is ready.", "iPhone");
+        assert_eq!(iphone_out, "iPhone is ready.");
+        assert_eq!(iphone_count, 1);
     }
 
     #[test]

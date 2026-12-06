@@ -811,24 +811,6 @@ impl Core {
         })
     }
 
-    pub fn meeting_snapshot(&self) -> serde_json::Value {
-        let m = self.meeting.lock().unwrap();
-        let elapsed_secs = if m.active {
-            m.started.map_or(m.elapsed_secs, |t| t.elapsed().as_secs())
-        } else {
-            m.elapsed_secs
-        };
-        serde_json::json!({
-            "active": m.active,
-            "transcribing": m.transcribing,
-            "elapsed_secs": elapsed_secs,
-            "loopback_active": m.loopback_active,
-            "loopback_warning": m.loopback_warning,
-            "status": m.status,
-            "notes": m.notes,
-        })
-    }
-
     pub fn meeting_typed_snapshot(&self, known_notes_ver: Option<u64>) -> MeetingSnapshot {
         let m = self.meeting.lock().unwrap();
         let elapsed_secs = if m.active {
@@ -851,10 +833,6 @@ impl Core {
             notes_ver: m.notes_ver,
             notes,
         }
-    }
-
-    pub fn start_meeting(&self) -> Result<audio::MeetingStartInfo, String> {
-        self.start_meeting_with_loopback(true)
     }
 
     pub fn start_meeting_with_loopback(&self, include_system_audio: bool) -> Result<audio::MeetingStartInfo, String> {
@@ -2549,7 +2527,7 @@ fn standalone_snippet_expansion(raw: &str, snippets: &[crate::snippets::Snippet]
     if snippets.is_empty() {
         return None;
     }
-    let res = crate::snippets::expand_snippets_detailed(raw, snippets);
+    let res = crate::snippets::expand_with_stats(raw, snippets, None);
     res.standalone.then_some(res.text)
 }
 
@@ -2564,7 +2542,7 @@ fn matched_snippet_triggers<'a>(
         .iter()
         .filter(|sn| {
             !sn.trigger.trim().is_empty()
-                && crate::snippets::expand_snippets_detailed(text, std::slice::from_ref(sn)).matched
+                && crate::snippets::expand_with_stats(text, std::slice::from_ref(sn), None).matched
         })
         .map(|sn| sn.trigger.as_str())
         .collect()

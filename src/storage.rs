@@ -238,15 +238,6 @@ pub enum Style {
     Clean,
 }
 
-impl Style {
-    pub fn label(self) -> &'static str {
-        match self {
-            Style::Tighten => "Tighten & format",
-            Style::Clean => "Keep wording",
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SpeechChoice {
     Auto,
@@ -298,10 +289,6 @@ impl PromptProvider {
             Self::Local => &[], Self::Anthropic => &["ANTHROPIC_API_KEY"], Self::OpenAi => &["OPENAI_API_KEY"],
             Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         }
-    }
-
-    pub fn model<'a>(self, local: &'a str, claude: &'a str) -> &'a str {
-        match self { Self::Local => local, Self::Anthropic => claude, Self::OpenAi => "gpt-5-mini", Self::Gemini => "gemini-3.5-flash-lite" }
     }
 
     pub fn model_for_settings<'a>(self, local: &'a str, settings: &'a Settings) -> &'a str {
@@ -2066,10 +2053,12 @@ mod tests {
         assert!(validate_gemini_model("gpt-5").is_err());
         assert!(validate_gemini_model("gemini-").is_err());
 
-        let mut s = Settings::default();
-        s.claude_model = "claude-sonnet-5-5".into();
-        s.openai_model = "gpt-5".into();
-        s.gemini_model = "gemini-3.8-flash".into();
+        let s = Settings {
+            claude_model: "claude-sonnet-5-5".into(),
+            openai_model: "gpt-5".into(),
+            gemini_model: "gemini-3.8-flash".into(),
+            ..Default::default()
+        };
         assert_eq!(
             PromptProvider::Local.model_for_settings("qwen3.5:4b", &s),
             "qwen3.5:4b"
@@ -2143,8 +2132,10 @@ mod tests {
         assert_eq!(missing.schema_version, CURRENT_SCHEMA_VERSION);
 
         // Valid JSON returns parsed Settings.
-        let mut custom = Settings::default();
-        custom.quiet_mode = true;
+        let custom = Settings {
+            quiet_mode: true,
+            ..Default::default()
+        };
         write_settings(&path, &custom).unwrap();
         let loaded = load_settings_from_strict(&path).expect("valid JSON should parse");
         assert!(loaded.quiet_mode);

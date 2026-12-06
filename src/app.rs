@@ -6871,9 +6871,13 @@ impl DraftrApp {
         let popup_open = ctx.memory(|m| m.any_popup_open());
         let dict_overlay_open = self.page == Page::Dictionary
             && !popup_open
-            && (self.dictionary_ui.editing_entry_id.is_some()
-                || self.dictionary_ui.editing_snippet_idx.is_some()
-                || self.dictionary_ui.snippet_composer_open);
+            && match self.dictionary_ui.tab {
+                ui::DictionaryTab::Dictionary => self.dictionary_ui.editing_entry_id.is_some(),
+                ui::DictionaryTab::Snippets => {
+                    self.dictionary_ui.editing_snippet_idx.is_some()
+                        || self.dictionary_ui.snippet_composer_open
+                }
+            };
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
@@ -7133,15 +7137,18 @@ impl DraftrApp {
                     self.file_import = fi;
                 }
             } else if dict_overlay_open {
-                if self.dictionary_ui.editing_entry_id.is_some() {
-                    self.dictionary_ui.editing_entry_id = None;
-                    self.dictionary_ui.edit_wrong_input.clear();
-                    self.dictionary_ui.edit_right_input.clear();
-                    self.dictionary_ui.edit_case_sensitive = false;
-                    self.dictionary_ui.error = None;
-                } else {
-                    self.dictionary_ui.clear_snippet_form();
-                    self.dictionary_ui.snippet_composer_open = false;
+                match self.dictionary_ui.tab {
+                    ui::DictionaryTab::Dictionary => {
+                        self.dictionary_ui.editing_entry_id = None;
+                        self.dictionary_ui.edit_wrong_input.clear();
+                        self.dictionary_ui.edit_right_input.clear();
+                        self.dictionary_ui.edit_case_sensitive = false;
+                        self.dictionary_ui.error = None;
+                    }
+                    ui::DictionaryTab::Snippets => {
+                        self.dictionary_ui.clear_snippet_form();
+                        self.dictionary_ui.snippet_composer_open = false;
+                    }
                 }
             }
         }
@@ -10124,20 +10131,14 @@ impl DraftrApp {
         }
         let cmds = self.build_palette_commands();
 
-        let tokens: Vec<String> = self
-            .palette_query
-            .trim()
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        let tokens = ui::query_tokens(&self.palette_query);
         let filtered: Vec<_> = cmds
             .into_iter()
             .filter(|(k, name, _)| {
                 if tokens.is_empty() {
                     return true;
                 }
-                let hay = format!("{} {}", k.to_ascii_lowercase(), name.to_ascii_lowercase());
+                let hay = format!("{} {}", k.to_lowercase(), name.to_lowercase());
                 tokens.iter().all(|tok| hay.contains(tok))
             })
             .take(16)
@@ -13258,63 +13259,17 @@ mod close_policy_tests {
             ..Default::default()
         };
         let p = app.settings.theme.palette();
-        let snap = app.snap.clone();
-        let levels = app.levels.clone();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = crate::ui::ModelStatusSnapshot::default();
         let update_status = app.updater.snapshot();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let view = crate::ui::UiView {
-            page: super::Page::Settings,
-            settings: &app.settings,
-            snap: &snap,
-            levels: &levels,
+            snap: &app.snap,
+            levels: &app.levels,
             history: &app.history,
-            history_stats: &history_stats,
             favorites: &app.favorites,
-            vocab_suggestions: &[],
             models: &app.models,
-            ollama_available: false,
             mics: &app.mics,
-            model_status: &model_status,
             update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
             hotkey_display: "",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &crate::ui::test_stores().dictionary,
-            folders: &crate::ui::test_stores().folders,
-            scratchpad: &crate::ui::test_stores().scratchpad,
-            tasks_store: &crate::ui::test_stores().tasks_store,
-            unified_tasks: &crate::ui::test_stores().unified_tasks,
-            transforms: &crate::ui::test_stores().transforms,
-            transform_run: &crate::ui::test_stores().transform_run,
-            style_profile: &crate::ui::test_stores().style_profile,
-            insights_report: &crate::ui::test_stores().insights_report,
-            voice_profile: &crate::ui::test_stores().voice_profile,
-            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-            meeting_templates: &crate::ui::test_stores().meeting_templates,
-            meeting_skills: &crate::ui::test_stores().meeting_skills,
-            meeting_qa: &crate::ui::test_stores().meeting_qa,
-            local_llm_status: &crate::ui::test_stores().local_llm_status,
-            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-            vibe_stats: &crate::ui::test_stores().vibe_stats,
-            active_call: None,
-            tour_registry: &crate::ui::test_stores().tour_registry,
-            checklist: &crate::ui::test_stores().checklist,
-            mic_quiz: &crate::ui::test_stores().mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(super::Page::Settings, &app.settings)
         };
         // Frame 1: render with focus on `settings_claude_model` so `was_focused` is recorded.
         let _ = ctx.run(raw_input.clone(), |ctx| {
@@ -13405,63 +13360,18 @@ mod close_policy_tests {
             |ctx| {
                 ctx.memory_mut(|m| m.request_focus(note_id));
                 let p = app.settings.theme.palette();
-                let snap = app.snap.clone();
-                let levels = app.levels.clone();
-                let history_stats = crate::ui::HistoryStatsView::default();
-                let model_status = crate::ui::ModelStatusSnapshot::default();
                 let update_status = app.updater.snapshot();
-                let file_import = crate::engine::FileImportSnapshot::default();
                 let view = crate::ui::UiView {
-                    page: super::Page::Lab,
-                    settings: &app.settings,
-                    snap: &snap,
-                    levels: &levels,
+                    snap: &app.snap,
+                    levels: &app.levels,
                     history: &app.history,
-                    history_stats: &history_stats,
                     favorites: &app.favorites,
-                    vocab_suggestions: &[],
                     models: &app.models,
                     ollama_available: true,
                     mics: &app.mics,
-                    model_status: &model_status,
                     update_status: &update_status,
-                    api_keys_present: (false, false, false),
-                    elevenlabs_key_present: false,
                     hotkey_display: "",
-                    hotkey_parts: &[],
-                    demo_recording: false,
-                    demo_score_tooltip: false,
-                    retained: &[],
-                    clipboard_recovery: false,
-                    assistant_reply: None,
-                    assistant_speaking: false,
-                    meeting_active: false,
-                    file_import: &file_import,
-                    toast: None,
-                    time_secs: 0.0,
-                    dictionary: &crate::ui::test_stores().dictionary,
-                    folders: &crate::ui::test_stores().folders,
-                    scratchpad: &crate::ui::test_stores().scratchpad,
-                    tasks_store: &crate::ui::test_stores().tasks_store,
-                    unified_tasks: &crate::ui::test_stores().unified_tasks,
-                    transforms: &crate::ui::test_stores().transforms,
-                    transform_run: &crate::ui::test_stores().transform_run,
-                    style_profile: &crate::ui::test_stores().style_profile,
-                    insights_report: &crate::ui::test_stores().insights_report,
-                    voice_profile: &crate::ui::test_stores().voice_profile,
-                    voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-                    meeting_templates: &crate::ui::test_stores().meeting_templates,
-                    meeting_skills: &crate::ui::test_stores().meeting_skills,
-                    meeting_qa: &crate::ui::test_stores().meeting_qa,
-                    local_llm_status: &crate::ui::test_stores().local_llm_status,
-                    installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-                    vibe_stats: &crate::ui::test_stores().vibe_stats,
-                    active_call: None,
-                    tour_registry: &crate::ui::test_stores().tour_registry,
-                    checklist: &crate::ui::test_stores().checklist,
-                    mic_quiz: &crate::ui::test_stores().mic_quiz,
-                    stacked_in_flight: 0,
-                    deeplink_os_registered: false,
+                    ..crate::ui::make_test_view(super::Page::Lab, &app.settings)
                 };
                 let mut actions = Vec::new();
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
@@ -13488,63 +13398,18 @@ mod close_policy_tests {
             |ctx| {
                 app.shortcuts(ctx);
                 let p = app.settings.theme.palette();
-                let snap = app.snap.clone();
-                let levels = app.levels.clone();
-                let history_stats = crate::ui::HistoryStatsView::default();
-                let model_status = crate::ui::ModelStatusSnapshot::default();
                 let update_status = app.updater.snapshot();
-                let file_import = crate::engine::FileImportSnapshot::default();
                 let view = crate::ui::UiView {
-                    page: super::Page::Lab,
-                    settings: &app.settings,
-                    snap: &snap,
-                    levels: &levels,
+                    snap: &app.snap,
+                    levels: &app.levels,
                     history: &app.history,
-                    history_stats: &history_stats,
                     favorites: &app.favorites,
-                    vocab_suggestions: &[],
                     models: &app.models,
                     ollama_available: true,
                     mics: &app.mics,
-                    model_status: &model_status,
                     update_status: &update_status,
-                    api_keys_present: (false, false, false),
-                    elevenlabs_key_present: false,
                     hotkey_display: "",
-                    hotkey_parts: &[],
-                    demo_recording: false,
-                    demo_score_tooltip: false,
-                    retained: &[],
-                    clipboard_recovery: false,
-                    assistant_reply: None,
-                    assistant_speaking: false,
-                    meeting_active: false,
-                    file_import: &file_import,
-                    toast: None,
-                    time_secs: 0.0,
-                    dictionary: &crate::ui::test_stores().dictionary,
-                    folders: &crate::ui::test_stores().folders,
-                    scratchpad: &crate::ui::test_stores().scratchpad,
-                    tasks_store: &crate::ui::test_stores().tasks_store,
-                    unified_tasks: &crate::ui::test_stores().unified_tasks,
-                    transforms: &crate::ui::test_stores().transforms,
-                    transform_run: &crate::ui::test_stores().transform_run,
-                    style_profile: &crate::ui::test_stores().style_profile,
-                    insights_report: &crate::ui::test_stores().insights_report,
-                    voice_profile: &crate::ui::test_stores().voice_profile,
-                    voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-                    meeting_templates: &crate::ui::test_stores().meeting_templates,
-                    meeting_skills: &crate::ui::test_stores().meeting_skills,
-                    meeting_qa: &crate::ui::test_stores().meeting_qa,
-                    local_llm_status: &crate::ui::test_stores().local_llm_status,
-                    installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-                    vibe_stats: &crate::ui::test_stores().vibe_stats,
-                    active_call: None,
-                    tour_registry: &crate::ui::test_stores().tour_registry,
-                    checklist: &crate::ui::test_stores().checklist,
-                    mic_quiz: &crate::ui::test_stores().mic_quiz,
-                    stacked_in_flight: 0,
-                    deeplink_os_registered: false,
+                    ..crate::ui::make_test_view(super::Page::Lab, &app.settings)
                 };
                 let mut actions = Vec::new();
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
@@ -19093,30 +18958,12 @@ mod close_policy_tests {
                 "Ctrl+F must focus SNIPPET_SEARCH_ID (dict_only={dict_only})"
             );
 
-            // Esc cancels inline dictionary edit
+            // Esc on Snippets tab closes snippet composer without being swallowed by hidden Dictionary edit state
+            app.dictionary_ui.tab = crate::ui::DictionaryTab::Snippets;
             app.dictionary_ui.editing_entry_id = Some(1);
             app.dictionary_ui.edit_wrong_input = "w".into();
             app.dictionary_ui.edit_right_input = "r".into();
             app.dictionary_ui.error = Some("err".into());
-            let _ = ctx.run(
-                egui::RawInput {
-                    events: vec![Event::Key {
-                        key: Key::Escape,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Modifiers::NONE,
-                    }],
-                    ..Default::default()
-                },
-                |ctx| app.shortcuts(ctx),
-            );
-            assert_eq!(app.dictionary_ui.editing_entry_id, None);
-            assert!(app.dictionary_ui.edit_wrong_input.is_empty());
-            assert!(app.dictionary_ui.edit_right_input.is_empty());
-            assert!(app.dictionary_ui.error.is_none());
-
-            // Esc closes snippet composer & clears edit form
             app.dictionary_ui.snippet_composer_open = true;
             app.dictionary_ui.editing_snippet_idx = Some(0);
             app.dictionary_ui.snippet_trigger = "t".into();
@@ -19138,6 +18985,31 @@ mod close_policy_tests {
             assert_eq!(app.dictionary_ui.editing_snippet_idx, None);
             assert!(app.dictionary_ui.snippet_trigger.is_empty());
             assert!(app.dictionary_ui.snippet_expansion.is_empty());
+            assert_eq!(
+                app.dictionary_ui.editing_entry_id,
+                Some(1),
+                "Snippets Esc must not be swallowed by or clear hidden Dictionary edit state"
+            );
+
+            // Esc on Dictionary tab cancels inline dictionary edit
+            app.dictionary_ui.tab = crate::ui::DictionaryTab::Dictionary;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.shortcuts(ctx),
+            );
+            assert_eq!(app.dictionary_ui.editing_entry_id, None);
+            assert!(app.dictionary_ui.edit_wrong_input.is_empty());
+            assert!(app.dictionary_ui.edit_right_input.is_empty());
+            assert!(app.dictionary_ui.error.is_none());
         }
 
         remove_test_profile(&path);
