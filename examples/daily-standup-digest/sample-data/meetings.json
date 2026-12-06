@@ -1,0 +1,18 @@
+[
+  {
+    "id": 101,
+    "ts": "2026-12-05 09:30",
+    "title": "Morning Engineering Sync",
+    "duration_secs": 420,
+    "loopback_used": true,
+    "transcript": "Speaker 1: Checksums passed. System: Remember to publish the updated README screenshots.",
+    "segments": [],
+    "summary": "Confirmed release packaging checksums and scheduled README visual refresh.",
+    "action_items": [
+      "Publish refreshed README screenshots and animated GIFs",
+      "Verify SHA-256 and Ed25519 update manifest"
+    ],
+    "completed_action_items": [false, true],
+    "my_notes": ""
+  }
+]

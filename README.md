@@ -1,123 +1,242 @@
 # Draftr
 
-Draftr is a free, open-source dictation app for 64-bit Windows 10 and 11. Hold a key, speak, and release it to type where you're working. You can also transcribe recordings, take meeting notes, and edit text by voice.
+Draftr is a free, open-source offline voice dictation and local writing app for 64-bit Windows 10 and 11 — hold a key to type in any window, record bot-free meeting notes, and transcribe audio files without cloud subscriptions or a GPU.
 
-**Dictation, file transcription, and meeting recording run on your PC.** The Windows bundle includes an English speech model. AI rewrites, summaries, and screen answers depend on the model you choose.
+[![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Sczitzo/draftr)](https://github.com/Sczitzo/draftr/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Download for Windows](https://github.com/Sczitzo/draftr/releases/latest) · [Try your first dictation](#get-started) · [See the features](#feature-tour) · [Read the limitations](#limitations-and-privacy)
+[Download for Windows](https://github.com/Sczitzo/draftr/releases/latest) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-![Draftr transcribing a sample dictation live, with the spoken words appearing under the recording controls.](docs/images/readme/dictation.png)
+![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
-## Get started
+## Table of Contents
 
-1. Download the file ending in **`-windows-x64.zip`** from the [latest release](https://github.com/Sczitzo/draftr/releases/latest). It's a large download because it includes the speech model and supporting files.
-2. Extract the whole ZIP and open **`Draftr.exe`** from the extracted folder.
-3. Open Notepad, place the cursor in the document, then hold **Right Ctrl** and say “This is my first dictation.” Release the key to paste the text.
-4. If nothing appears, try the **Voice test monitor** on Draftr's **Home** screen. If Draftr recognized the words but couldn't paste them, check **Recovery** in Draftr.
+- [Quickstart](#quickstart)
+- [Compare Alternatives](#compare-alternatives)
+- [Minimal Working Example (CLI & MCP)](#minimal-working-example-cli--mcp)
+- [Architecture & Repository Structure](#architecture--repository-structure)
+- [Feature Tour](#feature-tour)
+- [Limitations and Privacy](#limitations-and-privacy)
+- [Build from Source & Contributing](#build-from-source--contributing)
 
-## Feature tour
+---
 
-[Voice typing](#voice-typing) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Transforms](#transforms) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization and workspace](#personalization-and-workspace)
+## Quickstart
 
-The screenshots use sample content from Draftr for Windows.
+### Prerequisites
 
-### Voice typing
+- **Running Draftr (end users):** 64-bit Windows 10 or 11 (x64), a working microphone, and ~1 GB of free disk space for the portable bundle. No GPU, account, API key, Python, or Node.js runtime is required. Optional local AI cleanup models use ~2–6 GB disk space and 4–8 GB RAM/VRAM.
+- **Building from source (contributors):** Rust MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Windows 10/11 SDK.
 
-Hold **Right Ctrl** to speak and release to paste. You can change the shortcut, turn on **Quiet Mode** for softer speech, or enable media pausing while you talk. Draftr attempts to restore your previous clipboard item after pasting. If the receiving app blocks paste, Draftr keeps the text in **Recovery**.
+> **Platform note:** Draftr is a native Win32/OpenGL desktop application (`eframe` + `cpal` + WASAPI), so it runs directly on Windows rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
 
-![Draftr's Home screen with the Right Ctrl shortcut, Quiet Mode switch, and Voice test monitor.](docs/images/readme/voice-typing.png)
+### One-Line PowerShell Quickstart
+
+Run this single line in Windows PowerShell to download the latest portable Windows release, extract it, and launch `Draftr.exe`:
+
+```powershell
+$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"
+```
+
+Prefer a manual download? Grab the **`-windows-x64.zip`** archive from the [latest GitHub Release](https://github.com/Sczitzo/draftr/releases/latest), extract the whole folder, and open **`Draftr.exe`**.
+
+### Try It Immediately (Zero Accounts or API Keys)
+
+1. Open **Notepad** (or any text box), hold **Right Ctrl**, and say: *"This is my first dictation."* Release **Right Ctrl** to paste.
+2. **Pre-populated out-of-the-box tools:**
+   - **Bundled speech model:** English speech recognition (`Parakeet 0.6B`) works offline immediately on CPU.
+   - **Voice test monitor:** Speak on the **Home** screen to verify your mic locally without pasting anywhere.
+   - **Sample drafts & CLI fixtures:** Click **Try sample** in **Writing → Rewrite text** or **Try a sample prompt** in **Writing → Prompt Lab** to test formatting and rewrites immediately, or run [`examples/`](examples/README.md) against bundled sample JSON/JSONL data.
+
+---
+
+## Compare Alternatives
+
+| Capability / Metric | Draftr (`v1.4.3` tested / `v1.11.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
+| --- | --- | --- | --- | --- | --- |
+| **Platform** | Windows 10/11 (x64) | Windows, macOS, iOS | Windows, macOS, iOS | Windows, macOS, iOS | Windows 11 |
+| **Offline speech-to-text** | Yes (bundled CPU engine) | No (cloud required) | Yes (local model download) | No (cloud required) | Yes (built-in OS packs) |
+| **Pricing & quota** | Free, unlimited (MIT) | Free cap (`2,000` words/week) / Pro | Free local tier | Paid Pro tier (`$8.49/mo`) | Free (bundled with Windows) |
+| **Open source / license** | Yes (`MIT`) | No (proprietary) | No (proprietary) | No (proprietary) | No (proprietary OS) |
+| **Median paste latency** *(tested)* | `36 ms` (`75 ms` avg) | `1,398 ms` (`1,408 ms` avg) | `318 ms` (`422 ms` avg) | `120 ms` (`172 ms` avg) | Not tested |
+| **Aggregate WER** *(tested)* | `3.8%` (`96.2%` accuracy) | `5.9%` (`94.1%` accuracy) | `3.6%` (`96.4%` accuracy) | `1.3%` (`98.7%` accuracy) | Not tested |
+| **Clipboard restore** *(tested)* | `15/15` preserved | `15/15` preserved | `0/15` (overwrites by default) | `0/15` (overwrites by default) | Not tested |
+| **Active RAM** *(tested)* | `497.7 MB` | `921.2 MB` | `2,911.4 MB` | `1,232.7 MB` | Not tested |
+| **Bot-free meeting notes & files** | Yes (WASAPI + local files) | No | Audio/video file transcription | Audio/video file transcription | Dictation & OS commands only |
+
+> **Methodology & Sources:** Latency, Word Error Rate (WER), clipboard restore, and Private Commit RAM cells marked *(tested)* are **directly measured** on Windows 11 Home (`10.0.26300`, Intel Core i5-14400F, 32 GB RAM, RTX 4060, Dec 1, 2026) across 15 counted trials (`717` scored words from identical synthesized clips in raw speech mode for Draftr/Superwhisper vs. Wispr Flow's default cloud LLM pass). Full protocol, raw numbers, and reproducible script live in [`tools/benchmark/REPORT.md`](tools/benchmark/REPORT.md) and [`tools/benchmark/bench.py`](tools/benchmark/bench.py). Platform support, pricing, and feature rows reflect vendor documentation ([Wispr Flow](https://wisprflow.ai/), [Superwhisper](https://superwhisper.com/), and [Microsoft Windows Voice Access](https://support.microsoft.com/windows)) checked December 2026.
+
+**Honest trade-offs:**
+- **Choose Wispr Flow** if you need automatic cloud LLM cleanup of mid-sentence self-corrections (`3/3` resolved automatically in our messy-speech test vs. `0/3` in Draftr without AI cleanup enabled) and cross-device mobile sync.
+- **Choose Superwhisper** if you want cross-platform Apple/Windows support or maximum raw jargon/word accuracy (`98.7%` on `S1-Voice` cloud).
+- **Choose Draftr** if you want a free, MIT-licensed Windows app with the fastest local paste (`36 ms` median), lowest RAM (`497.7 MB`), guaranteed clipboard restoration, bot-free meeting recording, and local CLI/MCP automation.
+
+---
+
+## Minimal Working Example (CLI & MCP)
+
+Every portable release ships `draftr-cli.exe` alongside `Draftr.exe` for headless automation. This short PowerShell snippet runs offline from a source checkout (or replace `$cli` with `.\Draftr\draftr-cli.exe` from the portable ZIP) against the repository's sample data without touching your personal profile:
+
+```powershell
+$cli = if (Test-Path ".\target\release\draftr-cli.exe") { ".\target\release\draftr-cli.exe" } else { ".\dist\Draftr\draftr-cli.exe" }
+$sample = ".\examples\daily-standup-digest\sample-data"
+
+# 1. Search dictations and open tasks as structured JSON
+$dictations = & $cli --data-dir $sample --json dictations search --limit 5 | ConvertFrom-Json
+$tasks      = & $cli --data-dir $sample --json tasks list --status open | ConvertFrom-Json
+"Found $($dictations.returned) dictations and $($tasks.open_count) open tasks."
+
+# 2. Generate ready-to-paste MCP config for Claude Desktop, Cursor, Antigravity, or VS Code
+& $cli mcp-config claude
+```
+
+Explore 3 full runnable examples (standup digest, MCP client setup, and team glossary sync) in [`examples/`](examples/README.md).
+
+---
+
+## Architecture & Repository Structure
+
+Draftr isolates native C/C++ speech libraries (`transcribe.dll` / `whisper-server.exe`) and local LLM runtimes (`llama-server.exe`) in child processes bound to Win32 Job Objects so OpenGL UI rendering never shares memory heaps with inference threads:
+
+```mermaid
+flowchart LR
+    U["Global Hotkey & Audio Capture (winput.rs, cpal)"] --> SW["Isolated Speech Worker (--speech-worker: Parakeet / whisper-server)"]
+    SW --> AI["Optional Cleanup & Rewrites (llama-server / Ollama / Cloud)"]
+    AI --> PASTE["Target Paste & Recovery (clipboard_paste.rs)"]
+    SW --> STORE["Local Storage (%APPDATA%\\Draftr JSON/JSONL)"]
+    AI --> STORE
+    STORE --> UI["Pure-Rust Native UI & Lantern (eframe, app.rs)"]
+    STORE --> AUTO["Headless Automation (draftr-cli.exe & Draftr.exe mcp)"]
+```
+
+For deep runtime invariants and timing contracts, see [`MECHANICS.md`](MECHANICS.md) and [`mechanics.json`](mechanics.json).
+
+```text
+draftr/
+├── src/                # Pure-Rust app, Windows hooks, speech/LLM workers, UI, and unit tests
+│   ├── bin/            # draftr_cli.rs (headless CLI) and draftr_sign.rs (Ed25519 release signer)
+│   └── ui/             # Native egui screens, Prompt Lab, Settings, and 18 WCAG-AA themes
+├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
+├── tools/              # Mechanics parity checker (check_mechanics.py) & Windows benchmark harness
+├── docs/images/readme/ # Refreshed v1.11.0+ screenshots and animated GIFs
+├── assets/             # App icons and bundled Sora-SemiBold brand font
+└── .github/            # CI workflow, PR template, and structured bug/feature issue forms
+```
+
+---
+
+## Feature Tour
+
+[Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
+
+The screenshots below are captured from Draftr `v1.11.0` in the flagship **Classic blueprint** theme with sample workspace data.
+
+### Voice typing & Lantern
+
+Hold **Right Ctrl** to speak and release to paste into any Windows app. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Draftr restores your previous clipboard contents after pasting and saves any blocked paste in **Recovery**. While speaking, a transparent floating **Lantern** card shows your live preview without stealing window focus.
+
+![Draftr Home screen recording live provisional dictation in Classic blueprint with the Listening status card and Voice test monitor.](docs/images/readme/dictation.png)
+
+<p align="center">
+  <img src="docs/images/readme/lantern.png" alt="Floating transparent Draftr Lantern overlay showing live preview text and a Cancel control." width="420" />
+</p>
 
 ### File transcription
 
-Drop a recording on **Transcribe audio file** on **Home**, or choose **Open audio file**. You can copy the transcript, send it to Prompt Lab, or save it to Meetings. The file is transcribed locally. Common formats include WAV, MP3, M4A, FLAC, and the audio track in an MP4 when Windows can decode it.
+Drop a recording onto **Transcribe audio file** on **Home**, or click **Open audio file…**. Transcripts stay local and can be copied, sent to **Prompt Lab**, or saved directly to **Meetings**. Supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation.
 
-![The Transcribe audio file card on Home, with a file picker and drop area.](docs/images/readme/file-transcription.png)
+![Transcribe audio file card on Home with an Open audio file button and drag-and-drop zone.](docs/images/readme/file-transcription.png)
 
 ### Meeting notes
 
-Open **Meetings** and choose **Start meeting** to capture your microphone and, if selected, computer audio. Draftr records from your PC without sending a bot into the call. Review the transcript and action items in the archive. Summaries and questions about a meeting use your selected AI model.
+Open **Meetings** and click **Start meeting** to record your microphone and computer audio locally without sending a bot into the call. Organize notes in folders, switch between 6 templates, run 12 built-in Meeting Skills, track synced action items, and query transcripts locally with **Ask a meeting**.
 
-![Meetings archive with microphone and system audio capture controls, plus a sample meeting with Summary, My Notes, Tasks, and Transcript tabs.](docs/images/readme/meetings.png)
+![Meeting archive showing local mic and system audio capture, folders, search, and a sample meeting with Summary, My Notes, Tasks, Transcript, and Skills.](docs/images/readme/meetings.png)
 
 ### Prompt Lab
 
-Open **Writing → Prompt Lab**, then type or dictate a rough prompt. Use **Check** for feedback and add your own instructions in **Annotations** before you ask Draftr to revise the draft. Prompt checking and rewriting need a configured AI model.
+Open **Writing → Prompt Lab** to draft, dictate, score, and refine prompts in place. Attach a local repository via **Add project folder** (respecting nested `.gitignore` rules and scrubbing secrets) so **Engineer**, **Refine**, and **Check** ground prompts in real project files, commands, and stack conventions.
 
-![Prompt Lab with a draft editor, a model selector, and an Annotations area for notes before an AI-assisted revision.](docs/images/readme/prompt-lab.png)
+![Prompt Lab showing the Add project folder bar, Draft editor, Annotations panel, Check button, and Engineer action bar.](docs/images/readme/prompt-lab.png)
 
 ### Rewrite text
 
-Open **Writing → Rewrite text**. Paste some text and highlight a passage, or choose **Try sample** to start with a selection. Choose **Edit selection** to open the recipe menu. **Manage recipes** lets you change or save the instructions behind those edits. AI rewrites use a local model. Your Rewrite draft stays available while Draftr is open.
+Open **Writing → Rewrite text**, paste text or click **Try sample**, highlight any passage, and right-click (or press **Edit selection**) to run built-in or custom rewrite recipes inline with your local model.
 
-![The Rewrite text tab with Edit selection active above a sample email.](docs/images/readme/transforms.png)
+![Rewrite text tab under Writing showing Edit selection, Manage recipes, and the Try sample banner above the draft editor.](docs/images/readme/transforms.png)
 
 ### Command Mode
 
-Set a **Command Mode hotkey** in **Settings → General**. Highlight text in another app, hold that shortcut, and say an instruction such as “make this shorter.” This uses your chosen text AI model. It also depends on the other app allowing Draftr to read the selection and paste the result.
+Set a **Command Mode hotkey** in **Settings → General**. Highlight text anywhere in Windows, hold that shortcut, and speak an instruction such as *"make this shorter"* to transform the selection in place using your chosen AI model.
 
-![Settings showing the separate Command Mode hotkey under the dictation shortcut.](docs/images/readme/command-mode.png)
+![Settings General screen showing Dictation hotkey, Command Mode hotkey, Microphone, After dictation, and Behavior switches.](docs/images/readme/command-mode.png)
 
 ### Ask Screen
 
-Choose **Ask screen** on **Home** or use its own shortcut, then ask about what is visible. Draftr captures an image when you ask and can read the answer aloud. Use a local Ollama vision model to keep the image on your PC. If you enable a cloud model for this feature, the request sends screen content to that provider.
+Click **Ask screen** on **Home** or press its dedicated hotkey to ask a spoken or typed question about the active window. Use local Ollama vision to keep screen captures on your PC, or optionally connect Gemini Live, Claude, or OpenAI.
 
-![The Ask screen button beside the dictation shortcut on Draftr's Home screen.](docs/images/readme/ask-screen.png)
+![Ready when you are card on Home highlighting the Right Ctrl dictation keycap and the Ask screen button.](docs/images/readme/ask-screen.png)
 
 ### Personalization and workspace
 
-#### Dictionary and snippets
+#### Dictionary & voice snippets
 
-Choose **Open Dictionary** on **Home** or open **Dictionary & voice snippets** in **Settings → Voice & AI**. **Dictation Only** has a direct **Dictionary** tab. Add names, technical terms, or spelling replacements, or save a spoken trigger such as “my sign-off” to insert a longer phrase while dictating.
+Open **Settings → Voice & AI → Dictionary & voice snippets** (or press `Ctrl+K`) to teach Draftr proper names, jargon, or exact replacements (`wrong → right`), or save spoken triggers such as *"my sign-off"* to expand multi-line plain, Markdown, or rich HTML templates while dictating.
 
-![Dictionary and snippets with tabs for switching between saved words and voice snippets, and fields for a heard word and its preferred spelling.](docs/images/readme/dictionary.png)
+![Dictionary and snippets screen showing custom word replacement fields, search, sort pills, and Snippets tab.](docs/images/readme/dictionary.png)
 
-#### Writing preferences
+#### Writing preferences (Voice & AI)
 
-Open **Settings → Voice & AI** to pick a tone for each writing context, inspect a live Proof preview with highlighted edits, or expand **Compare all 5 with AI** to test your own text with your selected local model. Use **Fine-tune** for capitalization, trailing period, contraction, and filler-word controls, manage **Writing samples**, set **AI rewording** (`Keep words` or `Tighten`), and configure per-app tone rules under **App exceptions**.
+Open **Settings → Voice & AI** to pick a tone per writing context (`Personal`, `Work`, `Email`, `Code`, `Other`), inspect instant local formatting highlights, expand **Compare all 5 with AI**, customize **Fine-tune** toggles and **Writing samples**, or set per-app rules.
 
-![Voice & AI settings showing writing context selection, live tone preview with AI comparison, Fine-tune switches, and Writing samples.](docs/images/readme/writing-preferences.png)
+![Settings Voice and AI screen showing context tabs, live Neutral tone preview, Fine-tune disclosure, Writing samples, and Dictionary link.](docs/images/readme/writing-preferences.png)
 
-#### Insights and history
+#### Insights & History
 
-Open **Insights** to see speaking pace and dictation activity. Use its **History** tab to find recent text and copy it again.
+Open **Insights** to view a 2-tier KPI cockpit across `7d`, `30d`, or `All` (`Total Words`, `Dictation Speed`, `Clean Rate`, `Time Saved` plus an expandable **All 8 charts** view), click any chart bar, heatmap day, or fix badge to drill straight into **History**, review one-at-a-time **Vocabulary** suggestions (`Add` / `Ignore` / `Undo`), or inspect your **Voice Profile** and export an `800×450` PNG summary card.
 
-![The Insights page with speaking pace, recent activity, and a History tab.](docs/images/readme/insights.png)
+![Insights screen displaying the 2-tier Overview cockpit, 7d/30d/All range switcher, clickable histograms, 16-week activity heatmap, and one-at-a-time Vocabulary Triage card.](docs/images/readme/insights.png)
 
-#### Scratchpad
+#### Scratchpad & Tasks
 
-Keep short notes and checklists in **Scratchpad**. Pin a note you return to or group notes into folders.
+Capture quick voice or text notes in **Scratchpad** with folders, pinning, and version history. Checklists from Scratchpad and action items from Meetings flow automatically into unified **Tasks** with source deep-links.
 
-![Scratchpad's first-run screen with search, pinned notes, folders, and a Create First Note button.](docs/images/readme/scratchpad.png)
+![Scratchpad screen with note search, All and Pinned filters, folder creation, and Create First Note card.](docs/images/readme/scratchpad.png)
 
-#### Tasks
+![Tasks screen showing quick task entry, priority pills, source filters, and meeting action items with Open source buttons.](docs/images/readme/tasks.png)
 
-Use **Tasks** to review checklists from Scratchpad and tasks from meeting notes together. You can also add a task directly and jump back to its source.
+### CLI & MCP Integrations
 
-![Tasks showing open items from a sample meeting, along with filters and an Open source button.](docs/images/readme/tasks.png)
+Open **Settings → Integrations** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default), test the MCP handshake, and inspect `draftr-cli.exe` commands.
 
-#### Themes, layouts, and Dictation Only
+![Settings Integrations screen showing read-only default MCP server config buttons, Test MCP Handshake, and Local CLI examples.](docs/images/readme/integrations.png)
 
-Choose **Writer's desk**, **Sidebar**, or **Compact** in **Settings → Appearance**. If voice typing is all you need, **Settings → General → App mode → Dictation Only** gives you a smaller workspace.
+### Themes and layouts
 
-![Appearance settings showing light, dark, and high-contrast themes and the Writer's desk, Sidebar, and Compact layout choices.](docs/images/readme/appearance.png)
+Choose from **18 WCAG AA-verified themes** (including 6 blueprint and drafting-paper grid themes) and 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
 
-## Limitations and privacy
+![Animated showcase wiping smoothly across Classic blueprint, Blueprint paper, CAD slate, Vellum graph, Warm charcoal, and High contrast themes.](docs/images/readme/themes-showcase.gif)
 
-- **Windows and languages.** The downloadable app is for 64-bit Windows 10 and 11 on Intel or AMD PCs. The bundled speech model is English-only. For other supported languages, install a multilingual Whisper model in **Settings → Voice & AI**.
-- **Speech accuracy.** Check names, numbers, technical terms, and punctuation. Mid-sentence pauses can still create stray punctuation, and you may need to fix fillers or spoken corrections yourself.
-- **Pasting has limits.** Some apps and windows running as administrator can block automatic paste or voice editing. Use **Recovery** to retrieve a dictation if this happens.
-- **Local AI is a separate setup.** Set up a supported model for AI Cleanup, Transforms, Command Mode, Prompt Lab, and meeting summaries. Local models may need extra disk space and take longer to start. Review rewrites before sending. The Professional Email recipe can misread a recipient or an approval condition.
-- **Meeting audio has limits.** Multiple people can share one system-audio track, so check speaker labels and decisions before sharing notes. Let people know you're recording.
-- **Your settings determine what leaves your PC.** Speech recognition, file transcription, and recording are local. History, drafts, and notes are saved in your Windows user folder. If you choose a cloud AI or cloud voice provider, the feature sends what it needs, which can include selected text, transcripts, a screenshot, or spoken audio. Provider charges may apply. Checking for updates connects to GitHub.
+![Settings Appearance screen displaying all 18 color scheme swatches and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.png)
 
-## Help and source code
+---
 
-If something fails, say what you expected, what Windows version you use, and which feature or app you were using. You can [report a bug or suggest an improvement](https://github.com/Sczitzo/draftr/issues/new/choose).
+## Limitations and Privacy
 
-<details>
-<summary>Build Draftr from source</summary>
+- **Windows & languages:** The prebuilt bundle targets 64-bit Windows 10 and 11 (x64) and ships an English speech model (`Parakeet 0.6B`). Download a multilingual Whisper model in **Settings → Voice & AI** for `99+` languages (slower on CPU than the built-in English engine).
+- **Speech accuracy:** Always double-check names, numbers, technical jargon, and punctuation around mid-sentence pauses.
+- **UIPI & elevated windows:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; blocked text stays safe in **Recovery**.
+- **Local AI setup:** Optional AI Cleanup, Rewrite text, Command Mode, Prompt Lab, and meeting summaries require either the built-in `llama-server` model download, local Ollama, or your own API key. Review AI rewrites before sending.
+- **Meeting audio:** System audio mixes remote participants on one track; verify speaker labels before sharing notes and inform participants when recording.
+- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Cloud requests run only when you explicitly configure a cloud provider and supply environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`). Automatic update checks contact GitHub Releases and verify `SHA-256` + `Ed25519` signatures before replacing binaries.
 
-Install the Rust MSVC toolchain and the Windows SDK, then run the following in PowerShell.
+---
+
+## Build from Source & Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full Windows development setup, pure-Rust and permissive-license guardrails, and UI/mechanics verification commands.
 
 ```powershell
 git clone https://github.com/Sczitzo/draftr.git
@@ -126,8 +245,6 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-See [MECHANICS.md](MECHANICS.md) for runtime and verification details and the [benchmark guide](tools/benchmark/README.md) for the speech tests.
-
-</details>
-
-[MIT License](LICENSE) · [Third-party notices](NOTICE.md)
+- **Report bugs or request features:** [Choose an issue template](https://github.com/Sczitzo/draftr/issues/new/choose)
+- **Starter issues:** Browse [`good first issue`](https://github.com/Sczitzo/draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/Sczitzo/draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- **Project docs:** [`CHANGELOG.md`](CHANGELOG.md) · [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`MECHANICS.md`](MECHANICS.md) · [`NOTICE.md`](NOTICE.md) · [`LICENSE`](LICENSE) · [`llms.txt`](llms.txt)
