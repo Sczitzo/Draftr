@@ -571,6 +571,43 @@ fn render_secondary_kpi_grid(
     render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &[2, 3, 5, 7]);
 }
 
+fn paint_ribbon_metric(
+    ui: &mut Ui,
+    p: &Palette,
+    dot_col: Color32,
+    value_bold: &str,
+    unit_muted: &str,
+    tooltip: Option<&str>,
+) {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (dr, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+            ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+            ui.label(
+                RichText::new(value_bold)
+                    .font(FontId::new(12.2, FontFamily::Name("semibold".into())))
+                    .color(p.fg),
+            );
+            if !unit_muted.is_empty() {
+                ui.label(RichText::new(unit_muted).size(11.6).color(p.muted));
+            }
+        })
+        .response;
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
+}
+
+fn paint_ribbon_sep(ui: &mut Ui, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(vec2(5.0, 16.0), Sense::hover());
+    let x = r.center().x;
+    ui.painter().line_segment(
+        [pos2(x, r.top() + 2.0), pos2(x, r.bottom() - 2.0)],
+        Stroke::new(1.0_f32, p.line_soft()),
+    );
+}
+
 fn render_system_activity_strip(
     ui: &mut Ui,
     p: &Palette,
@@ -579,24 +616,54 @@ fn render_system_activity_strip(
     actions: &mut Vec<UiAction>,
     compact: bool,
 ) {
-    let proc_str = match rep.deltas.avg_processing_secs {
-        Some(s) if s.is_finite() && s > 0.0 => format!("{s:.1}s avg"),
+    let st = &rep.model_storage;
+    let storage_val = format_bytes_human(st.total_bytes);
+    let storage_tip = format!(
+        "Model Storage ({storage_val})\nSpeech: {} ({})\nLocal AI: {}\nRuntimes: {}",
+        format_bytes_human(st.speech_bytes),
+        st.active_speech_label,
+        format_bytes_human(st.local_ai_bytes),
+        format_bytes_human(st.runtime_bytes),
+    );
+    let proc_val = match rep.deltas.avg_processing_secs {
+        Some(s) if s.is_finite() && s > 0.0 => format!("{s:.1}s"),
         _ => "--".to_owned(),
     };
-    let models_txt = format!(
-        "Models: {} · {} runs",
-        format_bytes_human(rep.model_storage.total_bytes),
-        format_u64_commas(rep.total_dictations),
-    );
-    let turnaround_txt = format!("Turnaround: {proc_str}");
-    let active_txt = format!(
-        "Active: {}d ({}d streak)",
-        rep.active_days_in_window, rep.current_streak_days
-    );
+    let runs_val = format_u64_commas(rep.total_dictations);
+    let active_val = format!("{}d", rep.active_days_in_window);
+    let streak_unit = format!("({}d streak)", rep.current_streak_days);
     let snippets_txt = format!("Snippets: {}", rep.enabled_snippets_count);
 
     widgets::elevated_card(ui, p, false, Margin::symmetric(12, 8), |ui| {
         ui.set_width(ui.available_width());
+        let render_ribbon_items = |ui: &mut Ui| {
+            ui.label(
+                RichText::new("SYSTEM")
+                    .font(FontId::new(10.4, FontFamily::Name("semibold".into())))
+                    .color(p.faint),
+            );
+            paint_ribbon_metric(ui, p, p.blue, &storage_val, "", Some(&storage_tip));
+            paint_ribbon_sep(ui, p);
+            paint_ribbon_metric(
+                ui,
+                p,
+                p.green,
+                &proc_val,
+                "avg",
+                Some("Average local transcription + cleanup turnaround per dictation"),
+            );
+            paint_ribbon_sep(ui, p);
+            paint_ribbon_metric(ui, p, p.amber, &runs_val, "runs", None);
+            paint_ribbon_sep(ui, p);
+            paint_ribbon_metric(
+                ui,
+                p,
+                p.accent,
+                &active_val,
+                &streak_unit,
+                Some(&format!("Longest streak: {} days", rep.longest_streak_days)),
+            );
+        };
         let render_snippets = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
             if widgets::clickable_badge(ui, p, &snippets_txt, None)
                 .on_hover_text("Open Dictionary & Snippets")
@@ -628,17 +695,10 @@ fn render_system_activity_strip(
             }
         };
 
-        if !compact && ui.available_width() >= 820.0 {
+        if !compact && ui.available_width() >= 760.0 {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label(
-                    RichText::new("SYSTEM & ACTIVITY")
-                        .font(FontId::new(10.4, FontFamily::Name("semibold".into())))
-                        .color(p.faint),
-                );
-                ui.label(RichText::new(&models_txt).size(11.8).color(p.muted));
-                ui.label(RichText::new(&turnaround_txt).size(11.8).color(p.muted));
-                ui.label(RichText::new(&active_txt).size(11.8).color(p.muted));
+                ui.spacing_mut().item_spacing.x = 7.0;
+                render_ribbon_items(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     render_toggle(ui, insights_ui);
@@ -648,15 +708,8 @@ fn render_system_activity_strip(
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                ui.label(
-                    RichText::new("SYSTEM & ACTIVITY")
-                        .font(FontId::new(10.4, FontFamily::Name("semibold".into())))
-                        .color(p.faint),
-                );
-                ui.label(RichText::new(&models_txt).size(11.8).color(p.muted));
-                ui.label(RichText::new(&turnaround_txt).size(11.8).color(p.muted));
-                ui.label(RichText::new(&active_txt).size(11.8).color(p.muted));
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                render_ribbon_items(ui);
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -3279,7 +3332,7 @@ mod tests {
                             "missing primary KPI heading {kpi} at {size:?}"
                         );
                     }
-                    assert!(texts.iter().any(|t| t.contains("SYSTEM & ACTIVITY")));
+                    assert!(texts.iter().any(|t| t == "SYSTEM"));
                     if check_bottom {
                         assert!(texts.iter().any(|t| t.contains("Vocabulary")));
                         assert!(

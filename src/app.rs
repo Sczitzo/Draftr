@@ -618,6 +618,7 @@ pub struct DraftrApp {
     hide_test: Option<(Instant, u32)>,
     show_mode_picker: bool,
     show_whats_new: bool,
+    whats_new_slide: usize,
     pending_start_hidden: bool,
 }
 
@@ -1113,6 +1114,7 @@ impl DraftrApp {
             hide_test: None,
             show_mode_picker,
             show_whats_new,
+            whats_new_slide: 0,
             pending_start_hidden,
         };
         app.apply_launch_navigation(opts.page, opts.settings_section.as_deref());
@@ -4564,6 +4566,7 @@ impl DraftrApp {
                     self.settings.auto_check_updates = v;
                 }
                 UiAction::OpenWhatsNew => {
+                    self.whats_new_slide = 0;
                     self.show_whats_new = true;
                 }
                 UiAction::OpenReleaseNotesUrl(ver) => {
@@ -7622,6 +7625,279 @@ impl DraftrApp {
         }
     }
 
+    fn paint_whats_new_visual(
+        ui: &Ui,
+        canvas: egui::Rect,
+        p: &Palette,
+        visual: crate::release_notes::HighlightVisual,
+        anim_t: f32,
+        version: &str,
+    ) {
+        use crate::release_notes::HighlightVisual;
+        use eframe::egui::{pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind};
+
+        let painter = ui.painter();
+        painter.rect_filled(canvas, CornerRadius::same(9), p.card_fill());
+        painter.rect_stroke(
+            canvas,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, p.line_soft()),
+            StrokeKind::Inside,
+        );
+
+        let semibold = FontFamily::Name("semibold".into());
+        let inner = canvas.shrink2(vec2(14.0, 10.0));
+
+        match visual {
+            HighlightVisual::InsightsDrillDown => {
+                painter.text(
+                    inner.left_top(),
+                    Align2::LEFT_TOP,
+                    "TOTAL WORDS · CLICK ANY BAR",
+                    FontId::new(10.0, semibold.clone()),
+                    p.muted,
+                );
+                let badge_r = Rect::from_min_size(pos2(inner.right() - 46.0, inner.top() - 1.0), vec2(46.0, 18.0));
+                painter.rect_filled(badge_r, CornerRadius::same(9), crate::theme::blend(p.surface2, p.green, 0.2));
+                painter.rect_stroke(
+                    badge_r,
+                    CornerRadius::same(9),
+                    Stroke::new(1.0_f32, p.green),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    badge_r.center(),
+                    Align2::CENTER_CENTER,
+                    "+28%",
+                    FontId::new(10.0, semibold.clone()),
+                    p.green,
+                );
+
+                // 7 bars with animated cursor clicking bar #4
+                let bars_top = inner.top() + 26.0;
+                let bars_bot = inner.bottom() - 28.0;
+                let max_h = (bars_bot - bars_top).max(24.0);
+                painter.line_segment(
+                    [pos2(inner.left(), bars_bot), pos2(inner.right(), bars_bot)],
+                    Stroke::new(1.0_f32, p.line_soft()),
+                );
+                let heights = [0.35_f32, 0.52, 0.28, 0.68, 0.94, 0.45, 0.60];
+                let gap = 6.0_f32;
+                let bw = ((inner.width() - gap * 6.0) / 7.0).max(8.0);
+                let clicked_phase = (0.42..=0.80).contains(&anim_t);
+                let mut target_pt = pos2(inner.center().x, bars_top + max_h * 0.4);
+                for (i, &frac) in heights.iter().enumerate() {
+                    let x0 = inner.left() + i as f32 * (bw + gap);
+                    let bh = max_h * frac;
+                    let br = Rect::from_min_max(pos2(x0, bars_bot - bh), pos2(x0 + bw, bars_bot));
+                    let col = if i == 4 && clicked_phase {
+                        p.fg
+                    } else {
+                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 205)
+                    };
+                    painter.rect_filled(br, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, col);
+                    if i == 4 {
+                        target_pt = pos2(br.center().x, br.top() + bh * 0.35);
+                    }
+                }
+
+                // Animated pointer
+                let start_pt = pos2(inner.left() + bw * 1.5, bars_bot - 12.0);
+                let move_t = (anim_t / 0.38).clamp(0.0, 1.0);
+                let ease = move_t * move_t * (3.0 - 2.0 * move_t);
+                let cur_pt = pos2(
+                    start_pt.x + (target_pt.x - start_pt.x) * ease,
+                    start_pt.y + (target_pt.y - start_pt.y) * ease,
+                );
+                let press_r = if (0.38..=0.50).contains(&anim_t) { 4.5 } else { 6.0 };
+                painter.circle_filled(
+                    cur_pt,
+                    press_r + 3.5,
+                    Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 70),
+                );
+                painter.circle_filled(cur_pt, press_r, p.accent);
+                painter.circle_stroke(cur_pt, press_r, Stroke::new(1.5_f32, p.fg));
+
+                // Animated History jump pill
+                let pill_alpha: u8 = if clicked_phase { 255 } else { 95 };
+                let pill_rect = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 21.0), vec2(inner.width().min(242.0), 20.0));
+                painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), pill_alpha / 7),
+                );
+                painter.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), pill_alpha / 2),
+                    ),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    pos2(pill_rect.left() + 8.0, pill_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "-> Opens History for that day",
+                    FontId::new(10.8, semibold),
+                    Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), pill_alpha),
+                );
+            }
+            HighlightVisual::VocabTriage => {
+                painter.text(
+                    inner.left_top(),
+                    Align2::LEFT_TOP,
+                    "wisper -> Whisper",
+                    FontId::new(14.5, semibold.clone()),
+                    p.fg,
+                );
+                let tag_r = Rect::from_min_size(pos2(inner.left() + 132.0, inner.top()), vec2(66.0, 18.0));
+                if tag_r.right() < inner.right() - 34.0 {
+                    painter.rect_filled(tag_r, CornerRadius::same(9), crate::theme::blend(p.surface2, p.accent, 0.2));
+                    painter.rect_stroke(tag_r, CornerRadius::same(9), Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+                    painter.text(tag_r.center(), Align2::CENTER_CENTER, "Correction", FontId::new(10.0, semibold.clone()), p.accent);
+                }
+                painter.text(
+                    inner.right_top(),
+                    Align2::RIGHT_TOP,
+                    "1/25",
+                    FontId::monospace(11.0),
+                    p.faint,
+                );
+                painter.text(
+                    pos2(inner.left(), inner.top() + 26.0),
+                    Align2::LEFT_TOP,
+                    "Fixed 3x in Cursor · Dec 3",
+                    FontId::new(11.2, FontFamily::Proportional),
+                    p.muted,
+                );
+
+                // Action row with animated Y keycap press
+                let row_y = inner.bottom() - 28.0;
+                let y_pressed = (0.40..=0.72).contains(&anim_t);
+                let add_r = Rect::from_min_size(pos2(inner.left(), row_y), vec2(44.0, 24.0));
+                painter.rect_filled(add_r, CornerRadius::same(6), p.accent);
+                painter.text(add_r.center(), Align2::CENTER_CENTER, "Add", FontId::new(11.2, semibold.clone()), p.accent_fg);
+
+                let y_off = if y_pressed { 1.5 } else { 0.0 };
+                let y_key = Rect::from_min_size(pos2(add_r.right() + 5.0, row_y + 1.0 + y_off), vec2(22.0, 22.0));
+                painter.rect_filled(y_key, CornerRadius::same(5), if y_pressed { p.accent } else { p.surface2 });
+                painter.rect_stroke(y_key, CornerRadius::same(5), Stroke::new(1.0_f32, if y_pressed { p.accent } else { p.line }), StrokeKind::Inside);
+                painter.text(y_key.center(), Align2::CENTER_CENTER, "Y", FontId::monospace(10.5), if y_pressed { p.accent_fg } else { p.fg });
+
+                let ign_r = Rect::from_min_size(pos2(y_key.right() + 8.0, row_y), vec2(54.0, 24.0));
+                painter.rect_filled(ign_r, CornerRadius::same(6), p.surface2);
+                painter.rect_stroke(ign_r, CornerRadius::same(6), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                painter.text(ign_r.center(), Align2::CENTER_CENTER, "Ignore", FontId::new(11.0, semibold.clone()), p.fg);
+
+                let n_key = Rect::from_min_size(pos2(ign_r.right() + 5.0, row_y + 1.0), vec2(22.0, 22.0));
+                painter.rect_filled(n_key, CornerRadius::same(5), p.surface2);
+                painter.rect_stroke(n_key, CornerRadius::same(5), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                painter.text(n_key.center(), Align2::CENTER_CENTER, "N", FontId::monospace(10.5), p.muted);
+
+                // Animated saved chip on right when space permits
+                let saved_alpha: u8 = if (0.48..=0.88).contains(&anim_t) { 255 } else { 80 };
+                let saved_r = Rect::from_min_size(pos2(inner.right() - 102.0, row_y + 2.0), vec2(102.0, 20.0));
+                if saved_r.left() > n_key.right() + 6.0 {
+                    painter.rect_filled(
+                        saved_r,
+                        CornerRadius::same(9),
+                        Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), saved_alpha / 7),
+                    );
+                    painter.rect_stroke(
+                        saved_r,
+                        CornerRadius::same(9),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), saved_alpha / 2),
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        saved_r.center(),
+                        Align2::CENTER_CENTER,
+                        "Saved & synced",
+                        FontId::new(10.0, semibold),
+                        Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), saved_alpha),
+                    );
+                }
+            }
+            HighlightVisual::StorageAndContrast => {
+                painter.text(
+                    inner.left_top(),
+                    Align2::LEFT_TOP,
+                    "MODEL STORAGE",
+                    FontId::new(10.5, semibold.clone()),
+                    p.muted,
+                );
+                painter.text(
+                    inner.right_top(),
+                    Align2::RIGHT_TOP,
+                    "5.2 GB",
+                    FontId::new(13.5, semibold.clone()),
+                    p.fg,
+                );
+
+                // Crisp 3-segment bar (outer=4, inner=1) with subtle sweep highlight
+                let bar_r = Rect::from_min_size(pos2(inner.left(), inner.top() + 34.0), vec2(inner.width(), 11.0));
+                painter.rect_filled(bar_r, CornerRadius::same(5), p.surface2);
+                let gap = 2.0_f32;
+                let usable = (bar_r.width() - gap * 2.0).max(12.0);
+                let fracs = [(0.24_f32, p.accent, 0), (0.69, p.green, 1), (0.07, p.amber, 2)];
+                let mut cur_x = bar_r.left();
+                for (frac, col, idx) in fracs {
+                    let w = if idx == 2 {
+                        (bar_r.right() - cur_x).max(6.0)
+                    } else {
+                        (usable * frac).max(8.0)
+                    };
+                    let left_r = if idx == 0 { 5 } else { 1 };
+                    let right_r = if idx == 2 { 5 } else { 1 };
+                    let sr = Rect::from_min_size(pos2(cur_x, bar_r.top()), vec2(w, bar_r.height()));
+                    painter.rect_filled(
+                        sr,
+                        CornerRadius { nw: left_r, ne: right_r, sw: left_r, se: right_r },
+                        col,
+                    );
+                    cur_x += w + gap;
+                }
+                let sweep_x = bar_r.left() + (bar_r.width() - 36.0).max(0.0) * anim_t;
+                let sweep_r = Rect::from_min_size(pos2(sweep_x, bar_r.top()), vec2(36.0_f32.min(bar_r.width()), bar_r.height()));
+                painter.rect_filled(
+                    sweep_r,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                );
+
+                // Legend row
+                let leg_y = inner.bottom() - 16.0;
+                let mut lx = inner.left();
+                for (lbl, col) in [("Speech", p.accent), ("Local AI", p.green), ("Runtimes", p.amber)] {
+                    painter.circle_filled(pos2(lx + 4.0, leg_y), 3.5, col);
+                    painter.text(
+                        pos2(lx + 11.0, leg_y),
+                        Align2::LEFT_CENTER,
+                        lbl,
+                        FontId::new(11.0, FontFamily::Proportional),
+                        p.muted,
+                    );
+                    lx += 74.0;
+                }
+            }
+            HighlightVisual::Generic => {
+                let icon_r = Rect::from_center_size(pos2(inner.center().x, inner.center().y - 12.0), vec2(26.0, 26.0));
+                ui::widgets::draw_icon(painter, icon_r, ui::widgets::Icon::Sparkle, p.accent);
+                painter.text(
+                    pos2(inner.center().x, inner.center().y + 18.0),
+                    Align2::CENTER_CENTER,
+                    format!("Draftr v{version}"),
+                    FontId::new(13.5, semibold),
+                    p.fg,
+                );
+            }
+        }
+    }
+
     fn render_whats_new_modal(
         &mut self,
         ctx: &egui::Context,
@@ -7631,10 +7907,36 @@ impl DraftrApp {
         if !self.show_whats_new {
             return;
         }
-        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let screen = ctx.screen_rect();
+        let entry = crate::release_notes::current();
+        let slide_count = entry.highlights.len().max(1);
+        if self.whats_new_slide >= slide_count {
+            self.whats_new_slide = 0;
+        }
+
+        let (esc_pressed, left_pressed, right_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if slide_count > 1 {
+            if left_pressed {
+                self.whats_new_slide = (self.whats_new_slide + slide_count - 1) % slide_count;
+            } else if right_pressed {
+                self.whats_new_slide = (self.whats_new_slide + 1) % slide_count;
+            }
+        }
         let mut dismiss = esc_pressed;
 
+        let anim_t = if self.lantern_animation {
+            ctx.request_repaint_after(Duration::from_millis(33));
+            ((ctx.input(|i| i.time) as f32) % 3.2) / 3.2
+        } else {
+            0.55
+        };
+
+        let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("draftr_whats_new_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -7648,9 +7950,9 @@ impl DraftrApp {
                 }
             });
 
-        let entry = crate::release_notes::current();
         let win_w = (screen.width() - 32.0).clamp(280.0, 520.0);
-        let scroll_max_h = (screen.height() - 190.0).clamp(150.0, 360.0);
+        let spotlight = crate::release_notes::spotlight_for(entry.version, self.whats_new_slide);
+        let item = &entry.highlights[self.whats_new_slide];
 
         egui::Window::new("What's new in Draftr")
             .id(egui::Id::new("draftr_whats_new_modal"))
@@ -7661,7 +7963,7 @@ impl DraftrApp {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .default_width(500.0)
             .max_width(540.0)
-            .default_height(360.0)
+            .default_height(430.0)
             .max_height(560.0)
             .frame(
                 Frame::default()
@@ -7714,66 +8016,106 @@ impl DraftrApp {
                     });
                 });
 
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{} · {}", entry.date, entry.summary))
-                            .size(12.2)
-                            .color(p.muted),
-                    )
-                    .wrap(),
-                );
                 ui.add_space(10.0);
 
-                egui::ScrollArea::vertical()
-                    .max_height(scroll_max_h)
-                    .auto_shrink([false, true])
+                // Spotlight visual stage + plain-English slide copy
+                Frame::default()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        for (idx, item) in entry.highlights.iter().enumerate() {
-                            if idx > 0 {
-                                ui.add_space(8.0);
-                            }
-                            Frame::default()
-                                .fill(p.card_fill())
-                                .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width((inner_w - 26.0).max(180.0));
-                                    ui.horizontal(|ui| {
-                                        let (cr, _) = ui.allocate_exact_size(
-                                            vec2(14.0, 14.0),
-                                            Sense::hover(),
-                                        );
-                                        ui::widgets::draw_icon(
-                                            ui.painter(),
-                                            cr,
-                                            ui::widgets::Icon::Check,
-                                            p.accent,
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(item.title)
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(p.fg),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                    ui.add_space(3.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(item.detail)
-                                                .size(12.2)
-                                                .color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                        }
+                        let stage_w = (inner_w - 26.0).max(180.0);
+                        ui.set_width(stage_w);
+                        let (canvas, _) = ui.allocate_exact_size(vec2(stage_w, 138.0), Sense::hover());
+                        Self::paint_whats_new_visual(
+                            ui,
+                            canvas,
+                            p,
+                            spotlight.visual,
+                            anim_t,
+                            entry.version,
+                        );
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(item.title)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(p.fg),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(item.detail)
+                                    .size(12.2)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
                     });
+
+                ui.add_space(10.0);
+
+                // Carousel controls + direct "Try it ..." CTA
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    if slide_count > 1 {
+                        if ui::widgets::secondary_btn(ui, p, "Prev", true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.whats_new_slide = (self.whats_new_slide + slide_count - 1) % slide_count;
+                        }
+                        for idx in 0..slide_count {
+                            let active = idx == self.whats_new_slide;
+                            let dot_w = if active { 20.0 } else { 8.0 };
+                            let (dr, dresp) = ui.allocate_exact_size(vec2(dot_w, 18.0), Sense::click());
+                            let pill_r = egui::Rect::from_center_size(dr.center(), vec2(dot_w, 7.0));
+                            ui.painter().rect_filled(
+                                pill_r,
+                                CornerRadius::same(4),
+                                if active { p.accent } else { p.line },
+                            );
+                            if dresp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.whats_new_slide = idx;
+                            }
+                        }
+                        if ui::widgets::secondary_btn(ui, p, "Next", true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.whats_new_slide = (self.whats_new_slide + 1) % slide_count;
+                        }
+                    }
+                    if spotlight.target != crate::release_notes::HighlightTarget::None
+                        && ui::widgets::secondary_btn(ui, p, spotlight.cta_label, true)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        match spotlight.target {
+                            crate::release_notes::HighlightTarget::InsightsOverview => {
+                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
+                                actions.push(UiAction::GoPage(Page::Insights));
+                            }
+                            crate::release_notes::HighlightTarget::InsightsVocabulary => {
+                                self.insights_ui.show_all_kpis = false;
+                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
+                                actions.push(UiAction::GoPage(Page::Insights));
+                            }
+                            crate::release_notes::HighlightTarget::SettingsAppearance => {
+                                actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance));
+                            }
+                            crate::release_notes::HighlightTarget::None => {}
+                        }
+                        dismiss = true;
+                    }
+                });
 
                 ui.add_space(10.0);
                 ui::widgets::hline_soft(ui, p);
@@ -9336,6 +9678,7 @@ impl DraftrApp {
                     }
                 }
                 PCmd::OpenWhatsNew => {
+                    self.whats_new_slide = 0;
                     self.show_whats_new = true;
                 }
                 PCmd::ReportBug => {
@@ -11508,6 +11851,7 @@ mod close_policy_tests {
             hide_test: None,
             show_mode_picker: false,
             show_whats_new: false,
+            whats_new_slide: 0,
             pending_start_hidden: false,
         };
         app.sync_lab_ui();
@@ -16102,7 +16446,44 @@ mod close_policy_tests {
             }
         }
 
-        // 2. Clicking "Got it" dismisses modal and persists current version to settings.last_seen_version.
+        // 2. Clicking "Next" advances to Slide 1 and updates the CTA button; clicking "Try it in Insights"
+        // jumps to Insights and dismisses; clicking "Got it" dismisses and persists version.
+        let click_pos = |texts: &[(Pos2, String)], label: &str| -> Pos2 {
+            texts
+                .iter()
+                .find(|(_, t)| t == label)
+                .map(|(pos, _)| egui::pos2(pos.x + 12.0, pos.y + 6.0))
+                .unwrap_or_else(|| panic!("missing CTA {label:?}"))
+        };
+        let click_at = |app: &mut super::DraftrApp, pos: Pos2| -> Vec<UiAction> {
+            let mut emitted = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    emitted = app.render_shell(ctx, &p);
+                },
+            );
+            emitted
+        };
+
         let mut texts = Vec::new();
         let out = ctx.run(
             egui::RawInput {
@@ -16116,35 +16497,53 @@ mod close_policy_tests {
         for c in &out.shapes {
             gather_texts(&c.shape, &mut texts);
         }
-        let got_it = texts
-            .iter()
-            .find(|(_, t)| t == "Got it")
-            .map(|(pos, _)| egui::pos2(pos.x + 12.0, pos.y + 6.0))
-            .expect("Got it CTA position");
-        let _ = ctx.run(
+        let next_pos = click_pos(&texts, "Next");
+        let _ = click_at(&mut app, next_pos);
+        assert_eq!(app.whats_new_slide, 1);
+
+        let mut texts_s1 = Vec::new();
+        let out_s1 = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
-                events: vec![
-                    egui::Event::PointerMoved(got_it),
-                    egui::Event::PointerButton {
-                        pos: got_it,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: got_it,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
                 ..Default::default()
             },
             |ctx| {
                 let _ = app.render_shell(ctx, &p);
             },
         );
+        for c in &out_s1.shapes {
+            gather_texts(&c.shape, &mut texts_s1);
+        }
+        assert!(texts_s1.iter().any(|(_, t)| t.contains(entry.highlights[1].title)));
+        assert!(texts_s1.iter().any(|(_, t)| t == "Review words now"));
+
+        // Jump via "Review words now" dismisses & navigates to Insights
+        let jump_pos = click_pos(&texts_s1, "Review words now");
+        let jump_actions = click_at(&mut app, jump_pos);
+        assert!(!app.show_whats_new);
+        assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert!(jump_actions.iter().any(|a| matches!(a, UiAction::GoPage(super::Page::Insights))));
+
+        // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
+        app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
+        assert!(app.show_whats_new);
+        assert_eq!(app.whats_new_slide, 0);
+
+        let mut texts_s0 = Vec::new();
+        let out_s0 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        for c in &out_s0.shapes {
+            gather_texts(&c.shape, &mut texts_s0);
+        }
+        let got_it = click_pos(&texts_s0, "Got it");
+        let _ = click_at(&mut app, got_it);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
 

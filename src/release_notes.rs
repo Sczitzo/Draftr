@@ -6,6 +6,32 @@
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightVisual {
+    Generic,
+    InsightsDrillDown,
+    VocabTriage,
+    StorageAndContrast,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightTarget {
+    None,
+    InsightsOverview,
+    InsightsVocabulary,
+    SettingsAppearance,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighlightSpotlight {
+    pub visual: HighlightVisual,
+    pub cta_label: &'static str,
+    pub target: HighlightTarget,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleaseHighlight {
     pub title: &'static str,
     pub detail: &'static str,
@@ -28,16 +54,16 @@ pub const RELEASES: &[ReleaseEntry] = &[
         summary: "2-tier Insights cockpit with 7d/30d/All drill-downs, one-at-a-time Vocabulary Triage card, unified dictionary sync, and 18-theme AA badge contrast",
         highlights: &[
             ReleaseHighlight {
-                title: "2-tier Insights cockpit with 7d, 30d, and All drill-downs",
-                detail: "Opens with 4 headline KPIs and an expandable All 8 charts strip, clickable chart, heatmap, and fix drill-downs into History, and scoped PNG export.",
+                title: "Click any chart bar to inspect that day",
+                detail: "Insights opens clean with your top 4 stats and an All 8 charts toggle. Click any bar or square to jump straight to those dictations in History.",
             },
             ReleaseHighlight {
-                title: "One-at-a-time Vocabulary Triage card",
-                detail: "Review pending post-paste corrections and spoken terms right inside Insights -> Overview with Add (Y), Ignore (N), Undo (Z), See uses, and Reset ignored.",
+                title: "Clean up your dictionary in seconds",
+                detail: "Review one new or corrected word at a time right inside Insights. Press Y to save or N to skip - everything stays in sync.",
             },
             ReleaseHighlight {
-                title: "Unified Vocabulary sync and 18-theme contrast polish",
-                detail: "Keeps dictionary.json and settings.vocab atomically synced across Dictate, Insights, CLI, and MCP without clobbering background updates, with WCAG AA badges across all 18 themes.",
+                title: "Clearer visuals across all 18 themes",
+                detail: "Storage bars, status badges, and the System strip are color-coded and easy to scan in every light and dark theme.",
             },
         ],
     },
@@ -321,6 +347,33 @@ pub fn for_version(version: &str) -> Option<&'static ReleaseEntry> {
 #[allow(dead_code)]
 pub fn current() -> &'static ReleaseEntry {
     for_version(env!("CARGO_PKG_VERSION")).unwrap_or(&RELEASES[0])
+}
+
+#[allow(dead_code)]
+pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
+    let clean = version.trim().trim_start_matches('v');
+    match (clean, idx) {
+        ("1.12.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::InsightsDrillDown,
+            cta_label: "Try it in Insights",
+            target: HighlightTarget::InsightsOverview,
+        },
+        ("1.12.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::VocabTriage,
+            cta_label: "Review words now",
+            target: HighlightTarget::InsightsVocabulary,
+        },
+        ("1.12.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::StorageAndContrast,
+            cta_label: "Open Settings",
+            target: HighlightTarget::SettingsAppearance,
+        },
+        _ => HighlightSpotlight {
+            visual: HighlightVisual::Generic,
+            cta_label: "",
+            target: HighlightTarget::None,
+        },
+    }
 }
 
 #[allow(dead_code)]
