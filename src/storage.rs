@@ -374,6 +374,10 @@ pub struct Settings {
     #[serde(default)]
     pub assistant_use_elevenlabs: bool,
     #[serde(default)]
+    pub assistant_use_zonos: bool,
+    #[serde(default)]
+    pub assistant_zonos_url: String,
+    #[serde(default)]
     pub assistant_windows_voice: String,
     #[serde(default)]
     pub assistant_elevenlabs_voice: String,
@@ -612,6 +616,8 @@ impl Default for Settings {
             assistant_capture_full_screen: false,
             assistant_speak_reply: true,
             assistant_use_elevenlabs: false,
+            assistant_use_zonos: false,
+            assistant_zonos_url: String::new(),
             assistant_windows_voice: String::new(),
             assistant_elevenlabs_voice: String::new(),
             assistant_elevenlabs_voice_name: String::new(),
@@ -1686,6 +1692,8 @@ mod tests {
         assert!(!legacy.assistant_capture_full_screen);
         assert!(legacy.assistant_speak_reply);
         assert!(!legacy.assistant_use_elevenlabs);
+        assert!(!legacy.assistant_use_zonos);
+        assert!(legacy.assistant_zonos_url.is_empty());
         assert!(legacy.assistant_windows_voice.is_empty());
         assert!(legacy.assistant_elevenlabs_voice.is_empty());
         assert!(legacy.assistant_elevenlabs_voice_name.is_empty());
@@ -1695,6 +1703,8 @@ mod tests {
         custom_voice_settings.assistant_windows_voice = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0".into();
         custom_voice_settings.assistant_elevenlabs_voice = "EXAVITQu4vr4xnSDxMaL".into();
         custom_voice_settings.assistant_elevenlabs_voice_name = "Sarah".into();
+        custom_voice_settings.assistant_use_zonos = true;
+        custom_voice_settings.assistant_zonos_url = "http://127.0.0.1:1929".into();
         let serialized = serde_json::to_string(&custom_voice_settings).unwrap();
         std::fs::write(&settings_path, serialized).unwrap();
         let (reloaded, reloaded_warn) = load_settings_from(&settings_path);
@@ -1702,6 +1712,8 @@ mod tests {
         assert_eq!(reloaded.assistant_windows_voice, custom_voice_settings.assistant_windows_voice);
         assert_eq!(reloaded.assistant_elevenlabs_voice, "EXAVITQu4vr4xnSDxMaL");
         assert_eq!(reloaded.assistant_elevenlabs_voice_name, "Sarah");
+        assert!(reloaded.assistant_use_zonos);
+        assert_eq!(reloaded.assistant_zonos_url, "http://127.0.0.1:1929");
 
         // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>, and is_fresh_install == false.
         std::fs::write(&settings_path, "{broken settings json").unwrap();

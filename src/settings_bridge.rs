@@ -183,6 +183,14 @@ fn settings_view(settings: &Settings) -> Value {
             "assistant_elevenlabs_voice_name".into(),
             Value::String(settings.assistant_elevenlabs_voice_name.clone()),
         );
+        obj.insert(
+            "assistant_use_zonos".into(),
+            Value::Bool(settings.assistant_use_zonos),
+        );
+        obj.insert(
+            "assistant_zonos_url".into(),
+            Value::String(settings.assistant_zonos_url.clone()),
+        );
         obj.insert("dictation_only".into(), Value::Bool(settings.dictation_only));
         obj.insert(
             "start_minimized_to_tray".into(),
@@ -352,6 +360,7 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
     if !checked {
         return false;
     }
+    let mut unload_zonos = false;
     let saved = update(core, |s| {
         match (key, string, value.as_bool()) {
             ("microphone", name, _) => s.microphone = name.unwrap_or_default().into(),
@@ -392,8 +401,36 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 s.assistant_live_voice = clean;
             }
             ("assistant_capture_full_screen", _, Some(on)) => s.assistant_capture_full_screen = on,
-            ("assistant_speak_reply", _, Some(on)) => s.assistant_speak_reply = on,
-            ("assistant_use_elevenlabs", _, Some(on)) => s.assistant_use_elevenlabs = on,
+            ("assistant_speak_reply", _, Some(on)) => {
+                s.assistant_speak_reply = on;
+                if !on {
+                    unload_zonos = true;
+                }
+            }
+            ("assistant_use_elevenlabs", _, Some(on)) => {
+                s.assistant_use_elevenlabs = on;
+                if on {
+                    s.assistant_use_zonos = false;
+                    unload_zonos = true;
+                }
+            }
+            ("assistant_use_zonos", _, Some(on)) => {
+                s.assistant_use_zonos = on;
+                if on {
+                    s.assistant_use_elevenlabs = false;
+                } else {
+                    unload_zonos = true;
+                }
+            }
+            ("assistant_zonos_url", Some(url), _) => {
+                let Ok(clean) = crate::tts::validate_optional_zonos_url(url) else {
+                    return false;
+                };
+                if s.assistant_zonos_url.is_empty() && !clean.is_empty() {
+                    unload_zonos = true;
+                }
+                s.assistant_zonos_url = clean;
+            }
             ("assistant_windows_voice", Some(voice), _) => {
                 let Ok(clean) = crate::tts::validate_windows_voice_id(voice) else {
                     return false;
@@ -505,6 +542,8 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
                 | "assistant_windows_voice"
                 | "assistant_elevenlabs_voice"
                 | "assistant_use_elevenlabs"
+                | "assistant_use_zonos"
+                | "assistant_zonos_url"
                 | "assistant_provider"
                 | "cloud_enabled"
         )
@@ -515,6 +554,9 @@ fn set_setting(core: &Core, key: &str, value: &Value) -> bool {
             core.cancel_assistant_stream();
             core.live.shutdown();
         }
+    }
+    if saved && unload_zonos && !core.preview {
+        crate::zonos::supervisor().request_unload();
     }
     saved
 }
@@ -1549,6 +1591,29 @@ mod tests {
         assert_eq!(voice_view["assistant_elevenlabs_voice"], "EXAVITQu4vr4xnSDxMaL");
         assert_eq!(voice_view["assistant_elevenlabs_voice_name"], "Sarah");
         assert_eq!(voice_view["assistant_windows_voice"], "TTS_MS_EN-US_ZIRA_11.0");
+        assert_eq!(voice_view["assistant_use_zonos"], false);
+        assert_eq!(voice_view["assistant_zonos_url"], "");
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_zonos_url"), json!("https://example.invalid:1929")]),
+            Some(json!(false))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_zonos_url"), json!("http://localhost:1930")]),
+            Some(json!(true))
+        );
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_use_zonos"), json!(true)]),
+            Some(json!(true))
+        );
+        let zonos_view = call(&core, "get_settings", &[]).unwrap();
+        assert_eq!(zonos_view["assistant_use_zonos"], true);
+        assert_eq!(zonos_view["assistant_use_elevenlabs"], false);
+        assert_eq!(zonos_view["assistant_zonos_url"], "http://127.0.0.1:1930");
+        assert_eq!(
+            call(&core, "set_setting", &[json!("assistant_zonos_url"), json!("   ")]),
+            Some(json!(true))
+        );
+        assert_eq!(call(&core, "get_settings", &[]).unwrap()["assistant_zonos_url"], "");
     }
 
     #[test]

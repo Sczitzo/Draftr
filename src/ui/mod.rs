@@ -120,7 +120,7 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray",
+            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice zonos elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray",
             Self::VoiceAi => "voice ai speech recognition engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama benchmark auto learn edits snippets voice triggers expansion templates cleanup gpu memory ai rewording keep words tighten",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
@@ -548,6 +548,11 @@ pub struct SettingsUiState {
     pub voice_preview_active: Option<String>,
     pub voice_preview_loading: bool,
     pub voice_preview_error: Option<String>,
+    pub zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus,
+    pub zonos_url_input: String,
+    pub zonos_url_error: Option<String>,
+    pub zonos_status: Option<crate::tts::ZonosStatus>,
+    pub zonos_checking: bool,
     pub confirm_clear_drafts: bool,
     pub confirm_clear_logs: bool,
     pub diagnostics_summary: String,
@@ -729,6 +734,14 @@ impl Default for TestUiStores {
 pub(crate) fn test_stores() -> &'static TestUiStores {
     static STORES: std::sync::OnceLock<TestUiStores> = std::sync::OnceLock::new();
     STORES.get_or_init(TestUiStores::default)
+}
+
+/// Selectable spoken voice backend for text-based Screen Assistant replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssistantTtsBackend {
+    Windows,
+    Zonos,
+    ElevenLabs,
 }
 
 /// Actions emitted by UI screens and handled by `DraftrApp`.
@@ -1061,6 +1074,11 @@ pub enum UiAction {
     SetAssistantCaptureFullScreen(bool),
     SetAssistantSpeakReply(bool),
     SetAssistantUseElevenLabs(bool),
+    SetAssistantTtsBackend(AssistantTtsBackend),
+    SetAssistantZonosUrl(String),
+    RefreshZonosStatus,
+    PreviewZonosVoice,
+    UnloadZonosNow,
     SetMicrophone(String),
     SetDestination(Destination),
     SetLivePreview(bool),

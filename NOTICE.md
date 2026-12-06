@@ -24,3 +24,7 @@ Optional on-demand built-in local AI GGUF model catalog (downloaded only if requ
 - Qwen2.5-1.5B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct, Apache-2.0 License)
 - Qwen3-4B-Q4_K_M.gguf (https://huggingface.co/Qwen/Qwen3-4B-GGUF, Apache-2.0 License)
 - Qwen2.5-7B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-7B-Instruct, Apache-2.0 License)
+
+Optional on-demand local Zonos speech engine (launched strictly on demand as an isolated child process from `%LOCALAPPDATA%\Draftr\runtimes\zonos3\` and `%APPDATA%\Draftr\models\zonos3\`):
+- ZONOS3-Mini (https://github.com/Zyphra/ZONOS3-Mini, commit `aaa1a9887046592759f950d60931141ff759a5ed`, MIT License)
+- ZONOS3-Mini GGUF weights (https://huggingface.co/Zyphra/ZONOS3-Mini, revision `2921b8821772b0bd10a04456863d21abf9d2f283`, MIT License)
