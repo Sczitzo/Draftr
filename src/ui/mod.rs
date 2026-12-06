@@ -1290,7 +1290,6 @@ pub enum UiAction {
     SetAssistantLocalModel(String),
     SetAssistantCaptureFullScreen(bool),
     SetAssistantSpeakReply(bool),
-    SetAssistantUseElevenLabs(bool),
     SetAssistantTtsBackend(AssistantTtsBackend),
     SetAssistantZonosUrl(String),
     SetAssistantZonosVoice(String),

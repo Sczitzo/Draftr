@@ -269,7 +269,7 @@ pub(crate) fn list_local_zonos_voices(
             ZonosVoiceOption { key, label }
         })
         .collect();
-    options.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+    options.sort_by_key(|a| a.label.to_ascii_lowercase());
     options
 }
 
@@ -427,12 +427,32 @@ pub(crate) struct ZonosEndpoint {
     _in_flight: Option<InFlightGuard>,
 }
 
+pub(crate) struct ResolvedZonosSpeaker<'a> {
+    pub(crate) id: Option<&'a str>,
+    pub(crate) label: Option<&'a str>,
+    pub(crate) has_reference: bool,
+    pub(crate) has_embedding: bool,
+    pub(crate) fell_back: bool,
+}
+
 impl ZonosEndpoint {
-    pub(crate) fn resolve_speaker(&self, requested: &str) -> (Option<&str>, bool) {
-        if let Some(sp) = crate::tts::select_zonos_speaker(&self.speakers, requested) {
-            return (Some(sp.id.as_str()), sp.has_reference);
+    pub(crate) fn resolve_speaker(&self, requested: &str) -> ResolvedZonosSpeaker<'_> {
+        if let Some(sel) = crate::tts::resolve_zonos_speaker(&self.speakers, requested) {
+            return ResolvedZonosSpeaker {
+                id: Some(sel.speaker.id.as_str()),
+                label: Some(sel.speaker.label.as_str()),
+                has_reference: sel.speaker.has_reference,
+                has_embedding: sel.speaker.has_embedding,
+                fell_back: sel.fell_back,
+            };
         }
-        (self.voice_id.as_deref(), false)
+        ResolvedZonosSpeaker {
+            id: self.voice_id.as_deref(),
+            label: self.voice_label.as_deref(),
+            has_reference: false,
+            has_embedding: true,
+            fell_back: !requested.trim().is_empty(),
+        }
     }
 }
 
@@ -978,6 +998,25 @@ fn sleep_cancellable_either(
     }
 }
 
+#[cfg(windows)]
+fn attach_job_or_kill<J>(
+    child: &mut Child,
+    create_job: impl FnOnce() -> Option<J>,
+    assign_job: impl FnOnce(&J, &Child) -> bool,
+) -> Result<J, String> {
+    let Some(job) = create_job() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("could not create Windows process group for zonos3-server".into());
+    };
+    if !assign_job(&job, child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("could not attach zonos3-server to Windows process group".into());
+    }
+    Ok(job)
+}
+
 fn spawn_and_wait_ready(
     assets: &ZonosAssets,
     cpu_fallback: bool,
@@ -1008,18 +1047,16 @@ fn spawn_and_wait_ready(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not launch zonos3-server: {e}"))?;
 
     #[cfg(windows)]
-    let job = {
-        let j = JobGuard::create();
-        if let Some(ref guard) = j {
-            let _ = guard.assign(&child);
-        }
-        j
-    };
+    let job = Some(attach_job_or_kill(
+        &mut child,
+        JobGuard::create,
+        JobGuard::assign,
+    )?);
 
     wait_for_child_ready(
         child,
@@ -1119,7 +1156,12 @@ fn wait_for_child_ready(
                     drop(job);
                     return Err(STARTUP_CANCELED_ERR.into());
                 }
-                let probed = crate::tts::probe_zonos_server(&base_url, Some(&access_token));
+                let probed = crate::tts::probe_zonos_server_cancelable(
+                    &base_url,
+                    Some(&access_token),
+                    Some(cancel),
+                    external_cancel,
+                );
                 if canceled_either(cancel, external_cancel) {
                     kill_child(&mut child);
                     #[cfg(windows)]
@@ -1479,6 +1521,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn attach_job_or_kill_terminates_child_when_job_creation_or_assignment_fails() {
+        let (mut c1, _g1) = spawn_dummy_sleeping_child();
+        let err1 = attach_job_or_kill(
+            &mut c1,
+            || -> Option<()> { None },
+            |_, _| true,
+        )
+        .unwrap_err();
+        assert!(err1.contains("process group"), "got: {err1}");
+        assert!(c1.try_wait().unwrap().is_some(), "child must be killed on create failure");
+
+        let (mut c2, _g2) = spawn_dummy_sleeping_child();
+        let err2 = attach_job_or_kill(
+            &mut c2,
+            || Some(()),
+            |_, _| false,
+        )
+        .unwrap_err();
+        assert!(err2.contains("process group"), "got: {err2}");
+        assert!(c2.try_wait().unwrap().is_some(), "child must be killed on assign failure");
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "requires local Zonos runtime + GGUFs via DRAFTR_ZONOS_* env vars"]
     fn zonos_supervisor_live_on_demand_and_unload() {
         let sup = ZonosSupervisor::new_with_poll_interval(Duration::from_millis(50));
@@ -1502,24 +1568,26 @@ mod tests {
 
         // Authenticated requests succeed with named English stock voices + style/speed params.
         let stop = Arc::new(AtomicBool::new(false));
-        let (sav_id, sav_ref) = ep.resolve_speaker("Savannah");
-        let (jett_id, jett_ref) = ep.resolve_speaker("Jett");
+        let sav = ep.resolve_speaker("Savannah");
+        let jett = ep.resolve_speaker("Jett");
         let runs = [
             (
-                sav_id,
+                sav.id,
                 crate::tts::zonos_generate_params(
                     crate::storage::ZonosVoiceStyle::Upbeat,
                     1.10,
-                    sav_ref,
+                    sav.has_reference,
+                    sav.has_embedding,
                 ),
                 "Short check with Savannah upbeat.",
             ),
             (
-                jett_id.or(ep.voice_id.as_deref()),
+                jett.id.or(ep.voice_id.as_deref()),
                 crate::tts::zonos_generate_params(
                     crate::storage::ZonosVoiceStyle::Calm,
                     0.95,
-                    jett_ref,
+                    jett.has_reference,
+                    jett.has_embedding,
                 ),
                 "Second alternating sentence verifying reused stateful Zonos server context on the RTX 4060.",
             ),

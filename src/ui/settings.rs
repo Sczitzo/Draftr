@@ -1250,19 +1250,24 @@ fn compact_readout_pill(ui: &mut Ui, p: &Palette, text: &str, previewing: bool) 
     };
     let border = if previewing { p.accent } else { p.line_soft() };
     let fg = if previewing { p.accent } else { p.fg };
-    Frame::default()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.set_min_height(18.0);
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::monospace(11.5))
-                    .color(fg),
-            );
-        });
+    let galley = ui
+        .fonts(|f| f.layout_no_wrap(text.to_owned(), FontId::monospace(11.5), fg));
+    let desired = vec2(galley.size().x + 16.0, (galley.size().y + 4.0).max(22.0));
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(7),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
 }
 
 fn compact_reset_btn(ui: &mut Ui, p: &Palette, enabled: bool) -> egui::Response {
@@ -2519,16 +2524,23 @@ fn render_general_screen_assistant_card(
                             .collect()
                     };
                     let selected_voice_key = view.settings.assistant_zonos_voice.trim();
+                    let found_voice_lbl = voice_choices
+                        .iter()
+                        .find(|(k, _)| k == selected_voice_key)
+                        .map(|(_, lbl)| lbl.clone());
+                    let voice_missing = !selected_voice_key.is_empty()
+                        && found_voice_lbl.is_none()
+                        && (!voice_choices.is_empty() || (is_managed && zst.models_installed));
+                    let missing_voice_name =
+                        crate::zonos::format_zonos_voice_label(selected_voice_key);
                     let selected_voice_lbl = if selected_voice_key.is_empty() {
                         "Default (American Female)".to_owned()
+                    } else if let Some(lbl) = found_voice_lbl {
+                        lbl
+                    } else if voice_missing {
+                        format!("{missing_voice_name} (missing — using default)")
                     } else {
-                        voice_choices
-                            .iter()
-                            .find(|(k, _)| k == selected_voice_key)
-                            .map(|(_, lbl)| lbl.clone())
-                            .unwrap_or_else(|| {
-                                crate::zonos::format_zonos_voice_label(selected_voice_key)
-                            })
+                        missing_voice_name.clone()
                     };
                     setting_row(
                         ui,
@@ -2572,6 +2584,16 @@ fn render_general_screen_assistant_card(
                             }
                         },
                     );
+                    if voice_missing {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Saved voice \"{missing_voice_name}\" was not found — replies will use the default voice."
+                            ))
+                            .size(11.5)
+                            .color(p.amber),
+                        );
+                    }
 
                     ui.add_space(6.0);
                     setting_row(
@@ -2704,6 +2726,11 @@ fn render_general_screen_assistant_card(
                                     .font(egui::TextStyle::Body),
                             );
                             if resp.changed() {
+                                state.zonos_url_error = None;
+                            }
+                            let enter_pressed =
+                                resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            if resp.lost_focus() || enter_pressed {
                                 actions.push(UiAction::SetAssistantZonosUrl(
                                     state.zonos_url_input.clone(),
                                 ));
@@ -7249,6 +7276,58 @@ mod tests {
         assert!(SettingsSection::General.keywords().contains("zonos"));
         assert!(SettingsSection::General.keywords().contains("speed"));
         assert!(SettingsSection::General.keywords().contains("tone"));
+
+        // Verify a missing saved Zonos voice surfaces a fallback indicator instead of silently hiding the mismatch.
+        let missing_voice_settings = Settings {
+            assistant_zonos_voice: "DeletedSpeaker_en-American_F_1".into(),
+            ..zonos_settings.clone()
+        };
+        let missing_voice_view = UiView {
+            settings: &missing_voice_settings,
+            ..view
+        };
+        let mut missing_voice_state = SettingsUiState {
+            zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus {
+                runtime_installed: true,
+                models_installed: true,
+                ..Default::default()
+            },
+            zonos_local_voices: zonos_state.zonos_local_voices.clone(),
+            ..SettingsUiState::default()
+        };
+        let mut mv_actions = Vec::new();
+        let out_mv = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1950.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(
+                            ui,
+                            &p,
+                            &missing_voice_view,
+                            &mut missing_voice_state,
+                            &mut mv_actions,
+                        );
+                    });
+                });
+            },
+        );
+        let mut mv_texts = Vec::new();
+        for c in &out_mv.shapes {
+            collect(&c.shape, &mut mv_texts);
+        }
+        let joined_mv = mv_texts.join("\n");
+        assert!(
+            joined_mv.contains("(missing — using default)"),
+            "got:\n{joined_mv}"
+        );
+        assert!(
+            joined_mv.contains("replies will use the default voice"),
+            "got:\n{joined_mv}"
+        );
 
         // Also verify Gemini Live view shows Live model row, Live voice + Preview, and hides Spoken voice row.
         let mut live_settings = settings.clone();
