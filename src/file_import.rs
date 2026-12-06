@@ -528,6 +528,14 @@ pub fn transcribe_file_streaming(
                 append_part(&mut joined, &text);
             }
             Err(e) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(FileTranscribeOutcome {
+                        partial: !joined.is_empty(),
+                        text: joined,
+                        duration_secs: final_dur,
+                        cancelled: true,
+                    });
+                }
                 if !joined.is_empty() {
                     return Ok(FileTranscribeOutcome {
                         text: joined,
@@ -1584,5 +1592,63 @@ mod tests {
         decode_frames_to_mono(&bytes16, SampleEncoding::Pcm16, 2, 4, &mut out);
         assert_eq!(out.len(), 1);
         assert!((out[0] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn canceling_during_tail_returns_cancelled_outcome() {
+        // 1. Short <=25s clip canceled during tail must report cancelled=true, partial=false (no error)
+        let short_path = temp_wav_path("cancel_short_tail");
+        let _short_guard = TempFileGuard(short_path.clone());
+        let short_samples = 2 * SAMPLE_RATE;
+        let short_data: Vec<u8> = (0..short_samples)
+            .flat_map(|i| (((i as f32 * 0.08).sin() * 0.35 * 32767.0) as i16).to_le_bytes())
+            .collect();
+        write_wav_bytes(&short_path, 1, 1, 16_000, 16, None, &short_data);
+
+        let cancel_short = AtomicBool::new(false);
+        let short_out = transcribe_file_streaming(
+            &short_path,
+            &cancel_short,
+            |_chunk| {
+                cancel_short.store(true, Ordering::Release);
+                Err("Cancelled.".into())
+            },
+            |_| {},
+        )
+        .expect("canceling <=25s tail should return Ok(cancelled: true), not Err");
+        assert!(short_out.cancelled);
+        assert!(!short_out.partial);
+        assert!(short_out.text.is_empty());
+
+        // 2. Long >25s clip canceled during tail must keep earlier chunks and report cancelled=true
+        let long_path = temp_wav_path("cancel_long_tail");
+        let _long_guard = TempFileGuard(long_path.clone());
+        let long_samples = 27 * SAMPLE_RATE;
+        let long_data: Vec<u8> = (0..long_samples)
+            .flat_map(|i| (((i as f32 * 0.08).sin() * 0.35 * 32767.0) as i16).to_le_bytes())
+            .collect();
+        write_wav_bytes(&long_path, 1, 1, 16_000, 16, None, &long_data);
+
+        let cancel_long = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let long_out = transcribe_file_streaming(
+            &long_path,
+            &cancel_long,
+            |_chunk| {
+                calls += 1;
+                if calls == 1 {
+                    Ok("First chunk.".into())
+                } else {
+                    cancel_long.store(true, Ordering::Release);
+                    Err("Cancelled.".into())
+                }
+            },
+            |_| {},
+        )
+        .expect("canceling >25s tail should return partial cancelled outcome");
+        assert_eq!(calls, 2);
+        assert!(long_out.cancelled);
+        assert!(long_out.partial);
+        assert_eq!(long_out.text, "First chunk.");
     }
 }

@@ -2270,6 +2270,31 @@ impl DraftrApp {
         }
     }
 
+    fn handle_dropped_audio_files(&mut self, dropped_paths: Vec<PathBuf>, actions: &mut Vec<UiAction>) {
+        let audio: Vec<PathBuf> = dropped_paths
+            .into_iter()
+            .filter(|p| file_import::is_supported_audio_path(p))
+            .collect();
+        if let Some(first) = audio.first().cloned() {
+            if audio.len() > 1 {
+                let name = first
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "audio file".into());
+                self.toast(format!(
+                    "Transcribing {name} — 1 file at a time ({} skipped).",
+                    audio.len() - 1
+                ));
+            }
+            actions.push(UiAction::ImportAudioFile(first));
+        } else {
+            self.toast(format!(
+                "Drop a supported audio file ({}).",
+                file_import::supported_extensions_display()
+            ));
+        }
+    }
+
     fn sync_meetings_ui(&mut self) {
         if self.preview() {
             return;
@@ -3390,6 +3415,8 @@ impl DraftrApp {
                 UiAction::OpenAudioFilePicker => {
                     if self.preview() {
                         self.toast("Audio file transcription disabled in preview mode");
+                    } else if let Some(msg) = self.file_import_busy_reason() {
+                        self.toast(msg);
                     } else if self.file_picker_rx.is_none() {
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         let repaint_ctx = ctx.clone();
@@ -3501,6 +3528,7 @@ impl DraftrApp {
                             )
                             .id;
                         self.scratchpad_ui.selected_note_id = Some(created_id);
+                        self.scratchpad_transform = None;
                         self.scratchpad_ui.editor_title = title;
                         self.scratchpad_ui.editor_body = text;
                         self.scratchpad_ui.dirty = false;
@@ -6522,14 +6550,15 @@ impl DraftrApp {
             && self.settings_ui.section == SettingsSection::VoiceAi
             && self.settings_ui.voice_modal != 0;
         let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
+        let popup_open = ctx.memory(|m| m.any_popup_open());
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
-            || (voice_modal_open && !ctx.memory(|m| m.any_popup_open()))
+            || (voice_modal_open && !popup_open)
             || self.desk_more_open
             || self.compact_more_open
             || self.palette_open
             || self.snap.phase == Phase::Recording
-            || self.file_import.active
+            || (self.file_import.active && !popup_open)
             || self.core.tts_speaking()
             || confirm_clear_open
             || has_lab_overlay;
@@ -6768,14 +6797,32 @@ impl DraftrApp {
                 }
             } else if confirm_clear_open {
                 self.history_ui.confirm_clear = false;
-            } else if voice_modal_open {
+            } else if voice_modal_open && !popup_open {
                 self.settings_ui.voice_modal = 0;
-            } else if self.file_import.active {
+            } else if self.file_import.active && !popup_open {
                 self.core.cancel_file_import();
                 if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
                     self.file_import = fi;
                 }
             }
+        }
+    }
+
+    fn file_import_busy_reason(&self) -> Option<&'static str> {
+        if self.file_import.active {
+            Some("An audio file transcription is already running.")
+        } else if self.snap.phase != Phase::Idle {
+            Some("Finish the current dictation before transcribing an audio file.")
+        } else if self.meeting_ui.active || self.meeting_ui.summarizing {
+            Some("Finish the active meeting before transcribing an audio file.")
+        } else if self.benchmarker.is_active() {
+            Some("Finish the speech benchmark before transcribing an audio file.")
+        } else if matches!(self.snap.engine, EngineState::Loading) {
+            Some("Speech engine is still loading.")
+        } else if matches!(self.snap.engine, EngineState::Unavailable(_)) {
+            Some("Speech engine is offline — check Settings -> Voice & AI.")
+        } else {
+            None
         }
     }
 
@@ -10838,20 +10885,35 @@ impl eframe::App for DraftrApp {
                         Stroke::new(2.0_f32, p.accent),
                         egui::StrokeKind::Inside,
                     );
-                    ui.painter().text(
-                        card_rect.center() - vec2(0.0, 12.0),
-                        egui::Align2::CENTER_CENTER,
-                        title,
-                        egui::FontId::proportional(17.0),
-                        p.fg,
+                    let wrap_w = (card_rect.width() - 32.0).max(160.0);
+                    let title_galley = ui.fonts(|f| {
+                        f.layout(
+                            title.to_owned(),
+                            egui::FontId::proportional(17.0),
+                            p.fg,
+                            wrap_w,
+                        )
+                    });
+                    let sub_galley = ui.fonts(|f| {
+                        f.layout(
+                            sub,
+                            egui::FontId::proportional(12.5),
+                            p.muted,
+                            wrap_w,
+                        )
+                    });
+                    let total_h = title_galley.size().y + 6.0 + sub_galley.size().y;
+                    let top_y = card_rect.center().y - total_h * 0.5;
+                    let title_pos = pos2(
+                        card_rect.center().x - title_galley.size().x * 0.5,
+                        top_y,
                     );
-                    ui.painter().text(
-                        card_rect.center() + vec2(0.0, 14.0),
-                        egui::Align2::CENTER_CENTER,
-                        sub,
-                        egui::FontId::proportional(12.5),
-                        p.muted,
+                    let sub_pos = pos2(
+                        card_rect.center().x - sub_galley.size().x * 0.5,
+                        top_y + title_galley.size().y + 6.0,
                     );
+                    ui.painter().galley(title_pos, title_galley, p.fg);
+                    ui.painter().galley(sub_pos, sub_galley, p.muted);
                 });
         }
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
@@ -10868,34 +10930,10 @@ impl eframe::App for DraftrApp {
                         dir.to_string_lossy().into_owned(),
                     )));
                 } else {
-                    let audio: Vec<PathBuf> = dropped_paths
-                        .into_iter()
-                        .filter(|p| file_import::is_supported_audio_path(p))
-                        .collect();
-                    if let Some(first) = audio.first().cloned() {
-                        if audio.len() > 1 {
-                            let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "audio file".into());
-                            self.toast(format!("Transcribing {name} — 1 file at a time ({} skipped).", audio.len() - 1));
-                        }
-                        actions.push(UiAction::ImportAudioFile(first));
-                    } else {
-                        self.toast(format!("Drop a supported audio file ({}).", file_import::supported_extensions_display()));
-                    }
+                    self.handle_dropped_audio_files(dropped_paths, &mut actions);
                 }
             } else {
-                let audio: Vec<PathBuf> = dropped_paths
-                    .into_iter()
-                    .filter(|p| file_import::is_supported_audio_path(p))
-                    .collect();
-                if let Some(first) = audio.first().cloned() {
-                    if audio.len() > 1 {
-                        let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "audio file".into());
-                        self.toast(format!("Transcribing {name} — 1 file at a time ({} skipped).", audio.len() - 1));
-                    }
-                    actions.push(UiAction::ImportAudioFile(first));
-                } else {
-                    self.toast(format!("Drop a supported audio file ({}).", file_import::supported_extensions_display()));
-                }
+                self.handle_dropped_audio_files(dropped_paths, &mut actions);
             }
         }
         self.update_focused_draftr_field(ctx);

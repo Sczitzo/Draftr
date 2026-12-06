@@ -664,11 +664,12 @@ fn render_home_utility_strip(
     actions: &mut Vec<UiAction>,
 ) {
     let strip_state = local_ai_strip_state(view);
+    let (anthropic_ok, openai_ok, gemini_ok) = view.api_keys_present;
+    let cloud_ready = view.settings.cloud_enabled && (anthropic_ok || openai_ok || gemini_ok);
     let show_ai_state = match &strip_state {
-        LocalAiStripState::LoadedGpu { .. }
-        | LocalAiStripState::LoadedCpu { .. }
-        | LocalAiStripState::OllamaOfflineInstalled { .. } => true,
-        LocalAiStripState::NotInstalled { .. } => view.settings.cleanup,
+        LocalAiStripState::LoadedGpu { .. } | LocalAiStripState::LoadedCpu { .. } => true,
+        LocalAiStripState::OllamaOfflineInstalled { .. } => !cloud_ready,
+        LocalAiStripState::NotInstalled { .. } => view.settings.cleanup && !cloud_ready,
         LocalAiStripState::ReadyIdle { .. } | LocalAiStripState::OllamaReady { .. } => false,
     };
     let ai_err = view
@@ -2083,9 +2084,12 @@ fn render_file_import_card(
             } else {
                 format!("{}%", (frac * 100.0).round() as u32)
             };
+            let pct_font = FontId::monospace(11.5);
+            let pct_galley = ui.fonts(|f| f.layout_no_wrap(pct_label, pct_font, p.muted));
+            let label_w = pct_galley.size().x;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let bar_w = (ui.available_width() - 88.0).max(60.0);
+                let bar_w = (ui.available_width() - label_w - 12.0).max(40.0);
                 let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 6.0), Sense::hover());
                 let painter = ui.painter();
                 painter.rect_filled(bar_rect, CornerRadius::same(3), p.surface2);
@@ -2096,11 +2100,7 @@ fn render_file_import_card(
                     );
                     painter.rect_filled(fill, CornerRadius::same(3), p.accent);
                 }
-                ui.label(
-                    RichText::new(pct_label)
-                        .font(FontId::monospace(11.5))
-                        .color(p.muted),
-                );
+                ui.label(pct_galley);
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {

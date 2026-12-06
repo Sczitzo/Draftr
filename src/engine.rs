@@ -1019,18 +1019,21 @@ impl Core {
             None
         };
         if let Some(err_msg) = conflict_err {
-            let mut fi = self.file_import.lock().unwrap();
-            if fi.gen == my_gen {
-                fi.active = false;
-                fi.file_name = prev_snapshot.file_name;
-                fi.progress = prev_snapshot.progress;
-                fi.status = prev_snapshot.status;
-                fi.transcript = prev_snapshot.transcript;
-                fi.error = prev_snapshot.error;
-                fi.duration_secs = prev_snapshot.duration_secs;
-                fi.cancel = prev_cancel;
-                fi.ver = fi.ver.wrapping_add(1).max(1);
+            {
+                let mut fi = self.file_import.lock().unwrap();
+                if fi.gen == my_gen {
+                    fi.active = false;
+                    fi.file_name = prev_snapshot.file_name;
+                    fi.progress = prev_snapshot.progress;
+                    fi.status = prev_snapshot.status;
+                    fi.transcript = prev_snapshot.transcript;
+                    fi.error = prev_snapshot.error;
+                    fi.duration_secs = prev_snapshot.duration_secs;
+                    fi.cancel = prev_cancel;
+                    fi.ver = fi.ver.wrapping_add(1).max(1);
+                }
             }
+            self.apply_pending_speech_language();
             return Err(err_msg.into());
         }
         self.repaint();
@@ -1145,13 +1148,16 @@ impl Core {
                 core.repaint();
             });
         if let Err(err) = spawn_res {
-            let mut fi = self.file_import.lock().unwrap();
-            if fi.gen == my_gen {
-                fi.active = false;
-                fi.error = Some(format!("Could not start transcription thread: {err}"));
-                fi.status = "Couldn't start audio transcription.".into();
-                fi.ver = fi.ver.wrapping_add(1).max(1);
+            {
+                let mut fi = self.file_import.lock().unwrap();
+                if fi.gen == my_gen {
+                    fi.active = false;
+                    fi.error = Some(format!("Could not start transcription thread: {err}"));
+                    fi.status = "Couldn't start audio transcription.".into();
+                    fi.ver = fi.ver.wrapping_add(1).max(1);
+                }
             }
+            self.apply_pending_speech_language();
             return Err(format!("Could not start transcription thread: {err}"));
         }
         Ok(())
