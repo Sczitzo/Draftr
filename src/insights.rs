@@ -614,6 +614,7 @@ pub struct InsightsSnapshot {
     pub deltas: PeriodDeltas,
     pub vocabulary: Vec<VocabTermRow>,
     pub triage_candidates: Vec<VocabTriageCandidate>,
+    pub triage_total_count: usize,
 }
 
 /// Parsed local calendar timestamp from `HistoryEntry.when` (`"YYYY-MM-DD HH:MM"`).
@@ -1382,7 +1383,7 @@ fn build_triage_candidates(
     known_vocab: &str,
     suggestions: &[AutoLearnSuggestion],
     category_filter: Option<AppCategory>,
-) -> Vec<VocabTriageCandidate> {
+) -> (Vec<VocabTriageCandidate>, usize) {
     let mut known: HashSet<String> = HashSet::new();
     let mut known_wrong: HashSet<String> = HashSet::new();
     for entry in dictionary {
@@ -1501,8 +1502,9 @@ fn build_triage_candidates(
     });
 
     out.extend(spoken_candidates);
+    let total_count = out.len();
     out.truncate(25);
-    out
+    (out, total_count)
 }
 
 /// Compute a complete [`InsightsSnapshot`] in a single pass over `entries` with optional
@@ -1919,7 +1921,7 @@ pub fn compute_insights_with_options(
     } else {
         Vec::new()
     };
-    let triage_candidates = build_triage_candidates(
+    let (triage_candidates, triage_total_count) = build_triage_candidates(
         triage_spoken_acc,
         opts.dictionary,
         opts.dismissed_vocab,
@@ -1976,6 +1978,7 @@ pub fn compute_insights_with_options(
         },
         vocabulary,
         triage_candidates,
+        triage_total_count,
     }
 }
 
@@ -3212,5 +3215,44 @@ mod tests {
         let vp = compute_voice_profile(&entries, &[]);
         let png = render_insights_card_png(&scoped_snap, &vp).unwrap();
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn triage_total_count_tracks_uncapped_remaining_candidates() {
+        let terms: Vec<String> = (1..=30).map(|i| format!("CustomTerm{i:02}")).collect();
+        let body = format!("{}.", terms.join(" "));
+        let entries = vec![
+            make_entry("2026-12-05 10:00", "Cursor", &body, &body, 5.0),
+            make_entry("2026-12-06 10:00", "Cursor", &body, &body, 5.0),
+        ];
+        let snap = compute_insights_with_options(
+            &entries,
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(30),
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap.triage_candidates.len(), 25);
+        assert_eq!(snap.triage_total_count, 30);
+
+        let dismissed = vec![snap.triage_candidates[0].term.clone()];
+        let after_dismiss = compute_insights_with_options(
+            &entries,
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(30),
+                dismissed_vocab: &dismissed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_dismiss.triage_candidates.len(), 25);
+        assert_eq!(after_dismiss.triage_total_count, 29);
     }
 }

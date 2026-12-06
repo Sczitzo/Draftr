@@ -1393,6 +1393,17 @@ fn paint_mini_histogram(
     }
 }
 
+fn segmented_bar_corner_radius(idx: usize, count: usize, outer: u8, inner: u8) -> CornerRadius {
+    let left = if idx == 0 { outer } else { inner };
+    let right = if idx + 1 == count { outer } else { inner };
+    CornerRadius {
+        nw: left,
+        ne: right,
+        sw: left,
+        se: right,
+    }
+}
+
 fn paint_storage_breakdown_bar(ui: &mut Ui, p: &Palette, st: &ModelStorageSummary) {
     let avail_w = ui.available_width().max(60.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 34.0), Sense::hover());
@@ -1408,11 +1419,12 @@ fn paint_storage_breakdown_bar(ui: &mut Ui, p: &Palette, st: &ModelStorageSummar
     ];
 
     if st.total_bytes > 0 {
+        const SEG_GAP: f32 = 2.0;
         let mut cur_x = bar_rect.left();
         let active_segs: Vec<(&str, u64, Color32)> =
             segments.into_iter().filter(|(_, b, _)| *b > 0).collect();
         let seg_count = active_segs.len();
-        let usable_w = (bar_rect.width() - (seg_count.saturating_sub(1)) as f32 * 1.5).max(8.0);
+        let usable_w = (bar_rect.width() - (seg_count.saturating_sub(1)) as f32 * SEG_GAP).max(8.0);
         for (idx, (_, bytes, col)) in active_segs.into_iter().enumerate() {
             let frac = bytes as f32 / st.total_bytes as f32;
             let w = if idx + 1 == seg_count {
@@ -1422,8 +1434,12 @@ fn paint_storage_breakdown_bar(ui: &mut Ui, p: &Palette, st: &ModelStorageSummar
             };
             if w > 0.5 {
                 let seg_r = Rect::from_min_size(pos2(cur_x, bar_rect.top()), vec2(w, bar_rect.height()));
-                painter.rect_filled(seg_r, CornerRadius::same(3), col);
-                cur_x += w + 1.5;
+                painter.rect_filled(
+                    seg_r,
+                    segmented_bar_corner_radius(idx, seg_count, 4, 1),
+                    col,
+                );
+                cur_x += w + SEG_GAP;
             }
         }
     }
@@ -1469,7 +1485,7 @@ fn render_vocabulary_triage_card(
     insights_ui: &InsightsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let total_rem = rep.triage_candidates.len();
+    let total_rem = rep.triage_total_count.max(rep.triage_candidates.len());
     let saved_count = view.dictionary.entries.len();
     let dismissed_count = view.settings.vocab_dismissed.len();
     let can_undo = insights_ui.vocab_undo.is_some();
@@ -1489,7 +1505,7 @@ fn render_vocabulary_triage_card(
         |ui| {
             ui.set_width(ui.available_width());
             if let Some(cand) = rep.triage_candidates.first() {
-                // Row 1: Hero term (or wrong -> right) + category badge + right-aligned 1/N
+                // Row 1: Hero term (or wrong -> right) + category badge + right-aligned N/M
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let tag = if cand.is_correction {
@@ -1497,7 +1513,9 @@ fn render_vocabulary_triage_card(
                     } else {
                         cand.category.map_or("Spoken", |c| c.short_label())
                     };
-                    let counter_txt = format!("1/{total_rem}");
+                    let session_total = insights_ui.vocab_session_reviewed.saturating_add(total_rem);
+                    let current_idx = insights_ui.vocab_session_reviewed.saturating_add(1).min(session_total);
+                    let counter_txt = format!("{current_idx}/{session_total}");
                     let tag_font = FontId::new(11.5, FontFamily::Name("semibold".into()));
                     let tag_w = ui
                         .fonts(|f| f.layout_no_wrap(tag.to_owned(), tag_font, p.muted).size().x)
@@ -3801,5 +3819,167 @@ mod tests {
         assert!(win_actions
             .iter()
             .any(|a| matches!(a, UiAction::InsightsSetWindowDays(7))));
+    }
+
+    #[test]
+    fn segmented_bar_corner_radius_keeps_outer_round_and_inner_crisp() {
+        assert_eq!(
+            segmented_bar_corner_radius(0, 1, 4, 1),
+            CornerRadius { nw: 4, ne: 4, sw: 4, se: 4 }
+        );
+        assert_eq!(
+            segmented_bar_corner_radius(0, 2, 4, 1),
+            CornerRadius { nw: 4, ne: 1, sw: 4, se: 1 }
+        );
+        assert_eq!(
+            segmented_bar_corner_radius(1, 2, 4, 1),
+            CornerRadius { nw: 1, ne: 4, sw: 1, se: 4 }
+        );
+        assert_eq!(
+            segmented_bar_corner_radius(0, 3, 4, 1),
+            CornerRadius { nw: 4, ne: 1, sw: 4, se: 1 }
+        );
+        assert_eq!(
+            segmented_bar_corner_radius(1, 3, 4, 1),
+            CornerRadius { nw: 1, ne: 1, sw: 1, se: 1 }
+        );
+        assert_eq!(
+            segmented_bar_corner_radius(2, 3, 4, 1),
+            CornerRadius { nw: 1, ne: 4, sw: 1, se: 4 }
+        );
+    }
+
+    #[test]
+    fn vocab_triage_counter_and_remaining_count_reflect_uncapped_total_and_progress() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let stores = crate::ui::test_stores();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let vp_empty = compute_voice_profile(&[], &[]);
+        let vp_cache = crate::voice_profile::VoiceProfileCache::default();
+
+        let rep = InsightsSnapshot {
+            triage_candidates: (1..=25)
+                .map(|i| crate::insights::VocabTriageCandidate {
+                    term: format!("Term{i:02}"),
+                    wrong: None,
+                    suggestion_id: None,
+                    category: Some(AppCategory::Other),
+                    frequency: 3,
+                    first_used: "Dec 3, 2026".into(),
+                    is_correction: false,
+                })
+                .collect(),
+            triage_total_count: 30,
+            ..InsightsSnapshot::default()
+        };
+
+        let view = UiView {
+            page: crate::app::Page::Insights,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &rep,
+            voice_profile: &vp_empty,
+            voice_profile_cache: &vp_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        let ui_state = InsightsUiState {
+            vocab_session_reviewed: 2,
+            ..InsightsUiState::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_vocabulary_triage_card(ui, &p, &view, &rep, &ui_state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "30 to review"), "got texts: {texts:?}");
+        assert!(texts.iter().any(|t| t == "3/32"), "got texts: {texts:?}");
     }
 }

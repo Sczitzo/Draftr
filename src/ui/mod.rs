@@ -184,6 +184,7 @@ pub struct InsightsUiState {
     pub category_filter: Option<crate::insights::AppCategory>,
     pub show_all_kpis: bool,
     pub vocab_undo: Option<VocabTriageUndoRecord>,
+    pub vocab_session_reviewed: usize,
 }
 
 impl Default for InsightsUiState {
@@ -198,6 +199,7 @@ impl Default for InsightsUiState {
             category_filter: None,
             show_all_kpis: false,
             vocab_undo: None,
+            vocab_session_reviewed: 0,
         }
     }
 }

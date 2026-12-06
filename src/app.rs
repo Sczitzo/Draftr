@@ -3485,6 +3485,7 @@ impl DraftrApp {
                 UiAction::ClearDismissedVocab => {
                     self.settings.vocab_dismissed.clear();
                     self.insights_ui.vocab_undo = None;
+                    self.insights_ui.vocab_session_reviewed = 0;
                     self.invalidate_vocab_cache();
                     self.insights_dirty = true;
                     self.persist();
@@ -5245,6 +5246,7 @@ impl DraftrApp {
                 UiAction::InsightsSetCategoryFilter(cat) => {
                     if self.insights_ui.category_filter != cat {
                         self.insights_ui.category_filter = cat;
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.insights_dirty = true;
                     }
                 }
@@ -5256,6 +5258,7 @@ impl DraftrApp {
                     };
                     if self.insights_ui.range_days != norm {
                         self.insights_ui.range_days = norm;
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.insights_dirty = true;
                     }
                 }
@@ -5305,6 +5308,8 @@ impl DraftrApp {
                                         suggestion,
                                     }
                                 });
+                                self.insights_ui.vocab_session_reviewed =
+                                    self.insights_ui.vocab_session_reviewed.saturating_add(1);
                                 self.checklist.mark_done("dict_or_snippet");
                                 self.checklist.sync_to_settings(&mut self.settings);
                                 self.sync_vocab_from_dictionary(true);
@@ -5333,6 +5338,8 @@ impl DraftrApp {
                                         was_dismissed,
                                     },
                                 );
+                                self.insights_ui.vocab_session_reviewed =
+                                    self.insights_ui.vocab_session_reviewed.saturating_add(1);
                                 self.checklist.mark_done("dict_or_snippet");
                                 self.checklist.sync_to_settings(&mut self.settings);
                                 self.sync_vocab_from_dictionary(true);
@@ -5359,6 +5366,8 @@ impl DraftrApp {
                             Ok(cloned) => {
                                 self.insights_ui.vocab_undo =
                                     cloned.map(crate::ui::VocabTriageUndoRecord::DismissedSuggestion);
+                                self.insights_ui.vocab_session_reviewed =
+                                    self.insights_ui.vocab_session_reviewed.saturating_add(1);
                                 self.insights_dirty = true;
                             }
                             Err(msg) => {
@@ -5368,9 +5377,13 @@ impl DraftrApp {
                         }
                     } else {
                         match crate::settings_bridge::dismiss_vocab_word(&mut self.settings, &cand.term) {
-                            Ok(_) => {
+                            Ok(changed) => {
                                 self.insights_ui.vocab_undo =
                                     Some(crate::ui::VocabTriageUndoRecord::DismissedTerm(cand.term));
+                                if changed {
+                                    self.insights_ui.vocab_session_reviewed =
+                                        self.insights_ui.vocab_session_reviewed.saturating_add(1);
+                                }
                                 self.invalidate_vocab_cache();
                                 self.insights_dirty = true;
                                 self.persist();
@@ -5397,6 +5410,8 @@ impl DraftrApp {
                                             &term,
                                         );
                                     }
+                                    self.insights_ui.vocab_session_reviewed =
+                                        self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.sync_vocab_from_dictionary(true);
                                     self.toast(format!("Undid adding “{term}”"));
                                 }
@@ -5412,6 +5427,8 @@ impl DraftrApp {
                                     }
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_session_reviewed =
+                                        self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.sync_vocab_from_dictionary(true);
                                     self.toast("Restored learned suggestion");
                                 }
@@ -5421,6 +5438,8 @@ impl DraftrApp {
                                 self.settings
                                     .vocab_dismissed
                                     .retain(|w| w.to_lowercase() != term_lower);
+                                self.insights_ui.vocab_session_reviewed =
+                                    self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                 self.invalidate_vocab_cache();
                                 self.insights_dirty = true;
                                 self.persist();
@@ -5433,6 +5452,8 @@ impl DraftrApp {
                                     }
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_session_reviewed =
+                                        self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.insights_dirty = true;
                                     self.toast("Restored learned suggestion");
                                 }
@@ -16517,12 +16538,15 @@ mod close_policy_tests {
             is_correction: true,
         };
         app.insights_dirty = false;
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
         app.handle_actions(&ctx, vec![UiAction::VocabTriageAccept(sugg_cand)]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
         assert!(app.dictionary.entries.iter().any(|e| e.right == "Whisper" && e.wrong == "wisper"));
         assert!(app.dictionary.suggestions.is_empty());
         assert!(app.insights_dirty);
 
         app.handle_actions(&ctx, vec![UiAction::VocabTriageUndo]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
         assert!(!app.dictionary.entries.iter().any(|e| e.right == "Whisper"));
         assert_eq!(app.dictionary.suggestions.len(), 1);
         assert_eq!(app.dictionary.suggestions[0].right, "Whisper");
@@ -16537,10 +16561,51 @@ mod close_policy_tests {
             is_correction: false,
         };
         app.handle_actions(&ctx, vec![UiAction::VocabTriageDismiss(spoken_cand)]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
         assert!(app.settings.vocab_dismissed.iter().any(|w| w == "GraphiteDesk"));
 
         app.handle_actions(&ctx, vec![UiAction::VocabTriageUndo]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
         assert!(!app.settings.vocab_dismissed.iter().any(|w| w == "GraphiteDesk"));
+
+        // Verify filter/window/ClearDismissedVocab reset vocab_session_reviewed.
+        let spoken_cand_2 = VocabTriageCandidate {
+            term: "CUDA".into(),
+            wrong: None,
+            suggestion_id: None,
+            category: Some(crate::insights::AppCategory::CodeAndTerminal),
+            frequency: 2,
+            first_used: "Dec 6, 2026".into(),
+            is_correction: false,
+        };
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageDismiss(spoken_cand_2.clone())]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::InsightsSetCategoryFilter(Some(
+                crate::insights::AppCategory::CodeAndTerminal,
+            ))],
+        );
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageAccept(spoken_cand_2)]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
+        app.handle_actions(&ctx, vec![UiAction::InsightsSetWindowDays(7)]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+
+        let spoken_cand_3 = VocabTriageCandidate {
+            term: "TempReset".into(),
+            wrong: None,
+            suggestion_id: None,
+            category: None,
+            frequency: 2,
+            first_used: "Dec 6, 2026".into(),
+            is_correction: false,
+        };
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageDismiss(spoken_cand_3)]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
+        app.handle_actions(&ctx, vec![UiAction::ClearDismissedVocab]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
 
         let extra_sugg = AutoLearnSuggestion {
             id: 555,
