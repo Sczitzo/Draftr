@@ -15,8 +15,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetAncestor, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW,
-    TranslateMessage, GA_ROOT, HWND_MESSAGE, MSG, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage,
+    RegisterClassW, TranslateMessage, GA_ROOT, GUITHREADINFO, HWND_MESSAGE, MSG, WM_CLOSE,
+    WM_DESTROY, WNDCLASSW,
 };
 
 const CF_TEXT: u32 = 1;
@@ -34,11 +35,13 @@ const WM_DESTROYCLIPBOARD: u32 = 0x0307;
 const WM_TIMER: u32 = 0x0113;
 const TIMER_MANUAL_RESTORE: usize = 1;
 const MANUAL_RESTORE_SETTLE_MS: u32 = 150;
+const MANUAL_RESTORE_MIN_ELAPSED: Duration = Duration::from_millis(350);
 const MANUAL_RESTORE_RETRY_MS: u32 = 80;
 const MANUAL_RESTORE_MAX_RETRIES: u8 = 25;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const RECEIPT_TIMEOUT: Duration = Duration::from_millis(1000);
+const PRE_RENDERED_PASTE_SETTLE: Duration = Duration::from_millis(450);
 const NULL_READER_SETTLE: Duration = Duration::from_millis(25);
 const MULTI_FORMAT_SETTLE: Duration = Duration::from_millis(45);
 const CP_ACP: u32 = 0;
@@ -98,7 +101,9 @@ struct ActiveDelivery {
     target_pid: u32,
     focus_pid: u32,
     sent_paste: bool,
+    pre_paste_rendered: bool,
     manual_restore: bool,
+    staged_at: Instant,
     target_read: bool,
     null_reader_read_at: Option<Instant>,
     render_error: bool,
@@ -192,8 +197,25 @@ EndFragment:{end_fragment:010}\r\n"
     out
 }
 
-fn should_trigger_manual_restore(manual_restore: bool, reader_pid: u32, own_pid: u32) -> bool {
-    manual_restore && (reader_pid == 0 || reader_pid != own_pid)
+fn should_trigger_manual_restore(
+    manual_restore: bool,
+    reader_pid: u32,
+    own_pid: u32,
+    reader_matches_foreground: bool,
+    elapsed: Duration,
+) -> bool {
+    manual_restore
+        && elapsed >= MANUAL_RESTORE_MIN_ELAPSED
+        && (reader_pid == 0 || (reader_pid != own_pid && reader_matches_foreground))
+}
+
+fn can_inject_paste_clipboard(
+    still_owner: bool,
+    current_seq: u32,
+    active_seq: u32,
+    pre_paste_rendered: bool,
+) -> bool {
+    still_owner && (current_seq == active_seq || pre_paste_rendered)
 }
 
 fn clear_manual_active() {
@@ -359,6 +381,45 @@ unsafe extern "system" fn owner_wnd_proc(
                 } else {
                     0
                 };
+                let reader_matches_foreground = if reader_pid != 0 {
+                    let fg = unsafe { GetForegroundWindow() };
+                    if fg.is_null() {
+                        false
+                    } else if reader_root == fg as isize {
+                        true
+                    } else {
+                        let mut fg_pid = 0u32;
+                        let fg_thread = unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
+                        if fg_pid != 0 && reader_pid == fg_pid {
+                            true
+                        } else if fg_thread != 0 {
+                            let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+                            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                            let mut focus_pid = 0u32;
+                            if unsafe { GetGUIThreadInfo(fg_thread, &mut info) } != 0
+                                && !info.hwndFocus.is_null()
+                            {
+                                unsafe { GetWindowThreadProcessId(info.hwndFocus, &mut focus_pid) };
+                            }
+                            if focus_pid == 0 {
+                                let mut fg_info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+                                fg_info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                                if unsafe { GetGUIThreadInfo(0, &mut fg_info) } != 0
+                                    && !fg_info.hwndFocus.is_null()
+                                {
+                                    unsafe {
+                                        GetWindowThreadProcessId(fg_info.hwndFocus, &mut focus_pid)
+                                    };
+                                }
+                            }
+                            focus_pid != 0 && reader_pid == focus_pid
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
                 let ok = if let Some(mem) = alloc_global(&bytes) {
                     let set = unsafe { SetClipboardData(format, mem) };
                     if set.is_null() {
@@ -381,11 +442,16 @@ unsafe extern "system" fn owner_wnd_proc(
                     target_window,
                 );
                 let mut trigger_manual = false;
+                let mut rendered_ok = false;
                 {
                     let mut guard = ACTIVE.lock().unwrap();
                     if let Some(delivery) = guard.as_mut() {
                         if ok {
+                            rendered_ok = true;
                             delivery.sequence = seq;
+                            if !sent_paste && !manual_restore {
+                                delivery.pre_paste_rendered = true;
+                            }
                             if attributed {
                                 delivery.target_read = true;
                                 if reader.is_null() && delivery.null_reader_read_at.is_none() {
@@ -396,6 +462,8 @@ unsafe extern "system" fn owner_wnd_proc(
                                 delivery.manual_restore,
                                 reader_pid,
                                 std::process::id(),
+                                reader_matches_foreground,
+                                delivery.staged_at.elapsed(),
                             ) {
                                 trigger_manual = true;
                             }
@@ -404,14 +472,18 @@ unsafe extern "system" fn owner_wnd_proc(
                         }
                     }
                 }
-                if trigger_manual && manual_restore {
+                if rendered_ok && manual_restore {
                     if let Some(mr) = MANUAL_RESTORE.lock().unwrap().as_mut() {
                         mr.sequence = seq;
-                        mr.rendered = true;
-                        mr.retries = 0;
+                        if trigger_manual {
+                            mr.rendered = true;
+                            mr.retries = 0;
+                        }
                     }
-                    unsafe {
-                        SetTimer(hwnd, TIMER_MANUAL_RESTORE, MANUAL_RESTORE_SETTLE_MS, null());
+                    if trigger_manual {
+                        unsafe {
+                            SetTimer(hwnd, TIMER_MANUAL_RESTORE, MANUAL_RESTORE_SETTLE_MS, null());
+                        }
                     }
                 }
             }
@@ -897,7 +969,9 @@ fn build_active_full(
         target_pid: target.pid,
         focus_pid: target.focus_pid,
         sent_paste: false,
+        pre_paste_rendered: false,
         manual_restore,
+        staged_at: Instant::now(),
         target_read: false,
         null_reader_read_at: None,
         render_error: false,
@@ -1125,9 +1199,10 @@ where
     K: FnOnce(),
     O: FnOnce(u32) -> bool,
     S: FnOnce() -> Result<Snapshot, SnapshotError>,
-    Q: FnOnce() -> u32,
+    Q: Fn() -> u32,
     P: FnOnce(ActiveDelivery, &Option<Snapshot>) -> Result<u32, ()>,
 {
+    let seq_ref = &current_seq;
     stage_manual_paste_with_html_impl(
         text,
         None,
@@ -1136,14 +1211,25 @@ where
         acquire,
         kill_timer,
         owned_at,
+        || {
+            let mut pending_guard = PENDING.lock().unwrap();
+            let dummy_owner = 1usize as HWND;
+            reconcile_pending_for_new_paste(
+                &mut pending_guard,
+                dummy_owner,
+                dummy_owner,
+                seq_ref(),
+                active_sequence(),
+            )
+        },
         snapshot,
-        current_seq,
+        seq_ref,
         publish,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stage_manual_paste_with_html_impl<G, A, K, O, S, Q, P>(
+fn stage_manual_paste_with_html_impl<G, A, K, O, R, S, Q, P>(
     text: &str,
     html_fragment: Option<&str>,
     start_seq: Option<u32>,
@@ -1151,6 +1237,7 @@ fn stage_manual_paste_with_html_impl<G, A, K, O, S, Q, P>(
     acquire: A,
     kill_timer: K,
     owned_at: O,
+    reconcile_pending: R,
     snapshot: S,
     current_seq: Q,
     publish: P,
@@ -1159,6 +1246,7 @@ where
     A: FnOnce() -> Option<G>,
     K: FnOnce(),
     O: FnOnce(u32) -> bool,
+    R: FnOnce() -> Option<Snapshot>,
     S: FnOnce() -> Result<Snapshot, SnapshotError>,
     Q: FnOnce() -> u32,
     P: FnOnce(ActiveDelivery, &Option<Snapshot>) -> Result<u32, ()>,
@@ -1167,16 +1255,18 @@ where
         return false;
     }
     let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
-    if PENDING.lock().unwrap().is_some() {
-        return false;
-    }
     let self_restore_seq = LAST_SELF_RESTORE_SEQ.lock().unwrap().take();
     let Some(_clip) = acquire() else {
         return false;
     };
     let carried = take_manual_restore_if_owned(kill_timer, owned_at);
     let saved = if let Some(prev) = carried {
+        *PENDING.lock().unwrap() = None;
         prev
+    } else if let Some(prev) = reconcile_pending() {
+        prev
+    } else if PENDING.lock().unwrap().is_some() {
+        return false;
     } else {
         if let Some(expected_start) = start_seq {
             let cur_seq = current_seq();
@@ -1349,6 +1439,16 @@ pub(super) fn stage_manual_paste_with_html(
         |seq| unsafe {
             GetClipboardOwner() == owner && GetClipboardSequenceNumber() == seq
         },
+        || {
+            let mut pending_guard = PENDING.lock().unwrap();
+            reconcile_pending_for_new_paste(
+                &mut pending_guard,
+                owner,
+                unsafe { GetClipboardOwner() },
+                unsafe { GetClipboardSequenceNumber() },
+                active_sequence(),
+            )
+        },
         || snapshot_open_clipboard(owner),
         || unsafe { GetClipboardSequenceNumber() },
         |active, saved_opt| publish_delayed_clipboard_open(owner, privacy, active, saved_opt),
@@ -1498,8 +1598,27 @@ fn deliver_with_html(
     // Phase 2: re-check focus, mouse/paste keys, and clipboard ownership, then inject Ctrl+V once.
     let can_send = ![0x01, 0x02, 0x04, i32::from(VK_V)].iter().any(|&k| down(k))
         && ready().is_ok()
-        && unsafe { GetClipboardOwner() } == owner
-        && unsafe { GetClipboardSequenceNumber() } == active_sequence();
+        && {
+            let still_owner = unsafe { GetClipboardOwner() } == owner;
+            let cur_seq = unsafe { GetClipboardSequenceNumber() };
+            let (mut active_seq, mut pre_rendered) = {
+                let guard = ACTIVE.lock().unwrap();
+                guard
+                    .as_ref()
+                    .map_or((0, false), |d| (d.sequence, d.pre_paste_rendered))
+            };
+            if still_owner && cur_seq != active_seq && !pre_rendered {
+                // Close any sub-microsecond window where WM_RENDERFORMAT just incremented the
+                // sequence via SetClipboardData and is about to update ACTIVE.
+                std::thread::sleep(Duration::from_millis(2));
+                let guard = ACTIVE.lock().unwrap();
+                if let Some(d) = guard.as_ref() {
+                    active_seq = d.sequence;
+                    pre_rendered = d.pre_paste_rendered;
+                }
+            }
+            can_inject_paste_clipboard(still_owner, cur_seq, active_seq, pre_rendered)
+        };
 
     let sent_count = if can_send {
         if let Some(d) = ACTIVE.lock().unwrap().as_mut() {
@@ -1509,6 +1628,7 @@ fn deliver_with_html(
     } else {
         0
     };
+    let paste_sent_at = Instant::now();
 
     if sent_count == 0 {
         let mut restored_clean = false;
@@ -1570,12 +1690,13 @@ fn deliver_with_html(
     // Phase 3: wait for the target app to trigger WM_RENDERFORMAT and finish reading.
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
     let mut first_read_at: Option<Instant> = None;
+    let mut pre_rendered_sent = false;
     let consumed = loop {
-        let (read, null_read_at, error) = {
+        let (read, null_read_at, error, pre_rendered) = {
             let guard = ACTIVE.lock().unwrap();
-            guard
-                .as_ref()
-                .map_or((false, None, true), |d| (d.target_read, d.null_reader_read_at, d.render_error))
+            guard.as_ref().map_or((false, None, true, false), |d| {
+                (d.target_read, d.null_reader_read_at, d.render_error, d.pre_paste_rendered)
+            })
         };
         if error {
             break false;
@@ -1594,6 +1715,17 @@ fn deliver_with_html(
                 break true;
             }
         }
+        if !read
+            && pre_rendered
+            && sent_count == 4
+            && paste_sent_at.elapsed() >= PRE_RENDERED_PASTE_SETTLE
+            && unsafe { GetOpenClipboardWindow() }.is_null()
+        {
+            // A background listener rendered formats before Ctrl+V, so Windows won't emit another
+            // WM_RENDERFORMAT when the target app pastes. Give the target a short settle window.
+            pre_rendered_sent = true;
+            break false;
+        }
         let effective_deadline = if has_html {
             first_read_at.map_or(deadline, |t| deadline.max(t + MULTI_FORMAT_SETTLE))
         } else {
@@ -1606,7 +1738,12 @@ fn deliver_with_html(
     };
 
     // Phase 4: restore previous clipboard or preserve pending recovery if unconfirmed.
-    if sent_count == 4 && consumed {
+    if sent_count == 4 && (consumed || pre_rendered_sent) {
+        let success_delivery = if consumed {
+            Delivery::Confirmed
+        } else {
+            Delivery::Sent
+        };
         if restore_clipboard {
             if let Some(snap) = saved {
                 let mut restored_ok = false;
@@ -1655,7 +1792,7 @@ fn deliver_with_html(
                     *ACTIVE.lock().unwrap() = None;
                 }
                 if restored_ok || snap.is_empty() {
-                    return Ok(Delivery::Confirmed);
+                    return Ok(success_delivery);
                 }
                 record_pending(Some(snap), recovery_seq);
                 return Err(DeliveryError::Uncertain(
@@ -1663,7 +1800,7 @@ fn deliver_with_html(
                 ));
             }
             *ACTIVE.lock().unwrap() = None;
-            return Ok(Delivery::Confirmed);
+            return Ok(success_delivery);
         } else {
             // restore_clipboard == false: materialize all formats so ACTIVE can be cleared safely.
             let mut cleared = false;
@@ -1677,7 +1814,7 @@ fn deliver_with_html(
             if cleared {
                 *ACTIVE.lock().unwrap() = None;
             }
-            return Ok(Delivery::Confirmed);
+            return Ok(success_delivery);
         }
     }
 
@@ -2753,21 +2890,40 @@ pub fn spawn_post_paste_edit_observer<F>(
 pub(crate) fn shutdown() {
     {
         let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
+        let owner_hwnd = OWNER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.hwnd as HWND)
+            .filter(|h| !h.is_null());
         if let Some(mr) = MANUAL_RESTORE.lock().unwrap().take() {
             clear_manual_active();
-            if let Some(hwnd) = OWNER
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|s| s.hwnd as HWND)
-                .filter(|h| !h.is_null())
-            {
+            if let Some(hwnd) = owner_hwnd {
                 unsafe { KillTimer(hwnd, TIMER_MANUAL_RESTORE) };
                 if let Some(_clip) = OpenClip::acquire(hwnd) {
                     if unsafe { GetClipboardOwner() } == hwnd
                         && unsafe { GetClipboardSequenceNumber() } == mr.sequence
                     {
                         let _ = write_snapshot_open_clipboard(&mr.saved);
+                    }
+                }
+            }
+        }
+        if let Some(item) = PENDING.lock().unwrap().take() {
+            if let Some(hwnd) = owner_hwnd {
+                if let Some(_clip) = OpenClip::acquire(hwnd) {
+                    let current_owner = unsafe { GetClipboardOwner() };
+                    let current_seq = unsafe { GetClipboardSequenceNumber() };
+                    let active_seq = active_sequence();
+                    if is_pending_still_live(
+                        &item,
+                        Some(hwnd),
+                        current_owner,
+                        current_seq,
+                        active_seq,
+                    ) {
+                        let _ = write_snapshot_open_clipboard(&item.saved);
+                        *ACTIVE.lock().unwrap() = None;
                     }
                 }
             }
@@ -3054,12 +3210,29 @@ mod tests {
     }
 
     #[test]
-    fn manual_restore_trigger_accepts_null_and_external_readers_and_blocks_self() {
-        assert!(!should_trigger_manual_restore(false, 0, 100));
-        assert!(!should_trigger_manual_restore(false, 200, 100));
-        assert!(!should_trigger_manual_restore(true, 100, 100));
-        assert!(should_trigger_manual_restore(true, 0, 100));
-        assert!(should_trigger_manual_restore(true, 200, 100));
+    fn manual_restore_trigger_guards_background_and_early_readers() {
+        let ready = MANUAL_RESTORE_MIN_ELAPSED;
+        let too_early = Duration::from_millis(50);
+
+        assert!(!should_trigger_manual_restore(false, 0, 100, true, ready));
+        assert!(!should_trigger_manual_restore(false, 200, 100, true, ready));
+        assert!(!should_trigger_manual_restore(true, 100, 100, true, ready));
+        // Background clipboard monitors (non-foreground PID) or early reads (< 350 ms) must not wipe staged text.
+        assert!(!should_trigger_manual_restore(true, 200, 100, false, ready));
+        assert!(!should_trigger_manual_restore(true, 200, 100, true, too_early));
+        assert!(!should_trigger_manual_restore(true, 0, 100, false, too_early));
+        // Real foreground reader or OpenClipboard(NULL) reader after 350 ms triggers restore.
+        assert!(should_trigger_manual_restore(true, 0, 100, false, ready));
+        assert!(should_trigger_manual_restore(true, 200, 100, true, ready));
+    }
+
+    #[test]
+    fn can_inject_paste_clipboard_allows_pre_paste_rendered_when_still_owner() {
+        assert!(can_inject_paste_clipboard(true, 10, 10, false));
+        assert!(can_inject_paste_clipboard(true, 11, 10, true));
+        assert!(!can_inject_paste_clipboard(true, 11, 10, false));
+        assert!(!can_inject_paste_clipboard(false, 10, 10, false));
+        assert!(!can_inject_paste_clipboard(false, 11, 10, true));
     }
 
     #[test]
@@ -3891,6 +4064,7 @@ mod tests {
             || Some(()),
             || {},
             |_| false,
+            || None,
             move || Ok(snap_clone),
             || 10,
             |active, saved| {
@@ -3908,5 +4082,52 @@ mod tests {
                 Ok(44)
             },
         ));
+    }
+
+    #[test]
+    fn stage_manual_paste_reconciles_live_pending_and_carries_original_snapshot_forward() {
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        struct ManualReset;
+        impl Drop for ManualReset {
+            fn drop(&mut self) {
+                *MANUAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LAST_SELF_RESTORE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _reset = ManualReset;
+        *MANUAL_RESTORE.lock().unwrap() = None;
+        *ACTIVE.lock().unwrap() = None;
+        *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
+
+        let original_snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])];
+        *PENDING.lock().unwrap() = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 42,
+            require_owner: true,
+        });
+
+        let staged = stage_manual_paste_with(
+            "fresh failed dictation",
+            Some(42),
+            true,
+            || Some(()),
+            || {},
+            |_| false,
+            || panic!("must carry forward live PENDING snapshot instead of re-snapshotting"),
+            || 42,
+            |active, saved| {
+                assert!(active.manual_restore);
+                assert_eq!(saved.as_ref(), Some(&original_snap));
+                *ACTIVE.lock().unwrap() = Some(active);
+                Ok(55)
+            },
+        );
+        assert!(staged, "live PENDING recovery must reconcile and allow staging new dictation");
+        assert!(PENDING.lock().unwrap().is_none());
+        let mr = MANUAL_RESTORE.lock().unwrap();
+        assert_eq!(mr.as_ref().map(|m| &m.saved), Some(&original_snap));
+        assert_eq!(mr.as_ref().map(|m| m.sequence), Some(55));
     }
 }

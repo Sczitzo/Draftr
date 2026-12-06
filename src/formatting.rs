@@ -50,7 +50,7 @@ static DANGLING_PAUSE_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\.[ \t]+((?:about|at|for|from|in|of|on|to|with|without)[ \t]+(?:here|there|this|that|these|those|it|them|me|us|you|him|her))[ \t]*([.!?])?[ \t]*$").unwrap()
 });
 static POSSIBLE_PERIOD_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\.[ \t]+(?:a|an|the|about|at|for|from|in|of|on|to|with|without|what|that|whether|if|because|before|after|until|unless|while)[ \t]+\S").unwrap()
+    Regex::new(r"(?i)\.[ \t]+(?:a|an|and|the|about|at|but|for|from|in|of|on|or|to|with|without|what|that|whether|if|because|before|after|until|unless|while)[ \t]+\S").unwrap()
 });
 static POSSIBLE_DANGLING_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(on|in|to|for|of|with|from|about|into|at|the|an|my|our|your|their|and|or|but)([.?])[ \t]+\S").unwrap()
@@ -483,6 +483,51 @@ fn without_comma_fillers(raw: &str) -> String {
     result
 }
 
+fn is_possessive_s_pair(a: &str, b: &str) -> bool {
+    let check = |plain: &str, poss: &str| {
+        plain.len() >= 3
+            && poss.len() == plain.len() + 1
+            && plain.ends_with('s')
+            && poss.ends_with("'s")
+            && &poss[..poss.len() - 2] == &plain[..plain.len() - 1]
+            && !matches!(
+                plain,
+                "its"
+                    | "hes"
+                    | "shes"
+                    | "thats"
+                    | "whats"
+                    | "whos"
+                    | "wheres"
+                    | "hows"
+                    | "heres"
+                    | "theres"
+                    | "lets"
+                    | "ours"
+                    | "yours"
+                    | "theirs"
+                    | "hers"
+            )
+    };
+    check(a, b) || check(b, a)
+}
+
+fn words_match_loose(a: &str, b: &str) -> bool {
+    a == b || is_possessive_s_pair(a, b)
+}
+
+fn operator_contexts_match(a: &[(Vec<String>, &str)], b: &[(Vec<String>, &str)]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|((aw, aop), (bw, bop))| {
+            aop == bop
+                && aw.len() == bw.len()
+                && aw
+                    .iter()
+                    .zip(bw.iter())
+                    .all(|(x, y)| words_match_loose(x, y))
+        })
+}
+
 fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
     let before = words(raw);
     let after = words(cleaned);
@@ -507,8 +552,12 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
     let names = tokens(&NAME, raw).filter(|name| !NAMED_FILLER.is_match(name));
     for term in names.chain(vocab_entries.iter().map(String::as_str)) {
         let terms = words(term);
-        let count =
-            |in_words: &[String], word: &str| in_words.iter().filter(|v| *v == word).count();
+        let count = |in_words: &[String], word: &str| {
+            in_words
+                .iter()
+                .filter(|v| words_match_loose(v, word))
+                .count()
+        };
         if terms
             .iter()
             .all(|word| count(&before, word) >= count(&terms, word))
@@ -520,8 +569,16 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
         }
     }
     let check = |source: &[String]| {
-        ordered_words(source) == ordered_words(&after)
-            && after.iter().all(|word| source.contains(word))
+        let src_ord = ordered_words(source);
+        let aft_ord = ordered_words(&after);
+        src_ord.len() == aft_ord.len()
+            && src_ord
+                .iter()
+                .zip(aft_ord.iter())
+                .all(|(a, b)| words_match_loose(a, b))
+            && after
+                .iter()
+                .all(|word| source.iter().any(|s| words_match_loose(s, word)))
     };
     check(&before) || check(&words(&without_comma_fillers(raw)))
 }
@@ -1461,17 +1518,22 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         .collect::<Vec<_>>()
         .join("\n");
     let context = operator_context(&content);
-    if operator_context(raw) != context && operator_context(&without_comma_fillers(raw)) != context
+    if !operator_contexts_match(&operator_context(raw), &context)
+        && !operator_contexts_match(&operator_context(&without_comma_fillers(raw)), &context)
     {
         return false;
     }
-    if ARROW.is_match(raw)
-        && !ARROW
-            .split(raw)
-            .map(words)
-            .eq(ARROW.split(&content).map(words))
-    {
-        return false;
+    if ARROW.is_match(raw) {
+        let raw_segs: Vec<Vec<String>> = ARROW.split(raw).map(words).collect();
+        let cnt_segs: Vec<Vec<String>> = ARROW.split(&content).map(words).collect();
+        if raw_segs.len() != cnt_segs.len()
+            || !raw_segs.iter().zip(cnt_segs.iter()).all(|(r, c)| {
+                r.len() == c.len()
+                    && r.iter().zip(c.iter()).all(|(a, b)| words_match_loose(a, b))
+            })
+        {
+            return false;
+        }
     }
     let final_code = inline_code(formatted);
     inline_code(raw)
@@ -1626,7 +1688,7 @@ fn is_ordered_subsequence(needle: &[String], haystack: &[String]) -> bool {
     let mut ai = 0usize;
     let mut bi = 0usize;
     while ai < needle.len() && bi < haystack.len() {
-        if needle[ai] == haystack[bi] {
+        if words_match_loose(&needle[ai], &haystack[bi]) {
             ai += 1;
             bi += 1;
             continue;
@@ -1739,7 +1801,12 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
             && !(is_sentence_exclamation_at(source, src_ops[i].0, src_ops[i].1, src_ops[i].2)
                 && is_sentence_exclamation_at(content, cnt_ops[i].0, cnt_ops[i].1, cnt_ops[i].2))
         {
-            if c.last() != s.last() {
+            if c.last() != s.last()
+                && !c
+                    .last()
+                    .zip(s.last())
+                    .is_some_and(|(cl, sl)| words_match_loose(cl, sl))
+            {
                 return false;
             }
         }
@@ -1759,7 +1826,12 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
                 if !s_trimmed_empty && c.is_empty() {
                     return false;
                 }
-            } else if c.first() != s.first() {
+            } else if c.first() != s.first()
+                && !c
+                    .first()
+                    .zip(s.first())
+                    .is_some_and(|(cf, sf)| words_match_loose(cf, sf))
+            {
                 return false;
             }
         }
@@ -1964,7 +2036,7 @@ fn align_subsequence_with_positions(
     if !reverse {
         let (mut ai, mut bi) = (0usize, 0usize);
         while ai < needle.len() && bi < haystack.len() {
-            if needle[ai] == haystack[bi] {
+            if words_match_loose(&needle[ai], &haystack[bi]) {
                 mapped[bi] = Some(ai);
                 ai += 1;
                 bi += 1;
@@ -1990,7 +2062,7 @@ fn align_subsequence_with_positions(
 
     let (mut ai, mut bi) = (needle.len(), haystack.len());
     while ai > 0 && bi > 0 {
-        if needle[ai - 1] == haystack[bi - 1] {
+        if words_match_loose(&needle[ai - 1], &haystack[bi - 1]) {
             mapped[bi - 1] = Some(ai - 1);
             ai -= 1;
             bi -= 1;
@@ -2370,7 +2442,10 @@ fn align_tighten_with_glue(
             if bi == usize::MAX {
                 continue;
             }
-            if let Some(rel) = before_exp[bi..].iter().position(|b| *b == after_exp[ai]) {
+            if let Some(rel) = before_exp[bi..]
+                .iter()
+                .position(|b| words_match_loose(b, &after_exp[ai]))
+            {
                 let j = bi + rel;
                 let idx = (ai + 1) * cols + g;
                 if j + 1 < dp[idx] {
@@ -2420,7 +2495,9 @@ fn align_tighten_with_glue(
                 }
             }
             if g < max_glue
-                && before_exp.get(bi) != Some(&after_exp[ai])
+                && !before_exp
+                    .get(bi)
+                    .is_some_and(|b| words_match_loose(b, &after_exp[ai]))
                 && is_tighten_grammar_glue(&after_exp[ai], allow_repositioned_any)
             {
                 let idx = (ai + 1) * cols + (g + 1);
@@ -2813,7 +2890,12 @@ fn is_safe_tighten(
     // Preserve proper names (skipping fillers, non-content words, and multi-word sentence-start
     // false starts; mid-sentence "Will"/"May" stay protected) and configured vocab.
     let vocab_entries = crate::storage::vocab_words(vocabulary);
-    let count = |in_words: &[String], word: &str| in_words.iter().filter(|v| *v == word).count();
+    let count = |in_words: &[String], word: &str| {
+        in_words
+            .iter()
+            .filter(|v| words_match_loose(v, word))
+            .count()
+    };
     for m in NAME.find_iter(src) {
         let name = m.as_str();
         let lower = name.to_lowercase();
@@ -7273,6 +7355,73 @@ mod tests {
             assert!(
                 !has_possible_period_pause(normal),
                 "expected has_possible_period_pause to ignore: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_and_tighten_accept_possessive_apostrophe_and_detect_conjunction_pause() {
+        let raw = "But then when I go to actually use it, it cleans up That models accent.";
+        let fixed = "But then when I go to actually use it, it cleans up that model's accent.";
+        assert!(
+            is_safe_for_style(raw, fixed, "", crate::storage::Style::Clean, &[]),
+            "Clean must accept possessive apostrophe restoration"
+        );
+        assert!(
+            is_safe_for_style(raw, fixed, "", crate::storage::Style::Tighten, &[]),
+            "Tighten must accept possessive apostrophe restoration"
+        );
+
+        let raw_op = "But then when I go to actually use it, it cleans up That models accent in the back-end.";
+        let fixed_op = "But then when I go to actually use it, it cleans up that model's accent in the back-end.";
+        assert!(
+            is_safe_for_style(raw_op, fixed_op, "", crate::storage::Style::Clean, &[]),
+            "Clean must accept possessive apostrophe restoration alongside operators"
+        );
+        assert!(
+            is_safe_for_style(raw_op, fixed_op, "", crate::storage::Style::Tighten, &[]),
+            "Tighten must accept possessive apostrophe restoration alongside operators"
+        );
+
+        assert!(
+            !is_safe_for_style(
+                raw,
+                "But then when I go to actually use it, it cleans up that voices accent.",
+                "",
+                crate::storage::Style::Clean,
+                &[],
+            ),
+            "Clean must still reject word swaps"
+        );
+        assert!(
+            !is_safe_for_style(
+                raw,
+                "But then when I go to actually use it, it does not clean up that model's accent.",
+                "",
+                crate::storage::Style::Tighten,
+                &[],
+            ),
+            "Tighten must still reject negation flips"
+        );
+        assert!(
+            !is_safe_for_style(
+                "Its fine.",
+                "It's fine.",
+                "",
+                crate::storage::Style::Clean,
+                &[],
+            ),
+            "Clean must still reject its/it's mismatch"
+        );
+
+        for pause_split in [
+            "both that and the voice dictation cleanup. Or the paste.",
+            "I like that. And then it broke.",
+            "I thought it worked. But why did it fail?",
+        ] {
+            assert!(
+                has_possible_period_pause(pause_split),
+                "expected has_possible_period_pause to flag conjunction split: {pause_split}"
             );
         }
     }

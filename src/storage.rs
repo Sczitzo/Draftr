@@ -393,6 +393,8 @@ pub struct Settings {
     #[serde(default)]
     pub assistant_live_voice: String,
     #[serde(default)]
+    pub assistant_live_voice_hint: String,
+    #[serde(default)]
     pub assistant_local_model: String,
     #[serde(default)]
     pub assistant_capture_full_screen: bool,
@@ -645,6 +647,7 @@ impl Default for Settings {
             assistant_live_mode: false,
             assistant_live_model: String::new(),
             assistant_live_voice: String::new(),
+            assistant_live_voice_hint: String::new(),
             assistant_local_model: String::new(),
             assistant_capture_full_screen: false,
             assistant_speak_reply: true,

@@ -4381,15 +4381,39 @@ impl DraftrApp {
                         Ok(clean) => {
                             self.settings_ui.gemini_live_custom_voice_error = None;
                             self.settings_ui.gemini_live_custom_voice_input = clean.clone();
-                            if self.settings.assistant_live_voice != clean {
-                                self.settings.assistant_live_voice = clean.clone();
-                                self.core.cancel_assistant_stream();
-                                self.core.live.shutdown();
-                            }
                             let is_builtin = clean.is_empty()
                                 || crate::gemini_live::GEMINI_LIVE_VOICES
                                     .iter()
                                     .any(|(id, _)| id.eq_ignore_ascii_case(&clean));
+                            let hint = if is_builtin {
+                                String::new()
+                            } else {
+                                self.settings_ui
+                                    .gemini_live_voices
+                                    .iter()
+                                    .find(|info| {
+                                        if crate::gemini_live::is_opaque_voice_id(&clean) {
+                                            info.id == clean
+                                        } else {
+                                            info.id.eq_ignore_ascii_case(&clean)
+                                        }
+                                    })
+                                    .and_then(|info| {
+                                        info.accent
+                                            .as_deref()
+                                            .or(info.language_code.as_deref())
+                                    })
+                                    .unwrap_or("")
+                                    .to_owned()
+                            };
+                            if self.settings.assistant_live_voice != clean
+                                || self.settings.assistant_live_voice_hint != hint
+                            {
+                                self.settings.assistant_live_voice = clean.clone();
+                                self.settings.assistant_live_voice_hint = hint;
+                                self.core.cancel_assistant_stream();
+                                self.core.live.shutdown();
+                            }
                             if is_builtin {
                                 self.settings_ui.gemini_live_voice_verification = Some((
                                     clean,
@@ -6974,16 +6998,30 @@ impl DraftrApp {
                                     .iter()
                                     .any(|(id, _)| id.eq_ignore_ascii_case(&cur))
                             {
-                                let found = voices.iter().any(|v| {
+                                let matched = voices.iter().find(|v| {
                                     if crate::gemini_live::is_opaque_voice_id(&cur) {
                                         v.id == cur
                                     } else {
                                         v.id.eq_ignore_ascii_case(&cur)
                                     }
                                 });
+                                if let Some(info) = matched {
+                                    if self.settings.assistant_live_voice_hint.trim().is_empty() {
+                                        if let Some(hint) = info
+                                            .accent
+                                            .as_deref()
+                                            .or(info.language_code.as_deref())
+                                            .filter(|s| !s.trim().is_empty())
+                                        {
+                                            self.settings.assistant_live_voice_hint =
+                                                hint.to_owned();
+                                            self.core.live.shutdown();
+                                        }
+                                    }
+                                }
                                 self.settings_ui.gemini_live_voice_verification = Some((
                                     cur,
-                                    if found {
+                                    if matched.is_some() {
                                         crate::gemini_live::LiveVoiceVerification::VerifiedOnline
                                     } else {
                                         crate::gemini_live::LiveVoiceVerification::Unverified

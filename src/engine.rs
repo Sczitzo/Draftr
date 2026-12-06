@@ -3819,6 +3819,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 api_key,
                                 model,
                                 voice,
+                                voice_hint: s.assistant_live_voice_hint.clone(),
                                 screenshot: screenshot.clone(),
                                 tap: recorder.tap(),
                                 on_progress,
@@ -5023,6 +5024,7 @@ fn is_already_clean_short(settings: &Settings, raw: &str, effective_vocab: &str)
 
     let mut count = 0usize;
     let mut prev_lower = String::new();
+    let mut sent_start = true;
     for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '—' | '–')) {
         let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-');
         if tok.is_empty() {
@@ -5034,6 +5036,19 @@ fn is_already_clean_short(settings: &Settings, raw: &str, effective_vocab: &str)
         }
         // Catch lowercase standalone "i" or "i'm"/"i'll"/"i've"/"i'd".
         if tok == "i" || tok.starts_with("i'") || tok.starts_with("i’") {
+            return false;
+        }
+        if !sent_start
+            && matches!(
+                tok,
+                "In" | "And" | "Or" | "But" | "The" | "That" | "This" | "These" | "Those"
+                    | "With" | "From" | "For" | "Of" | "On" | "At" | "To" | "By" | "About"
+                    | "Into" | "When" | "Where" | "While" | "Because" | "Before" | "After"
+                    | "Until" | "Unless" | "Whether" | "Is" | "Are" | "Was" | "Were" | "Be"
+                    | "Been" | "Have" | "Has" | "Had" | "Do" | "Does" | "Did" | "Would"
+                    | "Could" | "Should"
+            )
+        {
             return false;
         }
         let tok_lower = tok.to_ascii_lowercase().replace('’', "'");
@@ -5059,6 +5074,8 @@ fn is_already_clean_short(settings: &Settings, raw: &str, effective_vocab: &str)
             return false;
         }
         prev_lower = tok_lower;
+        let trimmed_end = raw_tok.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '”' | '’' | ')' | ']'));
+        sent_start = trimmed_end.ends_with(['.', '!', '?', ':']);
     }
     count > 0
 }
@@ -6630,7 +6647,7 @@ fn process_command(
     let restore_clipboard = s.restore_clipboard;
     let copy = |text: &str| {
         !core.preview
-            && !crate::winput::clipboard_recovery_pending()
+            && (restore_clipboard || !crate::winput::clipboard_recovery_pending())
             && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
@@ -6731,6 +6748,9 @@ fn process_assistant(
             }
             crate::gemini_live::LiveTurnResult::FallbackError(reason) => {
                 eprintln!("gemini_live falling back to streaming vision: {reason}");
+                if !core.preview {
+                    crate::diagnostics::error("gemini-live fallback to streaming vision");
+                }
                 core.set_status("Live voice unavailable — using streaming reply…");
                 core.repaint();
                 process_assistant_streaming(
@@ -7057,7 +7077,7 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     let clipboard = job.clipboard;
     let copy = |text: &str, html: Option<&str>| {
         !core.preview
-            && !crate::winput::clipboard_recovery_pending()
+            && (restore_clipboard || !crate::winput::clipboard_recovery_pending())
             && crate::winput::copy_for_manual_paste_with_html(text, html, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = job.allow_ctrl_v;
@@ -8643,6 +8663,7 @@ mod offline_flow {
             "Can you check why the build failed?",
             "Ship it!",
             "Open the dashboard and check recent activity.",
+            "Send this to Gemini Live.",
         ] {
             assert!(is_already_clean_short(&clean_settings, clean_raw, &clean_settings.vocab), "should fast-skip: {clean_raw}");
             let (out, note) = clean_transcript(&clean_settings, clean_raw, |_| {
@@ -8671,6 +8692,8 @@ mod offline_flow {
             "Run the unit tests now",
             "When i run this it fails.",
             "First sentence. second sentence.",
+            "When I'm In Gemini Live.",
+            "It cleans up That accent.",
             "This is a much longer dictation that goes well past the short single-sentence fast-skip length limit so that Ollama always gets a chance to clean up structure and punctuation properly.",
         ] {
             assert!(!is_already_clean_short(&clean_settings, must_clean, &clean_settings.vocab), "must NOT fast-skip: {must_clean}");
