@@ -116,6 +116,8 @@ pub enum Cmd {
     RefreshModels,
     /// Unload the managed local AI runtime immediately to drop VRAM to 0 MB.
     UnloadLocalAi,
+    /// Update the local AI idle watchdog threshold immediately.
+    SetLocalAiIdleUnloadSecs(u64),
     /// Run a Transform recipe asynchronously and publish the result in `Core::transform_snapshot()`.
     RunTransform { version: u64, recipe: TransformRecipe, one_off: bool },
     /// Ask a grounded Q&A question over one meeting (`Some(id)`) or all meetings (`None`).
@@ -1369,6 +1371,11 @@ impl Core {
     #[allow(dead_code)]
     pub fn unload_local_ai(&self) {
         self.send(Cmd::UnloadLocalAi);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_local_ai_idle_unload_secs(&self, secs: u64) {
+        self.send(Cmd::SetLocalAiIdleUnloadSecs(secs));
     }
 
     pub fn run_transform(&self, recipe: TransformRecipe, text: String) -> u64 {
@@ -4188,9 +4195,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 });
             }
             Cmd::UnloadLocalAi => {
-                crate::local_llm::supervisor().unload_now();
+                crate::local_llm::supervisor().request_unload();
                 core.set_status("Local AI unloaded (0 MB VRAM).");
                 core.repaint();
+            }
+            Cmd::SetLocalAiIdleUnloadSecs(secs) => {
+                crate::local_llm::supervisor().set_idle_unload_secs(secs);
             }
             Cmd::RunTransform { version, recipe, one_off } => {
                 let text = {

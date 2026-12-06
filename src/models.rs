@@ -959,6 +959,7 @@ fn extract_llama_runtime_zip(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
     }
+    local_llm::supervisor().invalidate_runtime_cache();
     local_llm::find_llama_server_in(runtime_dir)
         .ok_or_else(|| "llama-server.exe was not found after extraction.".to_string())
 }

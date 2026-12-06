@@ -21,8 +21,9 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
@@ -31,6 +32,10 @@ pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const STARTUP_SETTLE_DELAY: Duration = Duration::from_millis(150);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MODEL_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const MODEL_SWITCH_DRAIN_POLL: Duration = Duration::from_millis(25);
+const RUNTIME_CACHE_TTL: Duration = Duration::from_secs(5);
+const STARTUP_CANCELED_ERR: &str = "Local AI startup was canceled.";
 const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
 const MIN_GGUF_FILE_BYTES: u64 = 1_000_000;
 
@@ -470,15 +475,20 @@ struct SupervisorState {
     running: Option<RunningChild>,
     idle_unload_secs: u64,
     last_error: Option<String>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    cached_runtime_installed: Option<(bool, Instant)>,
 }
 
 pub struct LocalLlmSupervisor {
-    /// Serializes process spawn/unload transitions without blocking `status()` reads from UI.
+    /// Serializes process spawn/unload transitions without blocking `status()` or `request_unload()`.
     lifecycle_lock: Mutex<()>,
     state: Arc<Mutex<SupervisorState>>,
     in_flight: Arc<AtomicUsize>,
     last_activity: Arc<Mutex<Instant>>,
+    startup_gen: AtomicU64,
     watchdog_started: AtomicBool,
+    watchdog_handle: Mutex<Option<JoinHandle<()>>>,
+    reapers: Mutex<Vec<JoinHandle<()>>>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -490,12 +500,56 @@ impl LocalLlmSupervisor {
                 running: None,
                 idle_unload_secs: DEFAULT_IDLE_UNLOAD_SECS,
                 last_error: None,
+                active_cancel: None,
+                cached_runtime_installed: None,
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
+            startup_gen: AtomicU64::new(0),
             watchdog_started: AtomicBool::new(false),
+            watchdog_handle: Mutex::new(None),
+            reapers: Mutex::new(Vec::new()),
             stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
         }
+    }
+
+    fn track_reaper(&self, handle: JoinHandle<()>) {
+        let mut reapers = lock_unpoisoned(&self.reapers);
+        let mut i = 0;
+        while i < reapers.len() {
+            if reapers[i].is_finished() {
+                let done = reapers.swap_remove(i);
+                let _ = done.join();
+            } else {
+                i += 1;
+            }
+        }
+        reapers.push(handle);
+    }
+
+    fn join_reapers(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut reapers = lock_unpoisoned(&self.reapers);
+            std::mem::take(&mut *reapers)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    /// Immediately updates the active idle watchdog threshold (`0` normalizes to `DEFAULT_IDLE_UNLOAD_SECS`).
+    pub fn set_idle_unload_secs(&self, secs: u64) {
+        let effective = if secs == 0 {
+            DEFAULT_IDLE_UNLOAD_SECS
+        } else {
+            secs
+        };
+        lock_unpoisoned(&self.state).idle_unload_secs = effective;
+    }
+
+    /// Invalidates the 5-second `runtime_installed` cache used by `status()`.
+    pub fn invalidate_runtime_cache(&self) {
+        lock_unpoisoned(&self.state).cached_runtime_installed = None;
     }
 
     /// Acquires an RAII in-flight guard manually (primarily for tests or multi-step sessions).
@@ -515,6 +569,10 @@ impl LocalLlmSupervisor {
             .is_err()
         {
             return;
+        }
+        {
+            let (lock, _) = &*self.stop_signal;
+            *lock_unpoisoned(lock) = false;
         }
         let state = Arc::clone(&self.state);
         let in_flight = Arc::clone(&self.in_flight);
@@ -569,8 +627,13 @@ impl LocalLlmSupervisor {
                     }
                 }
             });
-        if spawned.is_err() {
-            self.watchdog_started.store(false, Ordering::Release);
+        match spawned {
+            Ok(handle) => {
+                *lock_unpoisoned(&self.watchdog_handle) = Some(handle);
+            }
+            Err(_) => {
+                self.watchdog_started.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -592,6 +655,20 @@ impl LocalLlmSupervisor {
         if !is_valid_gguf_file(&gguf) {
             return Err(format!("Built-in local AI model {} is not installed.", entry.name));
         }
+        {
+            lock_unpoisoned(&self.state).cached_runtime_installed = Some((true, Instant::now()));
+        }
+        self.ensure_ready_with_spawner(entry, idle_unload_secs, |cpu_fallback, cancel| {
+            spawn_and_wait_ready(&exe, &gguf, entry, cpu_fallback, cancel)
+        })
+    }
+
+    fn ensure_ready_with_spawner(
+        &self,
+        entry: &'static LocalLlmCatalogEntry,
+        idle_unload_secs: u64,
+        mut spawn_attempt: impl FnMut(bool, &AtomicBool) -> Result<RunningChild, String>,
+    ) -> Result<LocalLlmEndpoint, String> {
         let effective_idle = if idle_unload_secs == 0 {
             DEFAULT_IDLE_UNLOAD_SECS
         } else {
@@ -601,8 +678,9 @@ impl LocalLlmSupervisor {
         let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
         self.ensure_watchdog_running();
 
-        // Fast path: reuse healthy child already serving the requested model.
-        let mut stale_child = None;
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let my_gen;
+        let stale_child;
         {
             let mut st = lock_unpoisoned(&self.state);
             st.idle_unload_secs = effective_idle;
@@ -619,34 +697,84 @@ impl LocalLlmSupervisor {
                     });
                 }
                 stale_child = st.running.take();
+            } else {
+                stale_child = None;
             }
+            my_gen = self.startup_gen.load(Ordering::Acquire);
+            st.active_cancel = Some(Arc::clone(&cancel_token));
         }
+
+        let is_canceled = || {
+            cancel_token.load(Ordering::Acquire) || self.startup_gen.load(Ordering::Acquire) != my_gen
+        };
+
         if let Some(old) = stale_child {
+            // Stop admitting new requests (already taken from st.running) and wait boundedly
+            // for any in-flight stream to finish before terminating the previous child.
+            let drained = wait_for_inflight_drain(
+                &self.in_flight,
+                MODEL_SWITCH_DRAIN_TIMEOUT,
+                &is_canceled,
+            );
             old.terminate();
+            if !drained && is_canceled() {
+                let mut st = lock_unpoisoned(&self.state);
+                if st
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel_token))
+                {
+                    st.active_cancel = None;
+                }
+                st.last_error = None;
+                return Err(STARTUP_CANCELED_ERR.into());
+            }
         }
 
         // Attempt 1: Vulkan GPU offload (`--n-gpu-layers 99 --flash-attn on`).
-        let spawned = match spawn_and_wait_ready(&exe, &gguf, entry, false) {
+        let spawned = match spawn_attempt(false, &cancel_token) {
             Ok(child) => Ok(child),
             Err(vulkan_err) => {
-                // Attempt 2: Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
-                spawn_and_wait_ready(&exe, &gguf, entry, true).map_err(|cpu_err| {
-                    crate::diagnostics::record_event(
-                        "local-ai",
-                        &format!(
-                            "Startup failed (model={}): Vulkan={} | CPU={}",
-                            entry.id, vulkan_err, cpu_err
-                        ),
-                    );
-                    format!(
-                        "Built-in local AI could not start (Vulkan: {vulkan_err}; CPU fallback: {cpu_err})"
-                    )
-                })
+                if is_canceled() {
+                    Err(STARTUP_CANCELED_ERR.to_owned())
+                } else {
+                    // Attempt 2: Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
+                    spawn_attempt(true, &cancel_token).map_err(|cpu_err| {
+                        if is_canceled() {
+                            STARTUP_CANCELED_ERR.to_owned()
+                        } else {
+                            crate::diagnostics::record_event(
+                                "local-ai",
+                                &format!(
+                                    "Startup failed (model={}): Vulkan={} | CPU={}",
+                                    entry.id, vulkan_err, cpu_err
+                                ),
+                            );
+                            format!(
+                                "Built-in local AI could not start (Vulkan: {vulkan_err}; CPU fallback: {cpu_err})"
+                            )
+                        }
+                    })
+                }
             }
         };
 
         match spawned {
             Ok(running) => {
+                let mut st = lock_unpoisoned(&self.state);
+                if st
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel_token))
+                {
+                    st.active_cancel = None;
+                }
+                if is_canceled() {
+                    st.last_error = None;
+                    drop(st);
+                    running.terminate();
+                    return Err(STARTUP_CANCELED_ERR.into());
+                }
                 let guard = self.acquire_in_flight();
                 let endpoint = LocalLlmEndpoint {
                     base_url: format!("http://127.0.0.1:{}", running.port),
@@ -656,25 +784,125 @@ impl LocalLlmSupervisor {
                     cpu_fallback: running.cpu_fallback,
                     _in_flight: Some(guard),
                 };
-                let mut st = lock_unpoisoned(&self.state);
                 st.last_error = None;
                 st.running = Some(running);
                 Ok(endpoint)
             }
             Err(err) => {
-                lock_unpoisoned(&self.state).last_error = Some(err.clone());
-                Err(err)
+                let mut st = lock_unpoisoned(&self.state);
+                if st
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel_token))
+                {
+                    st.active_cancel = None;
+                }
+                if is_canceled() || err == STARTUP_CANCELED_ERR {
+                    st.last_error = None;
+                    Err(STARTUP_CANCELED_ERR.into())
+                } else {
+                    st.last_error = Some(err.clone());
+                    Err(err)
+                }
             }
         }
     }
 
-    /// Immediately terminates the managed `llama-server.exe` child process, freeing 100% of VRAM.
+    /// Non-blocking unload for UI and controller paths: cancels any in-flight startup generation
+    /// and reaps any running `llama-server.exe` child on a tracked background reaper thread
+    /// without acquiring `lifecycle_lock`.
+    pub fn request_unload(&self) -> bool {
+        struct ReaperChild(Option<RunningChild>);
+        impl Drop for ReaperChild {
+            fn drop(&mut self) {
+                if let Some(proc) = self.0.take() {
+                    proc.terminate();
+                }
+            }
+        }
+
+        self.startup_gen.fetch_add(1, Ordering::AcqRel);
+        let (child, canceled_startup) = {
+            let mut st = lock_unpoisoned(&self.state);
+            let canceled = if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            (st.running.take(), canceled)
+        };
+        let had_child = child.is_some();
+        if let Some(proc) = child {
+            let mut guarded = ReaperChild(Some(proc));
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("local-llm-unload".into())
+                .spawn(move || {
+                    let _ = &mut guarded;
+                    drop(guarded);
+                })
+            {
+                self.track_reaper(handle);
+            }
+        }
+        had_child || canceled_startup
+    }
+
+    /// Immediately terminates the managed `llama-server.exe` child process, joins any tracked
+    /// async unload reaper threads, and frees 100% of VRAM / file locks.
     pub fn unload_now(&self) {
+        self.startup_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+        }
         let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
-        let child = lock_unpoisoned(&self.state).running.take();
+        let child = {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.running.take()
+        };
         if let Some(proc) = child {
             proc.terminate();
         }
+        self.join_reapers();
+    }
+
+    /// Cancels any startup, stops the watchdog thread, terminates any owned `llama-server.exe`
+    /// child, and joins all tracked reaper threads before process exit.
+    pub fn shutdown_blocking(&self) {
+        self.startup_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        {
+            let (lock, cv) = &*self.stop_signal;
+            *lock_unpoisoned(lock) = true;
+            cv.notify_all();
+        }
+        let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
+        let child = {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.running.take()
+        };
+        if let Some(proc) = child {
+            proc.terminate();
+        }
+        self.join_reapers();
+        if let Some(handle) = lock_unpoisoned(&self.watchdog_handle).take() {
+            let _ = handle.join();
+        }
+        self.watchdog_started.store(false, Ordering::Release);
     }
 
     /// Non-blocking snapshot of the local LLM supervisor state for UI and diagnostics.
@@ -687,13 +915,21 @@ impl LocalLlmSupervisor {
                 }
             }
         }
+        let runtime_installed = match st.cached_runtime_installed {
+            Some((val, ts)) if ts.elapsed() < RUNTIME_CACHE_TTL => val,
+            _ => {
+                let val = runtime_installed();
+                st.cached_runtime_installed = Some((val, Instant::now()));
+                val
+            }
+        };
         let idle_secs = if st.running.is_some() {
             lock_unpoisoned(&self.last_activity).elapsed().as_secs()
         } else {
             0
         };
         LocalLlmStatus {
-            runtime_installed: runtime_installed(),
+            runtime_installed,
             running: st.running.is_some(),
             model_id: st.running.as_ref().map(|r| r.model_id.clone()),
             port: st.running.as_ref().map(|r| r.port),
@@ -714,12 +950,7 @@ impl Default for LocalLlmSupervisor {
 
 impl Drop for LocalLlmSupervisor {
     fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.stop_signal;
-            *lock_unpoisoned(lock) = true;
-            cv.notify_all();
-        }
-        self.unload_now();
+        self.shutdown_blocking();
     }
 }
 
@@ -729,10 +960,46 @@ pub fn supervisor() -> &'static LocalLlmSupervisor {
     SUPERVISOR.get_or_init(LocalLlmSupervisor::new)
 }
 
-fn spawn_stderr_ring(stderr: std::process::ChildStderr) -> Arc<Mutex<VecDeque<u8>>> {
+fn wait_for_inflight_drain(
+    in_flight: &AtomicUsize,
+    timeout: Duration,
+    is_canceled: &impl Fn() -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if in_flight.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        if is_canceled() || Instant::now() >= deadline {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(MODEL_SWITCH_DRAIN_POLL.min(rem));
+    }
+}
+
+fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if rem.is_zero() {
+            return true;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(25)));
+    }
+}
+
+fn spawn_stderr_ring(
+    stderr: std::process::ChildStderr,
+) -> (Arc<Mutex<VecDeque<u8>>>, Option<JoinHandle<()>>) {
     let buf = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
     let sink = Arc::clone(&buf);
-    let _ = std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("local-llm-stderr".into())
         .spawn(move || {
             let mut reader = stderr;
@@ -749,8 +1016,9 @@ fn spawn_stderr_ring(stderr: std::process::ChildStderr) -> Arc<Mutex<VecDeque<u8
                     ring.push_back(b);
                 }
             }
-        });
-    buf
+        })
+        .ok();
+    (buf, handle)
 }
 
 fn read_stderr_tail(ring: &Arc<Mutex<VecDeque<u8>>>, api_key: &str) -> String {
@@ -775,7 +1043,11 @@ fn spawn_and_wait_ready(
     gguf: &Path,
     entry: &'static LocalLlmCatalogEntry,
     cpu_fallback: bool,
+    cancel: &AtomicBool,
 ) -> Result<RunningChild, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(STARTUP_CANCELED_ERR.into());
+    }
     let port = allocate_loopback_port()?;
     let api_key = generate_api_key()?;
     let args = build_llama_server_args(gguf, port, &api_key, cpu_fallback);
@@ -822,6 +1094,7 @@ fn spawn_and_wait_ready(
         entry.disable_thinking,
         cpu_fallback,
         STARTUP_READY_TIMEOUT,
+        cancel,
     )
 }
 
@@ -835,8 +1108,20 @@ fn wait_for_child_ready(
     disable_thinking: bool,
     cpu_fallback: bool,
     ready_timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<RunningChild, String> {
-    let stderr_ring = child.stderr.take().map(spawn_stderr_ring);
+    let mut stderr_capture = child.stderr.take().map(spawn_stderr_ring);
+    let kill_child = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        kill_child(&mut child);
+        #[cfg(windows)]
+        drop(job);
+        return Err(STARTUP_CANCELED_ERR.into());
+    }
 
     let health_url = format!("http://127.0.0.1:{port}/health");
     let agent = ureq::AgentBuilder::new()
@@ -849,14 +1134,30 @@ fn wait_for_child_ready(
 
     // Brief pre-poll settle so a fast-exiting child (e.g. bad flag or missing DLL) surfaces on
     // the first try_wait() instead of burning ~1 s in Windows loopback TCP SYN retries.
-    std::thread::sleep(STARTUP_SETTLE_DELAY);
+    if !sleep_cancellable(STARTUP_SETTLE_DELAY, cancel) {
+        kill_child(&mut child);
+        #[cfg(windows)]
+        drop(job);
+        return Err(STARTUP_CANCELED_ERR.into());
+    }
 
     while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            kill_child(&mut child);
+            #[cfg(windows)]
+            drop(job);
+            return Err(STARTUP_CANCELED_ERR.into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let tail = stderr_ring
+                if let Some((_, ref mut handle_opt)) = stderr_capture {
+                    if let Some(handle) = handle_opt.take() {
+                        let _ = handle.join();
+                    }
+                }
+                let tail = stderr_capture
                     .as_ref()
-                    .map(|ring| read_stderr_tail(ring, &api_key))
+                    .map(|(ring, _)| read_stderr_tail(ring, &api_key))
                     .filter(|s| !s.is_empty());
                 return Err(match tail {
                     Some(msg) => format!("exited with {status}: {msg}"),
@@ -865,8 +1166,9 @@ fn wait_for_child_ready(
             }
             Ok(None) => {}
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child(&mut child);
+                #[cfg(windows)]
+                drop(job);
                 return Err(format!("could not monitor llama-server: {e}"));
             }
         }
@@ -877,6 +1179,12 @@ fn wait_for_child_ready(
             .call()
         {
             Ok(resp) if resp.status() == 200 => {
+                if cancel.load(Ordering::Acquire) {
+                    kill_child(&mut child);
+                    #[cfg(windows)]
+                    drop(job);
+                    return Err(STARTUP_CANCELED_ERR.into());
+                }
                 return Ok(RunningChild {
                     child,
                     #[cfg(windows)]
@@ -894,11 +1202,17 @@ fn wait_for_child_ready(
             }
             Err(_) => {}
         }
-        std::thread::sleep(STARTUP_POLL_INTERVAL);
+        if !sleep_cancellable(STARTUP_POLL_INTERVAL, cancel) {
+            kill_child(&mut child);
+            #[cfg(windows)]
+            drop(job);
+            return Err(STARTUP_CANCELED_ERR.into());
+        }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_child(&mut child);
+    #[cfg(windows)]
+    drop(job);
     Err("timed out waiting for llama-server /health readiness".into())
 }
 
@@ -1081,6 +1395,7 @@ mod tests {
         let child = cmd.spawn().expect("spawn cmd");
 
         let started = Instant::now();
+        let cancel = AtomicBool::new(false);
         let Err(err) = wait_for_child_ready(
             child,
             None,
@@ -1090,6 +1405,7 @@ mod tests {
             false,
             false,
             Duration::from_secs(5),
+            &cancel,
         ) else {
             panic!("fast-exiting child must fail readiness");
         };
@@ -1104,5 +1420,337 @@ mod tests {
             elapsed < Duration::from_millis(750),
             "fast-exiting child should not burn ~1s+ in loopback TCP SYN retries, elapsed={elapsed:?}"
         );
+    }
+
+    #[cfg(windows)]
+    fn spawn_dummy_sleeping_child() -> (Child, Option<JobGuard>) {
+        use std::os::windows::process::CommandExt;
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn dummy sleeping child");
+        let job = JobGuard::create();
+        if let Some(ref g) = job {
+            let _ = g.assign(&child);
+        }
+        (child, job)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn request_unload_does_not_block_on_lifecycle_lock_and_joins_reaper_on_shutdown() {
+        let sup = Arc::new(LocalLlmSupervisor::new());
+        let (child, job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child,
+                _job: job,
+                model_id: "qwen2.5-1.5b".into(),
+                port: 50001,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+
+        // Hold `lifecycle_lock` on a background thread, proving `request_unload()` returns immediately.
+        let lock_held = Arc::new(AtomicBool::new(false));
+        let release_lock = Arc::new(AtomicBool::new(false));
+        let sup_bg = Arc::clone(&sup);
+        let held_flag = Arc::clone(&lock_held);
+        let rel_flag = Arc::clone(&release_lock);
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_unpoisoned(&sup_bg.lifecycle_lock);
+            held_flag.store(true, Ordering::Release);
+            while !rel_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        while !lock_held.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let t0 = Instant::now();
+        let unloaded = sup.request_unload();
+        let elapsed = t0.elapsed();
+        assert!(unloaded);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "request_unload blocked behind lifecycle_lock: {elapsed:?}"
+        );
+        assert!(!sup.status().running);
+
+        release_lock.store(true, Ordering::Release);
+        holder.join().unwrap();
+
+        // `shutdown_blocking()` joins the tracked `local-llm-unload` reaper thread cleanly.
+        sup.shutdown_blocking();
+        assert!(lock_unpoisoned(&sup.reapers).is_empty());
+
+        // Re-verify `unload_now()` joins tracked reapers cleanly too.
+        let (child2, job2) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child2,
+                _job: job2,
+                model_id: "qwen2.5-1.5b".into(),
+                port: 50002,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        assert!(sup.request_unload());
+        sup.unload_now();
+        assert!(lock_unpoisoned(&sup.reapers).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_child_ready_aborts_on_cancel_and_joins_stderr_on_fast_exit() {
+        use std::os::windows::process::CommandExt;
+
+        // 1. Fast exit with stderr output: stderr thread is joined so diagnostic tail is never truncated.
+        let port1 = allocate_loopback_port().expect("ephemeral port 1");
+        let mut cmd1 = Command::new("cmd");
+        cmd1.args(["/C", "echo fast-stderr-diagnostic 1>&2 & exit 3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000);
+        let child1 = cmd1.spawn().expect("spawn cmd1");
+        let cancel1 = AtomicBool::new(false);
+        let Err(err1) = wait_for_child_ready(
+            child1,
+            None,
+            port1,
+            "secret".into(),
+            "qwen2.5-1.5b",
+            false,
+            false,
+            Duration::from_secs(5),
+            &cancel1,
+        ) else {
+            panic!("expected fast exit failure");
+        };
+        assert!(
+            err1.contains("fast-stderr-diagnostic"),
+            "stderr tail should be captured after thread join: {err1}"
+        );
+
+        // 2. Active poll loop aborts promptly between /health polls when `cancel` flips to `true`.
+        let port2 = allocate_loopback_port().expect("ephemeral port 2");
+        let (child2, job2) = spawn_dummy_sleeping_child();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_bg = Arc::clone(&cancel2);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            cancel2_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let Err(err2) = wait_for_child_ready(
+            child2,
+            job2,
+            port2,
+            "secret".into(),
+            "qwen2.5-1.5b",
+            false,
+            false,
+            Duration::from_secs(10),
+            &cancel2,
+        ) else {
+            panic!("expected cancellation error");
+        };
+        assert_eq!(err2, STARTUP_CANCELED_ERR);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_ready_cancels_before_cpu_fallback_discards_superseded_and_drains_inflight_on_switch() {
+        let entry_a = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let entry_b = find_catalog_entry("qwen3-4b").unwrap();
+
+        // 1. Cancel during Vulkan startup skips CPU fallback completely and clears last_error.
+        let sup1 = Arc::new(LocalLlmSupervisor::new());
+        let sup1_bg = Arc::clone(&sup1);
+        let cpu_called = Arc::new(AtomicBool::new(false));
+        let cpu_called_ref = Arc::clone(&cpu_called);
+        let res1 = sup1.ensure_ready_with_spawner(entry_a, 180, |cpu_fallback, _cancel| {
+            if cpu_fallback {
+                cpu_called_ref.store(true, Ordering::SeqCst);
+                panic!("CPU fallback must never run after cancellation");
+            }
+            assert!(sup1_bg.request_unload());
+            Err("vulkan failed".into())
+        });
+        assert_eq!(res1.err().as_deref(), Some(STARTUP_CANCELED_ERR));
+        assert!(!cpu_called.load(Ordering::SeqCst));
+        assert_eq!(sup1.status().last_error, None);
+        sup1.shutdown_blocking();
+
+        // 2. Late startup whose generation was superseded by request_unload() is terminated & discarded.
+        let sup2 = Arc::new(LocalLlmSupervisor::new());
+        let sup2_bg = Arc::clone(&sup2);
+        let res2 = sup2.ensure_ready_with_spawner(entry_a, 180, |_cpu_fallback, _cancel| {
+            let (child, job) = spawn_dummy_sleeping_child();
+            // Simulate request_unload() arriving right as spawn_and_wait_ready succeeded.
+            assert!(sup2_bg.request_unload());
+            Ok(RunningChild {
+                child,
+                _job: job,
+                model_id: entry_a.id.into(),
+                port: 50003,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            })
+        });
+        assert_eq!(res2.err().as_deref(), Some(STARTUP_CANCELED_ERR));
+        assert!(!sup2.status().running);
+        sup2.shutdown_blocking();
+
+        // 3. Model switch takes old child out of st.running and waits for in_flight == 0 before terminating it.
+        let sup3 = Arc::new(LocalLlmSupervisor::new());
+        let (old_child, old_job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup3.state);
+            st.running = Some(RunningChild {
+                child: old_child,
+                _job: old_job,
+                model_id: entry_a.id.into(),
+                port: 50004,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        let guard = sup3.acquire_in_flight();
+        let sup3_worker = Arc::clone(&sup3);
+        let switch_started = Arc::new(AtomicBool::new(false));
+        let switch_started_bg = Arc::clone(&switch_started);
+        let spawner_ran = Arc::new(AtomicBool::new(false));
+        let spawner_ran_bg = Arc::clone(&spawner_ran);
+
+        let handle = std::thread::spawn(move || {
+            switch_started_bg.store(true, Ordering::Release);
+            sup3_worker.ensure_ready_with_spawner(entry_b, 90, |_cpu, _cancel| {
+                spawner_ran_bg.store(true, Ordering::Release);
+                let (child, job) = spawn_dummy_sleeping_child();
+                Ok(RunningChild {
+                    child,
+                    _job: job,
+                    model_id: entry_b.id.into(),
+                    port: 50005,
+                    api_key: "k2".into(),
+                    disable_thinking: true,
+                    cpu_fallback: false,
+                })
+            })
+        });
+
+        while !switch_started.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give switch thread enough time to enter wait_for_inflight_drain.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !spawner_ran.load(Ordering::Acquire),
+            "must wait for in_flight == 0 before terminating old child and spawning new one"
+        );
+        // Old child is already removed from st.running so no new requests admit against it.
+        assert!(!sup3.status().running);
+
+        drop(guard);
+        let switched_ep = handle.join().unwrap().expect("model switch succeeds");
+        assert!(spawner_ran.load(Ordering::Acquire));
+        assert_eq!(switched_ep.model_id, entry_b.id);
+        drop(switched_ep);
+        sup3.shutdown_blocking();
+    }
+
+    #[test]
+    fn set_idle_unload_secs_and_runtime_cache_invalidation_update_status_immediately() {
+        let sup = LocalLlmSupervisor::new();
+        assert_eq!(sup.status().idle_unload_secs, DEFAULT_IDLE_UNLOAD_SECS);
+        sup.set_idle_unload_secs(45);
+        assert_eq!(sup.status().idle_unload_secs, 45);
+        sup.set_idle_unload_secs(0);
+        assert_eq!(sup.status().idle_unload_secs, DEFAULT_IDLE_UNLOAD_SECS);
+
+        // Seed stale cached runtime_installed value, confirm status() uses cache until invalidated or TTL expires.
+        let real_installed = runtime_installed();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.cached_runtime_installed = Some((!real_installed, Instant::now()));
+        }
+        assert_eq!(sup.status().runtime_installed, !real_installed);
+        sup.invalidate_runtime_cache();
+        assert_eq!(sup.status().runtime_installed, real_installed);
+
+        // Expired cache (> RUNTIME_CACHE_TTL) also refreshes automatically on status().
+        if let Some(expired_at) = Instant::now().checked_sub(RUNTIME_CACHE_TTL + Duration::from_secs(1)) {
+            {
+                let mut st = lock_unpoisoned(&sup.state);
+                st.cached_runtime_installed = Some((!real_installed, expired_at));
+            }
+            assert_eq!(sup.status().runtime_installed, real_installed);
+        }
+        sup.shutdown_blocking();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn model_switch_drain_aborts_promptly_on_request_unload() {
+        let entry_a = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let entry_b = find_catalog_entry("qwen3-4b").unwrap();
+        let sup = Arc::new(LocalLlmSupervisor::new());
+        let (old_child, old_job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: old_child,
+                _job: old_job,
+                model_id: entry_a.id.into(),
+                port: 50006,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        let guard = sup.acquire_in_flight();
+        let sup_worker = Arc::clone(&sup);
+        let spawner_ran = Arc::new(AtomicBool::new(false));
+        let spawner_ran_bg = Arc::clone(&spawner_ran);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            sup_worker.ensure_ready_with_spawner(entry_b, 90, |_cpu, _cancel| {
+                spawner_ran_bg.store(true, Ordering::Release);
+                unreachable!("spawner must not run when canceled during drain");
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(sup.request_unload(), "request_unload must cancel active drain");
+        let res = handle.join().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res.err().as_deref(), Some(STARTUP_CANCELED_ERR));
+        assert!(!spawner_ran.load(Ordering::Acquire));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "drain cancellation should abort well before 10s timeout: {elapsed:?}"
+        );
+        drop(guard);
+        sup.shutdown_blocking();
     }
 }

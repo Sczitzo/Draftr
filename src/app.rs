@@ -5815,7 +5815,7 @@ impl DraftrApp {
                         self.cancel_tone_comparison();
                     }
                     self.settings.local_ai_backend = b;
-                    if b == storage::LocalAiBackend::Ollama && self.local_llm_status.running {
+                    if b == storage::LocalAiBackend::Ollama {
                         self.unload_running_local_ai();
                     }
                     self.refresh_local_llm_installed();
@@ -5827,10 +5827,6 @@ impl DraftrApp {
                 UiAction::SetLocalAiModelId(id) => {
                     if self.settings.local_ai_model_id != id {
                         self.cancel_tone_comparison();
-                    }
-                    if self.local_llm_status.running
-                        && self.local_llm_status.model_id.as_deref() != Some(id.as_str())
-                    {
                         self.unload_running_local_ai();
                     }
                     self.settings.local_ai_model_id = id;
@@ -5846,11 +5842,9 @@ impl DraftrApp {
                     if self.settings.local_ai_backend != backend || previous_model != &model_id {
                         self.cancel_tone_comparison();
                     }
-                    let switching_from_running_builtin = self.local_llm_status.running
-                        && (backend == storage::LocalAiBackend::Ollama
-                            || self.local_llm_status.model_id.as_deref()
-                                != Some(model_id.as_str()));
-                    if switching_from_running_builtin {
+                    let switching_from_builtin = backend == storage::LocalAiBackend::Ollama
+                        || self.settings.local_ai_model_id != model_id;
+                    if switching_from_builtin {
                         self.unload_running_local_ai();
                     }
                     self.settings.local_ai_backend = backend;
@@ -5867,7 +5861,10 @@ impl DraftrApp {
                     self.toast(format!("Active AI model: {model_id}"));
                 }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
-                    self.settings.local_ai_idle_unload_secs = secs.clamp(30, 3600);
+                    let clamped = secs.clamp(30, 3600);
+                    self.settings.local_ai_idle_unload_secs = clamped;
+                    local_llm::supervisor().set_idle_unload_secs(clamped);
+                    self.local_llm_status = local_llm::supervisor().status();
                 }
                 UiAction::InstallLocalLlm(model_id) => {
                     if self.core.meeting_active()
@@ -6716,8 +6713,7 @@ impl DraftrApp {
     }
 
     fn unload_running_local_ai(&mut self) {
-        self.core.unload_local_ai();
-        local_llm::supervisor().unload_now();
+        local_llm::supervisor().request_unload();
         self.local_llm_status = local_llm::supervisor().status();
     }
 
@@ -7060,7 +7056,7 @@ impl DraftrApp {
         }
         self.quitting = true;
         self.call_detect_stop.store(true, Ordering::Release);
-        local_llm::supervisor().unload_now();
+        local_llm::supervisor().request_unload();
         self.benchmarker.cancel();
         self.core
             .benchmark_active
@@ -10770,7 +10766,7 @@ impl eframe::App for DraftrApp {
         self.call_detect_stop.store(true, Ordering::Release);
         #[cfg(windows)]
         win_ipc::uninstall();
-        local_llm::supervisor().unload_now();
+        local_llm::supervisor().shutdown_blocking();
         winput::shutdown_clipboard();
         self.core.shutdown_media_duck();
         self.core.shutdown_speech();
@@ -17169,6 +17165,17 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::UnloadLocalAiNow]);
         assert!(cancel2.load(std::sync::atomic::Ordering::Acquire));
         assert!(!app.settings_ui.style_ui.tone_comparison.running);
+
+        // SetLocalAiIdleUnloadSecs clamps to [30, 3600] and live-updates supervisor threshold.
+        app.handle_actions(&ctx, vec![UiAction::SetLocalAiIdleUnloadSecs(5)]);
+        assert_eq!(app.settings.local_ai_idle_unload_secs, 30);
+        assert_eq!(app.local_llm_status.idle_unload_secs, 30);
+        assert_eq!(crate::local_llm::supervisor().status().idle_unload_secs, 30);
+        app.handle_actions(&ctx, vec![UiAction::SetLocalAiIdleUnloadSecs(9999)]);
+        assert_eq!(app.settings.local_ai_idle_unload_secs, 3600);
+        assert_eq!(app.local_llm_status.idle_unload_secs, 3600);
+        assert_eq!(crate::local_llm::supervisor().status().idle_unload_secs, 3600);
+        crate::local_llm::supervisor().set_idle_unload_secs(crate::local_llm::DEFAULT_IDLE_UNLOAD_SECS);
 
         // StyleAddSample closes paste_open on success.
         app.settings_ui.style_ui.paste_open = true;
