@@ -9074,6 +9074,12 @@ impl DraftrApp {
                                         crate::release_notes::HighlightTarget::SettingsAppearance => {
                                             actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance));
                                         }
+                                        crate::release_notes::HighlightTarget::SettingsGeneral => {
+                                            actions.push(UiAction::GoSettingsSection(SettingsSection::General));
+                                        }
+                                        crate::release_notes::HighlightTarget::SettingsVoiceAi => {
+                                            actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
+                                        }
                                         crate::release_notes::HighlightTarget::None => {}
                                     }
                                     dismiss = true;

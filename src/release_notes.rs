@@ -20,6 +20,8 @@ pub enum HighlightTarget {
     InsightsOverview,
     InsightsVocabulary,
     SettingsAppearance,
+    SettingsGeneral,
+    SettingsVoiceAi,
 }
 
 #[allow(dead_code)]
@@ -48,6 +50,25 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.13.0",
+        date: "December 2026",
+        summary: "Local Zonos voice, Gemini 4 Live & 30 voices, 3-tier Home, Dictionary & Snippets overhaul, Rewrite/Command Mode, Tighten stumbles, and inline progress",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Local Zonos voice & Gemini 4 Live Assistant",
+                detail: "Add opt-in local Zonos speech (0 MB idle VRAM, voice/tone/speed controls) plus a Gemini 4 Live model picker, 30 studio voices, and online voice lookup.",
+            },
+            ReleaseHighlight {
+                title: "Dictionary, Snippets & Smarter Tighten Cleanup",
+                detail: "Cross-process safe Dictionary & Snippets with 1-step Undo, safer rich HTML pastes, and upgraded Tighten mode that cleans up mid-sentence stumbles automatically.",
+            },
+            ReleaseHighlight {
+                title: "3-tier Home, Rewrite Text & Inline Progress",
+                detail: "Streamlined Home with cancelable audio import, hardened Rewrite Text & Command Mode (Pinned recipes, Dictate edit), and compact inline model download/benchmark progress.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.12.1",
         date: "December 2026",
@@ -372,6 +393,21 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.13.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::Generic,
+            cta_label: "Open Settings",
+            target: HighlightTarget::SettingsGeneral,
+        },
+        ("1.13.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::VocabTriage,
+            cta_label: "Review words now",
+            target: HighlightTarget::InsightsVocabulary,
+        },
+        ("1.13.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::StorageAndContrast,
+            cta_label: "Open Voice & AI",
+            target: HighlightTarget::SettingsVoiceAi,
+        },
         ("1.12.1" | "1.12.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::InsightsDrillDown,
             cta_label: "Try it in Insights",
