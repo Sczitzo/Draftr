@@ -562,11 +562,13 @@ pub fn pick_audio_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> 
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn pick_audio_file() -> Option<PathBuf> {
     win_mf::pick_audio_file_sta(None)
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn pick_audio_file() -> Option<PathBuf> {
     None
 }

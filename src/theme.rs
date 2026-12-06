@@ -690,6 +690,19 @@ impl Palette {
         self.fg
     }
 
+    /// Foreground color for glyphs drawn atop `self.rec`, preserving `>= 4.5:1` contrast.
+    pub fn rec_fg(&self) -> Color32 {
+        if contrast_ratio(Color32::WHITE, self.rec) >= 4.5 {
+            return Color32::WHITE;
+        }
+        let near_black = Color32::from_rgb(14, 15, 18);
+        if contrast_ratio(near_black, self.rec) >= 4.5 {
+            near_black
+        } else {
+            Color32::BLACK
+        }
+    }
+
     /// Accent-tinted background fill for changed words in Style's Proof sheet,
     /// preserving `>= 4.5:1` contrast with `self.fg` across all 18 themes.
     pub fn proof_highlight_fill(&self) -> Color32 {
@@ -863,7 +876,7 @@ fn relative_luminance(c: Color32) -> f64 {
     0.2126 * linearize(c.r()) + 0.7152 * linearize(c.g()) + 0.0722 * linearize(c.b())
 }
 
-fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     let l1 = relative_luminance(a);
     let l2 = relative_luminance(b);
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
@@ -988,6 +1001,8 @@ mod tests {
 
             let accent_pair = contrast_ratio(p.accent_fg, p.accent);
             assert!(accent_pair >= 4.5, "{name}: accent_fg vs accent = {accent_pair:.2} (< 4.5)");
+            let rec_pair = contrast_ratio(p.rec_fg(), p.rec);
+            assert!(rec_pair >= 4.5, "{name}: rec_fg vs rec = {rec_pair:.2} (< 4.5)");
             let seg_active_bg = contrast_ratio(p.accent, p.bg);
             assert!(seg_active_bg >= 3.0, "{name}: accent vs bg (active segment) = {seg_active_bg:.2} (< 3.0)");
 

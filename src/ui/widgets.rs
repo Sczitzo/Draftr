@@ -598,6 +598,7 @@ pub fn info_banner_card(
         .show(ui, |ui| {
             ui.push_id(id, |ui| {
                 ui.set_width(ui.available_width());
+                let compact = ui.available_width() < 460.0;
                 ui.horizontal_top(|ui| {
                     // Left accent icon tile
                     let (icon_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
@@ -621,7 +622,18 @@ pub fn info_banner_card(
                                 blend(fill, p.surface2, 0.7),
                             );
                         }
+                        if x_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                x_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(2.0_f32, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         draw_close_x(ui.painter(), x_rect, x_col);
+                        x_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss tip")
+                        });
                         if x_resp
                             .on_hover_text("Dismiss tip")
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -629,7 +641,7 @@ pub fn info_banner_card(
                         {
                             dismissed = true;
                         }
-                        if !cta_label.trim().is_empty() {
+                        if !compact && !cta_label.trim().is_empty() {
                             ui.add_space(4.0);
                             if secondary_btn(ui, p, cta_label, true).clicked() {
                                 cta_clicked = true;
@@ -660,6 +672,15 @@ pub fn info_banner_card(
                         );
                     });
                 });
+                if compact && !cta_label.trim().is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0);
+                        if secondary_btn(ui, p, cta_label, true).clicked() {
+                            cta_clicked = true;
+                        }
+                    });
+                }
             });
         })
         .response;
@@ -963,7 +984,8 @@ pub fn elevated_card(
 /// centered mic/stop glyph, and instant keyboard focus ring.
 pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool) -> Response {
     let size = 54.0_f32;
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(size, size), sense);
     let painter = ui.painter();
     let c = rect.center();
     let outer_r = size * 0.5 - 1.0;
@@ -986,7 +1008,7 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     let core_fg = if !enabled {
         p.faint
     } else if recording {
-        Color32::WHITE
+        p.rec_fg()
     } else {
         p.accent_fg
     };
@@ -1004,8 +1026,18 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     if resp.has_focus() {
         painter.circle_stroke(c, outer_r + 3.0, Stroke::new(2.0_f32, p.accent));
     }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            if recording { "Stop recording" } else { "Start dictation" },
+        )
+    });
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        resp.flags
+            .remove(egui::response::Flags::ENABLED | egui::response::Flags::HOVERED);
     }
     resp
 }
@@ -2539,6 +2571,15 @@ pub fn disclosure_btn(
     };
     painter.add(Shape::convex_polygon(pts, tri_color, Stroke::NONE));
     painter.galley(pos2(rect.left() + 16.0, rect.center().y - galley.size().y * 0.5), galley, color);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

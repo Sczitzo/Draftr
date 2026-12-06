@@ -994,7 +994,7 @@ impl DraftrApp {
             dictate_ui: DictateUiState::default(),
             focused_draftr_field: FocusedDraftrField::None,
             show_how: false,
-            recent_open: false,
+            recent_open: true,
             lab_ui: LabUiState::default(),
             lab_edit_id: 0,
             lab_draft_dirty: None,
@@ -12227,7 +12227,7 @@ mod close_policy_tests {
             dictate_ui: crate::ui::DictateUiState::default(),
             focused_draftr_field: super::FocusedDraftrField::None,
             show_how: false,
-            recent_open: false,
+            recent_open: true,
             lab_ui: crate::ui::LabUiState::default(),
             lab_edit_id: 0,
             lab_draft_dirty: None,
@@ -14061,22 +14061,49 @@ mod close_policy_tests {
             "Sidebar setup card must render above WORKSPACE nav: setup_y={setup_y}, workspace_y={workspace_y}"
         );
         assert!(
-            home_boxes.iter().any(|(_, t)| t == "Open Dictionary"),
-            "Home Dictionary & snippets card must render Open Dictionary button"
+            home_boxes.iter().any(|(_, t)| t == "Voice test monitor"),
+            "Home must render Voice test monitor card"
+        );
+        assert!(
+            home_boxes.iter().any(|(_, t)| t == "Transcribe audio file"),
+            "Home must render Transcribe audio file card"
+        );
+        assert!(
+            home_boxes.iter().any(|(_, t)| t == "Recent"),
+            "Home must render Recent card"
+        );
+        assert!(
+            home_boxes
+                .iter()
+                .any(|(_, t)| t.contains("Ship the native Rust UI across dark and light themes.")),
+            "Recent dictations must be expanded by default"
+        );
+        assert!(
+            !home_boxes.iter().any(|(_, t)| t == "Dictionary & snippets"),
+            "Home must no longer render static Dictionary & snippets card"
+        );
+        assert!(
+            !home_boxes.iter().any(|(_, t)| t == "Open Dictionary"),
+            "Suggested vocabulary strip must stay hidden when vocab_suggestions is empty"
         );
         let hero_y = home_boxes
             .iter()
             .find(|(_, t)| t == "Ready when you are")
             .map(|(r, _)| r.top())
             .expect("Home Hero title must render");
+        let recent_y = home_boxes
+            .iter()
+            .find(|(_, t)| t == "Recent")
+            .map(|(r, _)| r.top())
+            .expect("Home Recent title must render");
         let tip_y = home_boxes
             .iter()
             .find(|(_, t)| t.starts_with("Tip ") && t.contains(" of "))
             .map(|(r, _)| r.top())
             .expect("Home tip carousel indicator must render");
         assert!(
-            hero_y < tip_y,
-            "Home Hero must render above tip carousel: hero_y={hero_y}, tip_y={tip_y}"
+            hero_y < recent_y && recent_y < tip_y,
+            "Home hierarchy must place Hero < Recent < Tips: hero_y={hero_y}, recent_y={recent_y}, tip_y={tip_y}"
         );
 
         // 2. The one-page editor keeps its keyboard entry and recipe controls visible.
