@@ -141,8 +141,7 @@ pub(crate) fn models_dir() -> PathBuf {
     crate::storage::data_dir().join("models").join("llm")
 }
 
-pub(crate) fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+pub(crate) fn find_exe_in(dir: &Path, exe_name: &str) -> Option<PathBuf> {
     let direct = dir.join(exe_name);
     if direct.is_file() {
         return Some(direct);
@@ -166,6 +165,11 @@ pub(crate) fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub(crate) fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    find_exe_in(dir, exe_name)
 }
 
 fn runtime_exe_path() -> Option<PathBuf> {
@@ -218,7 +222,7 @@ pub(crate) fn any_installed_model_id() -> Option<&'static str> {
 }
 
 /// Generates a 32-byte (64 lowercase hex characters) cryptographically random API key via `ring`.
-fn generate_api_key() -> Result<String, String> {
+pub(crate) fn generate_api_key() -> Result<String, String> {
     let rng = SystemRandom::new();
     let mut bytes = [0u8; 32];
     rng.fill(&mut bytes)
@@ -231,7 +235,7 @@ fn generate_api_key() -> Result<String, String> {
     Ok(hex)
 }
 
-fn allocate_loopback_port() -> Result<u16, String> {
+pub(crate) fn allocate_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Could not allocate a local loopback port: {e}"))?;
     let port = listener
@@ -276,7 +280,7 @@ fn build_llama_server_args(
 
 /// Pure watchdog decision function: determines whether an active `llama-server.exe` child should
 /// be terminated to drop VRAM usage back to 0 MB.
-fn should_unload_idle(
+pub(crate) fn should_unload_idle(
     running: bool,
     in_flight: usize,
     idle_elapsed: Duration,
@@ -294,7 +298,7 @@ fn should_unload_idle(
 
 /// Detects Windows fullscreen Direct3D games or exclusive busy apps via `SHQueryUserNotificationState`.
 #[cfg(windows)]
-fn is_fullscreen_3d_app_active() -> bool {
+pub(crate) fn is_fullscreen_3d_app_active() -> bool {
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
@@ -307,19 +311,19 @@ fn is_fullscreen_3d_app_active() -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_fullscreen_3d_app_active() -> bool {
+pub(crate) fn is_fullscreen_3d_app_active() -> bool {
     false
 }
 
 #[cfg(windows)]
-struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 unsafe impl Send for JobGuard {}
 
 #[cfg(windows)]
 impl JobGuard {
-    fn create() -> Option<Self> {
+    pub(crate) fn create() -> Option<Self> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -346,7 +350,7 @@ impl JobGuard {
         }
     }
 
-    fn assign(&self, child: &Child) -> bool {
+    pub(crate) fn assign(&self, child: &Child) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
@@ -367,13 +371,13 @@ impl Drop for JobGuard {
 
 /// RAII guard tracking an active in-flight inference request against `LocalLlmSupervisor`.
 /// While any guard is alive, `in_flight > 0` and the idle watchdog will never terminate the child.
-struct InFlightGuard {
+pub(crate) struct InFlightGuard {
     in_flight: Arc<AtomicUsize>,
     last_activity: Arc<Mutex<Instant>>,
 }
 
 impl InFlightGuard {
-    fn acquire(in_flight: Arc<AtomicUsize>, last_activity: Arc<Mutex<Instant>>) -> Self {
+    pub(crate) fn acquire(in_flight: Arc<AtomicUsize>, last_activity: Arc<Mutex<Instant>>) -> Self {
         in_flight.fetch_add(1, Ordering::AcqRel);
         *lock_unpoisoned(&last_activity) = Instant::now();
         Self { in_flight, last_activity }
@@ -976,7 +980,7 @@ fn wait_for_inflight_drain(
     }
 }
 
-fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+pub(crate) fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
     let deadline = Instant::now() + total;
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -992,7 +996,7 @@ fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
     }
 }
 
-fn spawn_stderr_ring(
+pub(crate) fn spawn_stderr_ring(
     stderr: std::process::ChildStderr,
 ) -> (Arc<Mutex<VecDeque<u8>>>, Option<JoinHandle<()>>) {
     let buf = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
@@ -1019,7 +1023,7 @@ fn spawn_stderr_ring(
     (buf, handle)
 }
 
-fn read_stderr_tail(ring: &Arc<Mutex<VecDeque<u8>>>, api_key: &str) -> String {
+pub(crate) fn read_stderr_tail(ring: &Arc<Mutex<VecDeque<u8>>>, api_key: &str) -> String {
     let bytes: Vec<u8> = lock_unpoisoned(ring).iter().copied().collect();
     let raw = String::from_utf8_lossy(&bytes);
     let tail = raw

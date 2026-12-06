@@ -16,6 +16,7 @@ use crate::engine::{
 use crate::file_import;
 use crate::insights::{self, InsightsSnapshot};
 use crate::local_llm::{self, LocalLlmStatus};
+use crate::zonos;
 use crate::meeting::MeetingNote;
 use crate::meeting_qa::{self, MeetingSkill, MeetingTemplate};
 use crate::models::SavedBenchmarks;
@@ -818,6 +819,7 @@ impl DraftrApp {
             openai_model_input: settings.openai_model.clone(),
             gemini_model_input: settings.gemini_model.clone(),
             assistant_live_model_input: settings.assistant_live_model.clone(),
+            zonos_url_input: settings.assistant_zonos_url.clone(),
             mcp_client_tab: "claude-desktop".into(),
             ..Default::default()
         };
@@ -922,6 +924,8 @@ impl DraftrApp {
             cl
         };
         let local_llm_status = local_llm::supervisor().status();
+        zonos::supervisor().set_idle_unload_secs(settings.local_ai_idle_unload_secs);
+        settings_ui.zonos_supervisor_status = zonos::supervisor().status();
         let installed_local_llm_ids: HashSet<String> = if preview {
             HashSet::new()
         } else {
@@ -2047,6 +2051,41 @@ impl DraftrApp {
             self.settings_ui.elevenlabs_voices_loading = false;
             self.settings_ui.elevenlabs_voices_error =
                 Some("Could not start ElevenLabs voice refresh thread.".into());
+        }
+    }
+
+    fn refresh_zonos_status_async(&mut self) {
+        let custom_url = self.settings.assistant_zonos_url.trim().to_owned();
+        if custom_url.is_empty() {
+            zonos::supervisor().invalidate_asset_cache();
+            self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
+            self.settings_ui.zonos_status = None;
+            self.settings_ui.zonos_checking = false;
+            return;
+        }
+        if self.preview() || self.settings_ui.zonos_checking {
+            return;
+        }
+        self.settings_ui.zonos_checking = true;
+        let core = self.core.clone();
+        let req_url = custom_url.clone();
+        if std::thread::Builder::new()
+            .name("zonos-probe".into())
+            .spawn(move || {
+                let status = crate::tts::probe_zonos_server(&req_url, None);
+                core.emit(UiEvent::ZonosStatusLoaded {
+                    url: req_url,
+                    status,
+                });
+            })
+            .is_err()
+        {
+            self.settings_ui.zonos_checking = false;
+            self.settings_ui.zonos_status = Some(crate::tts::ZonosStatus {
+                reachable: false,
+                detail: "Could not start Zonos status check thread.".into(),
+                ..Default::default()
+            });
         }
     }
 
@@ -3519,9 +3558,12 @@ impl DraftrApp {
                             &ans,
                             crate::tts::TtsVoiceOptions {
                                 use_elevenlabs: self.settings.assistant_use_elevenlabs && !is_live,
+                                use_zonos: self.settings.assistant_use_zonos && !is_live,
                                 cloud_enabled: self.settings.cloud_enabled,
                                 windows_voice: self.settings.assistant_windows_voice.clone(),
                                 elevenlabs_voice: self.settings.assistant_elevenlabs_voice.clone(),
+                                zonos_url: self.settings.assistant_zonos_url.clone(),
+                                idle_unload_secs: self.settings.local_ai_idle_unload_secs,
                             },
                             move || c.repaint(),
                         );
@@ -4371,6 +4413,9 @@ impl DraftrApp {
                     self.settings.assistant_speak_reply = v;
                     if !v {
                         self.core.stop_tts();
+                        if !self.preview() {
+                            zonos::supervisor().request_unload();
+                        }
                     }
                 }
                 UiAction::SetAssistantUseElevenLabs(v) => {
@@ -4379,6 +4424,12 @@ impl DraftrApp {
                         self.settings_ui.voice_preview_error = None;
                     }
                     self.settings.assistant_use_elevenlabs = v;
+                    if v {
+                        self.settings.assistant_use_zonos = false;
+                        if !self.preview() {
+                            zonos::supervisor().request_unload();
+                        }
+                    }
                     self.refresh_api_keys();
                     if v
                         && self.settings.cloud_enabled
@@ -4388,6 +4439,82 @@ impl DraftrApp {
                         self.settings_ui.elevenlabs_voices_error = None;
                         self.refresh_elevenlabs_voices_async();
                     }
+                }
+                UiAction::SetAssistantTtsBackend(backend) => {
+                    let (next_zonos, next_el) = match backend {
+                        crate::ui::AssistantTtsBackend::Windows => (false, false),
+                        crate::ui::AssistantTtsBackend::Zonos => (true, false),
+                        crate::ui::AssistantTtsBackend::ElevenLabs => (false, true),
+                    };
+                    if self.settings.assistant_use_zonos != next_zonos
+                        || self.settings.assistant_use_elevenlabs != next_el
+                    {
+                        self.core.stop_tts();
+                        self.settings_ui.voice_preview_error = None;
+                    }
+                    self.settings.assistant_use_zonos = next_zonos;
+                    self.settings.assistant_use_elevenlabs = next_el;
+                    if !next_zonos && !self.preview() {
+                        zonos::supervisor().request_unload();
+                    }
+                    if next_zonos {
+                        if !self.settings.assistant_zonos_url.trim().is_empty() {
+                            self.refresh_zonos_status_async();
+                        } else {
+                            self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
+                        }
+                    } else if next_el {
+                        self.refresh_api_keys();
+                        if self.settings.cloud_enabled
+                            && self.cached_elevenlabs_key
+                            && !self.settings_ui.elevenlabs_voices_loaded
+                        {
+                            self.settings_ui.elevenlabs_voices_error = None;
+                            self.refresh_elevenlabs_voices_async();
+                        }
+                    }
+                }
+                UiAction::SetAssistantZonosUrl(raw) => {
+                    self.settings_ui.zonos_url_input = raw.clone();
+                    match crate::tts::validate_optional_zonos_url(&raw) {
+                        Ok(clean) => {
+                            self.settings_ui.zonos_url_error = None;
+                            if self.settings.assistant_zonos_url != clean {
+                                let switched_to_custom = self.settings.assistant_zonos_url.is_empty()
+                                    && !clean.is_empty();
+                                self.settings.assistant_zonos_url = clean;
+                                self.settings_ui.zonos_status = None;
+                                self.core.stop_tts();
+                                if switched_to_custom && !self.preview() {
+                                    zonos::supervisor().request_unload();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.settings_ui.zonos_url_error = Some(err);
+                        }
+                    }
+                }
+                UiAction::RefreshZonosStatus => self.refresh_zonos_status_async(),
+                UiAction::PreviewZonosVoice => {
+                    self.core.live.stop_playback();
+                    self.settings_ui.voice_preview_error = None;
+                    if !self.preview() {
+                        let url = self.settings.assistant_zonos_url.clone();
+                        let idle = self.settings.local_ai_idle_unload_secs;
+                        let c = self.core.clone();
+                        self.core
+                            .tts
+                            .preview_zonos_voice(url, idle, move || c.repaint());
+                    }
+                }
+                UiAction::UnloadZonosNow => {
+                    self.core.stop_tts();
+                    if !self.preview() {
+                        zonos::supervisor().request_unload();
+                    }
+                    self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
+                    self.toast("Zonos unloaded (0 MB VRAM)");
                 }
                 UiAction::SetMicrophone(mic) => self.settings.microphone = mic,
                 UiAction::SetDestination(d) => self.settings.destination = d,
@@ -6258,7 +6385,9 @@ impl DraftrApp {
                     let clamped = secs.clamp(30, 3600);
                     self.settings.local_ai_idle_unload_secs = clamped;
                     local_llm::supervisor().set_idle_unload_secs(clamped);
+                    zonos::supervisor().set_idle_unload_secs(clamped);
                     self.local_llm_status = local_llm::supervisor().status();
+                    self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
                 }
                 UiAction::InstallLocalLlm(model_id) => {
                     if self.core.meeting_active()
@@ -6700,6 +6829,12 @@ impl DraftrApp {
                         Err(err) => {
                             self.settings_ui.elevenlabs_voices_error = Some(err);
                         }
+                    }
+                }
+                UiEvent::ZonosStatusLoaded { url, status } => {
+                    self.settings_ui.zonos_checking = false;
+                    if url == self.settings.assistant_zonos_url.trim() {
+                        self.settings_ui.zonos_status = Some(status);
                     }
                 }
                 UiEvent::DictionaryUpdated => {
@@ -9490,6 +9625,7 @@ impl DraftrApp {
         let _ = self.model_status_cached();
         self.refresh_insights_cache();
         self.local_llm_status = local_llm::supervisor().status();
+        self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
         self.vibe_stats = self.core.vibe_index_stats();
         self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
         self.refresh_diagnostics_disk_status();
@@ -9508,7 +9644,13 @@ impl DraftrApp {
             if !self.settings_ui.windows_voices_loaded {
                 self.refresh_windows_voices();
             }
-            if self.settings.assistant_use_elevenlabs
+            if self.settings.assistant_use_zonos
+                && !self.settings.assistant_zonos_url.trim().is_empty()
+                && self.settings_ui.zonos_status.is_none()
+                && !self.settings_ui.zonos_checking
+            {
+                self.refresh_zonos_status_async();
+            } else if self.settings.assistant_use_elevenlabs
                 && self.settings.cloud_enabled
                 && self.cached_elevenlabs_key
                 && !self.settings_ui.elevenlabs_voices_loaded
@@ -11046,7 +11188,7 @@ impl DraftrApp {
                 }
             }
             lantern::Action::Dismiss => {
-                self.core.stop_tts();
+                self.core.cancel_assistant_stream();
                 if let Some((src, _)) = recovery_src {
                     self.remove_retained_source(src);
                 }
@@ -11492,6 +11634,7 @@ impl eframe::App for DraftrApp {
         #[cfg(windows)]
         win_ipc::uninstall();
         local_llm::supervisor().shutdown_blocking();
+        zonos::supervisor().shutdown_blocking();
         winput::shutdown_clipboard();
         self.core.shutdown_media_duck();
         self.core.shutdown_speech();
@@ -12800,6 +12943,7 @@ mod close_policy_tests {
             claude_model_input: settings.claude_model.clone(),
             openai_model_input: settings.openai_model.clone(),
             gemini_model_input: settings.gemini_model.clone(),
+            zonos_url_input: settings.assistant_zonos_url.clone(),
             ..Default::default()
         };
         let (core, rx) = Core::new(settings.clone(), true);
@@ -18339,7 +18483,51 @@ mod close_policy_tests {
         assert_eq!(app.settings.local_ai_idle_unload_secs, 3600);
         assert_eq!(app.local_llm_status.idle_unload_secs, 3600);
         assert_eq!(crate::local_llm::supervisor().status().idle_unload_secs, 3600);
+        assert_eq!(crate::zonos::supervisor().status().idle_unload_secs, 3600);
         crate::local_llm::supervisor().set_idle_unload_secs(crate::local_llm::DEFAULT_IDLE_UNLOAD_SECS);
+        crate::zonos::supervisor().set_idle_unload_secs(crate::zonos::DEFAULT_IDLE_UNLOAD_SECS);
+
+        // Switching Screen Assistant voice backend updates assistant_use_zonos / assistant_use_elevenlabs mutually exclusively.
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantTtsBackend(crate::ui::AssistantTtsBackend::Zonos)]);
+        assert!(app.settings.assistant_use_zonos);
+        assert!(!app.settings.assistant_use_elevenlabs);
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantTtsBackend(crate::ui::AssistantTtsBackend::ElevenLabs)]);
+        assert!(!app.settings.assistant_use_zonos);
+        assert!(app.settings.assistant_use_elevenlabs);
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantTtsBackend(crate::ui::AssistantTtsBackend::Windows)]);
+        assert!(!app.settings.assistant_use_zonos);
+        assert!(!app.settings.assistant_use_elevenlabs);
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantZonosUrl("http://localhost:1931".into())]);
+        assert_eq!(app.settings.assistant_zonos_url, "http://127.0.0.1:1931");
+        assert!(app.settings_ui.zonos_url_error.is_none());
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantZonosUrl("https://bad.invalid:1931".into())]);
+        assert!(app.settings_ui.zonos_url_error.is_some());
+        assert_eq!(app.settings.assistant_zonos_url, "http://127.0.0.1:1931");
+
+        // Stale ZonosStatusLoaded events for a superseded URL are ignored cleanly.
+        app.settings_ui.zonos_checking = true;
+        app.settings_ui.zonos_status = None;
+        app.core.emit(UiEvent::ZonosStatusLoaded {
+            url: "http://127.0.0.1:1".into(),
+            status: crate::tts::ZonosStatus {
+                reachable: false,
+                detail: "stale probe".into(),
+                ..Default::default()
+            },
+        });
+        app.drain_events();
+        assert!(!app.settings_ui.zonos_checking);
+        assert!(app.settings_ui.zonos_status.is_none());
+        app.core.emit(UiEvent::ZonosStatusLoaded {
+            url: "http://127.0.0.1:1931".into(),
+            status: crate::tts::ZonosStatus {
+                reachable: true,
+                detail: "Ready (AmericanFemale)".into(),
+                ..Default::default()
+            },
+        });
+        app.drain_events();
+        assert!(app.settings_ui.zonos_status.as_ref().is_some_and(|s| s.reachable));
 
         // StyleAddSample closes paste_open on success.
         app.settings_ui.style_ui.paste_open = true;

@@ -56,6 +56,7 @@ mod windows_icon;
 mod winput;
 mod workspace;
 mod xml_guard;
+mod zonos;
 
 use app::{DraftrApp, LaunchOptions, Page};
 use eframe::egui;

@@ -145,6 +145,10 @@ pub enum UiEvent {
     Models { models: Vec<String>, available: bool },
     AssistantReply(AssistantReply),
     ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
+    ZonosStatusLoaded {
+        url: String,
+        status: crate::tts::ZonosStatus,
+    },
     DictionaryUpdated,
     TransformsUpdated,
     SnippetsUsed(Vec<String>),
@@ -3711,7 +3715,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
-                core.stop_tts();
+                let was_speaking = core.tts_speaking();
+                core.cancel_assistant_stream();
+                if was_speaking {
+                    // Wait briefly for speaker buffers to silence before opening the mic.
+                    std::thread::sleep(Duration::from_millis(60));
+                }
                 core.shared.lock().unwrap().recording_error.clear();
                 let engine = core.shared.lock().unwrap().engine.clone();
                 match engine {
@@ -4676,6 +4685,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             }
             Cmd::SetLocalAiIdleUnloadSecs(secs) => {
                 crate::local_llm::supervisor().set_idle_unload_secs(secs);
+                crate::zonos::supervisor().set_idle_unload_secs(secs);
             }
             Cmd::RunTransform { version, recipe, one_off, cancel } => {
                 let text = {
@@ -6800,9 +6810,12 @@ fn process_assistant_streaming(
         Some(core.tts.begin_stream(
             crate::tts::TtsVoiceOptions {
                 use_elevenlabs: s.assistant_use_elevenlabs,
+                use_zonos: s.assistant_use_zonos,
                 cloud_enabled: s.cloud_enabled,
                 windows_voice: s.assistant_windows_voice.clone(),
                 elevenlabs_voice: s.assistant_elevenlabs_voice.clone(),
+                zonos_url: s.assistant_zonos_url.clone(),
+                idle_unload_secs: s.local_ai_idle_unload_secs,
             },
             move || c.repaint(),
         ))

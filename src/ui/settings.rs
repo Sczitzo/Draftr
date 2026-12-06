@@ -14,7 +14,9 @@ use crate::storage::{
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use crate::ui::personalize;
 use crate::ui::widgets::{self, grouped_pref_row};
-use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
+use crate::ui::{
+    AssistantTtsBackend, HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView,
+};
 use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Frame, Id,
@@ -2063,31 +2065,215 @@ fn render_general_screen_assistant_card(
                     ui,
                     p,
                     "Spoken voice",
-                    Some("Built-in Windows voice is free and offline; ElevenLabs uses your API key."),
+                    Some("Built-in Windows voice is free and instant; Zonos runs locally on demand; ElevenLabs uses your API key."),
                     |ui| {
-                        let mut use_11 = view.settings.assistant_use_elevenlabs;
-                        let opts = [
-                            (false, "Windows voice (free)"),
-                            (true, "ElevenLabs (API)"),
-                        ];
-                        let lbl = if use_11 {
-                            "ElevenLabs (API)"
+                        let mut backend = if view.settings.assistant_use_zonos {
+                            AssistantTtsBackend::Zonos
+                        } else if view.settings.assistant_use_elevenlabs {
+                            AssistantTtsBackend::ElevenLabs
                         } else {
-                            "Windows voice (free)"
+                            AssistantTtsBackend::Windows
+                        };
+                        let opts = [
+                            (AssistantTtsBackend::Windows, "Windows voice (free)"),
+                            (AssistantTtsBackend::Zonos, "Zonos (local · on-demand)"),
+                            (AssistantTtsBackend::ElevenLabs, "ElevenLabs (API)"),
+                        ];
+                        let lbl = match backend {
+                            AssistantTtsBackend::Windows => "Windows voice (free)",
+                            AssistantTtsBackend::Zonos => "Zonos (local · on-demand)",
+                            AssistantTtsBackend::ElevenLabs => "ElevenLabs (API)",
                         };
                         if widgets::styled_combo(
                             ui,
                             "settings_assistant_tts",
-                            &mut use_11,
+                            &mut backend,
                             lbl,
                             175.0,
                             &opts,
                         ) {
-                            actions.push(UiAction::SetAssistantUseElevenLabs(use_11));
+                            actions.push(UiAction::SetAssistantTtsBackend(backend));
                         }
                     },
                 );
-                if view.settings.assistant_use_elevenlabs {
+                if view.settings.assistant_use_zonos {
+                    ui.add_space(4.0);
+                    let custom_url = view.settings.assistant_zonos_url.trim();
+                    let is_managed = custom_url.is_empty();
+                    let zst = &state.zonos_supervisor_status;
+                    let zonos_preview_active =
+                        state.voice_preview_active.as_deref() == Some("zonos:stock");
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if is_managed {
+                            if zst.running {
+                                if zst.cpu_fallback {
+                                    widgets::badge(ui, p, "Active (CPU fallback)", Some(p.amber));
+                                } else {
+                                    widgets::badge(
+                                        ui,
+                                        p,
+                                        "Active (GPU · ~1.6 GB VRAM)",
+                                        Some(p.green),
+                                    );
+                                }
+                                if widgets::secondary_btn(ui, p, "Unload now", true).clicked() {
+                                    actions.push(UiAction::UnloadZonosNow);
+                                }
+                            } else if zst.runtime_installed && zst.models_installed {
+                                widgets::badge(
+                                    ui,
+                                    p,
+                                    "Ready · on-demand (0 MB VRAM)",
+                                    Some(p.accent),
+                                );
+                            } else {
+                                widgets::badge(
+                                    ui,
+                                    p,
+                                    "Local Zonos files not found",
+                                    Some(p.amber),
+                                );
+                                if widgets::secondary_btn(ui, p, "Refresh", true).clicked() {
+                                    actions.push(UiAction::RefreshZonosStatus);
+                                }
+                            }
+
+                            let can_preview =
+                                zst.running || (zst.runtime_installed && zst.models_installed);
+                            if zonos_preview_active {
+                                let lbl = if state.voice_preview_loading {
+                                    "Starting…"
+                                } else {
+                                    "Stop"
+                                };
+                                if widgets::secondary_btn(ui, p, lbl, true).clicked() {
+                                    actions.push(UiAction::StopVoicePreview);
+                                }
+                            } else if widgets::secondary_btn(ui, p, "Preview", can_preview).clicked()
+                            {
+                                actions.push(UiAction::PreviewZonosVoice);
+                            }
+                        } else {
+                            if state.zonos_checking {
+                                widgets::badge(ui, p, "Checking Zonos…", None);
+                            } else if let Some(st) = state.zonos_status.as_ref() {
+                                if st.reachable {
+                                    widgets::badge(ui, p, &st.detail, Some(p.green));
+                                } else {
+                                    widgets::badge(
+                                        ui,
+                                        p,
+                                        "Unavailable — text kept",
+                                        Some(p.amber),
+                                    );
+                                }
+                            } else {
+                                widgets::badge(ui, p, "Custom server not checked", None);
+                            }
+                            let check_lbl = if state.zonos_checking {
+                                "Checking…"
+                            } else {
+                                "Check"
+                            };
+                            if widgets::secondary_btn(ui, p, check_lbl, !state.zonos_checking)
+                                .clicked()
+                            {
+                                actions.push(UiAction::RefreshZonosStatus);
+                            }
+                            if zonos_preview_active {
+                                let lbl = if state.voice_preview_loading {
+                                    "Loading…"
+                                } else {
+                                    "Stop"
+                                };
+                                if widgets::secondary_btn(ui, p, lbl, true).clicked() {
+                                    actions.push(UiAction::StopVoicePreview);
+                                }
+                            } else if widgets::secondary_btn(ui, p, "Preview", true).clicked() {
+                                actions.push(UiAction::PreviewZonosVoice);
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    if is_managed {
+                        if !zst.runtime_installed || !zst.models_installed {
+                            ui.label(
+                                RichText::new(
+                                    "Place zonos3-server.exe in %LOCALAPPDATA%\\Draftr\\runtimes\\zonos3 and GGUF models in %APPDATA%\\Draftr\\models\\zonos3, or set a custom local URL below.",
+                                )
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                        } else {
+                            let secs = zst.idle_unload_secs.max(30);
+                            let idle_lbl = if secs.is_multiple_of(60) {
+                                format!("{} min", secs / 60)
+                            } else {
+                                format!("{secs} s")
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Uses stock AmericanFemale on demand and unloads after {idle_lbl} idle or when a fullscreen game starts."
+                                ))
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                        }
+                        if let Some(err) = zst
+                            .last_error
+                            .as_deref()
+                            .filter(|err| state.voice_preview_error.as_deref() != Some(*err))
+                        {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(12.0).color(p.rec));
+                        }
+                    } else if let Some(st) = state.zonos_status.as_ref().filter(|s| !s.reachable) {
+                        ui.label(
+                            RichText::new(format!("{} — replies stay visible as text.", st.detail))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Custom local server",
+                        Some("Leave blank for built-in on-demand launch, or enter http://127.0.0.1:<port>."),
+                        |ui| {
+                            let zonos_url_id = egui::Id::new("settings_assistant_zonos_url");
+                            let focused = ui.ctx().memory(|m| m.has_focus(zonos_url_id));
+                            if !focused
+                                && state.zonos_url_error.is_none()
+                                && state.zonos_url_input != view.settings.assistant_zonos_url
+                            {
+                                state.zonos_url_input = view.settings.assistant_zonos_url.clone();
+                            }
+                            let url_w = ui.available_width().clamp(80.0, 195.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut state.zonos_url_input)
+                                    .id(zonos_url_id)
+                                    .desired_width(url_w)
+                                    .hint_text("Auto-managed")
+                                    .font(egui::TextStyle::Body),
+                            );
+                            if resp.changed() {
+                                actions.push(UiAction::SetAssistantZonosUrl(
+                                    state.zonos_url_input.clone(),
+                                ));
+                            }
+                        },
+                    );
+                    if let Some(err) = state.zonos_url_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    }
+                } else if view.settings.assistant_use_elevenlabs {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -6464,6 +6650,139 @@ mod tests {
             assert!(joined.contains("System default"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Preview"), "w={w} h={h} got:\n{joined}");
         }
+
+        // Also verify Zonos (local on-demand) renders cleanly in Desktop & Compact across stopped/ready/running/external states.
+        let mut zonos_settings = settings.clone();
+        zonos_settings.assistant_use_elevenlabs = false;
+        zonos_settings.assistant_use_zonos = true;
+        let zonos_view = UiView {
+            settings: &zonos_settings,
+            ..view
+        };
+        let mut zonos_state = SettingsUiState::default();
+        zonos_state.zonos_supervisor_status = crate::zonos::ZonosSupervisorStatus {
+            runtime_installed: true,
+            models_installed: true,
+            running: false,
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_unload_secs: 180,
+            voice_label: None,
+            last_error: None,
+        };
+        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general(ui, &p, &zonos_view, &mut zonos_state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect(&c.shape, &mut texts);
+            }
+            let joined = texts.join("\n");
+            assert!(joined.contains("Zonos (local · on-demand)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Ready · on-demand (0 MB VRAM)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Custom local server"), "w={w} h={h} got:\n{joined}");
+        }
+
+        zonos_state.zonos_supervisor_status.running = true;
+        let mut zonos_running_actions = Vec::new();
+        let out_running = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(
+                            ui,
+                            &p,
+                            &zonos_view,
+                            &mut zonos_state,
+                            &mut zonos_running_actions,
+                        );
+                    });
+                });
+            },
+        );
+        let mut running_texts = Vec::new();
+        for c in &out_running.shapes {
+            collect(&c.shape, &mut running_texts);
+        }
+        let joined_running = running_texts.join("\n");
+        assert!(joined_running.contains("Active (GPU · ~1.6 GB VRAM)"), "got:\n{joined_running}");
+        assert!(joined_running.contains("Unload now"), "got:\n{joined_running}");
+
+        // Verify missing-files badge and custom external loopback URL status badge render clearly.
+        zonos_state.zonos_supervisor_status.running = false;
+        zonos_state.zonos_supervisor_status.runtime_installed = false;
+        let mut missing_actions = Vec::new();
+        let out_missing = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(ui, &p, &zonos_view, &mut zonos_state, &mut missing_actions);
+                    });
+                });
+            },
+        );
+        let mut missing_texts = Vec::new();
+        for c in &out_missing.shapes {
+            collect(&c.shape, &mut missing_texts);
+        }
+        let joined_missing = missing_texts.join("\n");
+        assert!(joined_missing.contains("Local Zonos files not found"), "got:\n{joined_missing}");
+        assert!(joined_missing.contains("Refresh"), "got:\n{joined_missing}");
+
+        let mut ext_settings = zonos_settings.clone();
+        ext_settings.assistant_zonos_url = "http://127.0.0.1:1929".into();
+        let ext_view = UiView {
+            settings: &ext_settings,
+            ..view
+        };
+        zonos_state.zonos_url_input = "http://127.0.0.1:1929".into();
+        zonos_state.zonos_status = Some(crate::tts::ZonosStatus {
+            reachable: false,
+            detail: "connection closed while probing Zonos on custom loopback port 1929 before receiving headers".into(),
+            ..Default::default()
+        });
+        let mut ext_actions = Vec::new();
+        let out_ext = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(ui, &p, &ext_view, &mut zonos_state, &mut ext_actions);
+                    });
+                });
+            },
+        );
+        let mut ext_texts = Vec::new();
+        for c in &out_ext.shapes {
+            collect(&c.shape, &mut ext_texts);
+        }
+        let joined_ext = ext_texts.join("\n");
+        assert!(joined_ext.contains("Unavailable — text kept"), "got:\n{joined_ext}");
+        assert!(joined_ext.contains("Check"), "got:\n{joined_ext}");
+        assert!(SettingsSection::General.keywords().contains("zonos"));
 
         // Also verify Gemini Live view shows Live model row, Live voice + Preview, and hides Spoken voice row.
         let mut live_settings = settings.clone();
