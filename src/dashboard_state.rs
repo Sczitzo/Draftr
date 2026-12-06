@@ -1,9 +1,9 @@
 use crate::storage::HistoryEntry;
-use serde_json::{json, Value};
+use crate::ui::HistoryStatsView;
 
-pub fn stats(entries: &[HistoryEntry], unpriced: usize) -> Value {
+pub fn stats(entries: &[HistoryEntry]) -> HistoryStatsView {
     let (when, unix) = crate::storage::now_stamp();
-    stats_at(entries, unpriced, &when, unix)
+    stats_at(entries, &when, unix)
 }
 
 const DAY: i64 = 24 * 60 * 60;
@@ -46,7 +46,7 @@ impl WeekStats {
     }
 }
 
-fn stats_at(entries: &[HistoryEntry], unpriced: usize, when: &str, unix: u64) -> Value {
+fn stats_at(entries: &[HistoryEntry], when: &str, unix: u64) -> HistoryStatsView {
     let local_now = local_seconds(when, unix);
     let now = local_now.unwrap_or(unix as i64);
     let midnight = now / DAY * DAY;
@@ -69,34 +69,40 @@ fn stats_at(entries: &[HistoryEntry], unpriced: usize, when: &str, unix: u64) ->
         let week_offset = (now - stamp).saturating_sub(1).max(0) / WEEK;
         if let Some(week) = weekly.get_mut(week_offset as usize) {
             week.count += 1;
-            if entry.kind != "command" {
+            if entry.kind != "command" && entry.kind != "file_import" {
                 week.words += entry.text().split_whitespace().count();
-                week.seconds += f64::from(entry.seconds);
+                if entry.seconds.is_finite() && entry.seconds > 0.0 {
+                    week.seconds += f64::from(entry.seconds);
+                }
             }
-            if entry.processing_secs > 0.0 {
+            if entry.processing_secs.is_finite() && entry.processing_secs > 0.0 {
                 week.latency_sum += f64::from(entry.processing_secs);
                 week.latency_count += 1;
             }
         }
     }
 
-    let today = (0..7).rev().map(|offset| {
-        (offset == 0 || earliest <= midnight - offset as i64 * DAY).then_some(daily[offset])
-    }).collect::<Vec<_>>();
-    let weeks = (0..4).rev().map(|offset| {
-        (offset == 0 || earliest <= now - (offset as i64 + 1) * WEEK).then_some(&weekly[offset])
-    }).collect::<Vec<_>>();
+    let trend_today = (0..7)
+        .rev()
+        .map(|offset| (offset == 0 || earliest <= midnight - offset as i64 * DAY).then_some(daily[offset]))
+        .collect::<Vec<_>>();
+    let weeks = (0..4)
+        .rev()
+        .map(|offset| (offset == 0 || earliest <= now - (offset as i64 + 1) * WEEK).then_some(&weekly[offset]))
+        .collect::<Vec<_>>();
     let current = &weekly[0];
-    json!({ "today": daily[0], "week": current.count, "words_week": current.words,
-        "minutes_week": current.seconds / 60.0,
-        "wpm": current.wpm().unwrap_or(0), "latency": current.latency().unwrap_or(0.0),
-        "spend_month": 0, "spend_unknown": unpriced,
-        "trends": {
-            "today": today,
-            "words_week": weeks.iter().map(|week| week.map(|week| week.words)).collect::<Vec<_>>(),
-            "wpm": weeks.iter().map(|week| week.and_then(WeekStats::wpm)).collect::<Vec<_>>(),
-            "latency": weeks.iter().map(|week| week.and_then(WeekStats::latency)).collect::<Vec<_>>(),
-        } })
+    HistoryStatsView {
+        today: daily[0],
+        week_count: current.count,
+        words_week: current.words,
+        minutes_week: current.seconds / 60.0,
+        wpm: current.wpm().unwrap_or(0),
+        latency: current.latency().unwrap_or(0.0),
+        trend_today,
+        trend_words: weeks.iter().map(|week| week.map(|week| week.words)).collect(),
+        trend_wpm: weeks.iter().map(|week| week.and_then(WeekStats::wpm)).collect(),
+        trend_latency: weeks.iter().map(|week| week.and_then(WeekStats::latency)).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -110,11 +116,11 @@ mod tests {
             seconds: 30.0, ..Default::default()
         };
         let older = HistoryEntry { when: "2026-11-13 12:00".into(), seconds: 60.0, ..entry.clone() };
-        let short = stats_at(&[older.clone(), entry.clone()], 0, "2026-11-21 12:00", 0);
-        assert_eq!(short["words_week"], 10);
-        assert_eq!(short["wpm"], 0);
+        let short = stats_at(&[older.clone(), entry.clone()], "2026-11-21 12:00", 0);
+        assert_eq!(short.words_week, 10);
+        assert_eq!(short.wpm, 0);
         entry.seconds = 31.0;
-        assert_eq!(stats_at(&[older, entry], 0, "2026-11-21 12:00", 0)["wpm"], 19);
+        assert_eq!(stats_at(&[older, entry], "2026-11-21 12:00", 0).wpm, 19);
     }
 
     #[test]
@@ -127,13 +133,13 @@ mod tests {
         let earliest = HistoryEntry {
             when: "2000-01-01 12:00".into(), unix: 946_728_000, ..current.clone()
         };
-        let recent_only = stats_at(std::slice::from_ref(&current), 0, when, 0);
-        assert_eq!(recent_only["trends"]["today"], json!([null, null, null, null, null, null, 1]));
-        let established = stats_at(&[earliest, current], 0, when, 0);
-        assert_eq!(established["trends"]["today"], json!([0, 0, 0, 0, 0, 0, 1]));
-        assert_eq!(established["trends"]["words_week"], json!([0, 0, 0, 4]));
-        assert_eq!(established["trends"]["wpm"], json!([null, null, null, null]));
-        assert_eq!(established["trends"]["latency"], json!([null, null, null, 0.5]));
+        let recent_only = stats_at(std::slice::from_ref(&current), when, 0);
+        assert_eq!(recent_only.trend_today, vec![None, None, None, None, None, None, Some(1)]);
+        let established = stats_at(&[earliest, current], when, 0);
+        assert_eq!(established.trend_today, vec![Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(1)]);
+        assert_eq!(established.trend_words, vec![Some(0), Some(0), Some(0), Some(4)]);
+        assert_eq!(established.trend_wpm, vec![None, None, None, None]);
+        assert_eq!(established.trend_latency, vec![None, None, None, Some(0.5)]);
     }
 
     #[test]
@@ -149,12 +155,12 @@ mod tests {
             sample("2024-03-11 12:00", 2.0),
             sample("2024-03-11 12:01", 4.0),
         ];
-        let result = stats_at(&entries, 0, "2024-03-12 12:00", 0);
-        assert_eq!(result["week"], 3);
-        assert_eq!(result["trends"]["today"], json!([0, 0, 0, 0, 0, 1, 0]));
-        assert_eq!(result["trends"]["words_week"], json!([null, 4, 4, 12]));
-        assert_eq!(result["trends"]["wpm"], json!([null, 4, 4, 4]));
-        assert_eq!(result["trends"]["latency"], json!([null, null, 1.0, 3.0]));
+        let result = stats_at(&entries, "2024-03-12 12:00", 0);
+        assert_eq!(result.week_count, 3);
+        assert_eq!(result.trend_today, vec![Some(0), Some(0), Some(0), Some(0), Some(0), Some(1), Some(0)]);
+        assert_eq!(result.trend_words, vec![None, Some(4), Some(4), Some(12)]);
+        assert_eq!(result.trend_wpm, vec![None, Some(4), Some(4), Some(4)]);
+        assert_eq!(result.trend_latency, vec![None, None, Some(1.0), Some(3.0)]);
         assert!(local_seconds("2026-02-29 12:00", 0).is_none());
     }
 
@@ -195,10 +201,50 @@ mod tests {
 
         // Total dictation words = 10 + 10 = 20 over 40 + 20 = 60s => 20 WPM.
         // If command entry were included, words_week would be 320 and WPM would jump to ~310!
-        let s = stats_at(&entries, 0, "2026-11-21 12:00", 0);
-        assert_eq!(s["week"], 3);
-        assert_eq!(s["words_week"], 20);
-        assert_eq!(s["wpm"], 20);
-        assert!((s["minutes_week"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        let s = stats_at(&entries, "2026-11-21 12:00", 0);
+        assert_eq!(s.week_count, 3);
+        assert_eq!(s.words_week, 20);
+        assert_eq!(s.wpm, 20);
+        assert!((s.minutes_week - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ignores_nan_negative_seconds_and_file_import_wpm() {
+        let valid = HistoryEntry {
+            when: "2026-11-21 11:58".into(),
+            raw: "one two three four five six seven eight nine ten".into(),
+            seconds: 60.0,
+            processing_secs: 2.0,
+            ..Default::default()
+        };
+        let corrupt = HistoryEntry {
+            when: "2026-11-21 11:59".into(),
+            raw: "ignored timing".into(),
+            seconds: f32::NAN,
+            processing_secs: -10.0,
+            ..Default::default()
+        };
+        let negative = HistoryEntry {
+            when: "2026-11-21 11:57".into(),
+            raw: "negative seconds".into(),
+            seconds: -120.0,
+            processing_secs: f32::INFINITY,
+            ..Default::default()
+        };
+        let file_import = HistoryEntry {
+            when: "2026-11-21 11:56".into(),
+            raw: "podcast ".repeat(500).trim().to_owned(),
+            seconds: 60.0,
+            processing_secs: 1.0,
+            kind: "file_import".into(),
+            app_name: "podcast.mp3".into(),
+            outcome: "audio file transcribed".into(),
+            ..Default::default()
+        };
+        let s = stats_at(&[valid, corrupt, negative, file_import], "2026-11-21 12:00", 0);
+        assert!(s.minutes_week.is_finite() && (s.minutes_week - 1.0).abs() < 1e-6, "got mins={}", s.minutes_week);
+        assert!(s.latency.is_finite() && (s.latency - 1.5).abs() < 1e-6, "got lat={}", s.latency);
+        assert_eq!(s.words_week, 14, "file_import words must not be added to spoken words_week");
+        assert_eq!(s.wpm, 14, "file_import words must not distort live speaking WPM");
     }
 }

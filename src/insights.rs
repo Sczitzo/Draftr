@@ -856,7 +856,7 @@ pub fn entry_quality_fix_count(entry: &HistoryEntry) -> u64 {
 
 /// Returns `true` when `entry` received at least one non-filler, non-snippet quality fix.
 pub fn entry_has_quality_fix(entry: &HistoryEntry) -> bool {
-    entry.kind != "command" && entry_quality_fix_count(entry) > 0
+    entry.kind != "command" && entry.kind != "file_import" && entry_quality_fix_count(entry) > 0
 }
 
 /// Compute Insights using the current system wall-clock timestamp.
@@ -1571,7 +1571,7 @@ pub fn compute_insights_with_options(
     let mut triage_spoken_acc: TriageSpokenAcc = HashMap::new();
 
     for (idx, entry) in entries.iter().enumerate() {
-        let is_command = entry.kind == "command";
+        let is_non_dictation = entry.kind == "command" || entry.kind == "file_import";
         let text = entry.text();
         let word_count = text.split_whitespace().count() as u64;
 
@@ -1599,7 +1599,7 @@ pub fn compute_insights_with_options(
                 words_corrected = words_corrected.saturating_add(u64::from(ov.0));
                 dictionary_fixes_per_entry =
                     dictionary_fixes_per_entry.saturating_add(u64::from(ov.1));
-            } else if !is_command {
+            } else if !is_non_dictation {
                 if !entry.fixes.is_zero() {
                     words_corrected = words_corrected.saturating_add(u64::from(entry.fixes.total()));
                     dictionary_fixes_per_entry =
@@ -1611,7 +1611,7 @@ pub fn compute_insights_with_options(
             }
         }
 
-        if is_command {
+        if is_non_dictation {
             continue;
         }
 

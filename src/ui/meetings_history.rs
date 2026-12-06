@@ -1944,7 +1944,7 @@ pub fn render_history(
         .rev()
         .filter(|entry| {
             let exclude_cmd = state.day_filter.is_some() || state.category_filter.is_some();
-            (!exclude_cmd || entry.kind != "command")
+            (!exclude_cmd || (entry.kind != "command" && entry.kind != "file_import"))
                 && entry_matches_query(entry, &query)
                 && state.day_filter.as_deref().is_none_or(|d| {
                     crate::insights::entry_local_date(entry)

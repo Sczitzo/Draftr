@@ -931,16 +931,6 @@ pub fn record_api_attempt() -> std::io::Result<()> {
     record_api_attempt_at(&data_dir().join("api-attempts.txt"), month)
 }
 
-fn unpriced_api_attempts_from(path: &Path, month: &str) -> usize {
-    std::fs::read_to_string(path).map_or(0, |text| text.lines().filter(|line| *line == month).count())
-}
-
-pub fn unpriced_api_attempts() -> usize {
-    let (date, _) = now_stamp();
-    let Some(month) = date.get(..7) else { return 0 };
-    unpriced_api_attempts_from(&data_dir().join("api-attempts.txt"), month)
-}
-
 fn read_history_rows(path: &Path) -> Vec<HistoryEntry> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
@@ -1802,7 +1792,7 @@ mod tests {
         record_api_attempt_at(&attempts_path, "2026-11").unwrap();
         let after = std::fs::read_to_string(&attempts_path).unwrap();
         assert!(!after.contains("2026-10"));
-        assert_eq!(unpriced_api_attempts_from(&attempts_path, "2026-11"), 2);
+        assert_eq!(after.lines().filter(|line| *line == "2026-11").count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

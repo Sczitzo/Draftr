@@ -10,7 +10,7 @@ use crate::transforms::{TransformRecipe, TransformResult, TransformTier};
 use crate::winput::Target;
 use eframe::egui;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -131,6 +131,7 @@ pub enum Cmd {
 pub enum UiEvent {
     History(HistoryEntry),
     Retained { text: String, reason: String },
+    HomeSandbox(String),
     ToWorkspace {
         text: String,
         draft: Option<(u64, u64)>,
@@ -170,6 +171,25 @@ pub struct Shared {
     pub active_draft: Option<(u64, u64)>,
     captured_draft: Option<(u64, u64)>,
     captured_in_app: bool,
+    captured_in_app_kind: InAppDictationKind,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InAppDictationKind {
+    None = 0,
+    HomeSandbox = 1,
+    OtherInApp = 2,
+}
+
+impl InAppDictationKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::HomeSandbox,
+            2 => Self::OtherInApp,
+            _ => Self::None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,7 +307,6 @@ pub struct FileImportSnapshot {
     pub status: String,
     pub transcript: String,
     pub error: Option<String>,
-    pub partial: bool,
     pub duration_secs: u64,
 }
 
@@ -298,10 +317,10 @@ pub struct FileImportState {
     pub status: String,
     pub transcript: String,
     pub error: Option<String>,
-    pub partial: bool,
     pub duration_secs: u64,
     pub cancel: Arc<AtomicBool>,
     gen: u64,
+    ver: u64,
 }
 
 impl Default for FileImportState {
@@ -313,10 +332,10 @@ impl Default for FileImportState {
             status: String::new(),
             transcript: String::new(),
             error: None,
-            partial: false,
             duration_secs: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             gen: 0,
+            ver: 0,
         }
     }
 }
@@ -402,6 +421,7 @@ impl<T> OrderedDeliveryQueue<T> {
 struct CapturedDictation {
     draft: Option<(u64, u64)>,
     in_app: bool,
+    kind: InAppDictationKind,
 }
 
 struct QueuedDelivery {
@@ -439,7 +459,8 @@ pub struct Core {
     pub draft_delivery_pending: AtomicBool,
     pub benchmark_active: AtomicBool,
     pub(crate) engine_loading: AtomicBool,
-    in_app_dictation_target: AtomicBool,
+    in_app_dictation_target: AtomicU8,
+    pending_speech_language: Mutex<Option<String>>,
     pub media_duck: crate::media_duck::MediaDuck,
     pub tts: crate::tts::TtsSpeaker,
     pub live: crate::gemini_live::LiveManager,
@@ -455,6 +476,34 @@ pub struct Core {
     tx: Sender<Cmd>,
     ui_tx: Sender<UiEvent>,
     ctx: Mutex<Option<egui::Context>>,
+}
+
+struct FileImportActiveGuard {
+    core: Arc<Core>,
+    gen: u64,
+    armed: bool,
+}
+
+impl Drop for FileImportActiveGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            {
+                let mut fi = self
+                    .core
+                    .file_import
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if fi.gen == self.gen {
+                    fi.active = false;
+                    fi.error = Some("Audio transcription stopped unexpectedly.".into());
+                    fi.status = "Couldn't transcribe audio file.".into();
+                    fi.ver = fi.ver.wrapping_add(1).max(1);
+                }
+            }
+            self.core.apply_pending_speech_language();
+            self.core.repaint();
+        }
+    }
 }
 
 impl Core {
@@ -494,6 +543,7 @@ impl Core {
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -524,7 +574,8 @@ impl Core {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
-            in_app_dictation_target: AtomicBool::new(false),
+            in_app_dictation_target: AtomicU8::new(0),
+            pending_speech_language: Mutex::new(None),
             media_duck: if preview {
                 crate::media_duck::MediaDuck::disabled()
             } else {
@@ -628,12 +679,39 @@ impl Core {
         self.tts.is_speaking() || self.live.is_speaking()
     }
 
+    pub fn set_in_app_dictation_kind(&self, kind: InAppDictationKind) {
+        self.in_app_dictation_target.store(kind as u8, Ordering::Release);
+    }
+
+    pub fn in_app_dictation_kind(&self) -> InAppDictationKind {
+        InAppDictationKind::from_u8(self.in_app_dictation_target.load(Ordering::Acquire))
+    }
+
     pub fn set_in_app_dictation_target(&self, active: bool) {
-        self.in_app_dictation_target.store(active, Ordering::Release);
+        self.set_in_app_dictation_kind(if active {
+            InAppDictationKind::OtherInApp
+        } else {
+            InAppDictationKind::None
+        });
     }
 
     pub fn has_in_app_dictation_target(&self) -> bool {
-        self.in_app_dictation_target.load(Ordering::Acquire)
+        self.in_app_dictation_kind() != InAppDictationKind::None
+    }
+
+    pub fn apply_pending_speech_language(&self) {
+        let pending = self
+            .pending_speech_language
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(lang) = pending {
+            if let Ok(mut g) = self.engine.lock() {
+                if let Some(eng) = g.as_mut() {
+                    eng.set_language(&lang);
+                }
+            }
+        }
     }
 
     pub fn meeting_active(&self) -> bool {
@@ -654,9 +732,25 @@ impl Core {
             status: fi.status.clone(),
             transcript: fi.transcript.clone(),
             error: fi.error.clone(),
-            partial: fi.partial,
             duration_secs: fi.duration_secs,
         }
+    }
+
+    pub fn file_import_snapshot_if_changed(&self, last_ver: &mut u64) -> Option<FileImportSnapshot> {
+        let fi = self.file_import.lock().unwrap();
+        if fi.ver == *last_ver {
+            return None;
+        }
+        *last_ver = fi.ver;
+        Some(FileImportSnapshot {
+            active: fi.active,
+            file_name: fi.file_name.clone(),
+            progress: fi.progress,
+            status: fi.status.clone(),
+            transcript: fi.transcript.clone(),
+            error: fi.error.clone(),
+            duration_secs: fi.duration_secs,
+        })
     }
 
     pub fn engine_loading(&self) -> bool {
@@ -861,7 +955,10 @@ impl Core {
         if self.benchmark_active.load(Ordering::Acquire) {
             return Err("Finish the speech benchmark before transcribing an audio file.".into());
         }
-        if self.phase() != Phase::Idle {
+        if self.phase() != Phase::Idle
+            || self.controller_working.load(Ordering::Acquire)
+            || self.stacked_queue.in_flight() > 0
+        {
             return Err("Finish the current dictation before transcribing an audio file.".into());
         }
         if self.meeting_active() {
@@ -887,24 +984,41 @@ impl Core {
                 status: fi.status.clone(),
                 transcript: fi.transcript.clone(),
                 error: fi.error.clone(),
-                partial: fi.partial,
                 duration_secs: fi.duration_secs,
             };
             let prev_cancel = Arc::clone(&fi.cancel);
             fi.gen = fi.gen.wrapping_add(1).max(1);
+            fi.ver = fi.ver.wrapping_add(1).max(1);
             fi.active = true;
             fi.file_name = file_name.clone();
             fi.progress = 0.0;
             fi.status = format!("Transcribing {file_name} locally…");
             fi.transcript.clear();
             fi.error = None;
-            fi.partial = false;
             fi.duration_secs = 0;
             fi.cancel = Arc::clone(&cancel);
             (fi.gen, prev_snapshot, prev_cancel)
         };
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.engine_loading() || matches!(self.shared.lock().unwrap().engine, EngineState::Loading) {
+        let conflict_err = if self.engine_loading()
+            || matches!(self.shared.lock().unwrap().engine, EngineState::Loading)
+        {
+            Some("The speech model is still loading — try again in a moment.")
+        } else if matches!(self.shared.lock().unwrap().engine, EngineState::Unavailable(_)) {
+            Some("No speech engine is available. Check Settings → Voice & AI.")
+        } else if self.phase() != Phase::Idle
+            || self.controller_working.load(Ordering::Acquire)
+            || self.stacked_queue.in_flight() > 0
+        {
+            Some("Finish the current dictation before transcribing an audio file.")
+        } else if self.meeting_active() {
+            Some("Finish the active meeting before transcribing an audio file.")
+        } else if self.benchmark_active.load(Ordering::Acquire) {
+            Some("Finish the speech benchmark before transcribing an audio file.")
+        } else {
+            None
+        };
+        if let Some(err_msg) = conflict_err {
             let mut fi = self.file_import.lock().unwrap();
             if fi.gen == my_gen {
                 fi.active = false;
@@ -913,26 +1027,32 @@ impl Core {
                 fi.status = prev_snapshot.status;
                 fi.transcript = prev_snapshot.transcript;
                 fi.error = prev_snapshot.error;
-                fi.partial = prev_snapshot.partial;
                 fi.duration_secs = prev_snapshot.duration_secs;
                 fi.cancel = prev_cancel;
+                fi.ver = fi.ver.wrapping_add(1).max(1);
             }
-            return Err("The speech model is still loading — try again in a moment.".into());
+            return Err(err_msg.into());
         }
         self.repaint();
 
         let core = Arc::clone(self);
         let vocab = self.settings().vocab;
+        let import_started = Instant::now();
         let spawn_res = std::thread::Builder::new()
             .name("file-import".into())
             .spawn(move || {
+                let mut guard = FileImportActiveGuard {
+                    core: Arc::clone(&core),
+                    gen: my_gen,
+                    armed: true,
+                };
                 let res = crate::file_import::transcribe_file_streaming(
                     &path,
                     &cancel,
                     |chunk| {
                         let mut eng_guard = core.engine.lock().unwrap();
                         match eng_guard.as_mut() {
-                            Some(eng) => eng.transcribe(chunk, &vocab),
+                            Some(eng) => eng.transcribe_cancelable(chunk, &vocab, Some(&cancel)),
                             None => Err("Speech engine isn't loaded.".into()),
                         }
                     },
@@ -941,48 +1061,87 @@ impl Core {
                         if fi.gen == my_gen && fi.active {
                             fi.progress = prog.progress;
                             fi.duration_secs = prog.duration_secs;
+                            if prog.transcribing_tail && !cancel.load(Ordering::Acquire) {
+                                fi.status = "Transcribing final segment…".into();
+                            }
                             if let Some(partial_text) = prog.partial_text {
                                 fi.transcript = partial_text;
                             }
+                            fi.ver = fi.ver.wrapping_add(1).max(1);
                         }
                         drop(fi);
                         core.repaint();
                     },
                 );
-                let mut fi = core.file_import.lock().unwrap();
-                if fi.gen == my_gen {
-                    fi.active = false;
-                    match res {
-                        Ok(outcome) => {
-                            fi.transcript = outcome.text;
-                            fi.duration_secs = outcome.duration_secs;
-                            fi.partial = outcome.partial;
-                            if !outcome.cancelled {
-                                fi.progress = 1.0;
-                            }
-                            fi.status = if outcome.cancelled {
-                                if outcome.partial {
-                                    "Canceled — partial transcript kept.".into()
-                                } else {
-                                    "Audio transcription canceled.".into()
+                let mut history_to_persist: Option<HistoryEntry> = None;
+                {
+                    let mut fi = core.file_import.lock().unwrap();
+                    if fi.gen == my_gen {
+                        fi.active = false;
+                        match res {
+                            Ok(outcome) => {
+                                fi.transcript = outcome.text;
+                                fi.duration_secs = outcome.duration_secs;
+                                if !outcome.cancelled {
+                                    fi.progress = 1.0;
                                 }
-                            } else if outcome.partial {
-                                "Finished partway — partial transcript kept.".into()
-                            } else if fi.transcript.trim().is_empty() {
-                                "No speech heard in this audio file.".into()
-                            } else if outcome.duration_secs > 0 {
-                                format!("Done ({} s).", outcome.duration_secs)
-                            } else {
-                                "Done.".into()
-                            };
+                                fi.status = if outcome.cancelled {
+                                    if outcome.partial {
+                                        "Canceled — partial transcript kept.".into()
+                                    } else {
+                                        "Audio transcription canceled.".into()
+                                    }
+                                } else if outcome.partial {
+                                    "Finished partway — partial transcript kept.".into()
+                                } else if fi.transcript.trim().is_empty() {
+                                    "No speech heard in this audio file.".into()
+                                } else if outcome.duration_secs > 0 {
+                                    format!(
+                                        "Done ({}).",
+                                        crate::file_import::format_duration_brief(
+                                            outcome.duration_secs
+                                        )
+                                    )
+                                } else {
+                                    "Done.".into()
+                                };
+                                let trimmed = fi.transcript.trim().to_owned();
+                                if !trimmed.is_empty() && !core.preview {
+                                    let (when, unix) = storage::now_stamp();
+                                    history_to_persist = Some(HistoryEntry {
+                                        when,
+                                        unix,
+                                        raw: trimmed.clone(),
+                                        cleaned: trimmed,
+                                        seconds: outcome.duration_secs as f32,
+                                        processing_secs: import_started.elapsed().as_secs_f32(),
+                                        engine: core.shared.lock().unwrap().engine_label(),
+                                        outcome: if outcome.cancelled || outcome.partial {
+                                            "audio file (partial)".into()
+                                        } else {
+                                            "audio file transcribed".into()
+                                        },
+                                        app_name: fi.file_name.clone(),
+                                        app_icon: None,
+                                        kind: "file_import".into(),
+                                        fixes: FixCounts::default(),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                fi.error = Some(err);
+                                fi.status = "Couldn't transcribe audio file.".into();
+                            }
                         }
-                        Err(err) => {
-                            fi.error = Some(err);
-                            fi.status = "Couldn't transcribe audio file.".into();
-                        }
+                        fi.ver = fi.ver.wrapping_add(1).max(1);
                     }
                 }
-                drop(fi);
+                if let Some(entry) = history_to_persist {
+                    let _ = storage::append_history(&entry);
+                    core.emit(UiEvent::History(entry));
+                }
+                guard.armed = false;
+                core.apply_pending_speech_language();
                 core.repaint();
             });
         if let Err(err) = spawn_res {
@@ -991,6 +1150,7 @@ impl Core {
                 fi.active = false;
                 fi.error = Some(format!("Could not start transcription thread: {err}"));
                 fi.status = "Couldn't start audio transcription.".into();
+                fi.ver = fi.ver.wrapping_add(1).max(1);
             }
             return Err(format!("Could not start transcription thread: {err}"));
         }
@@ -1002,6 +1162,7 @@ impl Core {
         if fi.active {
             fi.cancel.store(true, Ordering::Release);
             fi.status = "Canceling…".into();
+            fi.ver = fi.ver.wrapping_add(1).max(1);
             drop(fi);
             self.repaint();
         }
@@ -1015,8 +1176,8 @@ impl Core {
             fi.status.clear();
             fi.transcript.clear();
             fi.error = None;
-            fi.partial = false;
             fi.duration_secs = 0;
+            fi.ver = fi.ver.wrapping_add(1).max(1);
         }
     }
 
@@ -3063,8 +3224,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     for cmd in rx {
         match cmd {
             Cmd::Start { target, hands_free } => {
-                let captured_in_app =
-                    target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target();
+                let captured_in_app_kind = if target.is_some_and(Target::is_ours) {
+                    core.in_app_dictation_kind()
+                } else {
+                    InAppDictationKind::None
+                };
+                let captured_in_app = captured_in_app_kind != InAppDictationKind::None;
                 let phase = core.phase();
                 let allow_stacked_start =
                     phase == Phase::Working
@@ -3075,6 +3240,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire)
                 {
+                    continue;
+                }
+                if core.benchmark_active.load(Ordering::Acquire) {
+                    core.set_status("Finish the speech benchmark before dictating.");
+                    core.set_outcome("Benchmark active", 2.5);
+                    core.cue(Cue::Error);
                     continue;
                 }
                 if core.meeting_active() {
@@ -3109,6 +3280,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let clipboard = crate::winput::clipboard_sequence();
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
+                        if core.file_import_active()
+                            || core.meeting_active()
+                            || core.benchmark_active.load(Ordering::Acquire)
+                            || core.engine_loading()
+                        {
+                            recorder.cancel();
+                            core.set_status("Another speech task started — canceled recording.");
+                            core.cue(Cue::Error);
+                            continue;
+                        }
                         active_command = None;
                         active_assistant = None;
                         recording_clipboard = clipboard;
@@ -3176,6 +3357,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.last_target = target;
                             sh.captured_draft = sh.active_draft;
                             sh.captured_in_app = captured_in_app;
+                            sh.captured_in_app_kind = captured_in_app_kind;
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
@@ -3256,6 +3438,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     || core.draft_delivery_pending.load(Ordering::Acquire) {
                     continue;
                 }
+                if core.benchmark_active.load(Ordering::Acquire) {
+                    core.set_status("Finish the speech benchmark before using Command Mode.");
+                    core.set_outcome("Benchmark active", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
                 if core.meeting_active() {
                     core.set_status("Stop the active meeting recording before using Command Mode.");
                     core.set_outcome("Meeting recording active", 2.5);
@@ -3300,6 +3488,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let clipboard = crate::winput::clipboard_sequence();
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
+                        if core.file_import_active()
+                            || core.meeting_active()
+                            || core.benchmark_active.load(Ordering::Acquire)
+                            || core.engine_loading()
+                        {
+                            recorder.cancel();
+                            core.set_status("Another speech task started — canceled Command Mode.");
+                            core.cue(Cue::Error);
+                            continue;
+                        }
                         recording_clipboard = clipboard;
                         let start_status = match &plan.restore_warning {
                             Some(warn) => format!("Command Mode — listening on {label}. {warn}"),
@@ -3315,6 +3513,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.last_target = target;
                             sh.captured_draft = None;
                             sh.captured_in_app = false;
+                            sh.captured_in_app_kind = InAppDictationKind::None;
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
@@ -3371,6 +3570,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 {
                     continue;
                 }
+                if core.benchmark_active.load(Ordering::Acquire) {
+                    core.set_status("Finish the speech benchmark before using Screen Assistant.");
+                    core.set_outcome("Benchmark active", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
                 if core.meeting_active() {
                     core.set_status("Stop the active meeting recording before using Screen Assistant.");
                     core.set_outcome("Meeting recording active", 2.5);
@@ -3418,6 +3623,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 };
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
+                        if core.file_import_active()
+                            || core.meeting_active()
+                            || core.benchmark_active.load(Ordering::Acquire)
+                            || core.engine_loading()
+                        {
+                            recorder.cancel();
+                            core.set_status("Another speech task started — canceled Screen Assistant.");
+                            core.cue(Cue::Error);
+                            continue;
+                        }
                         active_command = None;
                         recording_clipboard = None;
                         let scope_note = screenshot.scope_label.clone();
@@ -3486,6 +3701,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.last_target = target;
                             sh.captured_draft = None;
                             sh.captured_in_app = false;
+                            sh.captured_in_app_kind = InAppDictationKind::None;
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
@@ -3580,6 +3796,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     let capture = CapturedDictation {
                         draft: state.captured_draft,
                         in_app: state.captured_in_app,
+                        kind: state.captured_in_app_kind,
                     };
                     // Transition to Working BEFORE stopping the mic so live_preview won't start
                     // another transcription pass while audio is flushing.
@@ -3688,6 +3905,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let mut state = core.shared.lock().unwrap();
                         state.live_text.clear();
                         state.captured_in_app = false;
+                        state.captured_in_app_kind = InAppDictationKind::None;
                     }
                     if core.stacked_queue.in_flight() == 0 {
                         core.set_phase(Phase::Idle);
@@ -3724,6 +3942,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let mut state = core.shared.lock().unwrap();
                         state.live_text.clear();
                         state.captured_in_app = false;
+                        state.captured_in_app_kind = InAppDictationKind::None;
                     }
                     let next_phase = if core.stacked_queue.in_flight() > 0 {
                         Phase::Working
@@ -3781,6 +4000,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 );
                 match start_res {
                     Ok(info) => {
+                        if core.file_import_active()
+                            || core.phase() != Phase::Idle
+                            || core.benchmark_active.load(Ordering::Acquire)
+                            || core.engine_loading()
+                        {
+                            meeting_recorder.lock().unwrap().cancel();
+                            let _ = reply.send(Err("Another speech task started — canceled meeting start.".into()));
+                            continue;
+                        }
                         let (draft_ts, unix) = storage::now_stamp();
                         let draft_id = {
                             let mut m = core.meeting.lock().unwrap();
@@ -4240,10 +4468,24 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 std::thread::spawn(move || run_claimed_engine_load(claim, || {}, speech::load));
             }
             Cmd::SetSpeechLanguage(lang) => {
-                if let Ok(mut g) = core.engine.lock() {
+                if core.file_import_active() {
+                    *core
+                        .pending_speech_language
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(lang);
+                } else if let Ok(mut g) = core.engine.try_lock() {
+                    *core
+                        .pending_speech_language
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                     if let Some(eng) = g.as_mut() {
                         eng.set_language(&lang);
                     }
+                } else {
+                    *core
+                        .pending_speech_language
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(lang);
                 }
             }
             Cmd::RefreshModels => {
@@ -6723,7 +6965,14 @@ fn process_dictation_into_delivery(
 fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<Target>, clipboard: Option<u32>) {
     let (gen, capture) = {
         let sh = core.shared.lock().unwrap();
-        (sh.rec_gen, CapturedDictation { draft: sh.captured_draft, in_app: sh.captured_in_app })
+        (
+            sh.rec_gen,
+            CapturedDictation {
+                draft: sh.captured_draft,
+                in_app: sh.captured_in_app,
+                kind: sh.captured_in_app_kind,
+            },
+        )
     };
     if let Some(job) = process_dictation_into_delivery(
         core,
@@ -6874,6 +7123,12 @@ fn save_and_deliver_with_store_and_fixes(
     update_history_outcome: impl FnOnce(&HistoryEntry, &str),
 ) -> Option<String> {
     use crate::winput::Delivery;
+    let captured_kind = capture.map_or(InAppDictationKind::None, |c| c.kind);
+    let is_home_sandbox = !is_command
+        && target.is_some_and(Target::is_ours)
+        && (captured_kind == InAppDictationKind::HomeSandbox
+            || (capture.is_none()
+                && core.in_app_dictation_kind() == InAppDictationKind::HomeSandbox));
     let to_workspace = !is_command
         && (capture.is_some_and(|capture| capture.in_app)
             || core.settings.lock().unwrap().effective_destination() == Destination::Workspace
@@ -6897,7 +7152,14 @@ fn save_and_deliver_with_store_and_fixes(
         seconds: secs,
         processing_secs,
         engine: core.shared.lock().unwrap().engine_label(),
-        outcome: if to_workspace { "saved for Prompt Lab" } else { "saved · delivery not confirmed" }.to_string(),
+        outcome: if is_home_sandbox {
+            "voice test"
+        } else if to_workspace {
+            "saved for Prompt Lab"
+        } else {
+            "saved · delivery not confirmed"
+        }
+        .to_string(),
         app_name,
         app_icon,
         kind: if is_command { "command".to_owned() } else { String::new() },
@@ -6911,7 +7173,11 @@ fn save_and_deliver_with_store_and_fixes(
         core.cue(Cue::Error);
         return None;
     }
-    let outcome = if to_workspace {
+    let outcome = if is_home_sandbox {
+        core.emit(UiEvent::HomeSandbox(text.clone()));
+        core.set_outcome("Added to Voice test", 2.0);
+        "voice test".to_string()
+    } else if to_workspace {
         let draft = capture.map(|capture| capture.draft)
             .unwrap_or_else(|| core.shared.lock().unwrap().captured_draft);
         let target_is_ours = target.is_some_and(Target::is_ours);
@@ -7213,7 +7479,7 @@ mod offline_flow {
             Settings { destination: Destination::LastApp, sounds: false, ..Settings::default() },
             true,
         );
-        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true };
+        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true, kind: InAppDictationKind::OtherInApp };
         core.set_in_app_dictation_target(false);
         let outcome = save_and_deliver_with_store_and_fixes(
             &core,
@@ -9043,6 +9309,7 @@ mod tests {
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -9073,7 +9340,8 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
-            in_app_dictation_target: AtomicBool::new(false),
+            in_app_dictation_target: AtomicU8::new(0),
+            pending_speech_language: Mutex::new(None),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
@@ -9339,6 +9607,7 @@ mod tests {
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -9369,7 +9638,8 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             engine_loading: AtomicBool::new(true),
             benchmark_active: AtomicBool::new(false),
-            in_app_dictation_target: AtomicBool::new(false),
+            in_app_dictation_target: AtomicU8::new(0),
+            pending_speech_language: Mutex::new(None),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
@@ -9461,6 +9731,7 @@ mod tests {
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -9491,7 +9762,8 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
-            in_app_dictation_target: AtomicBool::new(false),
+            in_app_dictation_target: AtomicU8::new(0),
+            pending_speech_language: Mutex::new(None),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
@@ -10886,6 +11158,7 @@ mod tests {
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -10916,7 +11189,8 @@ mod tests {
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
-            in_app_dictation_target: AtomicBool::new(false),
+            in_app_dictation_target: AtomicU8::new(0),
+            pending_speech_language: Mutex::new(None),
             media_duck: crate::media_duck::MediaDuck::disabled(),
             tts: crate::tts::TtsSpeaker::disabled(),
             live: crate::gemini_live::LiveManager::disabled(),
@@ -11608,5 +11882,138 @@ mod tests {
             assembled_um, "Say um please. Send um now.",
             "Dictionary-saved 'um' must not be stripped in live preclean assembly: {assembled_um:?}"
         );
+    }
+
+    #[test]
+    fn file_import_panic_guard_clears_active_and_applies_pending_language() {
+        let (core, _rx) = Core::new(Settings::default(), true);
+        *core.engine.lock().unwrap() = Some(Speech::Cli {
+            exe: std::path::PathBuf::from("whisper-cli.exe"),
+            model: std::path::PathBuf::from("m.bin"),
+            threads: 1,
+            language: "en".into(),
+        });
+        {
+            let mut fi = core.file_import.lock().unwrap();
+            fi.gen = 7;
+            fi.active = true;
+            fi.status = "Transcribing…".into();
+        }
+        *core.pending_speech_language.lock().unwrap() = Some("fr".into());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = FileImportActiveGuard {
+                core: Arc::clone(&core),
+                gen: 7,
+                armed: true,
+            };
+            panic!("simulated decode panic");
+        }));
+        assert!(res.is_err());
+        assert!(!core.file_import_active(), "panic guard must clear fi.active");
+        let snap = core.file_import_snapshot();
+        assert!(snap.error.as_deref().is_some_and(|e| e.contains("unexpectedly")));
+        assert!(core.pending_speech_language.lock().unwrap().is_none());
+        match core.engine.lock().unwrap().as_ref().unwrap() {
+            Speech::Cli { language, .. } => assert_eq!(language, "fr"),
+            _ => panic!("expected Speech::Cli"),
+        };
+    }
+
+    #[test]
+    fn file_import_toctou_and_deferred_language_behave_safely() {
+        let temp_wav = std::env::temp_dir().join(format!("draftr_toctou_{}.wav", std::process::id()));
+        std::fs::write(&temp_wav, b"RIFF\x24\0\0\0WAVEfmt ").unwrap();
+
+        let (live_core, _lrx) = Core::new(Settings::default(), false);
+        *live_core.shared.lock().unwrap() = Shared {
+            engine: EngineState::Ready("Parakeet".into()),
+            ..Shared {
+                phase: Phase::Idle,
+                started: None,
+                engine: EngineState::Ready("Parakeet".into()),
+                status: String::new(),
+                last_target: None,
+                live_text: String::new(),
+                live_note: String::new(),
+                outcome: None,
+                rec_gen: 0,
+                hands_free: false,
+                recording_error: String::new(),
+                shortcut_error: String::new(),
+                paste_waiting: false,
+                active_draft: None,
+                captured_draft: None,
+                captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
+            }
+        };
+        live_core.controller_working.store(true, Ordering::SeqCst);
+        let err_cw = live_core.start_file_import(temp_wav.clone()).unwrap_err();
+        assert!(err_cw.contains("dictation"), "got {err_cw}");
+        live_core.controller_working.store(false, Ordering::SeqCst);
+
+        live_core.benchmark_active.store(true, Ordering::SeqCst);
+        let err_bm = live_core.start_file_import(temp_wav.clone()).unwrap_err();
+        assert!(err_bm.contains("benchmark"), "got {err_bm}");
+        live_core.benchmark_active.store(false, Ordering::SeqCst);
+
+        // `file_import_snapshot_if_changed` only emits when `ver` advances.
+        let mut last_ver = 0u64;
+        assert!(live_core.file_import_snapshot_if_changed(&mut last_ver).is_none());
+        live_core.file_import.lock().unwrap().ver = 1;
+        assert!(live_core.file_import_snapshot_if_changed(&mut last_ver).is_some());
+        assert!(live_core.file_import_snapshot_if_changed(&mut last_ver).is_none());
+
+        // Deferred speech language applies via `apply_pending_speech_language` without blocking.
+        *live_core.engine.lock().unwrap() = Some(Speech::Cli {
+            exe: std::path::PathBuf::from("whisper-cli.exe"),
+            model: std::path::PathBuf::from("m.bin"),
+            threads: 1,
+            language: "en".into(),
+        });
+        *live_core.pending_speech_language.lock().unwrap() = Some("es".into());
+        live_core.apply_pending_speech_language();
+        match live_core.engine.lock().unwrap().as_ref().unwrap() {
+            Speech::Cli { language, .. } => assert_eq!(language, "es"),
+            _ => panic!("expected Speech::Cli"),
+        };
+        let _ = std::fs::remove_file(&temp_wav);
+    }
+
+    #[test]
+    fn home_sandbox_kind_emits_home_sandbox_event_and_voice_test_outcome() {
+        let (core, rx) = Core::new(
+            Settings {
+                destination: Destination::LastApp,
+                sounds: false,
+                ..Settings::default()
+            },
+            true,
+        );
+        let capture = CapturedDictation {
+            draft: None,
+            in_app: true,
+            kind: InAppDictationKind::HomeSandbox,
+        };
+        let outcome = save_and_deliver_with_store_and_fixes(
+            &core,
+            "testing one two".into(),
+            String::new(),
+            1.5,
+            0.1,
+            Some(Target::our_fixture()),
+            false,
+            FixCounts::default(),
+            Some(capture),
+            |_, _| panic!("Home sandbox must not paste externally"),
+            |_| panic!("Home sandbox must not copy to clipboard"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("voice test"));
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, UiEvent::HomeSandbox(t) if t == "testing one two")));
+        assert!(!events.iter().any(|e| matches!(e, UiEvent::ToWorkspace { .. })));
+        assert!(events.iter().any(|e| matches!(e, UiEvent::History(h) if h.outcome == "voice test")));
     }
 }

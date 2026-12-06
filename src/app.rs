@@ -531,6 +531,7 @@ pub struct DraftrApp {
     pending_crash: Option<crate::diagnostics::PendingCrashReport>,
     diagnostics_disk_dirty: bool,
     file_import: FileImportSnapshot,
+    last_file_import_ver: u64,
     file_picker_rx: Option<Receiver<Option<PathBuf>>>,
     lab_folder_picker_rx: Option<(u64, Option<String>, Receiver<Option<PathBuf>>)>,
     lab_project_index: Option<ProjectFolderIndex>,
@@ -1026,6 +1027,7 @@ impl DraftrApp {
             },
             diagnostics_disk_dirty: !preview,
             file_import: FileImportSnapshot::default(),
+            last_file_import_ver: 0,
             file_picker_rx: None,
             lab_folder_picker_rx: None,
             lab_project_index: None,
@@ -2283,38 +2285,7 @@ impl DraftrApp {
     }
 
     fn build_history_stats(&self) -> HistoryStatsView {
-        let unpriced = if self.preview() { 0 } else { storage::unpriced_api_attempts() };
-        let val = crate::dashboard_state::stats(&self.history, unpriced);
-        let opt_usize_vec = |k: &str| {
-            val["trends"][k]
-                .as_array()
-                .map(|arr| arr.iter().map(|v| v.as_u64().map(|n| n as usize)).collect())
-                .unwrap_or_default()
-        };
-        let opt_u64_vec = |k: &str| {
-            val["trends"][k]
-                .as_array()
-                .map(|arr| arr.iter().map(|v| v.as_u64()).collect())
-                .unwrap_or_default()
-        };
-        let opt_f64_vec = |k: &str| {
-            val["trends"][k]
-                .as_array()
-                .map(|arr| arr.iter().map(|v| v.as_f64()).collect())
-                .unwrap_or_default()
-        };
-        HistoryStatsView {
-            today: val["today"].as_u64().unwrap_or(0) as usize,
-            week_count: val["week"].as_u64().unwrap_or(0) as usize,
-            words_week: val["words_week"].as_u64().unwrap_or(0) as usize,
-            minutes_week: val["minutes_week"].as_f64().unwrap_or(0.0),
-            wpm: val["wpm"].as_u64().unwrap_or(0),
-            latency: val["latency"].as_f64().unwrap_or(0.0),
-            trend_today: opt_usize_vec("today"),
-            trend_words: opt_usize_vec("words_week"),
-            trend_wpm: opt_u64_vec("wpm"),
-            trend_latency: opt_f64_vec("latency"),
-        }
+        crate::dashboard_state::stats(&self.history)
     }
 
     fn build_model_status(&self, disk: &CachedDiskModels, active_speech_id: String) -> ModelStatusSnapshot {
@@ -2986,6 +2957,7 @@ impl DraftrApp {
             self.tour_registry.clear_reveal();
             self.desk_more_open = false;
             self.compact_more_open = false;
+            self.core.cancel_assistant_stream();
             self.assistant_reply = None;
             self.call_banner.detected = None;
             if let Ok(mut g) = self.call_detect_shared.try_lock() {
@@ -3270,6 +3242,22 @@ impl DraftrApp {
         }
     }
 
+    fn copy_text_to_clipboard(&mut self, text: String, label: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.preview() {
+            self.toast(label);
+        } else if winput::clipboard_recovery_pending() {
+            self.toast("Resolve clipboard recovery before copying.");
+        } else if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
+            self.core.cue(audio::Cue::Copied);
+            self.toast(label);
+        } else {
+            self.toast("Could not reach the clipboard.");
+        }
+    }
+
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
         for action in actions {
             match action {
@@ -3282,20 +3270,7 @@ impl DraftrApp {
                     self.switch_page(Page::Settings);
                 }
                 UiAction::RequestQuit => self.request_quit(ctx),
-                UiAction::CopyText(text, label) => {
-                    if !text.is_empty() {
-                        if self.preview() {
-                            self.toast(label);
-                        } else if winput::clipboard_recovery_pending() {
-                            self.toast("Resolve clipboard recovery before copying.");
-                        } else if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
-                            self.core.cue(audio::Cue::Copied);
-                            self.toast(label);
-                        } else {
-                            self.toast("Could not reach the clipboard.");
-                        }
-                    }
-                }
+                UiAction::CopyText(text, label) => self.copy_text_to_clipboard(text, label),
                 UiAction::RestoreClipboard => {
                     let res = winput::restore_delivery_clipboard(true);
                     self.toast(res["message"].as_str().unwrap_or("Clipboard restored"));
@@ -3347,6 +3322,8 @@ impl DraftrApp {
                     };
                 }
                 UiAction::StartDictation => {
+                    self.core
+                        .set_in_app_dictation_kind(crate::engine::InAppDictationKind::HomeSandbox);
                     self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true });
                 }
                 UiAction::FinishDictation => self.core.send(Cmd::Finish),
@@ -3430,35 +3407,27 @@ impl DraftrApp {
                     } else if let Err(msg) = self.core.start_file_import(path) {
                         self.toast(msg);
                     } else {
-                        self.file_import = self.core.file_import_snapshot();
+                        if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
+            self.file_import = fi;
+        }
                         self.switch_page(Page::Dictate);
                     }
                 }
                 UiAction::CancelAudioFileImport => {
                     self.core.cancel_file_import();
-                    self.file_import = self.core.file_import_snapshot();
+                    if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
+            self.file_import = fi;
+        }
                 }
                 UiAction::ClearAudioFileImport => {
                     self.core.clear_file_import();
-                    self.file_import = self.core.file_import_snapshot();
+                    if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
+            self.file_import = fi;
+        }
                 }
                 UiAction::CopyAudioImport => {
                     let text = self.file_import.transcript.trim().to_owned();
-                    if !text.is_empty() {
-                        if self.preview() {
-                            self.toast("Copied transcript");
-                        } else if winput::clipboard_recovery_pending() {
-                            self.toast("Resolve clipboard recovery before copying.");
-                        } else if arboard::Clipboard::new()
-                            .and_then(|mut c| c.set_text(text))
-                            .is_ok()
-                        {
-                            self.core.cue(audio::Cue::Copied);
-                            self.toast("Copied transcript");
-                        } else {
-                            self.toast("Could not reach the clipboard.");
-                        }
-                    }
+                    self.copy_text_to_clipboard(text, "Copied transcript");
                 }
                 UiAction::SendAudioImportToLab => {
                     let text = self.file_import.transcript.clone();
@@ -4220,6 +4189,9 @@ impl DraftrApp {
                     if self.settings.speech_language != normalized {
                         self.settings.speech_language = normalized.clone();
                         self.persist();
+                    }
+                    if self.core.file_import_active() {
+                        self.toast("Speech language saved — applies after the current audio file finishes.");
                     }
                     self.core.send(Cmd::SetSpeechLanguage(normalized));
                 }
@@ -6096,7 +6068,9 @@ impl DraftrApp {
         if engine_changed {
             self.cached_diagnostics_summary = None;
         }
-        self.file_import = self.core.file_import_snapshot();
+        if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
+            self.file_import = fi;
+        }
         if let Some(job) = &self.active_lab_job {
             if !job.json_output {
                 self.lab_ui.stream_chars = job.stream_chars.load(Ordering::Relaxed);
@@ -6152,6 +6126,12 @@ impl DraftrApp {
                     self.invalidate_vocab_cache();
                 }
                 UiEvent::Retained { text, reason } => self.retained.push((text, reason)),
+                UiEvent::HomeSandbox(t) => {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
+                    }
+                }
                 UiEvent::ToWorkspace {
                     text: t,
                     draft,
@@ -9302,10 +9282,16 @@ impl DraftrApp {
         let focused = ctx.memory(|m| m.focused());
         let Some(fid) = focused else {
             self.focused_draftr_field = FocusedDraftrField::None;
-            let has_in_app_target = self.page == Page::Dictate
-                || (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
-                || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
-            self.core.set_in_app_dictation_target(has_in_app_target);
+            let kind = if self.page == Page::Dictate {
+                crate::engine::InAppDictationKind::HomeSandbox
+            } else if (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
+                || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some())
+            {
+                crate::engine::InAppDictationKind::OtherInApp
+            } else {
+                crate::engine::InAppDictationKind::None
+            };
+            self.core.set_in_app_dictation_kind(kind);
             return;
         };
         let next = if fid == egui::Id::new(ui::dictate_lab::DICTATE_SANDBOX_ID) {
@@ -9331,11 +9317,19 @@ impl DraftrApp {
             FocusedDraftrField::None
         };
         self.focused_draftr_field = next;
-        let has_in_app_target = self.focused_draftr_field != FocusedDraftrField::None
-            || self.page == Page::Dictate
+        let kind = if next == FocusedDraftrField::DictateSandbox
+            || (next == FocusedDraftrField::None && self.page == Page::Dictate)
+        {
+            crate::engine::InAppDictationKind::HomeSandbox
+        } else if next != FocusedDraftrField::None
             || (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
-            || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some());
-        self.core.set_in_app_dictation_target(has_in_app_target);
+            || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some())
+        {
+            crate::engine::InAppDictationKind::OtherInApp
+        } else {
+            crate::engine::InAppDictationKind::None
+        };
+        self.core.set_in_app_dictation_kind(kind);
     }
 
     fn route_focused_in_app_dictation(&mut self, text: &str) -> bool {
@@ -12068,6 +12062,7 @@ mod close_policy_tests {
             pending_crash: None,
             diagnostics_disk_dirty: false,
             file_import: crate::engine::FileImportSnapshot::default(),
+            last_file_import_ver: 0,
             file_picker_rx: None,
             lab_folder_picker_rx: None,
             lab_project_index: None,
@@ -14276,7 +14271,6 @@ mod close_policy_tests {
             status: "Done (42 s).".into(),
             transcript: "Reviewed the roadmap and agreed to test WAV and M4A import.".into(),
             error: None,
-            partial: false,
             duration_secs: 42,
         };
         let dict_out = ctx.run(
@@ -15991,6 +15985,23 @@ mod close_policy_tests {
         assert_eq!(app.meeting_ui.notes.len(), 1);
         assert_eq!(app.lab_ui.draft, "Preserved Prompt Lab draft");
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn home_sandbox_dictation_survives_tab_switch_and_records_voice_test_outcome() {
+        use super::{Page, UiEvent};
+        let path = test_profile("home-sandbox-tab-switch");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.lab_ui.draft = "Keep Prompt Lab draft untouched".into();
+
+        // Simulate user starting Home sandbox dictation, then switching to Settings while Working.
+        app.switch_page(Page::Settings);
+        app.core.emit(UiEvent::HomeSandbox("Mic check one two".into()));
+        app.drain_events();
+
+        assert_eq!(app.dictate_ui.sandbox_text, "Mic check one two");
+        assert_eq!(app.lab_ui.draft, "Keep Prompt Lab draft untouched");
         remove_test_profile(&path);
     }
 

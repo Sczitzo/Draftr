@@ -285,6 +285,9 @@ pub fn compute_voice_profile(
             total_commands = total_commands.saturating_add(1);
             continue;
         }
+        if entry.kind == "file_import" {
+            continue;
+        }
 
         let text = entry.text().trim();
         let tokens = normalized_words(text);
