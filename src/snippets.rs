@@ -103,13 +103,19 @@ pub struct SnippetExpandResult {
     pub standalone: bool,
     pub count: u32,
     pub matched_indices: Vec<usize>,
+    pub matched_triggers: Vec<String>,
 }
 
-/// Returns `true` if two snippet triggers are equivalent after collapsing whitespace
+fn trigger_tokens(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|part| !part.is_empty())
+}
+
+/// Returns `true` if two snippet triggers are equivalent after normalizing hyphens/whitespace
 /// and Unicode case-folding to lowercase.
 pub fn triggers_equal(a: &str, b: &str) -> bool {
-    let mut ia = a.split_whitespace();
-    let mut ib = b.split_whitespace();
+    let mut ia = trigger_tokens(a);
+    let mut ib = trigger_tokens(b);
     loop {
         match (ia.next(), ib.next()) {
             (Some(wa), Some(wb)) => {
@@ -125,14 +131,14 @@ pub fn triggers_equal(a: &str, b: &str) -> bool {
 
 /// Validates and normalizes a voice snippet definition.
 ///
-/// Trims and collapses internal whitespace in `trigger` and rejects empty triggers,
+/// Trims and collapses internal whitespace in `trigger` and rejects empty or hyphen-only triggers,
 /// empty/whitespace-only expansions, NUL bytes, or values longer than [`MAX_SNIPPET_LEN`] chars.
 pub fn validate_snippet(trigger: &str, expansion: &str) -> Result<Snippet, String> {
     if trigger.contains('\0') || expansion.contains('\0') {
         return Err("Snippets cannot contain NUL bytes.".into());
     }
     let trigger = trigger.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trigger.is_empty() {
+    if trigger.is_empty() || trigger_tokens(&trigger).next().is_none() {
         return Err("Snippet trigger cannot be empty.".into());
     }
     if expansion.trim().is_empty() {
@@ -1085,35 +1091,27 @@ fn is_terminal_punct(c: char) -> bool {
     matches!(c, '.' | '!' | '?' | '…')
 }
 
-/// Checks whole-phrase boundaries around `text[start..end]`.
-///
-/// Prevents matching inside larger words (e.g. `"cat"` inside `"category"` or `"cat's"`,
-/// `"my email"` inside `"dummy email"`, or `"/sig"` inside `"foo/sig"`).
-fn has_valid_boundaries(text: &str, start: usize, end: usize) -> bool {
+/// Checks whole-phrase boundaries around `text[start..end]`, delegating core word/symbol
+/// boundary checks to `formatting::has_whole_word_boundaries` while preserving contraction/possessive
+/// guards (`cat's`, `I'm`).
+fn has_snippet_boundaries(text: &str, start: usize, end: usize) -> bool {
+    if !crate::formatting::has_whole_word_boundaries(text, start, end) {
+        return false;
+    }
     let before = &text[..start];
     let after = &text[end..];
 
-    if let Some(prev) = before.chars().next_back() {
-        if is_word_char(prev) {
+    if let Some(prev) = before.chars().next_back().filter(|&c| is_apostrophe(c)) {
+        let before_apos = &before[..before.len() - prev.len_utf8()];
+        if before_apos.chars().next_back().is_some_and(is_word_char) {
             return false;
-        }
-        if is_apostrophe(prev) {
-            let before_apos = &before[..before.len() - prev.len_utf8()];
-            if before_apos.chars().next_back().is_some_and(is_word_char) {
-                return false;
-            }
         }
     }
 
-    if let Some(next) = after.chars().next() {
-        if is_word_char(next) {
+    if let Some(next) = after.chars().next().filter(|&c| is_apostrophe(c)) {
+        let after_apos = &after[next.len_utf8()..];
+        if after_apos.chars().next().is_some_and(is_word_char) {
             return false;
-        }
-        if is_apostrophe(next) {
-            let after_apos = &after[next.len_utf8()..];
-            if after_apos.chars().next().is_some_and(is_word_char) {
-                return false;
-            }
         }
     }
 
@@ -1121,11 +1119,11 @@ fn has_valid_boundaries(text: &str, start: usize, end: usize) -> bool {
 }
 
 fn compile_trigger_regex(trigger: &str) -> Option<Regex> {
-    let parts: Vec<String> = trigger.split_whitespace().map(regex::escape).collect();
+    let parts: Vec<String> = trigger_tokens(trigger).map(regex::escape).collect();
     if parts.is_empty() {
         return None;
     }
-    let pattern = format!("(?i){}", parts.join(r"(?:\s+|-)"));
+    let pattern = format!("(?i){}", parts.join(r"(?:\s+|-)+"));
     Regex::new(&pattern).ok()
 }
 
@@ -1174,8 +1172,8 @@ pub fn text_may_trigger_clipboard_snippet(text: &str, snippets: &[Snippet]) -> b
         };
         let matched = re.find_iter(text).any(|m| {
             let (start, end) = (m.start(), m.end());
-            has_valid_boundaries(text, start, end)
-                && !protected.iter().any(|&(rs, re)| start < re && end > rs)
+            has_snippet_boundaries(text, start, end)
+                && !crate::formatting::range_overlaps_protected(&protected, start, end)
         });
         matched
     })
@@ -1197,6 +1195,7 @@ pub fn expand_with_stats(
             standalone: false,
             count: 0,
             matched_indices: Vec::new(),
+            matched_triggers: Vec::new(),
         };
     }
 
@@ -1212,11 +1211,16 @@ pub fn expand_with_stats(
             if trigger.is_empty() || s.expansion.trim().is_empty() {
                 return None;
             }
-            let norm_len: usize = trigger
-                .split_whitespace()
-                .map(|part| part.chars().count())
-                .sum::<usize>()
-                + trigger.split_whitespace().count().saturating_sub(1);
+            let mut token_count = 0usize;
+            let mut char_sum = 0usize;
+            for part in trigger_tokens(trigger) {
+                token_count += 1;
+                char_sum += part.chars().count();
+            }
+            if token_count == 0 {
+                return None;
+            }
+            let norm_len = char_sum + token_count.saturating_sub(1);
             Some((norm_len, idx, trigger, s))
         })
         .collect();
@@ -1229,10 +1233,13 @@ pub fn expand_with_stats(
             standalone: false,
             count: 0,
             matched_indices: Vec::new(),
+            matched_triggers: Vec::new(),
         };
     }
 
     ordered.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let protected = crate::formatting::collect_protected_ranges(text);
 
     // Find all non-overlapping matches against the original text, longest trigger first.
     let mut matches: Vec<(usize, usize, usize, &Snippet)> = Vec::new();
@@ -1242,7 +1249,9 @@ pub fn expand_with_stats(
         };
         for m in re.find_iter(text) {
             let (start, end) = (m.start(), m.end());
-            if !has_valid_boundaries(text, start, end) {
+            if !has_snippet_boundaries(text, start, end)
+                || crate::formatting::range_overlaps_protected(&protected, start, end)
+            {
                 continue;
             }
             let overlaps = matches
@@ -1262,6 +1271,7 @@ pub fn expand_with_stats(
             standalone: false,
             count: 0,
             matched_indices: Vec::new(),
+            matched_triggers: Vec::new(),
         };
     }
 
@@ -1316,6 +1326,7 @@ pub fn expand_with_stats(
                 standalone: true,
                 count: 1,
                 matched_indices: vec![idx],
+                matched_triggers: vec![snippet.trigger.clone()],
             };
         }
         if before.trim().is_empty()
@@ -1345,6 +1356,7 @@ pub fn expand_with_stats(
                 standalone: true,
                 count: 1,
                 matched_indices: vec![idx],
+                matched_triggers: vec![snippet.trigger.clone()],
             };
         }
     }
@@ -1363,6 +1375,7 @@ pub fn expand_with_stats(
     let mut out = String::with_capacity(text.len() + 32);
     let mut cursor = 0usize;
     let mut matched_indices = Vec::with_capacity(matches.len());
+    let mut matched_triggers = Vec::with_capacity(matches.len());
     let mut any_rich_html = false;
     let mut html_segments: Vec<HtmlSegment<'_>> = Vec::new();
     let mut html_input_bytes = 0usize;
@@ -1376,6 +1389,7 @@ pub fn expand_with_stats(
             any_rich_html = true;
         }
         matched_indices.push(idx);
+        matched_triggers.push(snippet.trigger.clone());
         let plain_before = &text[cursor..start];
         out.push_str(plain_before);
         out.push_str(&expansion);
@@ -1450,6 +1464,7 @@ pub fn expand_with_stats(
         standalone: false,
         count,
         matched_indices,
+        matched_triggers,
     }
 }
 
@@ -2109,5 +2124,56 @@ mod tests {
         assert!(!text_may_trigger_clipboard_snippet("Check https://example.com/paste-link now.", &snippets));
         assert!(!text_may_trigger_clipboard_snippet("Run `paste link` in code.", &snippets));
         assert!(!text_may_trigger_clipboard_snippet("Insert date only.", &snippets));
+    }
+
+    #[test]
+    fn expand_with_stats_skips_protected_spans_and_matches_symmetric_hyphen_space() {
+        // Hyphen-only triggers must be rejected, while non-hyphen symbols like c++ stay valid.
+        assert!(validate_snippet("-", "dash").is_err());
+        assert!(validate_snippet("---", "rule").is_err());
+        assert!(validate_snippet(" - ", "dash").is_err());
+        assert!(validate_snippet("c++", "C++20").is_ok());
+
+        // Symmetric hyphen/space normalization in triggers_equal & compile_trigger_regex.
+        assert!(triggers_equal("follow-up", "follow up"));
+        assert!(triggers_equal("follow up", "Follow-Up"));
+        assert!(triggers_equal("follow - up", "follow-up"));
+
+        let hyphen_snippet = validate_snippet("follow-up", "action item").unwrap();
+        let res_space = expand_with_stats("Send a follow up tomorrow.", &[hyphen_snippet.clone()], None);
+        assert!(res_space.matched);
+        assert_eq!(res_space.text, "Send a action item tomorrow.");
+        assert_eq!(res_space.matched_triggers, vec!["follow-up"]);
+
+        let res_hyphen = expand_with_stats("follow-up.", &[hyphen_snippet.clone()], None);
+        assert!(res_hyphen.matched);
+        assert!(res_hyphen.standalone);
+        assert_eq!(res_hyphen.text, "action item");
+        assert_eq!(res_hyphen.matched_triggers, vec!["follow-up"]);
+
+        // Protected spans (inline code, fenced code, URLs, emails, technical literals) must NOT expand.
+        let sig = validate_snippet("sig", "Best, Cam").unwrap();
+        let protected_cases = [
+            "Use `sig` inside backticks.",
+            "```\nsig\n```",
+            "Visit https://example.com/sig/info today.",
+            "Mail sig@example.com today.",
+            "Edit src/sig/mod.rs today.",
+        ];
+        for case in protected_cases {
+            let r = expand_with_stats(case, &[sig.clone()], None);
+            assert!(!r.matched, "protected span must skip expansion for: {case}");
+            assert_eq!(r.text, case);
+            assert!(r.matched_triggers.is_empty());
+        }
+
+        // Non-protected prose still expands and populates matched_triggers in match order.
+        let multi = expand_with_stats(
+            "Send follow up and sig.",
+            &[sig, hyphen_snippet],
+            None,
+        );
+        assert_eq!(multi.text, "Send action item and Best, Cam.");
+        assert_eq!(multi.matched_triggers, vec!["follow-up", "sig"]);
     }
 }

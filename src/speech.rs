@@ -1007,15 +1007,35 @@ fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
 }
 
 fn bounded_whisper_prompt(vocab: &str) -> String {
-    let prompt = crate::storage::vocab_words(vocab).join(", ");
-    if prompt.is_empty() {
+    const MAX_PROMPT_CHARS: usize = 500;
+    let joined = crate::storage::vocab_words(vocab).join(", ");
+    if joined.is_empty() {
         return String::new();
     }
-    prompt
+    let normalized: String = joined
         .chars()
-        .take(500)
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-        .collect()
+        .collect();
+    let Some((limit_byte, next_ch)) = normalized.char_indices().nth(MAX_PROMPT_CHARS) else {
+        return normalized;
+    };
+    let prefix = &normalized[..limit_byte];
+    let is_sep = |c: char| c == ',' || c.is_whitespace();
+    if is_sep(next_ch) {
+        let trimmed = prefix.trim_end_matches(is_sep);
+        return if trimmed.is_empty() {
+            prefix.to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    if let Some(cut_idx) = prefix.rfind(is_sep) {
+        let trimmed = prefix[..cut_idx].trim_end_matches(is_sep);
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    prefix.to_owned()
 }
 
 pub fn build_whisper_server_args(
@@ -1587,6 +1607,50 @@ mod tests {
             .transcribe_cancelable(&[0.2f32; 1600], "", Some(&cancel))
             .unwrap_err();
         assert_eq!(err, "Cancelled.");
+    }
+
+    #[test]
+    fn bounded_whisper_prompt_truncates_at_comma_or_word_boundary() {
+        // Under limit: returned intact.
+        assert_eq!(bounded_whisper_prompt("Draftr, Rust, Whisper"), "Draftr, Rust, Whisper");
+
+        // Comma-separated terms exceeding 500 chars: must not cut mid-word or leave trailing comma/space.
+        let terms: Vec<String> = (0..60).map(|i| format!("TermNumber{i:02}")).collect();
+        let vocab = terms.join(", ");
+        let bounded = bounded_whisper_prompt(&vocab);
+        assert!(bounded.chars().count() <= 500, "len={}", bounded.chars().count());
+        assert!(!bounded.ends_with(','), "should trim trailing comma: {bounded:?}");
+        assert!(!bounded.ends_with(char::is_whitespace), "should trim trailing whitespace: {bounded:?}");
+        // Every included term must be complete (not truncated like "TermNumber3").
+        for part in bounded.split(", ") {
+            assert!(
+                terms.iter().any(|t| t == part),
+                "unexpected truncated token {part:?} in {bounded:?}"
+            );
+        }
+
+        // Word-boundary truncation inside a long multi-word hint straddling 500 chars.
+        let prefix = "Alpha";
+        let words: Vec<&str> = std::iter::repeat("kubernetes").take(60).collect();
+        let multi_word_vocab = format!("{prefix}, {}", words.join(" "));
+        let bounded_words = bounded_whisper_prompt(&multi_word_vocab);
+        assert!(bounded_words.chars().count() <= 500);
+        assert!(
+            bounded_words.ends_with("kubernetes"),
+            "expected clean word boundary, got tail: {:?}",
+            &bounded_words[bounded_words.len().saturating_sub(24)..]
+        );
+
+        // Exact boundary when the 501st char is a separator keeps the 500-char term intact.
+        let exact_500 = "x".repeat(500);
+        let with_next = format!("{exact_500}, extra");
+        assert_eq!(bounded_whisper_prompt(&with_next), exact_500);
+
+        // Single unbroken token > 500 chars (multi-byte Unicode) falls back cleanly to 500 chars.
+        let unbroken = "é".repeat(520);
+        let fallback = bounded_whisper_prompt(&unbroken);
+        assert_eq!(fallback.chars().count(), 500);
+        assert_eq!(fallback, "é".repeat(500));
     }
 
     #[cfg(windows)]

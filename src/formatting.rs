@@ -624,7 +624,7 @@ fn strip_lists(lines: &mut [String]) {
     }
 }
 
-fn has_whole_word_boundaries(text: &str, start: usize, end: usize) -> bool {
+pub(crate) fn has_whole_word_boundaries(text: &str, start: usize, end: usize) -> bool {
     let matched = &text[start..end];
     let Some(first) = matched.chars().next() else {
         return false;
@@ -695,7 +695,23 @@ fn build_exact_vocab_pattern(term: &str) -> String {
     format!("(?i){}", pieces.join(r"[ \t]+"))
 }
 
-fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
+fn starts_sentence_at(text: &str, start: usize) -> bool {
+    let prefix = text[..start].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '“' | '\'' | '‘' | '(' | '[')
+    });
+    prefix.is_empty() || prefix.ends_with(['.', '!', '?', '\n', '\r'])
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
+    apply_vocab_postpass_with_exclusions(text, vocabulary, &[])
+}
+
+pub(crate) fn apply_vocab_postpass_with_exclusions(
+    text: &str,
+    vocabulary: &str,
+    excluded_lowercase_targets: &[String],
+) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || vocabulary.trim().is_empty() {
         return (text.to_owned(), 0);
     }
@@ -703,12 +719,24 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
     if raw_entries.is_empty() {
         return (text.to_owned(), 0);
     }
+    let excluded: std::collections::HashSet<String> = excluded_lowercase_targets
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut entries: Vec<String> = Vec::with_capacity(raw_entries.len());
     let mut seen = std::collections::HashSet::new();
     for entry in raw_entries {
-        if seen.insert(entry.to_lowercase()) {
+        let lower = entry.trim().to_lowercase();
+        if excluded.contains(&lower) {
+            continue;
+        }
+        if seen.insert(lower) {
             entries.push(entry);
         }
+    }
+    if entries.is_empty() {
+        return (text.to_owned(), 0);
     }
 
     let mut backtick_ranges = inline_code_full_ranges(text);
@@ -809,10 +837,19 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
     let mut count = 0u32;
     for (s, e, repl) in chosen {
         out.push_str(&text[pos..s]);
-        if &text[s..e] != repl {
+        let matched = &text[s..e];
+        let effective_repl: std::borrow::Cow<'_, str> = if starts_sentence_at(text, s)
+            && matched.chars().next().is_some_and(char::is_uppercase)
+            && repl.chars().next().is_some_and(char::is_lowercase)
+        {
+            std::borrow::Cow::Owned(capitalize_leading_word(repl))
+        } else {
+            std::borrow::Cow::Borrowed(repl)
+        };
+        if matched != effective_repl.as_ref() {
             count = count.saturating_add(1);
         }
-        out.push_str(repl);
+        out.push_str(effective_repl.as_ref());
         pos = e;
     }
     out.push_str(&text[pos..]);
@@ -3106,6 +3143,15 @@ fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
 
 /// Runs deterministic spoken self-corrections, spoken commands, vocab post-pass, and explicit spoken-list formatting on `raw`.
 pub(crate) fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
+    prepare_dictation_with_exclusions(raw, vocabulary, &[])
+}
+
+/// Same as [`prepare_dictation`], skipping any vocab entries whose trimmed lowercase form is in `excluded_lowercase_targets`.
+pub(crate) fn prepare_dictation_with_exclusions(
+    raw: &str,
+    vocabulary: &str,
+    excluded_lowercase_targets: &[String],
+) -> PreparedDictation {
     let (after_self, self_count) = apply_self_corrections_counted(raw);
     let self_corrected = self_count > 0;
     let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
@@ -3127,7 +3173,8 @@ pub(crate) fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictatio
         };
     }
     let (after_nums, nums_changed) = normalize_spoken_numbers_and_currency(&after_cmds);
-    let (corrected, vocab_fixes) = apply_vocab_postpass(&after_nums, vocabulary);
+    let (corrected, vocab_fixes) =
+        apply_vocab_postpass_with_exclusions(&after_nums, vocabulary, excluded_lowercase_targets);
     let locally_edited = self_corrected || cmds_changed || nums_changed || vocab_fixes > 0;
     let local_list = spoken_list(&corrected, vocabulary);
     let list_formatted = local_list.is_some();
@@ -5037,12 +5084,27 @@ pub(crate) fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
             ranges.push((s, e));
         }
     }
-    ranges
+    ranges.retain(|&(s, e)| s < e);
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+pub(crate) fn range_overlaps_protected(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    start < end && ranges.iter().any(|&(rs, re)| start < re && end > rs)
 }
 
 pub(crate) fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usize) -> bool {
-    is_inside_quotes_or_backticks(text, s, e)
-        || protected.iter().any(|&(rs, re)| s < re && e > rs)
+    is_inside_quotes_or_backticks(text, s, e) || range_overlaps_protected(protected, s, e)
 }
 
 /// Deterministically normalizes spoken currency (`"twenty five dollars"` -> `"$25"`,
@@ -6344,5 +6406,77 @@ mod tests {
                 "expected unquoted contraction in {unquoted_case}"
             );
         }
+    }
+
+    #[test]
+    fn collect_protected_ranges_merges_code_urls_emails_tech_literals() {
+        let sample = "See ```\nhttps://example.com\n``` and `foo_bar` plus https://docs.rs/path and user@example.com and src/main.rs today.";
+        let ranges = collect_protected_ranges(sample);
+        assert!(
+            ranges.windows(2).all(|w| w[0].1 < w[1].0),
+            "expected strictly sorted non-overlapping ranges, got {ranges:?}"
+        );
+        assert_eq!(ranges.len(), 5, "expected 5 merged ranges, got {ranges:?}");
+        for (needle, expect_protected) in [
+            ("https://example.com", true),
+            ("foo_bar", true),
+            ("https://docs.rs/path", true),
+            ("user@example.com", true),
+            ("src/main.rs", true),
+            ("today", false),
+        ] {
+            let s = sample.find(needle).unwrap();
+            let e = s + needle.len();
+            assert_eq!(
+                range_overlaps_protected(&ranges, s, e),
+                expect_protected,
+                "protected check mismatch for {needle:?} in {ranges:?}"
+            );
+        }
+        assert!(!range_overlaps_protected(&ranges, 0, 0));
+    }
+
+    #[test]
+    fn apply_vocab_postpass_preserves_sentence_initial_cap_and_respects_case_sensitive_exclusions() {
+        // Sentence-initial capitalization preserved for lowercase vocab terms across sentence boundaries.
+        let prep = prepare_dictation(
+            "Acme is ready. I use Acme daily!\n\"Acme\" works? (Acme) and [Acme] after.",
+            "acme",
+        );
+        assert_eq!(
+            prep.corrected,
+            "Acme is ready. I use acme daily!\n\"Acme\" works? (Acme) and [acme] after."
+        );
+        assert_eq!(prep.fixes.dictionary, 2);
+
+        // Sentence-initial collapsed hyphenated term still capitalizes first char when matched upper.
+        let (hyphen_out, hyphen_count) =
+            apply_vocab_postpass("Draftr rs works. Use Draftr rs here.", "draftr-rs");
+        assert_eq!(hyphen_out, "Draftr-rs works. Use draftr-rs here.");
+        assert_eq!(hyphen_count, 2);
+
+        // Mixed-case vocab starting uppercase (GitHub) still applies cleanly at sentence start.
+        let (gh_out, gh_count) =
+            apply_vocab_postpass("Github is great. Afterwards. github works.", "GitHub");
+        assert_eq!(gh_out, "GitHub is great. Afterwards. GitHub works.");
+        assert_eq!(gh_count, 2);
+
+        // Case-sensitive dictionary exclusions prevent case-insensitive vocab post-pass overrides.
+        let exclusions = vec!["api".to_owned(), "draftr-rs".to_owned()];
+        let (excluded_out, excluded_count) = apply_vocab_postpass_with_exclusions(
+            "Call the api and github using draftr rs.",
+            "API, GitHub, draftr-rs",
+            &exclusions,
+        );
+        assert_eq!(excluded_out, "Call the api and GitHub using draftr rs.");
+        assert_eq!(excluded_count, 1);
+
+        let prep_excl = prepare_dictation_with_exclusions(
+            "Acme uses api and github.",
+            "acme, API, GitHub",
+            &["api".to_owned()],
+        );
+        assert_eq!(prep_excl.corrected, "Acme uses api and GitHub.");
+        assert_eq!(prep_excl.fixes.dictionary, 1);
     }
 }

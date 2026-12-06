@@ -495,36 +495,31 @@ fn is_apostrophe(c: char) -> bool {
     matches!(c, '\'' | '’')
 }
 
-/// Checks Unicode whole-word boundaries and skips apostrophe contractions (`'t`, `'s`, `don't`, `cat's`).
-fn has_dict_boundaries(text: &str, start: usize, end: usize) -> bool {
+/// Returns `true` when `text[start..end]` sits adjacent to an intra-word apostrophe contraction
+/// (e.g. `'t`, `'s`, `don't`, `cat's`, `don’t`).
+fn is_apostrophe_contraction_boundary(text: &str, start: usize, end: usize) -> bool {
     let before = &text[..start];
     let after = &text[end..];
 
     if let Some(prev) = before.chars().next_back() {
-        if is_word_char(prev) {
-            return false;
-        }
         if is_apostrophe(prev) {
             let before_apos = &before[..before.len() - prev.len_utf8()];
             if before_apos.chars().next_back().is_some_and(is_word_char) {
-                return false;
+                return true;
             }
         }
     }
 
     if let Some(next) = after.chars().next() {
-        if is_word_char(next) {
-            return false;
-        }
         if is_apostrophe(next) {
             let after_apos = &after[next.len_utf8()..];
             if after_apos.chars().next().is_some_and(is_word_char) {
-                return false;
+                return true;
             }
         }
     }
 
-    true
+    false
 }
 
 fn is_sentence_start(text: &str, start: usize) -> bool {
@@ -562,11 +557,13 @@ fn compile_wrong_regex(wrong: &str, case_sensitive: bool) -> Option<Regex> {
 /// Applies deterministic longest-match-first Unicode word-boundary dictionary replacements.
 ///
 /// - Skips vocabulary-hint entries where `wrong` is empty.
-/// - Skips apostrophe contractions (e.g. `'t`, `'s`, `don't`, `cat's`).
+/// - Uses [`crate::formatting::has_whole_word_boundaries`] and skips apostrophe contractions
+///   (e.g. `'t`, `'s`, `don't`, `cat's`).
+/// - Skips protected spans (code blocks/inline code, URLs, emails, and technical literals).
 /// - Preserves sentence-initial capitalization when `!case_sensitive` and `right` is lowercase
 ///   (without internal camelCase brand styling such as `iPhone` or `macOS`).
-/// - Performs a single non-recursive pass and ignores no-op matches where the text already equals
-///   the replacement.
+/// - Performs a single non-recursive pass, reserving already-canonical longer spans so shorter
+///   overlapping rules cannot rewrite them, while ignoring no-op matches for hit counting.
 ///
 /// Returns `(replaced_text, matched_entry_ids, replacement_count)`.
 pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, Vec<u64>, u32) {
@@ -602,8 +599,10 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
             .then_with(|| a.1.id.cmp(&b.1.id))
     });
 
+    let protected = crate::formatting::collect_protected_ranges(text);
     // (start, end, replacement, entry_id)
     let mut chosen: Vec<(usize, usize, String, u64)> = Vec::new();
+    let mut reserved_spans: Vec<(usize, usize)> = Vec::new();
     for &(_, entry) in &active {
         let Some(re) = compile_wrong_regex(&entry.wrong, entry.case_sensitive) else {
             continue;
@@ -612,10 +611,15 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
         let right_has_internal_upper = right.chars().skip(1).any(char::is_uppercase);
         for m in re.find_iter(text) {
             let (start, end) = (m.start(), m.end());
-            if !has_dict_boundaries(text, start, end) {
+            if !crate::formatting::has_whole_word_boundaries(text, start, end)
+                || is_apostrophe_contraction_boundary(text, start, end)
+            {
                 continue;
             }
-            if chosen.iter().any(|&(cs, ce, _, _)| start < ce && end > cs) {
+            if crate::formatting::range_overlaps_protected(&protected, start, end) {
+                continue;
+            }
+            if reserved_spans.iter().any(|&(rs, re)| start < re && end > rs) {
                 continue;
             }
             let matched = &text[start..end];
@@ -629,6 +633,7 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
             } else {
                 right.to_owned()
             };
+            reserved_spans.push((start, end));
             if replacement == matched {
                 continue;
             }
@@ -1044,6 +1049,42 @@ mod tests {
         assert_eq!(out5, "Meet at the Café, not caffeine.");
         assert_eq!(ids5, vec![10]);
         assert_eq!(count5, 1);
+    }
+
+    #[test]
+    fn apply_replacements_skips_protected_spans_and_reserves_longer_rule_span() {
+        let entries = vec![
+            entry(1, "teh", "the", false),
+            entry(2, "new york city", "New York City", false),
+            entry(3, "new york", "NYC", false),
+            entry(4, "c++", "C++", false),
+        ];
+
+        // 1. Protected spans (inline code, fenced code, URLs, emails, technical literals) are untouched,
+        // while ordinary prose occurrences are still replaced.
+        let input = "Fix teh bug in `teh` and https://teh.com/teh or teh@example.com plus src/teh.rs --teh-flag foo_teh_bar.\n```\nteh\n```";
+        let (out, ids, count) = apply_replacements(input, &entries);
+        assert_eq!(
+            out,
+            "Fix the bug in `teh` and https://teh.com/teh or teh@example.com plus src/teh.rs --teh-flag foo_teh_bar.\n```\nteh\n```"
+        );
+        assert_eq!(ids, vec![1]);
+        assert_eq!(count, 1);
+
+        // 2. Already-canonical longer phrase reserves its span (blocking shorter overlapping rules)
+        // without emitting a hit or adding to matched_ids / count.
+        let (out_city, ids_city, count_city) =
+            apply_replacements("I love New York City and new york.", &entries);
+        assert_eq!(out_city, "I love New York City and NYC.");
+        assert_eq!(ids_city, vec![3]);
+        assert_eq!(count_city, 1);
+
+        // 3. Symbol boundaries from formatting::has_whole_word_boundaries prevent matching inside `c+++` or `ac++`.
+        let (out_cpp, ids_cpp, count_cpp) =
+            apply_replacements("Use c++ here, not c+++ or ac++.", &entries);
+        assert_eq!(out_cpp, "Use C++ here, not c+++ or ac++.");
+        assert_eq!(ids_cpp, vec![4]);
+        assert_eq!(count_cpp, 1);
     }
 
     #[test]

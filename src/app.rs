@@ -6425,6 +6425,29 @@ impl DraftrApp {
                         self.voice_profile_dirty = true;
                     }
                 }
+                UiEvent::SnippetsUsed(triggers) => {
+                    for trig in &triggers {
+                        if let Some(sn) = self
+                            .settings
+                            .snippets
+                            .iter_mut()
+                            .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
+                        {
+                            sn.use_count = sn.use_count.saturating_add(1);
+                        }
+                        if let Some(sn) = self
+                            .saved
+                            .snippets
+                            .iter_mut()
+                            .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
+                        {
+                            sn.use_count = sn.use_count.saturating_add(1);
+                        }
+                    }
+                    if !triggers.is_empty() {
+                        self.insights_dirty = true;
+                    }
+                }
                 UiEvent::LabProjectScanned {
                     path,
                     generation,
@@ -18458,5 +18481,33 @@ mod close_policy_tests {
         assert_eq!(cl_snip.status("dict_or_snippet"), MilestoneStatus::Done);
 
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn snippets_used_event_updates_settings_saved_and_insights_dirty() {
+        use crate::engine::UiEvent;
+        use crate::snippets::SnippetFormat;
+
+        let path = test_profile("snippets-used-event");
+        let mut app = make_test_app(&path);
+        crate::snippets::add_snippet(
+            &mut app.settings.snippets,
+            "my sig",
+            "Best, Cam",
+            "",
+            SnippetFormat::Plain,
+        )
+        .unwrap();
+        app.saved = app.settings.clone();
+        app.insights_dirty = false;
+
+        app.core.emit(UiEvent::SnippetsUsed(vec!["MY SIG".into()]));
+        app.drain_events();
+
+        assert_eq!(app.settings.snippets[0].use_count, 1);
+        assert_eq!(app.saved.snippets[0].use_count, 1);
+        assert!(app.insights_dirty);
+
+        remove_test_profile(&path);
     }
 }

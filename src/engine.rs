@@ -125,7 +125,10 @@ pub enum Cmd {
     /// Rebuild the bounded Vibe Coding workspace file & symbol index asynchronously.
     RefreshVibeIndex,
     /// Record post-paste edit `(wrong, right)` candidates into the Dictionary auto-learn inbox.
-    AddAutoLearnCandidates(Vec<(String, String)>),
+    AddAutoLearnCandidates {
+        app_name: String,
+        candidates: Vec<(String, String)>,
+    },
 }
 
 pub enum UiEvent {
@@ -143,6 +146,7 @@ pub enum UiEvent {
     AssistantReply(AssistantReply),
     ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
     DictionaryUpdated,
+    SnippetsUsed(Vec<String>),
     LabProjectScanned {
         path: String,
         generation: u64,
@@ -1769,12 +1773,39 @@ fn uses_builtin_local_ai_with(
     }
 }
 
+fn case_sensitive_vocab_exclusions(
+    dict_entries: &[crate::dictionary::DictionaryEntry],
+) -> Vec<String> {
+    let mut out: Vec<String> = dict_entries
+        .iter()
+        .filter(|e| e.case_sensitive)
+        .map(|e| e.right.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn load_effective_vocab_for_core(core: &Core, base_vocab: &str) -> String {
+    if core.preview {
+        return base_vocab.to_owned();
+    }
+    let dict_store = {
+        let _io = core.dictionary_io.lock().unwrap();
+        crate::dictionary::load().0
+    };
+    merge_effective_vocab(base_vocab, &dict_store.entries)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn preclean_worker(
     core: Arc<Core>,
     gen: u64,
     settings: Settings,
     tone: crate::app_tone::TonePreset,
     effective_vocab: String,
+    exclusions: Vec<String>,
     run_chunks: bool,
 ) {
     struct PrecleanGuard {
@@ -1843,9 +1874,14 @@ fn preclean_worker(
         let outcome = if !ends_sentence(&raw) || has_cross_chunk_command(&raw) {
             PieceClean::Skipped
         } else {
-            match clean_transcript_outcome_with_vocab(&settings, &raw, tone, &effective_vocab, |text| {
-                clean_dictation_resolved(&settings, text, tone, None, &effective_vocab)
-            }) {
+            match clean_transcript_outcome_with_exclusions(
+                &settings,
+                &raw,
+                tone,
+                &effective_vocab,
+                &exclusions,
+                |text| clean_dictation_resolved(&settings, text, tone, None, &effective_vocab),
+            ) {
                 TranscriptResult::Discarded => PieceClean::Skipped,
                 TranscriptResult::Deliver { cleaned, note } if note.is_empty() => {
                     PieceClean::Done(cleaned, note)
@@ -1873,7 +1909,14 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
     const MIN_AUDIO: usize = SR;
     const MIN_NEW: usize = SR / 2;
     const BASE_S: f32 = 0.85;
-    let vocab = core.settings().vocab;
+    let vocab = {
+        let cache = core.live_cache.0.lock().unwrap();
+        if cache.gen == gen {
+            cache.vocab.clone()
+        } else {
+            load_effective_vocab_for_core(&core, &core.settings().vocab)
+        }
+    };
     let silence_rms = audio::silence_rms(quiet_mode);
     let mut committed_raws: Vec<String> = Vec::new();
     let mut committed_upto = 0usize;
@@ -3302,59 +3345,74 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let to_workspace = s.effective_destination() == Destination::Workspace;
                         let is_ours = target.is_some_and(Target::is_ours);
                         let app_name = target.and_then(Target::app_name);
-                        let (preclean_tone, preclean_vocab, run_preclean_chunks) =
-                            if !core.preview && s.cleanup {
-                                let (browser_title, tone, tone_source) =
-                                    resolve_finish_browser_title_and_tone(
-                                        &s,
-                                        to_workspace,
-                                        is_ours,
-                                        app_name.as_deref(),
-                                        || target.and_then(Target::browser_tone_title),
-                                    );
+                        let (preclean_tone, preclean_vocab, preclean_exclusions, run_preclean_chunks) =
+                            if !core.preview {
                                 let (dict_store, _) = {
                                     let _io = core.dictionary_io.lock().unwrap();
                                     crate::dictionary::load()
                                 };
-                                let (style_store, transform_store) = if s.dictation_only {
-                                    (None, None)
+                                let effective_vocab =
+                                    merge_effective_vocab(&s.vocab, &dict_store.entries);
+                                let exclusions =
+                                    case_sensitive_vocab_exclusions(&dict_store.entries);
+                                if s.cleanup {
+                                    let (browser_title, tone, tone_source) =
+                                        resolve_finish_browser_title_and_tone(
+                                            &s,
+                                            to_workspace,
+                                            is_ours,
+                                            app_name.as_deref(),
+                                            || target.and_then(Target::browser_tone_title),
+                                        );
+                                    let (style_store, transform_store) = if s.dictation_only {
+                                        (None, None)
+                                    } else {
+                                        (
+                                            Some(crate::style_profile::load_style_profile()),
+                                            Some(crate::transforms::load_transforms()),
+                                        )
+                                    };
+                                    let dict_has_rules = dict_store
+                                        .entries
+                                        .iter()
+                                        .any(|e| !e.wrong.trim().is_empty());
+                                    let auto_recipe_active = !to_workspace
+                                        && !s.dictation_only
+                                        && app_name.as_deref().is_some_and(|app| {
+                                            transform_store
+                                                .as_ref()
+                                                .and_then(|store| store.match_auto_apply(app))
+                                                .is_some()
+                                        });
+                                    let policy = resolve_writing_policy(
+                                        &s,
+                                        to_workspace,
+                                        app_name.as_deref(),
+                                        browser_title.as_deref(),
+                                        tone,
+                                        tone_source,
+                                        (!s.dictation_only).then_some(style_store.as_ref()).flatten(),
+                                    );
+                                    let run_chunks = preclean_chunk_eligible(
+                                        &s,
+                                        dict_has_rules,
+                                        auto_recipe_active,
+                                        policy.style_prompt_block.is_some(),
+                                    );
+                                    (policy.effective_tone, effective_vocab, exclusions, run_chunks)
                                 } else {
                                     (
-                                        Some(crate::style_profile::load_style_profile()),
-                                        Some(crate::transforms::load_transforms()),
+                                        crate::app_tone::TonePreset::Default,
+                                        effective_vocab,
+                                        exclusions,
+                                        false,
                                     )
-                                };
-                                let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
-                                let dict_has_rules =
-                                    dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
-                                let auto_recipe_active = !to_workspace
-                                    && !s.dictation_only
-                                    && app_name.as_deref().is_some_and(|app| {
-                                        transform_store
-                                            .as_ref()
-                                            .and_then(|store| store.match_auto_apply(app))
-                                            .is_some()
-                                    });
-                                let policy = resolve_writing_policy(
-                                    &s,
-                                    to_workspace,
-                                    app_name.as_deref(),
-                                    browser_title.as_deref(),
-                                    tone,
-                                    tone_source,
-                                    (!s.dictation_only).then_some(style_store.as_ref()).flatten(),
-                                );
-                                let run_chunks = preclean_chunk_eligible(
-                                    &s,
-                                    dict_has_rules,
-                                    auto_recipe_active,
-                                    policy.style_prompt_block.is_some(),
-                                );
-                                (policy.effective_tone, effective_vocab, run_chunks)
+                                }
                             } else {
                                 (
                                     crate::app_tone::TonePreset::Default,
                                     s.vocab.clone(),
+                                    Vec::new(),
                                     false,
                                 )
                             };
@@ -3413,6 +3471,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             s,
                                             preclean_tone,
                                             preclean_vocab,
+                                            preclean_exclusions,
                                             run_preclean_chunks,
                                         )
                                     })
@@ -3528,10 +3587,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.rec_gen
                         };
                         {
+                            let effective_vocab = load_effective_vocab_for_core(&core, &s.vocab);
                             let (lock, cvar) = &core.live_cache;
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
-                                vocab: s.vocab.clone(),
+                                vocab: effective_vocab,
                                 speech_language: s.speech_language.clone(),
                                 quiet_mode: s.quiet_mode,
                                 ..LiveCache::default()
@@ -3720,10 +3780,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.rec_gen
                         };
                         {
+                            let effective_vocab = load_effective_vocab_for_core(&core, &s.vocab);
                             let (lock, cvar) = &core.live_cache;
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
-                                vocab: s.vocab.clone(),
+                                vocab: effective_vocab,
                                 speech_language: s.speech_language.clone(),
                                 quiet_mode: s.quiet_mode,
                                 ..LiveCache::default()
@@ -4657,30 +4718,14 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             Cmd::RefreshVibeIndex => {
                 spawn_vibe_index_refresh(&core);
             }
-            Cmd::AddAutoLearnCandidates(candidates) => {
+            Cmd::AddAutoLearnCandidates { app_name, candidates } => {
                 if !core.preview && !candidates.is_empty() && core.settings().auto_learn_edits {
-                    let app_name = core
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .last_target
-                        .filter(|t| !t.is_ours())
-                        .and_then(Target::app_name)
-                        .unwrap_or_default();
-                    let now_unix = storage::now_unix();
-                    let _io = core.dictionary_io.lock().unwrap();
-                    if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
-                        if let Ok(mut store) = crate::dictionary::load_from_strict(
-                            &crate::dictionary::dictionary_path(),
-                        ) {
-                            for (wrong, right) in candidates {
-                                store.record_suggestion(&wrong, &right, &app_name, now_unix);
-                            }
-                            if crate::dictionary::save(&store).is_ok() {
-                                core.emit(UiEvent::DictionaryUpdated);
-                            }
-                        }
-                    }
+                    record_autolearn_candidates_in(
+                        &core,
+                        &app_name,
+                        &candidates,
+                        &crate::dictionary::dictionary_path(),
+                    );
                 }
             }
         }
@@ -4908,7 +4953,7 @@ enum PipelineOutcome {
         /// (propagated for downstream `CF_HTML` clipboard delivery).
         rich_html: Option<String>,
         matched_dict_ids: Vec<u64>,
-        matched_snippet_indices: Vec<usize>,
+        matched_snippet_triggers: Vec<String>,
         matched_transform_id: Option<String>,
     },
 }
@@ -5441,12 +5486,18 @@ fn run_dictation_pipeline_with(
     clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
     run_auto_transform: impl FnOnce(&crate::transforms::TransformRecipe, &str, &str) -> crate::transforms::TransformResult,
 ) -> PipelineOutcome {
+    // 1. Deterministic dictionary replacement postpass (runs before standalone snippet fast-path, preparation & LLM cleanup).
+    let (after_dict, matched_dict_ids, dict_count) =
+        crate::dictionary::apply_replacements(raw, dict_entries);
+    let effective_vocab = merge_effective_vocab(&settings.vocab, dict_entries);
+    let exclusions = case_sensitive_vocab_exclusions(dict_entries);
+
     let mut fetched_clip = false;
     let mut loaded_clip: Option<String> = None;
-    // 1. Standalone snippet fast-path (supports dynamic variables + RichHtml + use_count).
+    // 2. Standalone snippet fast-path (supports dynamic variables + RichHtml + use_count).
     if !settings.snippets.is_empty() {
         let standalone_res = expand_with_lazy_clipboard(
-            raw,
+            &after_dict,
             &settings.snippets,
             snippet_ctx,
             &mut fetched_clip,
@@ -5458,24 +5509,24 @@ fn run_dictation_pipeline_with(
                 cleaned: standalone_res.text,
                 note: String::new(),
                 fixes: FixCounts {
+                    dictionary: dict_count,
                     snippets: standalone_res.count,
                     ..Default::default()
                 },
                 rich_html: standalone_res.html,
-                matched_dict_ids: Vec::new(),
-                matched_snippet_indices: standalone_res.matched_indices,
+                matched_dict_ids,
+                matched_snippet_triggers: standalone_res.matched_triggers,
                 matched_transform_id: None,
             };
         }
     }
 
-    // 2. Deterministic dictionary replacement postpass (runs before preparation & LLM cleanup).
-    let (after_dict, matched_dict_ids, dict_count) =
-        crate::dictionary::apply_replacements(raw, dict_entries);
-    let effective_vocab = merge_effective_vocab(&settings.vocab, dict_entries);
-
     // 3. Prepare dictation (self-corrections, spoken commands, spoken lists).
-    let mut prepared = crate::formatting::prepare_dictation(&after_dict, &effective_vocab);
+    let mut prepared = crate::formatting::prepare_dictation_with_exclusions(
+        &after_dict,
+        &effective_vocab,
+        &exclusions,
+    );
     if prepared.discarded {
         return PipelineOutcome::Discarded;
     }
@@ -5666,7 +5717,7 @@ fn run_dictation_pipeline_with(
 
     // 8. Inline snippet expansion with live SnippetContext (app_name + pre-paste clipboard).
     let mut rich_html: Option<String> = None;
-    let mut matched_snippet_indices: Vec<usize> = Vec::new();
+    let mut matched_snippet_triggers: Vec<String> = Vec::new();
     if !settings.snippets.is_empty() {
         let snip_res = expand_with_lazy_clipboard(
             &current_text,
@@ -5680,7 +5731,7 @@ fn run_dictation_pipeline_with(
             current_text = snip_res.text;
             fixes.snippets = fixes.snippets.saturating_add(snip_res.count);
             rich_html = snip_res.html;
-            matched_snippet_indices = snip_res.matched_indices;
+            matched_snippet_triggers = snip_res.matched_triggers;
         }
     }
 
@@ -5696,7 +5747,7 @@ fn run_dictation_pipeline_with(
         fixes,
         rich_html,
         matched_dict_ids,
-        matched_snippet_indices,
+        matched_snippet_triggers,
         matched_transform_id,
     }
 }
@@ -5733,6 +5784,7 @@ fn clean_transcript_outcome(
     clean_transcript_outcome_with_vocab(settings, raw, tone, &settings.vocab, clean)
 }
 
+#[cfg(test)]
 fn clean_transcript_outcome_with_vocab(
     settings: &Settings,
     raw: &str,
@@ -5740,7 +5792,18 @@ fn clean_transcript_outcome_with_vocab(
     vocab: &str,
     clean: impl FnOnce(&str) -> Result<String, String>,
 ) -> TranscriptResult {
-    let prepared = crate::formatting::prepare_dictation(raw, vocab);
+    clean_transcript_outcome_with_exclusions(settings, raw, tone, vocab, &[], clean)
+}
+
+fn clean_transcript_outcome_with_exclusions(
+    settings: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    vocab: &str,
+    exclusions: &[String],
+    clean: impl FnOnce(&str) -> Result<String, String>,
+) -> TranscriptResult {
+    let prepared = crate::formatting::prepare_dictation_with_exclusions(raw, vocab, exclusions);
     if prepared.discarded {
         return TranscriptResult::Discarded;
     }
@@ -5881,7 +5944,7 @@ fn apply_dictation_outcome(
             fixes: FixCounts::default(),
             rich_html: None,
             matched_dict_ids: Vec::new(),
-            matched_snippet_indices: Vec::new(),
+            matched_snippet_triggers: Vec::new(),
             matched_transform_id: None,
         },
     };
@@ -6138,6 +6201,7 @@ fn assemble_precleaned(
     )
 }
 
+#[cfg(test)]
 fn assemble_precleaned_with_tone(
     settings: &Settings,
     raw: &str,
@@ -6147,7 +6211,30 @@ fn assemble_precleaned_with_tone(
     vocab: &str,
     clean_tail: impl FnOnce(&str) -> Result<String, String>,
 ) -> Option<(String, String)> {
-    let prepared = crate::formatting::prepare_dictation(raw, vocab);
+    assemble_precleaned_with_exclusions(
+        settings,
+        raw,
+        committed,
+        tail_raw,
+        tone,
+        vocab,
+        &[],
+        clean_tail,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_precleaned_with_exclusions(
+    settings: &Settings,
+    raw: &str,
+    committed: &[CommittedPiece],
+    tail_raw: &str,
+    tone: crate::app_tone::TonePreset,
+    vocab: &str,
+    exclusions: &[String],
+    clean_tail: impl FnOnce(&str) -> Result<String, String>,
+) -> Option<(String, String)> {
+    let prepared = crate::formatting::prepare_dictation_with_exclusions(raw, vocab, exclusions);
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
@@ -6179,8 +6266,14 @@ fn assemble_precleaned_with_tone(
     let tail_part = if tail_raw.is_empty() {
         String::new()
     } else {
-        let (tail_cleaned, tail_note) =
-            match clean_transcript_outcome_with_vocab(settings, tail_raw, tone, vocab, clean_tail) {
+        let (tail_cleaned, tail_note) = match clean_transcript_outcome_with_exclusions(
+            settings,
+            tail_raw,
+            tone,
+            vocab,
+            exclusions,
+            clean_tail,
+        ) {
                 TranscriptResult::Discarded => return None,
                 TranscriptResult::Deliver { cleaned, note } => (cleaned, note),
             };
@@ -6595,10 +6688,61 @@ fn process_assistant_streaming(
     }
 }
 
+fn should_spawn_autolearn_observer(
+    auto_learn_edits: bool,
+    is_ours: bool,
+    snippets_used: bool,
+    app_name: &str,
+) -> bool {
+    auto_learn_edits
+        && !is_ours
+        && !snippets_used
+        && !crate::winput::is_autolearn_denylisted_exe(app_name)
+}
+
+fn record_autolearn_candidates_in(
+    core: &Core,
+    app_name: &str,
+    candidates: &[(String, String)],
+    dict_path: &std::path::Path,
+) {
+    if candidates.is_empty() || crate::winput::is_autolearn_denylisted_exe(app_name) {
+        return;
+    }
+    let now_unix = storage::now_unix();
+    let _io = core.dictionary_io.lock().unwrap();
+    if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+        if let Ok(mut store) = crate::dictionary::load_from_strict(dict_path) {
+            for (wrong, right) in candidates {
+                store.record_suggestion(wrong, right, app_name, now_unix);
+            }
+            if crate::dictionary::save_to(dict_path, &store).is_ok() {
+                core.emit(UiEvent::DictionaryUpdated);
+            }
+        }
+    }
+}
+
 fn record_pipeline_side_effects(core: &Core, outcome: &PipelineOutcome) {
+    let settings_path = (!core.preview).then(|| storage::data_dir().join("settings.json"));
+    let dict_path = (!core.preview).then(crate::dictionary::dictionary_path);
+    record_pipeline_side_effects_in(
+        core,
+        outcome,
+        settings_path.as_deref(),
+        dict_path.as_deref(),
+    );
+}
+
+fn record_pipeline_side_effects_in(
+    core: &Core,
+    outcome: &PipelineOutcome,
+    settings_path: Option<&std::path::Path>,
+    dict_path: Option<&std::path::Path>,
+) {
     let PipelineOutcome::Deliver {
         matched_dict_ids,
-        matched_snippet_indices,
+        matched_snippet_triggers,
         matched_transform_id,
         ..
     } = outcome
@@ -6606,55 +6750,58 @@ fn record_pipeline_side_effects(core: &Core, outcome: &PipelineOutcome) {
         return;
     };
 
-    let matched_triggers: Vec<String> = if !matched_snippet_indices.is_empty() {
-        let mut s = core.settings.lock().unwrap();
-        let mut triggers = Vec::with_capacity(matched_snippet_indices.len());
-        for &idx in matched_snippet_indices {
-            if let Some(sn) = s.snippets.get_mut(idx) {
-                sn.use_count = sn.use_count.saturating_add(1);
-                triggers.push(sn.trigger.clone());
+    if !matched_snippet_triggers.is_empty() {
+        if let Some(s_path) = settings_path {
+            if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+                if let Ok(mut disk_settings) = storage::load_settings_from_strict(s_path) {
+                    let mut changed = false;
+                    for trig in matched_snippet_triggers {
+                        if let Some(sn) = disk_settings
+                            .snippets
+                            .iter_mut()
+                            .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
+                        {
+                            sn.use_count = sn.use_count.saturating_add(1);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&disk_settings) {
+                            let _ = storage::atomic_write(s_path, &bytes);
+                        }
+                    }
+                }
             }
         }
-        triggers
-    } else {
-        Vec::new()
-    };
+
+        {
+            let mut s = core.settings.lock().unwrap();
+            for trig in matched_snippet_triggers {
+                if let Some(sn) = s
+                    .snippets
+                    .iter_mut()
+                    .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
+                {
+                    sn.use_count = sn.use_count.saturating_add(1);
+                }
+            }
+        }
+        core.emit(UiEvent::SnippetsUsed(matched_snippet_triggers.clone()));
+    }
 
     if core.preview {
         return;
     }
 
-    if !matched_triggers.is_empty() {
-        if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
-            let settings_path = storage::data_dir().join("settings.json");
-            if let Ok(mut disk_settings) = storage::load_settings_from_strict(&settings_path) {
-                let mut changed = false;
-                for trig in &matched_triggers {
-                    if let Some(sn) = disk_settings
-                        .snippets
-                        .iter_mut()
-                        .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
-                    {
-                        sn.use_count = sn.use_count.saturating_add(1);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let _ = storage::save_settings_checked(&disk_settings);
-                }
-            }
-        }
-    }
-
     if !matched_dict_ids.is_empty() {
-        let _io = core.dictionary_io.lock().unwrap();
-        if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
-            if let Ok(mut store) =
-                crate::dictionary::load_from_strict(&crate::dictionary::dictionary_path())
-            {
-                store.record_hits(matched_dict_ids);
-                if crate::dictionary::save(&store).is_ok() {
-                    core.emit(UiEvent::DictionaryUpdated);
+        if let Some(d_path) = dict_path {
+            let _io = core.dictionary_io.lock().unwrap();
+            if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+                if let Ok(mut store) = crate::dictionary::load_from_strict(d_path) {
+                    store.record_hits(matched_dict_ids);
+                    if crate::dictionary::save_to(d_path, &store).is_ok() {
+                        core.emit(UiEvent::DictionaryUpdated);
+                    }
                 }
             }
         }
@@ -6679,6 +6826,10 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     };
     let allow_ctrl_v = job.allow_ctrl_v;
     let auto_learn_edits = !core.preview && core.settings().auto_learn_edits;
+    let snippets_used = match &job.outcome {
+        PipelineOutcome::Deliver { fixes, .. } => fixes.snippets > 0,
+        PipelineOutcome::Discarded => false,
+    };
     let final_target = if matches!(job.outcome, PipelineOutcome::Discarded)
         || core.preview
         || job.capture.in_app
@@ -6721,25 +6872,32 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
             } else {
                 crate::winput::deliver_dictation(&spoken, target, allow_ctrl_v, restore_clipboard)
             };
-            if auto_learn_edits {
-                if let (Ok(crate::winput::Delivery::Confirmed), Some(t)) = (&result, target) {
-                    if !t.is_ours() {
-                        let existing_entries = {
-                            let _io = core.dictionary_io.lock().unwrap();
-                            crate::dictionary::load().0.entries
-                        };
-                        let tx_cb = tx.clone();
-                        crate::winput::spawn_post_paste_edit_observer(
-                            t,
-                            text.to_owned(),
-                            existing_entries,
-                            move |candidates| {
-                                if !candidates.is_empty() {
-                                    let _ = tx_cb.send(Cmd::AddAutoLearnCandidates(candidates));
-                                }
-                            },
-                        );
-                    }
+            if let (Ok(crate::winput::Delivery::Confirmed), Some(t)) = (&result, target) {
+                let app_name = t.app_name().unwrap_or_default();
+                if should_spawn_autolearn_observer(
+                    auto_learn_edits,
+                    t.is_ours(),
+                    snippets_used,
+                    &app_name,
+                ) {
+                    let existing_entries = {
+                        let _io = core.dictionary_io.lock().unwrap();
+                        crate::dictionary::load().0.entries
+                    };
+                    let tx_cb = tx.clone();
+                    crate::winput::spawn_post_paste_edit_observer(
+                        t,
+                        text.to_owned(),
+                        existing_entries,
+                        move |candidates| {
+                            if !candidates.is_empty() {
+                                let _ = tx_cb.send(Cmd::AddAutoLearnCandidates {
+                                    app_name: app_name.clone(),
+                                    candidates,
+                                });
+                            }
+                        },
+                    );
                 }
             }
             result
@@ -6795,6 +6953,15 @@ fn process_dictation_into_delivery(
         core.set_outcome("No speech heard", 3.0);
         return None;
     }
+    let dict_store = if core.preview {
+        crate::dictionary::DictionaryStore::default()
+    } else {
+        let _io = core.dictionary_io.lock().unwrap();
+        crate::dictionary::load().0
+    };
+    let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
+    let exclusions = case_sensitive_vocab_exclusions(&dict_store.entries);
+
     core.set_status(format!("Recognising {secs:.1} s of speech…"));
     set_live_note_for_gen(core, gen, "Finishing");
     let t0 = Instant::now();
@@ -6836,12 +7003,12 @@ fn process_dictation_into_delivery(
             &samples,
             &cache_snapshot,
             gen,
-            &s.vocab,
+            &effective_vocab,
             &s.speech_language,
             silence_rms,
             can_reuse_engine,
             |slice| match g.as_mut() {
-                Some(e) => e.transcribe(slice, &s.vocab),
+                Some(e) => e.transcribe(slice, &effective_vocab),
                 None => Err("the speech engine isn't loaded".into()),
             },
         )
@@ -6873,24 +7040,13 @@ fn process_dictation_into_delivery(
         || target.and_then(Target::browser_tone_title),
     );
 
-    let (dict_store, style_store, transform_store) = if core.preview {
-        (
-            crate::dictionary::DictionaryStore::default(),
-            None,
-            None,
-        )
+    let (style_store, transform_store) = if core.preview || s.dictation_only {
+        (None, None)
     } else {
-        let (ds, _) = {
-            let _io = core.dictionary_io.lock().unwrap();
-            crate::dictionary::load()
-        };
-        if s.dictation_only {
-            (ds, None, None)
-        } else {
-            let ss = crate::style_profile::load_style_profile();
-            let ts = crate::transforms::load_transforms();
-            (ds, Some(ss), Some(ts))
-        }
+        (
+            Some(crate::style_profile::load_style_profile()),
+            Some(crate::transforms::load_transforms()),
+        )
     };
 
     let vibe_index = if s.effective_vibe_coding() {
@@ -6905,7 +7061,6 @@ fn process_dictation_into_delivery(
         now_local: None,
     };
 
-    let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
     let auto_recipe_active = !to_workspace
         && !s.dictation_only
         && app_name.as_deref().is_some_and(|app| {
@@ -6926,7 +7081,8 @@ fn process_dictation_into_delivery(
 
     let mut precleaned_result = None;
     let dict_has_rules = dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
-    let prepared_check = crate::formatting::prepare_dictation(&raw, &effective_vocab);
+    let prepared_check =
+        crate::formatting::prepare_dictation_with_exclusions(&raw, &effective_vocab, &exclusions);
     if should_wait_for_preclean(
         &s,
         &prepared_check,
@@ -6980,13 +7136,14 @@ fn process_dictation_into_delivery(
         };
         abandon_live_cache(core, gen);
         if let Some(pieces) = committed_pieces {
-            precleaned_result = assemble_precleaned_with_tone(
+            precleaned_result = assemble_precleaned_with_exclusions(
                 &s,
                 &raw,
                 &pieces,
                 &transcript.tail_raw,
                 policy.effective_tone,
                 &effective_vocab,
+                &exclusions,
                 |text| {
                     core.set_status("Formatting…");
                     set_live_note_for_gen(core, gen, "Formatting");
@@ -10165,7 +10322,7 @@ mod tests {
                 fixes,
                 rich_html,
                 matched_dict_ids,
-                matched_snippet_indices,
+                matched_snippet_triggers,
                 ..
             } => {
                 assert_eq!(
@@ -10173,7 +10330,7 @@ mod tests {
                     "Check Wispr @src/main.rs for FixCounts and **[Docs](https://example.com)** on Cursor (v2)."
                 );
                 assert_eq!(matched_dict_ids, vec![wispr_id]);
-                assert_eq!(matched_snippet_indices, vec![0]);
+                assert_eq!(matched_snippet_triggers, vec!["my link".to_owned()]);
                 assert_eq!(fixes.fillers, 1, "expected 1 vocal filler removed");
                 assert_eq!(fixes.dictionary, 3, "1 dictionary + 2 vibe-code fixes");
                 assert_eq!(fixes.snippets, 1, "expected 1 snippet expanded");
@@ -12122,7 +12279,7 @@ mod tests {
             fixes: FixCounts::default(),
             rich_html: Some("<strong>Best</strong>, Cam".into()),
             matched_dict_ids: Vec::new(),
-            matched_snippet_indices: Vec::new(),
+            matched_snippet_triggers: Vec::new(),
             matched_transform_id: None,
         };
         let mut delivered_html: Option<String> = None;
@@ -12161,7 +12318,7 @@ mod tests {
             fixes: FixCounts::default(),
             rich_html: Some("<strong>Best</strong>, Cam".into()),
             matched_dict_ids: Vec::new(),
-            matched_snippet_indices: Vec::new(),
+            matched_snippet_triggers: Vec::new(),
             matched_transform_id: None,
         };
         let mut copy_called = false;
@@ -12188,5 +12345,296 @@ mod tests {
         );
         assert_eq!(kept_outcome.as_deref(), Some("kept in Draftr"));
         assert!(!copy_called);
+    }
+
+    #[test]
+    fn dict_replacement_runs_before_standalone_snippet_fastpath() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::snippets::{SnippetFormat, SnippetContext};
+
+        let mut dict_store = DictionaryStore::default();
+        let rule_id = dict_store
+            .add_entry("syg", "sig", false, DictSource::Manual)
+            .unwrap();
+        // Case-sensitive rule whose target ("api") must NOT be overwritten by settings.vocab ("API").
+        let cs_id = dict_store
+            .add_entry("my api", "api", true, DictSource::Manual)
+            .unwrap();
+
+        let mut settings = Settings {
+            cleanup: false,
+            vocab: "API".into(),
+            ..Settings::default()
+        };
+        crate::snippets::add_snippet(
+            &mut settings.snippets,
+            "sig",
+            "Best, **Cam**",
+            "",
+            SnippetFormat::RichHtml,
+        )
+        .unwrap();
+
+        // 1. Dictionary replacement ("syg." -> "sig.") triggers standalone snippet fast-path and preserves dict hits.
+        let outcome = run_dictation_pipeline(
+            &settings,
+            "syg.",
+            crate::app_tone::TonePreset::Default,
+            Some("notepad.exe"),
+            None,
+            false,
+            &dict_store.entries,
+            None,
+            None,
+            None,
+            Some(&SnippetContext::default()),
+            None,
+            |_, _, _| panic!("standalone snippet fast-path must not invoke LLM cleanup"),
+            crate::transforms::run_tier0_fallback,
+        );
+        match outcome {
+            PipelineOutcome::Deliver {
+                cleaned,
+                fixes,
+                rich_html,
+                matched_dict_ids,
+                matched_snippet_triggers,
+                ..
+            } => {
+                assert_eq!(cleaned, "Best, **Cam**");
+                assert_eq!(fixes.dictionary, 1);
+                assert_eq!(fixes.snippets, 1);
+                assert_eq!(matched_dict_ids, vec![rule_id]);
+                assert_eq!(matched_snippet_triggers, vec!["sig".to_owned()]);
+                assert_eq!(rich_html.as_deref(), Some("Best, <strong>Cam</strong>"));
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 2. Non-standalone path honors case_sensitive dictionary targets over settings.vocab ("API").
+        let cs_outcome = run_dictation_pipeline(
+            &settings,
+            "Call my api now.",
+            crate::app_tone::TonePreset::Default,
+            Some("notepad.exe"),
+            None,
+            false,
+            &dict_store.entries,
+            None,
+            None,
+            None,
+            Some(&SnippetContext::default()),
+            None,
+            |_, _, _| Err("offline".into()),
+            crate::transforms::run_tier0_fallback,
+        );
+        match cs_outcome {
+            PipelineOutcome::Deliver {
+                cleaned,
+                fixes,
+                matched_dict_ids,
+                ..
+            } => {
+                assert_eq!(cleaned, "Call api now.");
+                assert_eq!(matched_dict_ids, vec![cs_id]);
+                assert_eq!(fixes.dictionary, 1);
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn snippet_use_count_persists_by_trigger_and_emits_snippets_used() {
+        use crate::snippets::SnippetFormat;
+
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-snippet-usecount-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+
+        // Disk settings has two snippets with "my sig" at index 1.
+        let mut disk_settings = Settings::default();
+        crate::snippets::add_snippet(
+            &mut disk_settings.snippets,
+            "alpha",
+            "Alpha body",
+            "",
+            SnippetFormat::Plain,
+        )
+        .unwrap();
+        crate::snippets::add_snippet(
+            &mut disk_settings.snippets,
+            "my sig",
+            "Best, Cam",
+            "",
+            SnippetFormat::Plain,
+        )
+        .unwrap();
+        std::fs::write(&settings_path, serde_json::to_vec_pretty(&disk_settings).unwrap()).unwrap();
+
+        // Core settings has "my sig" at index 0 (different index from disk).
+        let mut core_settings = Settings::default();
+        crate::snippets::add_snippet(
+            &mut core_settings.snippets,
+            "my sig",
+            "Best, Cam",
+            "",
+            SnippetFormat::Plain,
+        )
+        .unwrap();
+        let (core, rx) = Core::new(core_settings, true);
+
+        let outcome = PipelineOutcome::Deliver {
+            cleaned: "Best, Cam".into(),
+            note: String::new(),
+            fixes: FixCounts {
+                snippets: 1,
+                ..Default::default()
+            },
+            rich_html: None,
+            matched_dict_ids: Vec::new(),
+            matched_snippet_triggers: vec!["My Sig".into()],
+            matched_transform_id: None,
+        };
+        record_pipeline_side_effects_in(&core, &outcome, Some(&settings_path), None);
+
+        let persisted = crate::storage::load_settings_from_strict(&settings_path).unwrap();
+        assert_eq!(persisted.snippets[0].use_count, 0);
+        assert_eq!(persisted.snippets[1].use_count, 1);
+        assert_eq!(core.settings.lock().unwrap().snippets[0].use_count, 1);
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, UiEvent::SnippetsUsed(v) if v == &vec!["My Sig".to_owned()])));
+
+        // Corrupt settings.json must fail closed without overwriting.
+        std::fs::write(&settings_path, "{corrupt settings").unwrap();
+        record_pipeline_side_effects_in(&core, &outcome, Some(&settings_path), None);
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{corrupt settings");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_cache_and_incremental_transcript_use_effective_vocab() {
+        use crate::dictionary::{DictSource, DictionaryEntry};
+
+        let entries = vec![
+            DictionaryEntry {
+                id: 1,
+                wrong: "kuber".into(),
+                right: "Kubernetes".into(),
+                source: DictSource::Manual,
+                ..Default::default()
+            },
+            DictionaryEntry {
+                id: 2,
+                wrong: "".into(),
+                right: "Alpha, Beta".into(),
+                source: DictSource::Manual,
+                ..Default::default()
+            },
+        ];
+        let base_vocab = "Rust";
+        let effective_vocab = merge_effective_vocab(base_vocab, &entries);
+        assert_eq!(effective_vocab, "Rust, Kubernetes, Alpha, Beta");
+
+        let sr = speech::SAMPLE_RATE;
+        let mut samples = vec![0.2f32; 4 * sr];
+        samples.extend(vec![0.0f32; sr]);
+
+        let cache = LiveCache {
+            gen: 11,
+            vocab: effective_vocab.clone(),
+            committed_upto: 3 * sr,
+            committed: vec![CommittedPiece {
+                raw: "Deploy Rust.".into(),
+                cleaned: PieceClean::Pending,
+                sample_end: 3 * sr,
+            }],
+            tail_end: 4 * sr + PREVIEW_WIN,
+            tail_text: "Use Kubernetes.".into(),
+            failed: false,
+            ..LiveCache::default()
+        };
+
+        let reused = resolve_incremental_transcript(
+            &samples,
+            &cache,
+            11,
+            &effective_vocab,
+            "en",
+            SILENCE_RMS,
+            true,
+            |_| panic!("matching effective_vocab must reuse LiveCache without re-transcribing"),
+        )
+        .unwrap();
+        assert_eq!(reused.raw, "Deploy Rust. Use Kubernetes.");
+        assert_eq!(reused.committed_count, 1);
+
+        // Passing unmerged base_vocab misses the cache (proving alignment is required).
+        let mut full_retranscribed = false;
+        let missed = resolve_incremental_transcript(
+            &samples,
+            &cache,
+            11,
+            base_vocab,
+            "en",
+            SILENCE_RMS,
+            true,
+            |slice| {
+                full_retranscribed = slice.len() == samples.len();
+                Ok("Full".into())
+            },
+        )
+        .unwrap();
+        assert!(full_retranscribed);
+        assert_eq!(missed.committed_count, 0);
+    }
+
+    #[test]
+    fn autolearn_skipped_when_snippets_used_or_denylisted_app_and_captures_target_app_name() {
+        assert!(!should_spawn_autolearn_observer(true, false, true, "Cursor.exe"));
+        assert!(!should_spawn_autolearn_observer(true, false, false, "1Password.exe"));
+        assert!(!should_spawn_autolearn_observer(true, false, false, "Bitwarden.exe"));
+        assert!(!should_spawn_autolearn_observer(true, true, false, "Cursor.exe"));
+        assert!(!should_spawn_autolearn_observer(false, false, false, "Cursor.exe"));
+        assert!(should_spawn_autolearn_observer(true, false, false, "Cursor.exe"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-autolearn-gate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dict_path = dir.join("dictionary.json");
+        let (core, rx) = Core::new(Settings::default(), false);
+
+        // Denylisted app is skipped even if Cmd::AddAutoLearnCandidates is received directly.
+        record_autolearn_candidates_in(
+            &core,
+            "1Password.exe",
+            &[("secret".into(), "Secret".into())],
+            &dict_path,
+        );
+        assert!(!dict_path.exists());
+
+        // Allowed target app captures explicit app_name from delivery time.
+        record_autolearn_candidates_in(
+            &core,
+            "Cursor.exe",
+            &[("draftrr".into(), "Draftr".into())],
+            &dict_path,
+        );
+        let saved = crate::dictionary::load_from_strict(&dict_path).unwrap();
+        assert_eq!(saved.suggestions.len(), 1);
+        assert_eq!(saved.suggestions[0].app_name, "Cursor.exe");
+        assert!(rx.try_iter().any(|e| matches!(e, UiEvent::DictionaryUpdated)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
