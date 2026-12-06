@@ -3275,7 +3275,6 @@ pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &st
     (provider, provider.model_for_settings(local_model, settings))
 }
 
-#[cfg(test)]
 fn is_prompt_stage_pinned(settings: &Settings, trimmed_model: &str, json_output: bool) -> bool {
     let engine_pinned = !json_output
         && !settings.engine_local_model.trim().is_empty()
@@ -3288,6 +3287,7 @@ fn is_prompt_stage_pinned(settings: &Settings, trimmed_model: &str, json_output:
     engine_pinned || judge_pinned || explicit_other_model
 }
 
+#[cfg(test)]
 pub fn run_prompt_stage(
     provider: PromptProvider,
     model: &str,
