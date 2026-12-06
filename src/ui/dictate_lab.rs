@@ -938,7 +938,6 @@ fn render_mic_quiz_progress_segments(
 }
 
 /// Interactive 3-step Mic & Quiet-Room Calibration Quiz modal.
-/// Idempotent per frame so calling from `render_dictate` or globally from `app.rs` never double-renders.
 pub fn render_mic_quiz_modal(
     ctx: &egui::Context,
     p: &Palette,
@@ -949,14 +948,6 @@ pub fn render_mic_quiz_modal(
     if !quiz.open {
         return;
     }
-
-    let pass_nr = ctx.cumulative_pass_nr();
-    let guard_id = egui::Id::new("draftr_mic_quiz_rendered_pass");
-    let already_rendered = ctx.data(|d| d.get_temp::<u64>(guard_id)) == Some(pass_nr);
-    if already_rendered {
-        return;
-    }
-    ctx.data_mut(|d| d.insert_temp(guard_id, pass_nr));
 
     let screen = ctx.screen_rect();
     let modal_w = (screen.width() - 32.0).clamp(280.0, 468.0);
@@ -972,11 +963,6 @@ pub fn render_mic_quiz_modal(
         });
 
     let live_rms = mic_quiz_live_rms(quiz, view.levels);
-    let hotkey_text = if view.hotkey_display.trim().is_empty() {
-        "Right Ctrl"
-    } else {
-        view.hotkey_display
-    };
 
     egui::Area::new(egui::Id::new("draftr_mic_quiz_modal"))
         .order(egui::Order::Foreground)
@@ -1040,6 +1026,22 @@ pub fn render_mic_quiz_modal(
                     ui.add_space(10.0);
                     widgets::hline_soft(ui, p);
                     ui.add_space(10.0);
+
+                    if let Some(err) = quiz.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Frame::default()
+                            .fill(blend(p.surface, p.rec, 0.14))
+                            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.rec, 0.55)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(RichText::new(err).size(12.0).color(p.rec))
+                                        .wrap(),
+                                );
+                            });
+                        ui.add_space(10.0);
+                    }
 
                     match quiz.step {
                             MicQuizStep::NoiseFloor => {
@@ -1161,9 +1163,9 @@ pub fn render_mic_quiz_modal(
                                         ui.set_width(ui.available_width());
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "Speak softly — or test with your {hotkey_text} hotkey — and read this line aloud:"
-                                                ))
+                                                RichText::new(
+                                                    "Speak softly into your chosen microphone and read this line aloud:",
+                                                )
                                                 .size(12.0)
                                                 .color(p.muted),
                                             )
@@ -1181,20 +1183,6 @@ pub fn render_mic_quiz_modal(
                                             )
                                             .wrap(),
                                         );
-                                        if !quiz.sample_transcript.trim().is_empty() {
-                                            ui.add_space(6.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "Heard: {}",
-                                                        quiz.sample_transcript.trim()
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(p.green),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
                                     });
 
                                 ui.add_space(10.0);
@@ -1478,10 +1466,6 @@ pub fn render_dictate(
             ui.add_space(14.0);
             render_recent_card(ui, p, view, recent_open, actions);
         }
-    }
-
-    if view.mic_quiz.open {
-        render_mic_quiz_modal(ui.ctx(), p, view, actions);
     }
 }
 
@@ -9193,8 +9177,6 @@ mod tests {
             });
             let out = ctx.run(raw, |ctx| {
                 render_mic_quiz_modal(ctx, &p, &view, &mut actions);
-                // Second call on the same pass must be idempotent (no duplicate rendering)
-                render_mic_quiz_modal(ctx, &p, &view, &mut actions);
             });
             let mut texts = Vec::new();
             for c in &out.shapes {
@@ -9206,21 +9188,24 @@ mod tests {
         // Step 1: NoiseFloor
         let mut quiz = MicQuizState::default();
         quiz.open_with_mic("USB Studio Mic".into());
+        quiz.error = Some("Sample mic error".into());
         let step1_text = run_step(&quiz, 480.0);
         assert!(step1_text.contains("Step 1 of 3"));
         assert!(step1_text.contains("Measure room noise (2s)"));
+        assert!(step1_text.contains("Sample mic error"));
         assert_eq!(step1_text.matches("Mic & Quiet-Room Calibration").count(), 1);
         assert_no_tofu_glyphs(&step1_text, "Mic Quiz Step 1");
 
-        // Step 2: WhisperTest (verifies real hotkey interpolation + peak readout)
+        // Step 2: WhisperTest (verifies non-hotkey copy + peak readout)
         quiz.begin_noise_floor();
+        assert!(quiz.error.is_none());
         quiz.push_rms_sample(0.003, 2.1);
         assert_eq!(quiz.step, MicQuizStep::WhisperTest);
         quiz.begin_whisper_test();
         quiz.push_rms_sample(0.022, 0.5);
         let step2_text = run_step(&quiz, 480.0);
         assert!(step2_text.contains("Step 2 of 3"));
-        assert!(step2_text.contains("Mouse Back"));
+        assert!(step2_text.contains("Speak softly into your chosen microphone"));
         assert!(step2_text.contains("Finish & see recommendation"));
         assert_no_tofu_glyphs(&step2_text, "Mic Quiz Step 2");
 

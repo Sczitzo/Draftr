@@ -52,7 +52,7 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
         group: "Workspace & Insights",
         title: "Scratchpad & Tasks",
         body: "Keep voice notes organized in folders and track every meeting action item, Markdown checklist, and manual todo together.",
-        anchor_id: "nav.scratchpad",
+        anchor_id: "scratchpad.editor",
         icon: Icon::Scratchpad,
     },
     FeatureJumpItem {
@@ -122,7 +122,7 @@ pub fn render_help(
                     "Search features or shortcuts…",
                     None,
                     "Clear search",
-                    Some(240.0),
+                    Some(260.0),
                 );
             });
         });
@@ -186,12 +186,13 @@ fn render_quick_start_hero(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
-    state: &HelpUiState,
+    state: &mut HelpUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let done = view.checklist.completed_count();
     let total = view.checklist.total_count();
     let checklist_badge = format!("{done}/{total} setup steps");
+    let show_inline_checklist = view.settings.layout != crate::theme::LayoutId::Sidebar;
 
     widgets::machined_bezel_frame(ui, p, false, false, Margin::symmetric(16, 14), |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -207,16 +208,21 @@ fn render_quick_start_hero(
                 p,
                 "Take a live 2-minute Spotlight tour of every workspace, calibrate your microphone for quiet rooms, or restore dismissed tips and setup steps.",
             );
-            widgets::badge(
-                ui,
-                p,
-                &checklist_badge,
-                if done == total && total > 0 {
-                    Some(p.green)
-                } else {
-                    Some(p.accent)
-                },
-            );
+            let badge_tint = if done == total && total > 0 {
+                Some(p.green)
+            } else {
+                Some(p.accent)
+            };
+            if show_inline_checklist {
+                if widgets::clickable_badge(ui, p, &checklist_badge, badge_tint)
+                    .on_hover_text("Show or hide the 5 setup steps")
+                    .clicked()
+                {
+                    state.checklist_open = !state.checklist_open;
+                }
+            } else {
+                widgets::badge(ui, p, &checklist_badge, badge_tint);
+            }
         });
         ui.add_space(10.0);
 
@@ -235,12 +241,65 @@ fn render_quick_start_hero(
                 .on_hover_text("Re-open the 5-step onboarding checklist from scratch")
                 .clicked()
             {
-                for milestone in CHECKLIST_MILESTONES {
-                    actions.push(UiAction::ChecklistUndo(milestone.id.to_owned()));
+                actions.push(UiAction::ChecklistReset);
+                if show_inline_checklist {
+                    state.checklist_open = true;
                 }
-                actions.push(UiAction::ChecklistRestore);
             }
         });
+
+        if show_inline_checklist {
+            ui.add_space(8.0);
+            if widgets::ghost_btn(
+                ui,
+                p,
+                if state.checklist_open {
+                    "Hide setup checklist"
+                } else {
+                    "Show setup checklist"
+                },
+                true,
+            )
+            .clicked()
+            {
+                state.checklist_open = !state.checklist_open;
+            }
+            if state.checklist_open {
+                ui.add_space(6.0);
+                for m in CHECKLIST_MILESTONES {
+                    let st = view.checklist.status(m.id);
+                    Frame::default()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                let (st_label, st_tint) = match st {
+                                    crate::tour::MilestoneStatus::Done => ("Done", Some(p.green)),
+                                    crate::tour::MilestoneStatus::Skipped => ("Skipped", None),
+                                    crate::tour::MilestoneStatus::Pending => ("To do", Some(p.accent)),
+                                };
+                                widgets::badge(ui, p, st_label, st_tint);
+                                ui.label(RichText::new(m.title).size(12.5).strong().color(p.fg));
+                                if widgets::ghost_btn(ui, p, "Open", true).clicked() {
+                                    actions.push(UiAction::ChecklistOpenItem(m.id.to_owned()));
+                                }
+                                if st == crate::tour::MilestoneStatus::Pending {
+                                    if widgets::ghost_btn(ui, p, "Skip", true).clicked() {
+                                        actions.push(UiAction::ChecklistSkip(m.id.to_owned()));
+                                    }
+                                } else if widgets::ghost_btn(ui, p, "Undo", true).clicked() {
+                                    actions.push(UiAction::ChecklistUndo(m.id.to_owned()));
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+        }
 
         if let Some(res) = &state.mcp_test_result {
             ui.add_space(8.0);

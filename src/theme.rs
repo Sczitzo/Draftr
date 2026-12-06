@@ -1131,6 +1131,22 @@ mod tests {
             assert!(seg_comp >= 3.0, "{name}: segmented_track_stroke vs card_composite_bg = {seg_comp:.2} (< 3.0)");
             assert!(seg_nav >= 3.0, "{name}: segmented_track_stroke vs nav = {seg_nav:.2} (< 3.0)");
 
+            // What's New & Insights badge_colors (accent, green) + Option C ribbon dot tokens across all 18 themes.
+            for (b_name, tint) in [("accent", p.accent), ("green", p.green)] {
+                let (fill, fg, _) = crate::ui::widgets::badge_colors(&p, Some(tint), false);
+                let ratio = contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{name}: badge_colors({b_name}) = {ratio:.2} (< 4.5)");
+            }
+            for (dot_name, col) in [
+                ("blue", p.blue),
+                ("green", p.green),
+                ("amber", p.amber),
+                ("accent", p.accent),
+            ] {
+                let ratio = contrast_ratio(col, p.card_composite_bg());
+                assert!(ratio >= 3.0, "{name}: ribbon dot {dot_name} vs card_composite_bg = {ratio:.2} (< 3.0)");
+            }
+
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);
             match theme {

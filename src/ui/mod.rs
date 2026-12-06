@@ -350,6 +350,7 @@ pub struct HelpUiState {
     pub search: String,
     pub active_topic: String,
     pub mcp_test_result: Option<Result<String, String>>,
+    pub checklist_open: bool,
 }
 
 #[allow(dead_code)]
@@ -778,6 +779,7 @@ pub enum UiAction {
     ChecklistUndo(String),
     ChecklistDismiss,
     ChecklistRestore,
+    ChecklistReset,
     ChecklistOpenItem(String),
     MicQuizOpen,
     MicQuizClose,

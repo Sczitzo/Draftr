@@ -157,7 +157,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
     TourStep {
         id: "scratchpad-tasks",
-        target_id: "nav.scratchpad",
+        target_id: "scratchpad.editor",
         page: Page::Scratchpad,
         settings_section: None,
         title: "Scratchpad & My Tasks",
@@ -253,6 +253,7 @@ impl TourState {
             "nav.transforms" => "transforms.grid",
             "nav.dictionary" => "dictionary.add",
             "nav.lab" | "nav.writing" => "writing.tabs",
+            "nav.scratchpad" => "scratchpad.editor",
             _ => trimmed,
         };
         // Check built-in steps first for exact match.
@@ -317,7 +318,7 @@ impl TourState {
                 "Copy a ready-to-paste MCP server config for Claude Desktop, Cursor, Antigravity, or VS Code.",
             ),
             "nav.tasks" | "tasks" => (
-                Some("nav.tasks"),
+                Some("tasks.list"),
                 Some(Page::Tasks),
                 None,
                 "My Tasks",
@@ -325,8 +326,8 @@ impl TourState {
             ),
             "settings.writing_preferences" | "nav.style" | "style.cards" | "style" => (
                 Some("settings.writing_preferences"),
-                Some(Page::Style),
-                None,
+                Some(Page::Settings),
+                Some(SettingsSection::VoiceAi),
                 "Writing preferences",
                 "In Settings → Voice & AI, pick a context, choose a tone level, see live preview changes or compare all five with AI, and adjust Fine-tune switches, app exceptions, and writing samples.",
             ),
@@ -457,7 +458,7 @@ pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
     ChecklistMilestone {
         id: "mic_quiz",
         title: "Test your mic (Mic Quiz)",
-        subtitle: "Calibrate room noise floor & Quiet Mode in 15 seconds",
+        subtitle: "Calibrate room noise floor & Quiet Mode in 30 seconds",
         page: Page::Dictate,
         settings_section: None,
         spotlight_target: None,
@@ -654,7 +655,7 @@ pub struct MicQuizState {
     pub speech_peak_rms: f32,
     pub recommended_quiet_mode: bool,
     pub recommendation_summary: String,
-    pub sample_transcript: String,
+    pub error: Option<String>,
     pub applied: bool,
 }
 
@@ -671,13 +672,14 @@ impl MicQuizState {
         self.speech_peak_rms = 0.0;
         self.recommended_quiet_mode = false;
         self.recommendation_summary.clear();
-        self.sample_transcript.clear();
+        self.error = None;
         self.applied = false;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.sampling = false;
+        self.error = None;
     }
 
     pub fn begin_noise_floor(&mut self) {
@@ -686,6 +688,7 @@ impl MicQuizState {
         self.elapsed_secs = 0.0;
         self.noise_samples.clear();
         self.noise_floor_rms = 0.0;
+        self.error = None;
     }
 
     pub fn begin_whisper_test(&mut self) {
@@ -694,7 +697,7 @@ impl MicQuizState {
         self.elapsed_secs = 0.0;
         self.speech_samples.clear();
         self.speech_peak_rms = 0.0;
-        self.sample_transcript.clear();
+        self.error = None;
     }
 
     /// Feed a live RMS level sample (`0.0..=1.0`) with frame delta `dt_secs`.

@@ -581,6 +581,7 @@ pub struct DraftrApp {
     tour_registry: TourRegistry,
     checklist: SetupChecklist,
     mic_quiz: MicQuizState,
+    mic_quiz_monitor: Option<audio::MicLevelMonitor>,
     last_frame_time: Option<f64>,
     skill_rx: Option<Receiver<(String, Result<String, String>)>>,
     narrative_rx: Option<Receiver<Result<String, String>>>,
@@ -935,6 +936,9 @@ impl DraftrApp {
             && !settings.mode_chosen
             && !preview
             && opts.hardware_trial.is_none();
+        if show_mode_picker {
+            core.capture_paused.store(true, Ordering::Relaxed);
+        }
         let show_whats_new = !preview
             && opts.hardware_trial.is_none()
             && !show_mode_picker
@@ -1064,6 +1068,7 @@ impl DraftrApp {
             tour_registry: TourRegistry::new(),
             checklist,
             mic_quiz: MicQuizState::default(),
+            mic_quiz_monitor: None,
             last_frame_time: None,
             skill_rx: None,
             narrative_rx: None,
@@ -2344,6 +2349,27 @@ impl DraftrApp {
         }
     }
 
+    fn start_mic_quiz_monitor(&mut self) {
+        self.mic_quiz_monitor = None;
+        if self.preview() || cfg!(test) {
+            return;
+        }
+        match audio::MicLevelMonitor::start(&self.mic_quiz.selected_mic) {
+            Ok(mon) => {
+                self.mic_quiz.error = None;
+                self.mic_quiz_monitor = Some(mon);
+            }
+            Err(err) => {
+                self.mic_quiz.sampling = false;
+                self.mic_quiz.error = Some(err);
+            }
+        }
+    }
+
+    fn stop_mic_quiz_monitor(&mut self) {
+        self.mic_quiz_monitor = None;
+    }
+
     fn cancel_hotkey_modal(&mut self) {
         self.hotkey_lease = None;
         *self.core.controller_capture.lock().unwrap() = None;
@@ -2652,6 +2678,9 @@ impl DraftrApp {
             self.voice_profile = voice_profile::compute_voice_profile(&self.history, &dict_pairs);
             self.voice_profile_dirty = false;
         }
+        if self.insights_report.triage_total_count == 0 {
+            self.insights_ui.vocab_session_reviewed = 0;
+        }
         self.insights_dirty = false;
         self.insights_computed_date = Some(today);
     }
@@ -2829,6 +2858,7 @@ impl DraftrApp {
         };
         std::mem::swap(&mut self.dictionary, &mut dict);
         self.insights_ui.vocab_undo = None;
+        self.insights_ui.vocab_session_reviewed = 0;
         let synced_vocab = self
             .dictionary
             .to_vocab_csv_clamped(crate::settings_bridge::MAX_VOCAB);
@@ -2878,11 +2908,11 @@ impl DraftrApp {
     }
 
     fn switch_page(&mut self, next: Page) {
-        if next == Page::Style {
-            self.open_writing_preferences();
+        if self.settings.dictation_only && !Page::DICTATION_ONLY.contains(&next) {
             return;
         }
-        if self.settings.dictation_only && next.is_writing_tool() {
+        if next == Page::Style {
+            self.open_writing_preferences();
             return;
         }
         if next.is_writing_tool() {
@@ -2891,6 +2921,9 @@ impl DraftrApp {
         self.desk_more_open = false;
         self.compact_more_open = false;
         if self.page != next {
+            if self.page == Page::Insights {
+                self.insights_ui.vocab_session_reviewed = 0;
+            }
             self.scratchpad_transform = None;
             self.settings_ui.voice_modal = 0;
             self.settings_ui.style_ui.exception_error = None;
@@ -3466,6 +3499,7 @@ impl DraftrApp {
                                         .retain(|w| w.to_lowercase() != lower);
                                     self.checklist.mark_done("dict_or_snippet");
                                     self.checklist.sync_to_settings(&mut self.settings);
+                                    self.insights_ui.vocab_session_reviewed = 0;
                                     self.sync_vocab_from_dictionary(true);
                                     self.toast(format!("Added “{clean}” to Dictionary"));
                                 }
@@ -3479,6 +3513,7 @@ impl DraftrApp {
                     if let Err(msg) = crate::settings_bridge::dismiss_vocab_word(&mut self.settings, &word) {
                         self.toast(msg);
                     } else {
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.invalidate_vocab_cache();
                         self.insights_dirty = true;
                         self.persist();
@@ -4660,8 +4695,10 @@ impl DraftrApp {
 
                 // Guided Tour, Info Cards, Setup Checklist & Mic Quiz
                 UiAction::TourStart => {
-                    let nav = self.tour_state.start_guided();
-                    self.apply_tour_nav(nav);
+                    if !self.settings.dictation_only {
+                        let nav = self.tour_state.start_guided();
+                        self.apply_tour_nav(nav);
+                    }
                 }
                 UiAction::TourNext => {
                     if let Some(nav) = self.tour_state.next() {
@@ -4682,8 +4719,10 @@ impl DraftrApp {
                     self.tour_registry.clear_reveal();
                 }
                 UiAction::TourSpotlight(target) => {
-                    let nav = self.tour_state.spotlight_target(&target);
-                    self.apply_tour_nav(nav);
+                    if !self.settings.dictation_only {
+                        let nav = self.tour_state.spotlight_target(&target);
+                        self.apply_tour_nav(nav);
+                    }
                 }
                 UiAction::DismissInfoBanner(id) => {
                     if !self.settings.dismissed_banners.iter().any(|x| x == &id) {
@@ -4717,6 +4756,14 @@ impl DraftrApp {
                     self.checklist.restore();
                     self.checklist.sync_to_settings(&mut self.settings);
                 }
+                UiAction::ChecklistReset => {
+                    for milestone in CHECKLIST_MILESTONES {
+                        self.checklist.undo(milestone.id);
+                    }
+                    self.checklist.restore();
+                    self.checklist.sync_to_settings(&mut self.settings);
+                    self.persist();
+                }
                 UiAction::ChecklistOpenItem(id) => {
                     if id == "mic_quiz" {
                         self.mic_quiz.open_with_mic(self.settings.microphone.clone());
@@ -4738,24 +4785,33 @@ impl DraftrApp {
                 }
                 UiAction::MicQuizClose => {
                     self.mic_quiz.close();
+                    self.stop_mic_quiz_monitor();
                 }
                 UiAction::MicQuizSelectMic(mic) => {
                     self.mic_quiz.selected_mic = mic;
+                    self.mic_quiz.error = None;
+                    if self.mic_quiz.sampling {
+                        self.start_mic_quiz_monitor();
+                    }
                 }
                 UiAction::MicQuizStartNoiseFloor => {
                     self.mic_quiz.begin_noise_floor();
+                    self.start_mic_quiz_monitor();
                 }
                 UiAction::MicQuizStartWhisperTest => {
                     self.mic_quiz.begin_whisper_test();
+                    self.start_mic_quiz_monitor();
                 }
                 UiAction::MicQuizFinishWhisperTest => {
                     self.mic_quiz.finish_whisper_test();
+                    self.stop_mic_quiz_monitor();
                 }
                 UiAction::MicQuizApplyRecommendations => {
                     self.settings.microphone = self.mic_quiz.selected_mic.clone();
                     self.settings.quiet_mode = self.mic_quiz.recommended_quiet_mode;
                     self.mic_quiz.applied = true;
                     self.mic_quiz.close();
+                    self.stop_mic_quiz_monitor();
                     self.checklist.mark_done("mic_quiz");
                     self.checklist.sync_to_settings(&mut self.settings);
                     self.toast(if self.settings.quiet_mode {
@@ -5249,6 +5305,7 @@ impl DraftrApp {
                 UiAction::InsightsSetCategoryFilter(cat) => {
                     if self.insights_ui.category_filter != cat {
                         self.insights_ui.category_filter = cat;
+                        self.insights_ui.vocab_undo = None;
                         self.insights_ui.vocab_session_reviewed = 0;
                         self.insights_dirty = true;
                     }
@@ -5261,6 +5318,7 @@ impl DraftrApp {
                     };
                     if self.insights_ui.range_days != norm {
                         self.insights_ui.range_days = norm;
+                        self.insights_ui.vocab_undo = None;
                         self.insights_ui.vocab_session_reviewed = 0;
                         self.insights_dirty = true;
                     }
@@ -5381,9 +5439,9 @@ impl DraftrApp {
                     } else {
                         match crate::settings_bridge::dismiss_vocab_word(&mut self.settings, &cand.term) {
                             Ok(changed) => {
-                                self.insights_ui.vocab_undo =
-                                    Some(crate::ui::VocabTriageUndoRecord::DismissedTerm(cand.term));
                                 if changed {
+                                    self.insights_ui.vocab_undo =
+                                        Some(crate::ui::VocabTriageUndoRecord::DismissedTerm(cand.term));
                                     self.insights_ui.vocab_session_reviewed =
                                         self.insights_ui.vocab_session_reviewed.saturating_add(1);
                                 }
@@ -5571,6 +5629,7 @@ impl DraftrApp {
                         self.dictionary_ui.error = None;
                         self.checklist.mark_done("dict_or_snippet");
                         self.checklist.sync_to_settings(&mut self.settings);
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.sync_vocab_from_dictionary(true);
                         self.toast("Added to Dictionary");
                     }
@@ -5585,6 +5644,7 @@ impl DraftrApp {
                         }
                     }).is_ok() {
                         self.insights_ui.vocab_undo = None;
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.sync_vocab_from_dictionary(true);
                     }
                 }
@@ -5604,6 +5664,7 @@ impl DraftrApp {
                             .ok_or_else(|| "Could not add learned correction to Dictionary.".to_owned())
                     }).is_ok() {
                         self.insights_ui.vocab_undo = None;
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.checklist.mark_done("dict_or_snippet");
                         self.checklist.sync_to_settings(&mut self.settings);
                         self.sync_vocab_from_dictionary(true);
@@ -5619,6 +5680,7 @@ impl DraftrApp {
                         }
                     }).is_ok() {
                         self.insights_ui.vocab_undo = None;
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.insights_dirty = true;
                     }
                 }
@@ -6599,6 +6661,7 @@ impl DraftrApp {
                 self.tour_registry.clear_reveal();
             } else if self.mic_quiz.open {
                 self.mic_quiz.close();
+                self.stop_mic_quiz_monitor();
             } else if self.desk_more_open || self.compact_more_open {
                 self.desk_more_open = false;
                 self.compact_more_open = false;
@@ -7378,6 +7441,7 @@ impl DraftrApp {
         if !self.show_mode_picker {
             return;
         }
+        let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("draftr_mode_picker_backdrop"))
             .order(egui::Order::Foreground)
@@ -7388,7 +7452,7 @@ impl DraftrApp {
                 ui.painter().rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
             });
 
-        let mut picked: Option<bool> = None;
+        let mut picked: Option<bool> = esc_pressed.then_some(false);
         let win_w = (screen.width() - 32.0).clamp(280.0, 640.0);
         let stacked = screen.width() < 560.0;
         let scroll_max_h = (screen.height() - 64.0).clamp(220.0, 520.0);
@@ -7612,6 +7676,7 @@ impl DraftrApp {
 
         if let Some(dictation_only) = picked {
             self.show_mode_picker = false;
+            self.core.capture_paused.store(false, Ordering::Relaxed);
             self.set_dictation_only(dictation_only);
             self.persist();
         }
@@ -7636,7 +7701,7 @@ impl DraftrApp {
         use crate::release_notes::HighlightVisual;
         use eframe::egui::{pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind};
 
-        let painter = ui.painter();
+        let painter = ui.painter().with_clip_rect(canvas);
         painter.rect_filled(canvas, CornerRadius::same(9), p.card_fill());
         painter.rect_stroke(
             canvas,
@@ -7650,28 +7715,30 @@ impl DraftrApp {
 
         match visual {
             HighlightVisual::InsightsDrillDown => {
+                let (b_fill, b_fg, b_stroke) = ui::widgets::badge_colors(p, Some(p.green), false);
+                let b_font = FontId::new(10.0, semibold.clone());
+                let b_galley = ui.fonts(|f| f.layout_no_wrap("+28%".into(), b_font.clone(), b_fg));
+                let badge_w = (b_galley.size().x + 14.0).max(40.0);
+                let badge_r = Rect::from_min_size(pos2(inner.right() - badge_w, inner.top() - 1.0), vec2(badge_w, 18.0));
+
+                let hdr_font = FontId::new(10.0, semibold.clone());
+                let full_hdr = "TOTAL WORDS · CLICK ANY BAR";
+                let hdr_w = ui.fonts(|f| f.layout_no_wrap(full_hdr.into(), hdr_font.clone(), p.muted).size().x);
+                let hdr_txt = if hdr_w <= (inner.width() - badge_w - 8.0) {
+                    full_hdr
+                } else {
+                    "TOTAL WORDS"
+                };
                 painter.text(
                     inner.left_top(),
                     Align2::LEFT_TOP,
-                    "TOTAL WORDS · CLICK ANY BAR",
-                    FontId::new(10.0, semibold.clone()),
+                    hdr_txt,
+                    hdr_font,
                     p.muted,
                 );
-                let badge_r = Rect::from_min_size(pos2(inner.right() - 46.0, inner.top() - 1.0), vec2(46.0, 18.0));
-                painter.rect_filled(badge_r, CornerRadius::same(9), crate::theme::blend(p.surface2, p.green, 0.2));
-                painter.rect_stroke(
-                    badge_r,
-                    CornerRadius::same(9),
-                    Stroke::new(1.0_f32, p.green),
-                    StrokeKind::Inside,
-                );
-                painter.text(
-                    badge_r.center(),
-                    Align2::CENTER_CENTER,
-                    "+28%",
-                    FontId::new(10.0, semibold.clone()),
-                    p.green,
-                );
+                painter.rect_filled(badge_r, CornerRadius::same(9), b_fill);
+                painter.rect_stroke(badge_r, CornerRadius::same(9), b_stroke, StrokeKind::Inside);
+                painter.text(badge_r.center(), Align2::CENTER_CENTER, "+28%", b_font, b_fg);
 
                 // 7 bars with animated cursor clicking bar #4
                 let bars_top = inner.top() + 26.0;
@@ -7718,44 +7785,49 @@ impl DraftrApp {
                 painter.circle_filled(cur_pt, press_r, p.accent);
                 painter.circle_stroke(cur_pt, press_r, Stroke::new(1.5_f32, p.fg));
 
-                // Animated History jump pill
-                let pill_alpha: u8 = if clicked_phase { 255 } else { 95 };
-                let pill_rect = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 21.0), vec2(inner.width().min(242.0), 20.0));
-                painter.rect_filled(
-                    pill_rect,
-                    CornerRadius::same(6),
-                    Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), pill_alpha / 7),
-                );
-                painter.rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(6),
-                    Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), pill_alpha / 2),
-                    ),
-                    StrokeKind::Inside,
-                );
+                // Animated History jump pill (AA contrast in both active and resting states)
+                let (p_fill, p_fg, p_stroke) = if clicked_phase {
+                    ui::widgets::badge_colors(p, Some(p.green), false)
+                } else {
+                    (p.surface2, p.muted, Stroke::new(1.0_f32, p.line))
+                };
+                let pill_font = FontId::new(10.8, semibold);
+                let full_pill = "-> Opens History for that day";
+                let pill_galley = ui.fonts(|f| f.layout_no_wrap(full_pill.into(), pill_font.clone(), p_fg));
+                let pill_txt = if pill_galley.size().x + 16.0 <= inner.width() {
+                    full_pill
+                } else {
+                    "-> History for day"
+                };
+                let pill_txt_w = ui.fonts(|f| f.layout_no_wrap(pill_txt.into(), pill_font.clone(), p_fg).size().x);
+                let pill_w = (pill_txt_w + 16.0).min(inner.width());
+                let pill_rect = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 21.0), vec2(pill_w, 20.0));
+                painter.rect_filled(pill_rect, CornerRadius::same(6), p_fill);
+                painter.rect_stroke(pill_rect, CornerRadius::same(6), p_stroke, StrokeKind::Inside);
                 painter.text(
                     pos2(pill_rect.left() + 8.0, pill_rect.center().y),
                     Align2::LEFT_CENTER,
-                    "-> Opens History for that day",
-                    FontId::new(10.8, semibold),
-                    Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), pill_alpha),
+                    pill_txt,
+                    pill_font,
+                    p_fg,
                 );
             }
             HighlightVisual::VocabTriage => {
-                painter.text(
-                    inner.left_top(),
-                    Align2::LEFT_TOP,
-                    "wisper -> Whisper",
-                    FontId::new(14.5, semibold.clone()),
-                    p.fg,
-                );
-                let tag_r = Rect::from_min_size(pos2(inner.left() + 132.0, inner.top()), vec2(66.0, 18.0));
-                if tag_r.right() < inner.right() - 34.0 {
-                    painter.rect_filled(tag_r, CornerRadius::same(9), crate::theme::blend(p.surface2, p.accent, 0.2));
-                    painter.rect_stroke(tag_r, CornerRadius::same(9), Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
-                    painter.text(tag_r.center(), Align2::CENTER_CENTER, "Correction", FontId::new(10.0, semibold.clone()), p.accent);
+                let hero_font = FontId::new(14.5, semibold.clone());
+                let hero_txt = "wisper -> Whisper";
+                let hero_w = ui.fonts(|f| f.layout_no_wrap(hero_txt.into(), hero_font.clone(), p.fg).size().x);
+                let counter_w = ui.fonts(|f| f.layout_no_wrap("1/25".into(), FontId::monospace(11.0), p.faint).size().x);
+                painter.text(inner.left_top(), Align2::LEFT_TOP, hero_txt, hero_font, p.fg);
+
+                let (t_fill, t_fg, t_stroke) = ui::widgets::badge_colors(p, Some(p.accent), false);
+                let t_font = FontId::new(10.0, semibold.clone());
+                let t_w = ui.fonts(|f| f.layout_no_wrap("Correction".into(), t_font.clone(), t_fg).size().x) + 14.0;
+                let tag_x = inner.left() + hero_w + 8.0;
+                if tag_x + t_w <= inner.right() - counter_w - 8.0 {
+                    let tag_r = Rect::from_min_size(pos2(tag_x, inner.top()), vec2(t_w, 18.0));
+                    painter.rect_filled(tag_r, CornerRadius::same(9), t_fill);
+                    painter.rect_stroke(tag_r, CornerRadius::same(9), t_stroke, StrokeKind::Inside);
+                    painter.text(tag_r.center(), Align2::CENTER_CENTER, "Correction", t_font, t_fg);
                 }
                 painter.text(
                     inner.right_top(),
@@ -7795,31 +7867,20 @@ impl DraftrApp {
                 painter.rect_stroke(n_key, CornerRadius::same(5), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
                 painter.text(n_key.center(), Align2::CENTER_CENTER, "N", FontId::monospace(10.5), p.muted);
 
-                // Animated saved chip on right when space permits
-                let saved_alpha: u8 = if (0.48..=0.88).contains(&anim_t) { 255 } else { 80 };
-                let saved_r = Rect::from_min_size(pos2(inner.right() - 102.0, row_y + 2.0), vec2(102.0, 20.0));
+                // Animated saved chip on right when space permits (AA contrast in both states)
+                let saved_active = (0.48..=0.88).contains(&anim_t);
+                let (s_fill, s_fg, s_stroke) = if saved_active {
+                    ui::widgets::badge_colors(p, Some(p.green), false)
+                } else {
+                    (p.surface2, p.muted, Stroke::new(1.0_f32, p.line))
+                };
+                let s_font = FontId::new(10.0, semibold);
+                let s_w = ui.fonts(|f| f.layout_no_wrap("Saved & synced".into(), s_font.clone(), s_fg).size().x) + 16.0;
+                let saved_r = Rect::from_min_size(pos2(inner.right() - s_w, row_y + 2.0), vec2(s_w, 20.0));
                 if saved_r.left() > n_key.right() + 6.0 {
-                    painter.rect_filled(
-                        saved_r,
-                        CornerRadius::same(9),
-                        Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), saved_alpha / 7),
-                    );
-                    painter.rect_stroke(
-                        saved_r,
-                        CornerRadius::same(9),
-                        Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), saved_alpha / 2),
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    painter.text(
-                        saved_r.center(),
-                        Align2::CENTER_CENTER,
-                        "Saved & synced",
-                        FontId::new(10.0, semibold),
-                        Color32::from_rgba_unmultiplied(p.green.r(), p.green.g(), p.green.b(), saved_alpha),
-                    );
+                    painter.rect_filled(saved_r, CornerRadius::same(9), s_fill);
+                    painter.rect_stroke(saved_r, CornerRadius::same(9), s_stroke, StrokeKind::Inside);
+                    painter.text(saved_r.center(), Align2::CENTER_CENTER, "Saved & synced", s_font, s_fg);
                 }
             }
             HighlightVisual::StorageAndContrast => {
@@ -7838,7 +7899,7 @@ impl DraftrApp {
                     p.fg,
                 );
 
-                // Crisp 3-segment bar (outer=4, inner=1) with subtle sweep highlight
+                // Crisp 3-segment bar (outer=5, inner=1) with theme-aware sweep highlight
                 let bar_r = Rect::from_min_size(pos2(inner.left(), inner.top() + 34.0), vec2(inner.width(), 11.0));
                 painter.rect_filled(bar_r, CornerRadius::same(5), p.surface2);
                 let gap = 2.0_f32;
@@ -7866,27 +7927,32 @@ impl DraftrApp {
                 painter.rect_filled(
                     sweep_r,
                     CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                    Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), if p.dark { 42 } else { 32 }),
                 );
 
-                // Legend row
+                // Measured legend row (never overflows inner.right() at high zoom)
                 let leg_y = inner.bottom() - 16.0;
+                let leg_font = FontId::new(11.0, FontFamily::Proportional);
                 let mut lx = inner.left();
                 for (lbl, col) in [("Speech", p.accent), ("Local AI", p.green), ("Runtimes", p.amber)] {
+                    let gw = ui.fonts(|f| f.layout_no_wrap(lbl.into(), leg_font.clone(), p.muted).size().x);
+                    if lx + 12.0 + gw > inner.right() + 1.0 {
+                        break;
+                    }
                     painter.circle_filled(pos2(lx + 4.0, leg_y), 3.5, col);
                     painter.text(
                         pos2(lx + 11.0, leg_y),
                         Align2::LEFT_CENTER,
                         lbl,
-                        FontId::new(11.0, FontFamily::Proportional),
+                        leg_font.clone(),
                         p.muted,
                     );
-                    lx += 74.0;
+                    lx += 11.0 + gw + 14.0;
                 }
             }
             HighlightVisual::Generic => {
                 let icon_r = Rect::from_center_size(pos2(inner.center().x, inner.center().y - 12.0), vec2(26.0, 26.0));
-                ui::widgets::draw_icon(painter, icon_r, ui::widgets::Icon::Sparkle, p.accent);
+                ui::widgets::draw_icon(&painter, icon_r, ui::widgets::Icon::Sparkle, p.accent);
                 painter.text(
                     pos2(inner.center().x, inner.center().y + 18.0),
                     Align2::CENTER_CENTER,
@@ -7913,11 +7979,11 @@ impl DraftrApp {
             self.whats_new_slide = 0;
         }
 
-        let (esc_pressed, left_pressed, right_pressed) = ctx.input(|i| {
+        let (esc_pressed, left_pressed, right_pressed) = ctx.input_mut(|i| {
             (
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
+                i.consume_key(Modifiers::NONE, egui::Key::Escape),
+                i.consume_key(Modifiers::NONE, egui::Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, egui::Key::ArrowRight),
             )
         });
         if slide_count > 1 {
@@ -7951,8 +8017,17 @@ impl DraftrApp {
             });
 
         let win_w = (screen.width() - 32.0).clamp(280.0, 520.0);
+        let scroll_max_h = (screen.height() - 165.0).clamp(150.0, 390.0);
         let spotlight = crate::release_notes::spotlight_for(entry.version, self.whats_new_slide);
         let item = &entry.highlights[self.whats_new_slide];
+        let cta_label_opt: Option<&str> = match spotlight.target {
+            crate::release_notes::HighlightTarget::None => None,
+            crate::release_notes::HighlightTarget::InsightsOverview if self.settings.dictation_only => None,
+            crate::release_notes::HighlightTarget::InsightsVocabulary if self.settings.dictation_only => {
+                Some("Open Dictionary")
+            }
+            _ => Some(spotlight.cta_label),
+        };
 
         egui::Window::new("What's new in Draftr")
             .id(egui::Id::new("draftr_whats_new_modal"))
@@ -7964,7 +8039,7 @@ impl DraftrApp {
             .default_width(500.0)
             .max_width(540.0)
             .default_height(430.0)
-            .max_height(560.0)
+            .max_height((screen.height() - 24.0).clamp(280.0, 560.0))
             .frame(
                 Frame::default()
                     .fill(p.surface)
@@ -7977,7 +8052,7 @@ impl DraftrApp {
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
 
-                // Header row (no Frame inside right_to_left)
+                // Header row (pinned above ScrollArea, no Frame inside right_to_left)
                 ui.horizontal(|ui| {
                     let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                     ui::widgets::draw_icon(
@@ -8018,109 +8093,120 @@ impl DraftrApp {
 
                 ui.add_space(10.0);
 
-                // Spotlight visual stage + plain-English slide copy
-                Frame::default()
-                    .fill(p.bg)
-                    .stroke(Stroke::new(1.0_f32, p.line))
-                    .corner_radius(CornerRadius::same(11))
-                    .inner_margin(Margin::same(12))
+                // Scrollable middle: visual stage + plain-English copy + carousel controls
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let stage_w = (inner_w - 26.0).max(180.0);
-                        ui.set_width(stage_w);
-                        let (canvas, _) = ui.allocate_exact_size(vec2(stage_w, 138.0), Sense::hover());
-                        Self::paint_whats_new_visual(
-                            ui,
-                            canvas,
-                            p,
-                            spotlight.visual,
-                            anim_t,
-                            entry.version,
-                        );
+                        ui.set_width(inner_w);
+                        Frame::default()
+                            .fill(p.bg)
+                            .stroke(Stroke::new(1.0_f32, p.line))
+                            .corner_radius(CornerRadius::same(11))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                let stage_w = (inner_w - 26.0).max(180.0);
+                                ui.set_width(stage_w);
+                                let (canvas, _) = ui.allocate_exact_size(vec2(stage_w, 138.0), Sense::hover());
+                                Self::paint_whats_new_visual(
+                                    ui,
+                                    canvas,
+                                    p,
+                                    spotlight.visual,
+                                    anim_t,
+                                    entry.version,
+                                );
+                                ui.add_space(10.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(item.title)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(p.fg),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(item.detail)
+                                            .size(12.2)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
                         ui.add_space(10.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(item.title)
-                                    .size(14.5)
-                                    .strong()
-                                    .color(p.fg),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(item.detail)
-                                    .size(12.2)
-                                    .color(p.muted),
-                            )
-                            .wrap(),
-                        );
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if slide_count > 1 {
+                                if ui::widgets::secondary_btn(ui, p, "Prev", true)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.whats_new_slide = (self.whats_new_slide + slide_count - 1) % slide_count;
+                                }
+                                for idx in 0..slide_count {
+                                    let active = idx == self.whats_new_slide;
+                                    let dot_w = if active { 20.0 } else { 8.0 };
+                                    let (dr, dresp) = ui.allocate_exact_size(vec2(dot_w, 18.0), Sense::click());
+                                    let pill_r = egui::Rect::from_center_size(dr.center(), vec2(dot_w, 7.0));
+                                    ui.painter().rect_filled(
+                                        pill_r,
+                                        CornerRadius::same(4),
+                                        if active { p.accent } else { p.line },
+                                    );
+                                    if dresp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.whats_new_slide = idx;
+                                    }
+                                }
+                                if ui::widgets::secondary_btn(ui, p, "Next", true)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.whats_new_slide = (self.whats_new_slide + 1) % slide_count;
+                                }
+                            }
+                            if let Some(cta_lbl) = cta_label_opt {
+                                if ui::widgets::secondary_btn(ui, p, cta_lbl, true)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    match spotlight.target {
+                                        crate::release_notes::HighlightTarget::InsightsOverview => {
+                                            actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
+                                            actions.push(UiAction::GoPage(Page::Insights));
+                                        }
+                                        crate::release_notes::HighlightTarget::InsightsVocabulary => {
+                                            if self.settings.dictation_only {
+                                                actions.push(UiAction::GoDictionaryTab(ui::DictionaryTab::Dictionary));
+                                            } else {
+                                                self.insights_ui.show_all_kpis = false;
+                                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
+                                                actions.push(UiAction::GoPage(Page::Insights));
+                                            }
+                                        }
+                                        crate::release_notes::HighlightTarget::SettingsAppearance => {
+                                            actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance));
+                                        }
+                                        crate::release_notes::HighlightTarget::None => {}
+                                    }
+                                    dismiss = true;
+                                }
+                            }
+                        });
                     });
-
-                ui.add_space(10.0);
-
-                // Carousel controls + direct "Try it ..." CTA
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    if slide_count > 1 {
-                        if ui::widgets::secondary_btn(ui, p, "Prev", true)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.whats_new_slide = (self.whats_new_slide + slide_count - 1) % slide_count;
-                        }
-                        for idx in 0..slide_count {
-                            let active = idx == self.whats_new_slide;
-                            let dot_w = if active { 20.0 } else { 8.0 };
-                            let (dr, dresp) = ui.allocate_exact_size(vec2(dot_w, 18.0), Sense::click());
-                            let pill_r = egui::Rect::from_center_size(dr.center(), vec2(dot_w, 7.0));
-                            ui.painter().rect_filled(
-                                pill_r,
-                                CornerRadius::same(4),
-                                if active { p.accent } else { p.line },
-                            );
-                            if dresp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.whats_new_slide = idx;
-                            }
-                        }
-                        if ui::widgets::secondary_btn(ui, p, "Next", true)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.whats_new_slide = (self.whats_new_slide + 1) % slide_count;
-                        }
-                    }
-                    if spotlight.target != crate::release_notes::HighlightTarget::None
-                        && ui::widgets::secondary_btn(ui, p, spotlight.cta_label, true)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                    {
-                        match spotlight.target {
-                            crate::release_notes::HighlightTarget::InsightsOverview => {
-                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
-                                actions.push(UiAction::GoPage(Page::Insights));
-                            }
-                            crate::release_notes::HighlightTarget::InsightsVocabulary => {
-                                self.insights_ui.show_all_kpis = false;
-                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
-                                actions.push(UiAction::GoPage(Page::Insights));
-                            }
-                            crate::release_notes::HighlightTarget::SettingsAppearance => {
-                                actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance));
-                            }
-                            crate::release_notes::HighlightTarget::None => {}
-                        }
-                        dismiss = true;
-                    }
-                });
 
                 ui.add_space(10.0);
                 ui::widgets::hline_soft(ui, p);
                 ui.add_space(8.0);
 
+                // Pinned bottom footer row
                 ui.horizontal(|ui| {
                     if ui::widgets::ghost_btn(ui, p, "Full notes on GitHub", true).clicked() {
                         actions.push(UiAction::OpenReleaseNotesUrl(entry.version.to_owned()));
@@ -10312,9 +10398,21 @@ impl eframe::App for DraftrApp {
 
         // Feed live RMS level to Mic Quiz while sampling.
         if self.mic_quiz.open && self.mic_quiz.sampling {
-            let live_rms = if self.preview() { 0.014 } else { self.core.level() };
+            let live_rms = if self.preview() {
+                0.014
+            } else {
+                self.mic_quiz_monitor
+                    .as_ref()
+                    .map_or(0.0, audio::MicLevelMonitor::level)
+            };
             self.mic_quiz.push_rms_sample(live_rms, dt_secs);
-            ctx.request_repaint_after(Duration::from_millis(33));
+            if !self.mic_quiz.sampling {
+                self.stop_mic_quiz_monitor();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        } else if self.mic_quiz_monitor.is_some() {
+            self.stop_mic_quiz_monitor();
         }
 
         self.core
@@ -11803,6 +11901,7 @@ mod close_policy_tests {
             tour_registry: crate::tour::TourRegistry::new(),
             checklist: crate::tour::SetupChecklist::default(),
             mic_quiz: crate::tour::MicQuizState::default(),
+            mic_quiz_monitor: None,
             last_frame_time: None,
             skill_rx: None,
             narrative_rx: None,
@@ -16404,8 +16503,9 @@ mod close_policy_tests {
         let p = app.settings.theme.palette();
         let entry = crate::release_notes::current();
 
-        // 1. Renders cleanly at Desk (920x760) and Compact (480x760) with pinned footer CTAs above fold.
-        for size in [vec2(920.0, 760.0), vec2(480.0, 760.0)] {
+        // 1. Renders cleanly at Desk (920x760), Compact (480x760), and zoomed min_inner_size (384x448)
+        // with pinned footer CTAs above fold.
+        for size in [vec2(920.0, 760.0), vec2(480.0, 760.0), vec2(384.0, 448.0)] {
             let mut texts = Vec::new();
             for _ in 0..2 {
                 let out = ctx.run(
@@ -16547,9 +16647,81 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
 
-        // 3. Reopening via UiAction::OpenWhatsNew works anytime.
+        // 3. Reopening via UiAction::OpenWhatsNew works anytime; Dictation Only hides Insights CTA and
+        // routes Slide 1 to Dictionary while blocking Page::Insights in switch_page.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
         assert!(app.show_whats_new);
+        app.set_dictation_only(true);
+        app.switch_page(super::Page::Insights);
+        assert_eq!(app.page, super::Page::Dictate, "Dictation Only must block Page::Insights");
+
+        app.whats_new_slide = 0;
+        let mut texts_do_s0 = Vec::new();
+        let out_do_s0 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        for c in &out_do_s0.shapes {
+            gather_texts(&c.shape, &mut texts_do_s0);
+        }
+        assert!(
+            !texts_do_s0.iter().any(|(_, t)| t == "Try it in Insights"),
+            "Dictation Only must hide InsightsOverview CTA"
+        );
+
+        app.whats_new_slide = 1;
+        let mut texts_do_s1 = Vec::new();
+        let out_do_s1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        for c in &out_do_s1.shapes {
+            gather_texts(&c.shape, &mut texts_do_s1);
+        }
+        let open_dict = click_pos(&texts_do_s1, "Open Dictionary");
+        let do_actions = click_at(&mut app, open_dict);
+        assert!(
+            do_actions.iter().any(|a| matches!(a, UiAction::GoDictionaryTab(crate::ui::DictionaryTab::Dictionary))),
+            "Dictation Only Slide 1 must route to Dictionary, got {do_actions:?}"
+        );
+
+        // Mode Picker Esc defaults to Full Workspace and ChecklistReset clears all milestones atomically.
+        app.show_mode_picker = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        assert!(!app.show_mode_picker);
+        assert!(!app.settings.dictation_only);
+        assert!(app.settings.mode_chosen);
+
+        app.checklist.mark_done("first_dictation");
+        app.checklist.dismiss();
+        app.handle_actions(&ctx, vec![UiAction::ChecklistReset]);
+        assert!(!app.checklist.dismissed);
+        assert_eq!(app.checklist.completed_count(), 0);
 
         remove_test_profile(&path);
     }
@@ -16979,6 +17151,12 @@ mod close_policy_tests {
         };
         app.handle_actions(&ctx, vec![UiAction::VocabTriageDismiss(spoken_cand_2.clone())]);
         assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
+        // Re-dismissing the same already-dismissed word is a no-op (no increment, no undo overwrite).
+        app.insights_ui.vocab_undo = None;
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageDismiss(spoken_cand_2.clone())]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
+        assert!(app.insights_ui.vocab_undo.is_none());
+
         app.handle_actions(
             &ctx,
             vec![UiAction::InsightsSetCategoryFilter(Some(
@@ -16986,10 +17164,23 @@ mod close_policy_tests {
             ))],
         );
         assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+        assert!(app.insights_ui.vocab_undo.is_none());
 
         app.handle_actions(&ctx, vec![UiAction::VocabTriageAccept(spoken_cand_2)]);
         assert_eq!(app.insights_ui.vocab_session_reviewed, 1);
+        assert!(app.insights_ui.vocab_undo.is_some());
         app.handle_actions(&ctx, vec![UiAction::InsightsSetWindowDays(7)]);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+        assert!(app.insights_ui.vocab_undo.is_none());
+
+        // Leaving Page::Insights or calling AcceptVocabSuggestion resets vocab_session_reviewed.
+        app.page = super::Page::Insights;
+        app.insights_ui.vocab_session_reviewed = 3;
+        app.switch_page(super::Page::Dictate);
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+
+        app.insights_ui.vocab_session_reviewed = 2;
+        app.handle_actions(&ctx, vec![UiAction::AcceptVocabSuggestion("DictateWord".into())]);
         assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
 
         let spoken_cand_3 = VocabTriageCandidate {

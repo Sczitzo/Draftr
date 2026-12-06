@@ -277,6 +277,128 @@ fn open(
     Ok((stream, buf, rate, label))
 }
 
+fn open_level_stream(name: &str, level: Arc<AtomicU32>) -> Result<cpal::Stream, String> {
+    let host = cpal::default_host();
+    let device = select_input(name, || host.default_input_device(), |name| {
+        host.input_devices()
+            .ok()
+            .and_then(|mut it| it.find(|d| d.name().map(|n| n == name).unwrap_or(false)))
+    })?;
+    let cfg = device.default_input_config().map_err(|e| format!("microphone: {e}"))?;
+    let fmt = cfg.sample_format();
+    let config: cpal::StreamConfig = cfg.into();
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => build_level_only::<f32>(&device, &config, level),
+        cpal::SampleFormat::I16 => build_level_only::<i16>(&device, &config, level),
+        cpal::SampleFormat::U16 => build_level_only::<u16>(&device, &config, level),
+        cpal::SampleFormat::I32 => build_level_only::<i32>(&device, &config, level),
+        other => Err(format!("this microphone's format ({other:?}) isn't supported")),
+    }?;
+    stream.play().map_err(|e| format!("microphone: {e}"))?;
+    Ok(stream)
+}
+
+fn build_level_only<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    level: Arc<AtomicU32>,
+) -> Result<cpal::Stream, String>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let ch = config.channels.max(1) as usize;
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let mut sum = 0f32;
+                let mut n = 0usize;
+                for frame in data.chunks(ch) {
+                    let s = frame
+                        .iter()
+                        .map(|x| <f32 as cpal::FromSample<T>>::from_sample_(*x))
+                        .sum::<f32>()
+                        / ch as f32;
+                    sum += s * s;
+                    n += 1;
+                }
+                if n > 0 {
+                    let rms = (sum / n as f32).sqrt();
+                    level.store(rms.to_bits(), Ordering::Relaxed);
+                }
+            },
+            |e| eprintln!("mic level monitor error: {e}"),
+            None,
+        )
+        .map_err(|e| format!("microphone: {e}"))
+}
+
+/// Short-lived zero-buffer RMS level monitor for the Mic & Quiet-Room Calibration Quiz.
+/// Releases the underlying microphone stream immediately on drop.
+pub struct MicLevelMonitor {
+    level: Arc<AtomicU32>,
+    stop_tx: Option<mpsc::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MicLevelMonitor {
+    pub fn start(device: &str) -> Result<Self, String> {
+        let level = Arc::new(AtomicU32::new(0));
+        let level_bg = Arc::clone(&level);
+        let device_owned = device.to_owned();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let join = std::thread::Builder::new()
+            .name("mic-quiz-level".into())
+            .spawn(move || {
+                match open_level_stream(&device_owned, level_bg.clone()) {
+                    Ok(stream) => {
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+                level_bg.store(0, Ordering::Relaxed);
+            })
+            .map_err(|e| format!("could not start mic monitor: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                level,
+                stop_tx: Some(stop_tx),
+                join: Some(join),
+            }),
+            Ok(Err(err)) => {
+                let _ = stop_tx.send(());
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = stop_tx.send(());
+                Err("the microphone didn't respond".into())
+            }
+        }
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+}
+
+impl Drop for MicLevelMonitor {
+    fn drop(&mut self) {
+        self.stop_tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        self.level.store(0, Ordering::Relaxed);
+    }
+}
+
 fn select_input<T>(name: &str, default: impl FnOnce() -> Option<T>, named: impl FnOnce(&str) -> Option<T>) -> Result<T, &'static str> {
     if name.is_empty() {
         default().ok_or("no Windows default microphone was found")

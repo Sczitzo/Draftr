@@ -695,7 +695,7 @@ fn render_system_activity_strip(
             }
         };
 
-        if !compact && ui.available_width() >= 760.0 {
+        if !compact && ui.available_width() >= 820.0 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 render_ribbon_items(ui);
@@ -1457,6 +1457,41 @@ fn segmented_bar_corner_radius(idx: usize, count: usize, outer: u8, inner: u8) -
     }
 }
 
+fn compute_storage_segment_widths(
+    total_w: f32,
+    gap: f32,
+    min_w: f32,
+    values: &[u64],
+) -> Vec<f32> {
+    let count = values.len();
+    if count == 0 || total_w <= 0.0 {
+        return Vec::new();
+    }
+    let sum: u64 = values.iter().copied().sum();
+    if sum == 0 {
+        return vec![0.0; count];
+    }
+    let eff_min = min_w.min((total_w - gap * (count.saturating_sub(1)) as f32).max(0.0) / count as f32);
+    let usable_w = (total_w - (count.saturating_sub(1)) as f32 * gap).max(0.0);
+    let mut widths = Vec::with_capacity(count);
+    let mut used = 0.0_f32;
+    for (idx, &bytes) in values.iter().enumerate() {
+        let rem_avail = (total_w - used).max(0.0);
+        if idx + 1 == count {
+            widths.push(rem_avail);
+            break;
+        }
+        let rem_segs = count - 1 - idx;
+        let reserve = rem_segs as f32 * (eff_min + gap);
+        let max_here = (rem_avail - reserve).max(0.0);
+        let frac = bytes as f32 / sum as f32;
+        let w = (usable_w * frac).max(eff_min).min(max_here);
+        widths.push(w);
+        used += w + gap;
+    }
+    widths
+}
+
 fn paint_storage_breakdown_bar(ui: &mut Ui, p: &Palette, st: &ModelStorageSummary) {
     let avail_w = ui.available_width().max(60.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 34.0), Sense::hover());
@@ -1473,18 +1508,14 @@ fn paint_storage_breakdown_bar(ui: &mut Ui, p: &Palette, st: &ModelStorageSummar
 
     if st.total_bytes > 0 {
         const SEG_GAP: f32 = 2.0;
-        let mut cur_x = bar_rect.left();
         let active_segs: Vec<(&str, u64, Color32)> =
             segments.into_iter().filter(|(_, b, _)| *b > 0).collect();
         let seg_count = active_segs.len();
-        let usable_w = (bar_rect.width() - (seg_count.saturating_sub(1)) as f32 * SEG_GAP).max(8.0);
-        for (idx, (_, bytes, col)) in active_segs.into_iter().enumerate() {
-            let frac = bytes as f32 / st.total_bytes as f32;
-            let w = if idx + 1 == seg_count {
-                (bar_rect.right() - cur_x).max(3.0)
-            } else {
-                (usable_w * frac).max(4.0).min((bar_rect.right() - cur_x).max(0.0))
-            };
+        let vals: Vec<u64> = active_segs.iter().map(|(_, b, _)| *b).collect();
+        let widths = compute_storage_segment_widths(bar_rect.width(), SEG_GAP, 4.0, &vals);
+        let mut cur_x = bar_rect.left();
+        for (idx, ((_, _, col), w)) in active_segs.into_iter().zip(widths).enumerate() {
+            let w = w.min((bar_rect.right() - cur_x).max(0.0));
             if w > 0.5 {
                 let seg_r = Rect::from_min_size(pos2(cur_x, bar_rect.top()), vec2(w, bar_rect.height()));
                 painter.rect_filled(
@@ -4034,5 +4065,28 @@ mod tests {
         }
         assert!(texts.iter().any(|t| t == "30 to review"), "got texts: {texts:?}");
         assert!(texts.iter().any(|t| t == "3/32"), "got texts: {texts:?}");
+    }
+
+    #[test]
+    fn storage_breakdown_segments_never_overflow_bar_width() {
+        for (total_w, vals) in [
+            (180.0_f32, vec![670_u64 * 1024 * 1024, 2700 * 1024 * 1024, 30 * 1024 * 1024]),
+            (200.0_f32, vec![100_u64, 5_000_000_000, 100]),
+            (60.0_f32, vec![1_u64, 1_000_000_000, 1]),
+        ] {
+            let gap = 2.0_f32;
+            let widths = compute_storage_segment_widths(total_w, gap, 4.0, &vals);
+            assert_eq!(widths.len(), vals.len());
+            let mut cur_x = 0.0_f32;
+            for (idx, w) in widths.iter().enumerate() {
+                assert!(*w >= 0.0, "negative width {w} for {vals:?}");
+                assert!(
+                    cur_x + *w <= total_w + 0.01,
+                    "segment {idx} overflowed bar ({} > {total_w}) for {vals:?}",
+                    cur_x + *w
+                );
+                cur_x += *w + gap;
+            }
+        }
     }
 }
