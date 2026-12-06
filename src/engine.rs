@@ -10391,6 +10391,94 @@ mod tests {
     }
 
     #[test]
+    fn tone_comparison_cancellation_interrupts_hanging_local_stream_promptly() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test port");
+        let addr = listener.local_addr().unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_server_bg = Arc::clone(&stop_server);
+        let server = std::thread::spawn(move || {
+            let mut held_sockets = Vec::new();
+            let _ = listener.set_nonblocking(true);
+            while !stop_server_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf);
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                        );
+                        let _ = sock.flush();
+                        held_sockets.push(sock);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let resolved = cleanup::ResolvedLocalEndpoint::BuiltIn(
+            crate::local_llm::LocalLlmEndpoint::for_test(
+                format!("http://{addr}"),
+                "test-key",
+                "qwen2.5-1.5b",
+                false,
+            ),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            cancel_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(60);
+        let mut reported = Vec::new();
+        run_tone_comparison_levels(
+            true,
+            "Hello there.",
+            &cancel,
+            deadline,
+            |_level, system, remaining| {
+                cleanup::run_tone_comparison_chat(
+                    &resolved,
+                    system,
+                    "Hello there.",
+                    remaining,
+                    &cancel,
+                )
+            },
+            |level, res| reported.push((level, res)),
+        );
+        let elapsed = started.elapsed();
+
+        stop_server.store(true, Ordering::Release);
+        let _ = killer.join();
+        let _ = server.join();
+
+        assert!(
+            reported.is_empty(),
+            "canceled comparison should not report stale rows: {reported:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "tone comparison cancellation should interrupt hanging stream within bounded read timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn ai_cleanup_enforces_deterministic_style_switches_on_defaults_and_custom_levels() {
         use crate::app_tone::TonePreset;
         use crate::style_profile::{StyleCategory, StyleLevel, StyleProfileStore};

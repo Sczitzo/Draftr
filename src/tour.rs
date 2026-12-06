@@ -58,7 +58,12 @@ impl TourRegistry {
 
     pub fn track_rect(&self, target_id: &'static str, ui: &egui::Ui, rect: egui::Rect) {
         if self.track_reveal(target_id, rect) {
-            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            let align = if target_id == "settings.writing_preferences" {
+                egui::Align::TOP
+            } else {
+                egui::Align::Center
+            };
+            ui.scroll_to_rect(rect, Some(align));
         }
     }
 
@@ -329,7 +334,7 @@ impl TourState {
                 Some(Page::Settings),
                 Some(SettingsSection::VoiceAi),
                 "Writing preferences",
-                "In Settings → Voice & AI, pick a context, choose a tone level, see live preview changes or compare all five with AI, and adjust Fine-tune switches, app exceptions, and writing samples.",
+                "In Settings → Voice & AI, pick a context, choose a tone level, see live preview changes or explore five AI rewrites, and adjust Fine-tune switches, app exceptions, and writing samples.",
             ),
             "sidebar.checklist" | "checklist" => (
                 Some("sidebar.checklist"),

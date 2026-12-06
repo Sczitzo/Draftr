@@ -1752,6 +1752,8 @@ pub fn run_resolved_local_chat(
     )
 }
 
+pub(crate) const TONE_COMPARISON_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) fn run_tone_comparison_chat(
     resolved: &ResolvedLocalEndpoint,
     system: &str,
@@ -1759,9 +1761,17 @@ pub(crate) fn run_tone_comparison_chat(
     timeout: Duration,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    // First-token initialization can outlast the ordinary stream's 30-second idle limit.
+    // Bound each socket read so cancellation wakes promptly without cutting off slow warm startups.
     run_local_chat_with_idle_limit(
-        resolved, system, prompt, timeout, 768, None, Some(timeout), Some(cancel), None,
+        resolved,
+        system,
+        prompt,
+        timeout,
+        768,
+        None,
+        Some(TONE_COMPARISON_READ_TIMEOUT.min(timeout)),
+        Some(cancel),
+        None,
     )
 }
 

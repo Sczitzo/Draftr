@@ -1289,7 +1289,7 @@ pub(super) fn render_ai_rewording_row(
     actions: &mut Vec<UiAction>,
 ) {
     let sub = if view.settings.cleanup {
-        "All apps · uses AI cleanup"
+        "Keep words preserves your phrasing; Tighten trims rambling words without inventing meaning."
     } else {
         "AI cleanup is off"
     };
@@ -1408,6 +1408,7 @@ pub(super) fn render_style_tone_and_preferences(
                 t
             }
         };
+        let original_line = format!("Original: {input}");
         let output =
             apply_deterministic_style_with_vocab(input, &cfg_preview, &view.settings.vocab, true);
         let diff = compute_proof_diff(input, &output);
@@ -1490,7 +1491,17 @@ pub(super) fn render_style_tone_and_preferences(
             }
             ui.add(Label::new(job).wrap());
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    RichText::new(original_line)
+                        .size(12.0)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(6.0);
 
             // Row 3: Coalesced diff summary
             let diff_summary = if diff.pairs.is_empty() {
@@ -1541,7 +1552,7 @@ pub(super) fn render_style_tone_and_preferences(
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     true,
-                    "Compare all 5 with AI",
+                    "Explore five AI rewrites",
                 )
             });
             let toggle_hovered = toggle_resp.hovered();
@@ -1567,7 +1578,7 @@ pub(super) fn render_style_tone_and_preferences(
                 let text_col = if toggle_hovered { p.accent } else { p.fg };
                 let galley = ui.fonts(|f| {
                     f.layout_no_wrap(
-                        "Compare all 5 with AI".to_owned(),
+                        "Explore five AI rewrites".to_owned(),
                         egui::FontId::proportional(13.0),
                         text_col,
                     )
@@ -1589,6 +1600,11 @@ pub(super) fn render_style_tone_and_preferences(
             if toggle_resp.clicked() {
                 state.tone_comparison.open = !state.tone_comparison.open;
                 if state.tone_comparison.open {
+                    if state.tone_comparison.source.trim().is_empty()
+                        && !state.preview_input.trim().is_empty()
+                    {
+                        state.tone_comparison.source = state.preview_input.trim().to_owned();
+                    }
                     actions.push(UiAction::RefreshStyleAiStatus);
                 } else {
                     actions.push(UiAction::CancelToneComparison);
@@ -1597,6 +1613,17 @@ pub(super) fn render_style_tone_and_preferences(
 
             if state.tone_comparison.open {
                 ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Compare live AI rewrites across all five tone levels for any sample sentence.",
+                        )
+                        .size(12.0)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
                 let edit = ui.add(
                     TextEdit::multiline(&mut state.tone_comparison.source)
                         .id(Id::new(TONE_COMPARISON_INPUT_ID))
@@ -1710,7 +1737,7 @@ pub(super) fn render_style_tone_and_preferences(
                         true,
                     );
 
-                    let row = Frame::default()
+                    Frame::default()
                         .fill(if selected {
                             blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.10 })
                         } else {
@@ -1721,21 +1748,11 @@ pub(super) fn render_style_tone_and_preferences(
                             ui.set_width(ui.available_width());
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let (mark, _) =
-                                    ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                                ui.painter().circle_stroke(
-                                    mark.center(),
-                                    5.5,
-                                    Stroke::new(1.0_f32, p.muted),
-                                );
-                                if selected {
-                                    ui.painter().circle_filled(mark.center(), 3.4, p.accent);
-                                }
                                 ui.allocate_ui_with_layout(
-                                    vec2(82.0, 0.0),
+                                    vec2(88.0, 0.0),
                                     Layout::top_down(Align::Min),
                                     |ui| {
-                                        ui.set_min_width(82.0);
+                                        ui.set_min_width(88.0);
                                         ui.label(
                                             RichText::new(level_lbl)
                                                 .size(12.5)
@@ -1782,33 +1799,6 @@ pub(super) fn render_style_tone_and_preferences(
                                 );
                             });
                         });
-
-                    let hit = ui
-                        .interact(
-                            row.response.rect,
-                            Id::new(("tone_comparison_row", level.id())),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    hit.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::RadioButton,
-                            ui.is_enabled(),
-                            selected,
-                            level_lbl,
-                        )
-                    });
-                    if hit.has_focus() {
-                        ui.painter().rect_stroke(
-                            row.response.rect,
-                            CornerRadius::same(4),
-                            Stroke::new(2.0_f32, p.accent),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    if hit.clicked() && (!selected || switches_custom) {
-                        actions.push(UiAction::StyleSetLevel { category, level });
-                    }
                 }
             }
         });
@@ -1842,6 +1832,10 @@ pub(super) fn render_style_tone_and_preferences(
             true,
             true,
         );
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new("style_level_seg_id"), level_res.response.id);
+        });
         let next_hovered = level_res.hovered.map(|i| StyleLevel::ALL[i]);
         if next_hovered != prev_hovered {
             ui.ctx().data_mut(|d| d.insert_temp(hover_id, next_hovered));
@@ -1868,7 +1862,7 @@ pub(super) fn render_style_tone_and_preferences(
         p,
         "style_fine_tune",
         "Fine-tune",
-        None,
+        (!state.fine_tune_open && switches_custom).then_some("Customized"),
         &mut state.fine_tune_open,
         |ui, open| {
             if !open {
@@ -2121,6 +2115,31 @@ pub(super) fn render_style_tone_and_preferences(
 
             if samples.len() < MAX_SAMPLES_PER_CATEGORY {
                 let recent_sample = find_importable_history_sample(view, category, &samples);
+                if let Some(recent_text) = recent_sample.as_deref() {
+                    let snippet: String = if recent_text.chars().count() > 140 {
+                        let head: String = recent_text.chars().take(139).collect();
+                        format!("{head}…")
+                    } else {
+                        recent_text.to_owned()
+                    };
+                    Frame::default()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!("Recent dictation: \"{snippet}\""))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(6.0);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     let import_btn = widgets::primary_btn(
@@ -3300,43 +3319,67 @@ mod tests {
             );
         }
 
-        // 2. Compare all 5 with AI drawer open/close lifecycle, deterministic preview, running disable, and click select.
+        // 2. Explore five AI rewrites drawer open/close lifecycle, deterministic preview, preview seeding, and running disable.
         let (texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        let joined_closed: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_closed.contains("Original: "));
+        state.preview_input = "Please check the draft before 4pm.".into();
         let drawer_pos = texts
             .iter()
-            .find(|(t, _)| t == "Compare all 5 with AI")
+            .find(|(t, _)| t == "Explore five AI rewrites")
             .map(|(_, r)| r.center())
             .expect("Drawer header must render");
         let open_actions = click_at(&settings_on, &profile, &mut state, 900.0, drawer_pos);
         assert!(state.tone_comparison.open);
+        assert_eq!(state.tone_comparison.source, "Please check the draft before 4pm.");
         assert!(open_actions
             .iter()
             .any(|a| matches!(a, UiAction::RefreshStyleAiStatus)));
+        state.preview_input.clear();
+        state.tone_comparison.source.clear();
 
-        // Deterministic preview appears before AI runs.
+        // Deterministic preview appears before AI runs, and row text is non-selectable (no duplicate radios).
         let (open_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
         let open_joined: String = open_texts
             .iter()
             .map(|(t, _)| t.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        assert!(open_joined.contains("Compare live AI rewrites across all five tone levels for any sample sentence."));
         assert!(open_joined.contains("sounds good, I'll follow up after lunch"));
         assert!(open_joined.contains("Sounds good, I will follow up after lunch."));
-
-        // Clicking a drawer row selects that level.
         let formal_pos = open_texts
             .iter()
             .find(|(t, _)| t == "Formal")
             .map(|(_, r)| r.center())
             .expect("Formal drawer row must render");
         let pick_actions = click_at(&settings_on, &profile, &mut state, 900.0, formal_pos);
-        assert!(pick_actions.iter().any(|a| matches!(
-            a,
-            UiAction::StyleSetLevel {
-                category: StyleCategory::Other,
-                level: StyleLevel::Formal
-            }
-        )));
+        assert!(
+            !pick_actions.iter().any(|a| matches!(a, UiAction::StyleSetLevel { .. })),
+            "Drawer rows must not duplicate StyleLevel radio selection"
+        );
+
+        // Collapsed Fine-tune displays a "Customized" hint when switches diverge from the preset,
+        // and omits it when switches match the active level preset.
+        state.fine_tune_open = false;
+        let (default_collapsed_texts, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
+        assert!(
+            !default_collapsed_texts.iter().any(|(t, _)| t == "Customized"),
+            "Collapsed Fine-tune must not show Customized when switches match the preset"
+        );
+        let mut custom_profile = profile.clone();
+        custom_profile.config_for_mut(StyleCategory::Other).keep_contractions =
+            !super::level_preset(StyleLevel::Neutral).2;
+        let (custom_texts, _) = run_style(&settings_on, &custom_profile, &mut state, 900.0, Vec::new());
+        assert!(
+            custom_texts.iter().any(|(t, _)| t == "Customized"),
+            "Collapsed Fine-tune should show Customized hint when switches diverge"
+        );
+        state.fine_tune_open = true;
 
         // While running, Generate all five is disabled.
         state.tone_comparison.source = "Please check this update.".into();
@@ -3360,7 +3403,7 @@ mod tests {
         let (open_texts2, _) = run_style(&settings_on, &profile, &mut state, 900.0, Vec::new());
         let drawer_pos2 = open_texts2
             .iter()
-            .find(|(t, _)| t == "Compare all 5 with AI")
+            .find(|(t, _)| t == "Explore five AI rewrites")
             .map(|(_, r)| r.center())
             .unwrap();
         let close_actions = click_at(&settings_on, &profile, &mut state, 900.0, drawer_pos2);
@@ -3523,6 +3566,105 @@ mod tests {
         assert!(
             vocab_joined.contains("Draftr and GitHub keep um"),
             "Proof preview must preserve saved vocab Draftr/GitHub/um: {vocab_joined}"
+        );
+
+        // 8. Recent dictation snippet preview before import + Keep words vs Tighten explanation.
+        let clean_settings_hist = Settings {
+            cleanup: true,
+            ..Settings::default()
+        };
+        let empty_profile = StyleProfileStore::default();
+        let sample_history = vec![crate::storage::HistoryEntry {
+            cleaned: "Please send the updated timeline before Friday.".into(),
+            app_name: "Notepad.exe".into(),
+            ..Default::default()
+        }];
+        let mut hist_state = StyleUiState {
+            samples_open: true,
+            ..Default::default()
+        };
+        let mut hist_actions = Vec::new();
+        let hist_view = UiView {
+            page: Page::Settings,
+            settings: &clean_settings_hist,
+            snap: &snap,
+            levels: &levels,
+            history: &sample_history,
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 1.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &empty_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+        let hist_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_ai_rewording_row(ui, &p, &hist_view, "test_reword_seg", &mut hist_actions);
+                    render_style_for_test(ui, &p, &hist_view, &mut hist_state, &mut hist_actions);
+                });
+            },
+        );
+        let mut hist_texts = Vec::new();
+        hist_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_texts(&c.shape, &mut hist_texts));
+        let hist_joined: String = hist_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            hist_joined.contains("Keep words preserves your phrasing; Tighten trims rambling words without inventing meaning."),
+            "Expected Keep words vs Tighten explanation in: {hist_joined}"
+        );
+        assert!(
+            hist_joined.contains("Recent dictation: \"Please send the updated timeline before Friday.\""),
+            "Expected recent dictation snippet preview before import in: {hist_joined}"
         );
     }
 }

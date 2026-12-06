@@ -12581,7 +12581,7 @@ mod close_policy_tests {
             eframe::egui::FontFamily::Name("lantern-transcript".into()),
             prop,
         );
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let claude_id = eframe::egui::Id::new("settings_claude_model");
         let raw_input = eframe::egui::RawInput {
             screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -12721,7 +12721,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let note_id = eframe::egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID);
         let screen = Some(eframe::egui::Rect::from_min_size(
@@ -13736,7 +13736,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         for (layout, size) in [
             (crate::theme::LayoutId::Compact, eframe::egui::vec2(480.0, 760.0)),
@@ -13904,59 +13904,6 @@ mod close_policy_tests {
                 "{label} should be visible in the Transforms toolbar");
         }
 
-        // 3. The Proof sheet, Compare-all-5 drawer, and Level bar render under Voice & AI
-        //    and support Tab/Enter keyboard selection.
-        app.settings_ui.style_ui.tone_comparison.open = true;
-        let (style_boxes, _) = run_sidebar_page(&mut app, super::Page::Settings, crate::ui::SettingsSection::VoiceAi);
-        let style_cards = app
-            .tour_registry
-            .rect_of("settings.dictation_tone")
-            .expect("Dictation tone group must exist");
-        assert!(
-            style_cards.width() > 300.0 && style_cards.height() > 180.0,
-            "Style Proof sheet + level bar collapsed: {style_cards:?}"
-        );
-        let neutral_quote = style_boxes
-            .iter()
-            .filter(|(r, t)| t.contains("Sounds good, I'll follow up after lunch.") && style_cards.contains_rect(*r))
-            .map(|(r, _)| *r)
-            .next()
-            .expect("Selected Neutral deterministic preview must render inside drawer");
-        assert!(
-            neutral_quote.width() > 60.0,
-            "Neutral style preview collapsed to 1-char column: width={}",
-            neutral_quote.width()
-        );
-        use eframe::egui::{Event, Id, Key, Modifiers};
-        use crate::style_profile::{StyleCategory, StyleLevel};
-        let style_card_id = |level: StyleLevel| Id::new(("tone_comparison_row", level.id()));
-        ctx.memory_mut(|memory| memory.request_focus(style_card_id(StyleLevel::Neutral)));
-        for key in [Key::Tab, Key::Enter] {
-            let _ = ctx.run(
-                eframe::egui::RawInput {
-                    events: vec![Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Modifiers::NONE,
-                    }],
-                    ..Default::default()
-                },
-                |ctx| {
-                    let actions = app.render_shell(ctx, &p_bp);
-                    app.handle_actions(ctx, actions);
-                },
-            );
-            assert!(ctx.memory(|memory| memory.has_focus(style_card_id(StyleLevel::Formal))));
-        }
-        assert_eq!(
-            app.style_profile.config_for(StyleCategory::Other).level,
-            StyleLevel::Formal,
-        );
-        assert!(!app.style_profile.config_for(StyleCategory::Other).keep_contractions);
-        app.settings_ui.style_ui.tone_comparison.open = false;
-
         // 4. Help feature cards wrap horizontally & search icon leads on the left.
         let (help_boxes, help_circles) = run_sidebar_page(&mut app, super::Page::Help, crate::ui::SettingsSection::General);
         let help_desc = help_boxes
@@ -14007,6 +13954,153 @@ mod close_policy_tests {
             set_circles.iter().any(|c| c.y >= set_hint.top() - 8.0 && c.y <= set_hint.bottom() + 8.0 && c.x < set_hint.left()),
             "Settings filter search icon must sit to the left of hint {set_hint:?}; circles={set_circles:?}"
         );
+
+        // 3. The Proof sheet, Explore-five-AI-rewrites drawer, and Level bar render under Voice & AI
+        //    below Section 1, have no duplicate radios, and support keyboard selection.
+        let style_ctx = eframe::egui::Context::default();
+        style_ctx.set_fonts(fonts.clone());
+        style_ctx.enable_accesskit();
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
+        app.settings_ui.style_ui.tone_comparison.open = true;
+        app.tour_registry.request_reveal("settings.writing_preferences");
+        let mut style_t = 0.0_f64;
+        let mut style_out = eframe::egui::FullOutput::default();
+        for _ in 0..8 {
+            style_t += 0.1;
+            app.tour_registry.begin_frame();
+            style_out = style_ctx.run(
+                eframe::egui::RawInput {
+                    time: Some(style_t),
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(920.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p_bp);
+                },
+            );
+        }
+        let mut style_boxes = Vec::new();
+        let mut style_circles = Vec::new();
+        for c in &style_out.shapes {
+            collect_text_boxes_and_circles(&c.shape, &mut style_boxes, &mut style_circles);
+        }
+        let style_cards = app
+            .tour_registry
+            .rect_of("settings.dictation_tone")
+            .expect("Dictation tone group must exist");
+        assert!(
+            style_cards.width() > 300.0 && style_cards.height() > 180.0,
+            "Style Proof sheet + level bar collapsed: {style_cards:?}"
+        );
+        assert!(
+            style_boxes.iter().any(|(_, t)| t == "Explore five AI rewrites"),
+            "Explore five AI rewrites drawer toggle must render"
+        );
+        let neutral_quote = style_boxes
+            .iter()
+            .filter(|(r, t)| t.contains("Sounds good, I'll follow up after lunch.") && style_cards.contains_rect(*r))
+            .map(|(r, _)| *r)
+            .next()
+            .unwrap_or_else(|| {
+                let matches: Vec<_> = style_boxes
+                    .iter()
+                    .filter(|(_, t)| t.contains("Sounds good"))
+                    .collect();
+                panic!("Selected Neutral deterministic preview must render inside drawer: style_cards={style_cards:?}, matches={matches:?}");
+            });
+        assert!(
+            neutral_quote.width() > 60.0,
+            "Neutral style preview collapsed to 1-char column: width={}",
+            neutral_quote.width()
+        );
+        use eframe::egui::{Event, Id, Key, Modifiers};
+        use crate::style_profile::{StyleCategory, StyleLevel};
+        let seg_id = style_ctx
+            .data(|d| d.get_temp::<Id>(Id::new("style_level_seg_id")))
+            .expect("style_level_seg ID must be recorded");
+        style_ctx.memory_mut(|memory| memory.request_focus(seg_id));
+        for key in [Key::Tab, Key::ArrowRight] {
+            style_t += 0.1;
+            let events = if key == Key::Tab {
+                vec![]
+            } else {
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            };
+            let out_kb = style_ctx.run(
+                eframe::egui::RawInput {
+                    time: Some(style_t),
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(920.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let actions = app.render_shell(ctx, &p_bp);
+                    app.handle_actions(ctx, actions);
+                },
+            );
+            if key == Key::Tab {
+                assert!(style_ctx.memory(|memory| memory.has_focus(seg_id)));
+                let radio_count = out_kb
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map(|tree| {
+                        tree.nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == eframe::egui::accesskit::Role::RadioButton)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                assert_eq!(radio_count, 0, "Drawer must not expose duplicate RadioButton nodes");
+            }
+        }
+        assert_eq!(
+            app.style_profile.config_for(StyleCategory::Other).level,
+            StyleLevel::Formal,
+        );
+        assert!(!app.style_profile.config_for(StyleCategory::Other).keep_contractions);
+        // Tab moves from style_level_seg to Fine-tune disclosure, and Enter opens it.
+        for key in [Key::Tab, Key::Enter] {
+            style_t += 0.1;
+            let _ = style_ctx.run(
+                eframe::egui::RawInput {
+                    time: Some(style_t),
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(920.0, 720.0),
+                    )),
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let actions = app.render_shell(ctx, &p_bp);
+                    app.handle_actions(ctx, actions);
+                },
+            );
+        }
+        assert!(app.settings_ui.style_ui.fine_tune_open, "Tab + Enter must toggle Fine-tune disclosure");
+        app.settings_ui.style_ui.fine_tune_open = false;
+        app.settings_ui.style_ui.tone_comparison.open = false;
+
         app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("snippets".into()));
         assert_eq!(app.page, super::Page::Dictionary);
         assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
@@ -14313,7 +14407,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         // Verify defaults in app + core.settings.
         assert!(!app.settings.auto_pause_media);
@@ -14470,7 +14564,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         app.page = super::Page::Settings;
         app.settings_ui.section = crate::ui::SettingsSection::General;
         let p = app.settings.theme.palette();
@@ -14830,9 +14924,34 @@ mod close_policy_tests {
             }).collect();
             panic!("{label} is outside the Compact view: {positions:?}")
         }).center();
-        let output = frame(&mut app, vec![]);
+        // Initial Voice & AI render puts Section 1 (Voice & AI core) at top above Writing preferences.
+        let initial_out = frame(&mut app, vec![]);
+        at(&initial_out, "Voice & AI");
+        at(&initial_out, "Voice recognition");
+        at(&initial_out, "AI writing cleanup");
+
+        // Trigger Writing preferences reveal (e.g., --page style / Ctrl+9 / History link) and settle Align::TOP scroll.
+        app.tour_registry.request_reveal("settings.writing_preferences");
+        let mut output = frame(&mut app, vec![]);
+        for _ in 0..8 {
+            output = frame(&mut app, vec![]);
+        }
+        let heading_rect = visible(&output, "Writing preferences")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                let wp: Vec<_> = output.shapes.iter().filter_map(|clipped| {
+                    let egui::Shape::Text(text) = &clipped.shape else { return None };
+                    text.galley.text().contains("Writing preferences").then(|| (text.pos, text.galley.size(), clipped.clip_rect))
+                }).collect();
+                panic!("Writing preferences heading must scroll to top of Compact view: wp={wp:?}, reveal={:?}", app.tour_registry.requested_reveal());
+            });
+        assert!(
+            heading_rect.top() < 260.0,
+            "Writing preferences heading should land near top on Align::TOP reveal, got {heading_rect:?}"
+        );
         assert_eq!(visible(&output, "Other").len(), 1);
-        assert!(visible(&output, "Compare all 5 with AI").len() == 1);
+        assert!(visible(&output, "Explore five AI rewrites").len() == 1);
         assert!(!app.settings_ui.style_ui.fine_tune_open);
         assert!(!app.settings_ui.style_ui.samples_open);
         for label in [
@@ -14917,7 +15036,7 @@ mod close_policy_tests {
             &mut app,
             vec![Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, 320.0),
+                delta: vec2(0.0, 440.0),
                 modifiers: egui::Modifiers::NONE,
             }],
         );
@@ -14931,12 +15050,21 @@ mod close_policy_tests {
             &mut app,
             vec![Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, -320.0),
+                delta: vec2(0.0, -520.0),
                 modifiers: egui::Modifiers::NONE,
             }],
         );
         let output = frame(&mut app, vec![]);
         at(&output, sample);
+        frame(
+            &mut app,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -260.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let output = frame(&mut app, vec![]);
         at(&output, "Dictionary & voice snippets");
         remove_test_profile(&profile);
     }
@@ -15120,7 +15248,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let body_id = eframe::egui::Id::new(crate::ui::SCRATCHPAD_BODY_ID);
 
         // When multiline Scratchpad editor is focused, Ctrl+B, Ctrl+K, and Ctrl+1..9 MUST NOT fire.
@@ -15221,7 +15349,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = app.settings.theme.palette();
         app.settings.layout = crate::theme::LayoutId::Sidebar;
@@ -15289,7 +15417,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = crate::theme::ThemeId::ClassicBlueprint.palette();
         let crash = crate::diagnostics::PendingCrashReport {
             stamp: "1700000001".into(),
@@ -15670,7 +15798,7 @@ mod close_policy_tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let make_input = |mon: egui::Vec2| -> egui::RawInput {
             let mut raw = egui::RawInput::default();
             raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0)));
@@ -16439,7 +16567,7 @@ mod close_policy_tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = app.settings.theme.palette();
 
@@ -16720,7 +16848,7 @@ mod close_policy_tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = app.settings.theme.palette();
         let entry = crate::release_notes::current();
 
@@ -17214,7 +17342,7 @@ mod close_policy_tests {
                 .families
                 .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         app.tour_state.skip();
         app.settings.layout = crate::theme::LayoutId::Sidebar;

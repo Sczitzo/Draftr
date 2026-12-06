@@ -153,20 +153,6 @@ pub fn render_settings(
 
     ui.add_space(10.0);
 
-    if writing_settings_visible(state.section, view.settings.dictation_only, &query) {
-        let tone_width = avail_w.min(680.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(((avail_w - tone_width) * 0.5).max(0.0));
-            ui.allocate_ui_with_layout(vec2(tone_width, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(tone_width);
-                ui.set_max_width(tone_width);
-                render_writing_settings(ui, p, view, state, actions);
-            });
-        });
-        ui.add_space(12.0);
-    }
-
     // Row 3: Clickable 4-chip Active Setup Strip
     render_setup_strip(ui, p, view, state, avail_w);
 
@@ -195,7 +181,7 @@ fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: 
     let label = section.label().to_ascii_lowercase();
     let keywords = section.keywords().to_ascii_lowercase();
     let writing_keywords = if section == SettingsSection::VoiceAi && !dictation_only {
-        "writing preferences tone & style style dictation tone compare your own text compare all 5 with ai generate all five presets fine-tune lowercase first letter lowercase start drop final period drop trailing period keep contractions filler words auto cleanup level app exceptions auto-match by app app tone casual polished technical very casual excited writing samples saved samples formatting rules context personal work email code"
+        "writing preferences tone & style style dictation tone compare your own text explore five ai rewrites generate all five presets fine-tune lowercase first letter lowercase start drop final period drop trailing period keep contractions filler words auto cleanup level app exceptions auto-match by app app tone casual polished technical very casual excited writing samples saved samples formatting rules context personal work email code"
     } else {
         ""
     };
@@ -2796,6 +2782,8 @@ fn render_writing_settings(
     actions: &mut Vec<UiAction>,
 ) {
     let prefs_scope = ui.scope(|ui| {
+        ui.label(RichText::new("Writing preferences").size(16.0).strong().color(p.fg));
+        ui.add_space(8.0);
         personalize::render_style_tone_and_preferences(
             ui,
             p,
@@ -2803,8 +2791,6 @@ fn render_writing_settings(
             &mut state.style_ui,
             actions,
         );
-        ui.add_space(12.0);
-        render_dictionary_link(ui, p, view, actions);
     });
     let rect = prefs_scope.response.rect;
     let target = "settings.writing_preferences";
@@ -2824,6 +2810,12 @@ fn render_voice_ai(
     let ai = resolve_active_ai_summary(view);
     let ms = view.model_status;
     let st = view.local_llm_status;
+    let prev_modal_key = Id::new("voice_modal_prev_kind");
+    let prev_modal = ui
+        .ctx()
+        .data(|d| d.get_temp::<u8>(prev_modal_key).unwrap_or(0));
+    let mut change_speech_id = ui.make_persistent_id("voice_rec_change_fallback");
+    let mut change_ai_id = ui.make_persistent_id("ai_model_change_fallback");
 
     let avail_w = ui.available_width();
     let col_w = avail_w.min(680.0);
@@ -2868,7 +2860,11 @@ fn render_voice_ai(
                     Some(speech_help),
                     p.muted,
                     |ui| {
-                        if widgets::secondary_btn(ui, p, "Change", true).clicked() {
+                        let btn = widgets::secondary_btn(ui, p, "Change", true);
+                        change_speech_id = btn.id;
+                        if btn.clicked() {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
                             state.voice_modal = 1;
                         }
                     },
@@ -2891,11 +2887,7 @@ fn render_voice_ai(
                 widgets::hline_soft(ui, p);
 
                 // Row 2: AI writing cleanup
-                let cleanup_help = if view.settings.dictation_only {
-                    "Removes filler words and fixes grammar in your dictated text."
-                } else {
-                    "Removes filler words, fixes grammar, and powers Prompt Lab and Meetings."
-                };
+                let cleanup_help = "Removes filler words and fixes grammar in your dictated text.";
                 grouped_pref_row(
                     ui,
                     p,
@@ -2981,7 +2973,11 @@ fn render_voice_ai(
                             p.muted
                         },
                         |ui| {
-                            if widgets::secondary_btn(ui, p, "Change", true).clicked() {
+                            let btn = widgets::secondary_btn(ui, p, "Change", true);
+                            change_ai_id = btn.id;
+                            if btn.clicked() {
+                                ui.ctx()
+                                    .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
                                 state.voice_modal = 2;
                             }
                             if !ai.selected_builtin && !view.ollama_available && builtin_ready {
@@ -3033,8 +3029,8 @@ fn render_voice_ai(
                     actions,
                 );
 
-                // Row 5: GPU memory stays visible whenever Built-in AI is selected or loaded in VRAM
-                if ai.using_builtin || st.running {
+                // Row 5: GPU memory stays visible whenever Built-in AI is installed & selected or loaded in VRAM
+                if (ai.using_builtin && builtin_ready) || st.running {
                     widgets::hline_soft(ui, p);
                     grouped_pref_row(
                         ui,
@@ -3086,6 +3082,9 @@ fn render_voice_ai(
 
             if !view.settings.dictation_only {
                 ui.add_space(18.0);
+                render_writing_settings(ui, p, view, state, actions);
+
+                ui.add_space(18.0);
 
                 // ===============================================================
                 // Section 2: App exceptions (custom app tone overrides)
@@ -3099,15 +3098,29 @@ fn render_voice_ai(
                 );
             }
 
-            if view.settings.dictation_only {
-                ui.add_space(14.0);
-                render_dictionary_link(ui, p, view, actions);
-            }
+            ui.add_space(14.0);
+            render_dictionary_link(ui, p, view, actions);
         });
     });
 
+    let opener_id = ui
+        .ctx()
+        .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
+        .unwrap_or_else(|| {
+            if state.voice_modal == 1 || (state.voice_modal == 0 && prev_modal == 1) {
+                change_speech_id
+            } else {
+                change_ai_id
+            }
+        });
     if state.voice_modal != 0 {
-        render_voice_modals(ui.ctx(), p, view, state, actions);
+        render_voice_modals(ui.ctx(), p, view, state, actions, prev_modal, opener_id);
+    } else if prev_modal != 0 {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(prev_modal_key, 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        });
+        ui.ctx().memory_mut(|m| m.request_focus(opener_id));
     }
 }
 
@@ -3119,12 +3132,19 @@ fn render_dictionary_link(ui: &mut Ui, p: &Palette, view: &UiView<'_>, actions: 
     let detail = format!("{word_count} custom {word_label} · {snip_count} voice {snip_label}");
     grouped_sheet_card(ui, p, |ui| {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
+            let left_w = (ui.available_width() - 88.0).max(120.0);
+            ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
                 widgets::label_with_help(
-                    ui, p, "Dictionary & voice snippets", 13.5, true,
+                    ui,
+                    p,
+                    "Dictionary & voice snippets",
+                    13.5,
+                    true,
                     Some("Add custom names, spellings, and spoken snippet shortcuts."),
                 );
-                ui.label(RichText::new(detail).size(11.8).color(p.muted));
+                ui.add(egui::Label::new(RichText::new(detail).size(11.8).color(p.muted)).wrap());
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let open = widgets::secondary_btn(ui, p, "Open", true);
@@ -3253,7 +3273,19 @@ fn render_voice_modals(
     view: &UiView<'_>,
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
+    prev_modal: u8,
+    opener_id: Id,
 ) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        state.voice_modal = 0;
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        });
+        ctx.memory_mut(|m| m.request_focus(opener_id));
+        return;
+    }
+
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new("voice_modal_scrim"))
         .order(Order::Middle)
@@ -3268,6 +3300,15 @@ fn render_voice_modals(
         });
 
     let modal_kind = state.voice_modal;
+    let focus_ids_key = Id::new(("voice_modal_focus_ids", modal_kind));
+    let focus_ids = std::cell::RefCell::new(Vec::<Id>::new());
+    let track_focus = |r: egui::Response| -> egui::Response {
+        if r.enabled() {
+            focus_ids.borrow_mut().push(r.id);
+        }
+        r
+    };
+
     let max_w = match modal_kind {
         1 => 600.0_f32,
         _ => 640.0_f32,
@@ -3281,7 +3322,7 @@ fn render_voice_modals(
     let ms = view.model_status;
     let ai = resolve_active_ai_summary(view);
 
-    egui::Window::new(title)
+    let win_resp = egui::Window::new(title)
         .id(Id::new(("voice_picker_modal", modal_kind)))
         .order(Order::Foreground)
         .title_bar(false)
@@ -3298,11 +3339,16 @@ fn render_voice_modals(
                 .inner_margin(Margin::symmetric(18, 16)),
         )
         .show(ctx, |ui| {
+            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             ui.set_width(modal_w);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(16.0).strong().color(p.fg));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::secondary_btn(ui, p, "Done", true).clicked() {
+                    let done_resp = track_focus(widgets::secondary_btn(ui, p, "Done", true));
+                    if prev_modal != modal_kind {
+                        done_resp.request_focus();
+                    }
+                    if done_resp.clicked() {
                         state.voice_modal = 0;
                     }
                 });
@@ -3448,12 +3494,12 @@ fn render_voice_modals(
                                                 ui.horizontal(|ui| {
                                                     render_active_tag(ui, p);
                                                 });
-                                            } else if widgets::secondary_btn(
+                                            } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
                                                 "Use",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::SelectSpeechModel(
@@ -3473,7 +3519,7 @@ fn render_voice_modals(
                                                 } else {
                                                     "Benchmark"
                                                 };
-                                                if widgets::ghost_btn(ui, p, bench_lbl, !action_busy)
+                                                if track_focus(widgets::ghost_btn(ui, p, bench_lbl, !action_busy))
                                                     .on_hover_text(
                                                         "Synthesizes offline speech clips and scores word accuracy & speed for this model",
                                                     )
@@ -3484,12 +3530,12 @@ fn render_voice_modals(
                                                     ));
                                                 }
                                             }
-                                        } else if widgets::secondary_btn(
+                                        } else if track_focus(widgets::secondary_btn(
                                             ui,
                                             p,
                                             "Install",
                                             !action_busy,
-                                        )
+                                        ))
                                         .clicked()
                                         {
                                             actions.push(UiAction::InstallSpeechModel(
@@ -3518,14 +3564,23 @@ fn render_voice_modals(
                                         .find(|&&(code, _)| code == lang_sel)
                                         .map_or(lang_sel, |&(_, lbl)| lbl);
                                     let w = 160.0_f32.min(ui.available_width().max(80.0));
-                                    if widgets::styled_combo(
+                                    let mut changed = false;
+                                    let combo = widgets::bounded_combo(
                                         ui,
                                         "settings_speech_language",
-                                        &mut lang_sel,
                                         lang_label,
+                                        Some(lang_label),
                                         w,
-                                        crate::storage::SPEECH_LANGUAGE_OPTIONS,
-                                    ) {
+                                        |ui| {
+                                            for &(val, label) in crate::storage::SPEECH_LANGUAGE_OPTIONS {
+                                                if ui.selectable_value(&mut lang_sel, val, label).changed() {
+                                                    changed = true;
+                                                }
+                                            }
+                                        },
+                                    );
+                                    track_focus(combo.response);
+                                    if changed {
                                         actions.push(UiAction::SetSpeechLanguage(
                                             lang_sel.to_owned(),
                                         ));
@@ -3546,14 +3601,24 @@ fn render_voice_modals(
                                         (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
                                         (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
                                     ];
-                                    if widgets::styled_combo(
+                                    let w = ui.available_width().min(160.0).max(80.0);
+                                    let mut changed = false;
+                                    let combo = widgets::bounded_combo(
                                         ui,
                                         "settings_speech_engine",
-                                        &mut choice,
                                         choice_label,
-                                        160.0,
-                                        &opts,
-                                    ) {
+                                        Some(choice_label),
+                                        w,
+                                        |ui| {
+                                            for &(val, label) in &opts {
+                                                if ui.selectable_value(&mut choice, val, label).changed() {
+                                                    changed = true;
+                                                }
+                                            }
+                                        },
+                                    );
+                                    track_focus(combo.response);
+                                    if changed {
                                         actions.push(UiAction::SetSpeechEngine(choice));
                                     }
                                 },
@@ -3586,29 +3651,51 @@ fn render_voice_modals(
                                 && !ms.install_active
                                 && !ms.benchmark_active;
 
-                            // Row 1: View tabs (left) + Batch benchmark / Refresh (right)
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
-                                    if pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx)
-                                        .clicked()
-                                    {
-                                        state.voice_ai_tab = tab_idx;
-                                    }
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Row 1: View tabs (left) + Batch benchmark / Refresh (right when wide, wrapped cleanly when narrow)
+                            if ui.available_width() >= 440.0 {
+                                ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    if widgets::ghost_btn(ui, p, "Refresh", true).clicked() {
-                                        actions.push(UiAction::RefreshModels);
+                                    for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
+                                        if track_focus(pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx))
+                                            .clicked()
+                                        {
+                                            state.voice_ai_tab = tab_idx;
+                                        }
                                     }
-                                    if widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all)
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                        if track_focus(widgets::ghost_btn(ui, p, "Refresh", true)).clicked() {
+                                            actions.push(UiAction::RefreshModels);
+                                        }
+                                        if track_focus(widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all))
+                                            .on_hover_text("Run dictation cleanup benchmark on every available local model")
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::StartBenchmark);
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
+                                        if track_focus(pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx))
+                                            .clicked()
+                                        {
+                                            state.voice_ai_tab = tab_idx;
+                                        }
+                                    }
+                                    if track_focus(widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all))
                                         .on_hover_text("Run dictation cleanup benchmark on every available local model")
                                         .clicked()
                                     {
                                         actions.push(UiAction::StartBenchmark);
                                     }
+                                    if track_focus(widgets::ghost_btn(ui, p, "Refresh", true)).clicked() {
+                                        actions.push(UiAction::RefreshModels);
+                                    }
                                 });
-                            });
+                            }
 
                             ui.add_space(6.0);
 
@@ -3634,7 +3721,7 @@ fn render_voice_modals(
                                             (LocalAiBackend::Ollama, "Ollama"),
                                         ] {
                                             let sel = view.settings.local_ai_backend == backend;
-                                            if pill_toggle_btn(ui, p, lbl, sel).clicked() && !sel {
+                                            if track_focus(pill_toggle_btn(ui, p, lbl, sel)).clicked() && !sel {
                                                 actions.push(UiAction::SetLocalAiBackend(backend));
                                             }
                                         }
@@ -3762,12 +3849,12 @@ fn render_voice_modals(
                                                     ui.horizontal(|ui| {
                                                         render_active_tag(ui, p);
                                                     });
-                                                } else if widgets::secondary_btn(
+                                                } else if track_focus(widgets::secondary_btn(
                                                     ui,
                                                     p,
                                                     "Use",
                                                     !action_busy,
-                                                )
+                                                ))
                                                 .clicked()
                                                 {
                                                     actions.push(UiAction::ActivateAiModel {
@@ -3788,12 +3875,12 @@ fn render_voice_modals(
                                                     } else {
                                                         "Benchmark"
                                                     };
-                                                    if widgets::ghost_btn(
+                                                    if track_focus(widgets::ghost_btn(
                                                         ui,
                                                         p,
                                                         bench_lbl,
                                                         !action_busy,
-                                                    )
+                                                    ))
                                                     .on_hover_text(
                                                         "Run 12-case dictation cleanup benchmark on this Built-in model",
                                                     )
@@ -3905,12 +3992,12 @@ fn render_voice_modals(
                                                 ui.horizontal(|ui| {
                                                     render_active_tag(ui, p);
                                                 });
-                                            } else if widgets::secondary_btn(
+                                            } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
                                                 "Use",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::ActivateAiModel {
@@ -3933,12 +4020,12 @@ fn render_voice_modals(
                                                 };
                                                 let can_bench_one =
                                                     view.ollama_available && !action_busy;
-                                                let mut btn = widgets::ghost_btn(
+                                                let mut btn = track_focus(widgets::ghost_btn(
                                                     ui,
                                                     p,
                                                     bench_lbl,
                                                     can_bench_one,
-                                                );
+                                                ));
                                                 btn = if !view.ollama_available {
                                                     btn.on_hover_text(
                                                         "Start Ollama to benchmark this model",
@@ -3984,12 +4071,12 @@ fn render_voice_modals(
                                                 .wrap(),
                                             );
                                             ui.add_space(8.0);
-                                            if widgets::primary_btn(
+                                            if track_focus(widgets::primary_btn(
                                                 ui,
                                                 p,
                                                 "Install Qwen 2.5 1.5B (Recommended)",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::InstallLocalLlm(
@@ -4028,12 +4115,12 @@ fn render_voice_modals(
                                                     "Installing...",
                                                     Some(p.amber),
                                                 );
-                                            } else if widgets::secondary_btn(
+                                            } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
                                                 "Install",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::InstallLocalLlm(
@@ -4073,12 +4160,12 @@ fn render_voice_modals(
                                                 );
                                             } else {
                                                 let can_dl = view.ollama_available && !action_busy;
-                                                let mut btn = widgets::secondary_btn(
+                                                let mut btn = track_focus(widgets::secondary_btn(
                                                     ui,
                                                     p,
                                                     "Download",
                                                     can_dl,
-                                                );
+                                                ));
                                                 if !view.ollama_available {
                                                     btn = btn.on_hover_text(
                                                         "Start Ollama to download models",
@@ -4108,6 +4195,23 @@ fn render_voice_modals(
 
             }
         });
+
+    let ids_vec = focus_ids.into_inner();
+    ctx.data_mut(|d| {
+        if let Some(wr) = win_resp {
+            d.insert_temp(Id::new("voice_modal_layer_id"), wr.response.layer_id);
+        }
+        d.insert_temp(focus_ids_key, ids_vec);
+        if state.voice_modal == 0 {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        } else {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), modal_kind);
+        }
+    });
+    if state.voice_modal == 0 {
+        ctx.memory_mut(|m| m.request_focus(opener_id));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6055,7 +6159,7 @@ mod tests {
         for fam in ["semibold", "humanist", "brand", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let palette = ThemeId::CadSlate.palette();
         let settings = Settings::default();
         let snap = crate::app::Snap {
@@ -6206,7 +6310,7 @@ mod tests {
         for fam in ["semibold", "humanist", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::WarmCharcoal.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -6401,7 +6505,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::WarmCharcoal.palette();
         let settings = crate::storage::Settings {
@@ -6617,7 +6721,7 @@ mod tests {
             "style",
             "dictation tone",
             "compare your own text",
-            "compare all 5 with ai",
+            "explore five ai rewrites",
             "generate all five",
             "presets",
             "fine-tune",
@@ -6667,7 +6771,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::Obsidian.palette();
         crate::theme::apply(&ctx, &p, 1.0);
@@ -6944,7 +7048,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_default(),
         );
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::ClassicBlueprint.palette();
         let mut settings = Settings::default();
@@ -7235,7 +7339,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -7299,7 +7403,7 @@ mod tests {
         for fam in ["semibold", "humanist", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -7343,6 +7447,10 @@ mod tests {
         let update_status = crate::updater::UpdateSnapshot::default();
         let file_import = crate::engine::FileImportSnapshot::default();
         let stores = crate::ui::test_stores();
+        let mut builtin_status = stores.local_llm_status.clone();
+        builtin_status.runtime_installed = true;
+        let mut builtin_installed_ids = stores.installed_local_llm_ids.clone();
+        builtin_installed_ids.insert("qwen2.5-1.5b".into());
         let tour_registry = crate::tour::TourRegistry::new();
         let view = UiView {
             page: crate::app::Page::Settings,
@@ -7386,8 +7494,8 @@ mod tests {
             meeting_templates: &stores.meeting_templates,
             meeting_skills: &stores.meeting_skills,
             meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_installed_ids,
             vibe_stats: &stores.vibe_stats,
             active_call: None,
             tour_registry: &tour_registry,
@@ -7404,7 +7512,7 @@ mod tests {
         let mut actions = Vec::new();
         let out = ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
                 ..Default::default()
             },
             |ctx| {
@@ -7465,7 +7573,7 @@ mod tests {
             actions.clear();
             let _ = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
                     events,
                     ..Default::default()
                 },
@@ -7487,7 +7595,7 @@ mod tests {
         ui_state.style_ui.exception_app_input = "Notion".into();
         let add_out = ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
                 ..Default::default()
             },
             |ctx| {
@@ -7528,7 +7636,7 @@ mod tests {
             actions.clear();
             let _ = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
                     events,
                     ..Default::default()
                 },
@@ -7590,8 +7698,252 @@ mod tests {
                         );
                     }
                 }
+                if modal == 2 {
+                    assert_no_overlap(&m_texts, "Installed", "Download more", &format!("Modal 2 {w}x{h}"));
+                    assert_no_overlap(&m_texts, "Download more", "Benchmark all", &format!("Modal 2 {w}x{h}"));
+                    assert_no_overlap(&m_texts, "Benchmark all", "Refresh", &format!("Modal 2 {w}x{h}"));
+                    for btn_lbl in ["Installed", "Download more", "Benchmark all", "Refresh"] {
+                        let (_, brect) = m_texts
+                            .iter()
+                            .find(|(t, _)| t == btn_lbl)
+                            .unwrap_or_else(|| panic!("Modal 2 missing '{btn_lbl}' at {w}x{h}"));
+                        assert!(
+                            brect.left() >= -1.0 && brect.right() <= w + 1.0,
+                            "Modal 2 '{btn_lbl}' clipped horizontally at {w}x{h}: {brect:?}"
+                        );
+                    }
+                }
             }
         }
+
+        // Fresh install without Built-in AI installed or running hides "GPU memory".
+        let fresh_stores = crate::ui::test_stores();
+        let mut fresh_view = UiView {
+            local_llm_status: &fresh_stores.local_llm_status,
+            installed_local_llm_ids: &fresh_stores.installed_local_llm_ids,
+            ..view
+        };
+        let _ = &mut fresh_view;
+        let mut fresh_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let fresh_ctx = egui::Context::default();
+        fresh_ctx.set_fonts(fonts.clone());
+        crate::theme::apply(&fresh_ctx, &p, 1.0);
+        let fresh_out = fresh_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &fresh_view, &mut fresh_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut fresh_texts = Vec::new();
+        fresh_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut fresh_texts));
+        let fresh_joined: String = fresh_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            !fresh_joined.contains("GPU memory"),
+            "GPU memory must stay hidden on fresh install when Built-in AI is neither installed nor running"
+        );
+        assert!(
+            !fresh_joined.contains("Prompt Lab and Meetings"),
+            "AI writing cleanup help text must not claim it powers Prompt Lab and Meetings"
+        );
+
+        // Voice modal keyboard containment: focuses Done on open, wraps Tab / Shift+Tab inside modal,
+        // and restores focus to triggering Change button on Esc.
+        let kb_ctx = egui::Context::default();
+        kb_ctx.set_fonts(fonts);
+        crate::theme::apply(&kb_ctx, &p, 1.0);
+        let mut kb_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let run_kb_voice = |ctx: &egui::Context, state: &mut SettingsUiState, events: Vec<Event>| {
+            let mut kb_actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, state, &mut kb_actions);
+                    });
+                },
+            );
+            (out, kb_actions)
+        };
+        let (init_out, _) = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let mut init_texts = Vec::new();
+        init_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut init_texts));
+        let change_pos = init_texts
+            .iter()
+            .find(|(t, _)| t == "Change")
+            .map(|(_, r)| r.center())
+            .expect("Voice recognition Change button must render");
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 1, "Clicking Change must open Modal 1");
+        let opener_id = kb_ctx
+            .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
+            .expect("Opener Change button ID must be recorded");
+        // Settle initial focus on Done.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let modal_ids: Vec<Id> = kb_ctx.data(|d| {
+            d.get_temp(Id::new(("voice_modal_focus_ids", 1u8)))
+                .unwrap_or_default()
+        });
+        assert!(modal_ids.len() >= 3, "Modal 1 should record interactive widgets: {modal_ids:?}");
+        let done_id = modal_ids[0];
+        let modal_layer = kb_ctx
+            .data(|d| d.get_temp::<egui::LayerId>(Id::new("voice_modal_layer_id")))
+            .expect("Modal layer ID must be recorded");
+        assert_eq!(kb_ctx.memory(|m| m.focused()), Some(done_id), "Modal open must focus Done");
+
+        // Shift+Tab from Done stays on the modal layer (wraps inside egui modal layer).
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            }],
+        );
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let shift_fid = kb_ctx
+            .memory(|m| m.focused())
+            .expect("Shift+Tab from Done must keep a widget focused");
+        let shift_layer = kb_ctx
+            .read_response(shift_fid)
+            .map(|r| r.layer_id)
+            .expect("Focused widget must have response");
+        assert_eq!(
+            shift_layer, modal_layer,
+            "Shift+Tab from Done must stay on modal layer {modal_layer:?}, got {shift_fid:?} on {shift_layer:?}"
+        );
+
+        // Repeated Tab cycles through modal controls and wraps back inside modal (never escapes behind scrim).
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let _ = run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+            let cur = kb_ctx
+                .memory(|m| m.focused())
+                .expect("Tab inside modal must keep a widget focused");
+            let cur_layer = kb_ctx
+                .read_response(cur)
+                .map(|r| r.layer_id)
+                .expect("Focused widget must have response");
+            assert_eq!(
+                cur_layer, modal_layer,
+                "Tab inside modal must stay on modal layer {modal_layer:?}, got {cur:?} on {cur_layer:?}"
+            );
+            visited.insert(cur);
+        }
+        assert!(
+            visited.len() >= 2,
+            "Tab inside modal must advance across controls, only visited {visited:?}"
+        );
+
+        // Esc closes modal and restores focus to the triggering Change button.
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(kb_state.voice_modal, 0, "Esc must close Voice modal");
+        assert_eq!(
+            kb_ctx.memory(|m| m.focused()),
+            Some(opener_id),
+            "Esc close must restore focus to triggering Change button"
+        );
+
+        // Re-opening Modal 1 and clicking Done also restores focus to the triggering Change button.
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 1);
+        let (reopen_out, _) = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let mut reopen_texts = Vec::new();
+        reopen_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut reopen_texts));
+        let done_pos = reopen_texts
+            .iter()
+            .find(|(t, _)| t == "Done")
+            .map(|(_, r)| r.center())
+            .expect("Done button must render in Modal 1");
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(done_pos),
+                    Event::PointerButton {
+                        pos: done_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 0, "Clicking Done must close Voice modal");
+        assert_eq!(
+            kb_ctx.memory(|m| m.focused()),
+            Some(opener_id),
+            "Done close must restore focus to triggering Change button"
+        );
 
         fn assert_no_overlap(texts: &[(String, egui::Rect)], a: &str, b: &str, ctx_lbl: &str) {
             let Some((_, ra)) = texts.iter().find(|(t, _)| t.contains(a)) else {
@@ -7898,7 +8250,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
@@ -8140,7 +8492,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -8333,7 +8685,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let stores = crate::ui::test_stores();
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
@@ -8643,7 +8995,7 @@ mod tests {
         for fam in ["semibold", "humanist", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -9074,7 +9426,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
@@ -9577,7 +9929,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 

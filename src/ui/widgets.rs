@@ -1681,6 +1681,15 @@ pub fn frame_titled_disclosure(
         .interact(hit, toggle_id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if is_open { "Collapse section" } else { "Expand section" });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            hit,
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
     let hovered = resp.hovered();
     if hovered != prev_hovered {
         ui.ctx().request_repaint();
@@ -4942,5 +4951,66 @@ mod tests {
             crate::mark::icon_rgba(128),
             "themed brand mark pixels must differ from untinted base icon"
         );
+    }
+
+    #[test]
+    fn frame_titled_disclosure_exposes_button_widget_info_and_focus_ring() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut open = false;
+        let mut captured_id = None;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    captured_id = Some(ui.make_persistent_id(("frame_disclosure", "ftd_focus_test")));
+                    frame_titled_disclosure(ui, &p, "ftd_focus_test", "Fine-tune", Some("Customized"), &mut open, |ui, _| {
+                        ui.label("Body");
+                    });
+                });
+            },
+        );
+        let toggle_id = captured_id.unwrap();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|m| m.request_focus(toggle_id));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    frame_titled_disclosure(ui, &p, "ftd_focus_test", "Fine-tune", Some("Customized"), &mut open, |ui, _| {
+                        ui.label("Body");
+                    });
+                });
+            },
+        );
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let has_btn_node = update.nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button
+                && node.label() == Some("Fine-tune")
+        });
+        assert!(has_btn_node, "frame_titled_disclosure must expose Button WidgetInfo for Fine-tune");
+
+        let has_focus_stroke = out.shapes.iter().any(|clipped| {
+            if let egui::Shape::Rect(r) = &clipped.shape {
+                r.stroke.color == p.accent && (r.stroke.width - 2.0).abs() < 0.01
+            } else {
+                false
+            }
+        });
+        assert!(has_focus_stroke, "focused frame_titled_disclosure must paint 2px accent focus ring");
     }
 }
