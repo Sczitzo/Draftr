@@ -9,6 +9,8 @@ pub const MAX_SNIPPET_LEN: usize = 4000;
 pub const MAX_SNIPPET_CATEGORY_LEN: usize = 64;
 /// Maximum number of saved voice snippets allowed in `Settings.snippets`.
 pub const MAX_SNIPPETS: usize = 200;
+/// Maximum byte length of expanded plain text / HTML input before skipping `CF_HTML` generation.
+pub const MAX_HTML_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Output formatting mode for a voice snippet expansion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +267,113 @@ fn weekday_name(year: i32, month: u32, day: u32) -> &'static str {
     NAMES[idx]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateVar {
+    Date,
+    DateLong,
+    Time,
+    Weekday,
+    Clipboard,
+    App,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateToken<'a> {
+    Literal(&'a str),
+    Var(TemplateVar),
+}
+
+fn parse_template_var(key: &str) -> Option<TemplateVar> {
+    if key.eq_ignore_ascii_case("date") {
+        Some(TemplateVar::Date)
+    } else if key.eq_ignore_ascii_case("date_long") {
+        Some(TemplateVar::DateLong)
+    } else if key.eq_ignore_ascii_case("time") {
+        Some(TemplateVar::Time)
+    } else if key.eq_ignore_ascii_case("weekday") {
+        Some(TemplateVar::Weekday)
+    } else if key.eq_ignore_ascii_case("clipboard") {
+        Some(TemplateVar::Clipboard)
+    } else if key.eq_ignore_ascii_case("app") {
+        Some(TemplateVar::App)
+    } else {
+        None
+    }
+}
+
+fn tokenize_template(template: &str) -> Vec<TemplateToken<'_>> {
+    if !template.contains("{{") {
+        return if template.is_empty() {
+            Vec::new()
+        } else {
+            vec![TemplateToken::Literal(template)]
+        };
+    }
+
+    let mut tokens = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = template[cursor..].find("{{") {
+        let open = cursor + rel_open;
+        if open > cursor {
+            tokens.push(TemplateToken::Literal(&template[cursor..open]));
+        }
+        let after_open = open + 2;
+        let Some(rel_close) = template[after_open..].find("}}") else {
+            tokens.push(TemplateToken::Literal(&template[open..]));
+            return tokens;
+        };
+        let close = after_open + rel_close;
+        if let Some(rel_inner_open) = template[after_open..close].find("{{") {
+            let inner_open = after_open + rel_inner_open;
+            tokens.push(TemplateToken::Literal(&template[open..inner_open]));
+            cursor = inner_open;
+            continue;
+        }
+        let key = template[after_open..close].trim();
+        match parse_template_var(key) {
+            Some(var) => tokens.push(TemplateToken::Var(var)),
+            None => tokens.push(TemplateToken::Literal(&template[open..close + 2])),
+        }
+        cursor = close + 2;
+    }
+    if cursor < template.len() {
+        tokens.push(TemplateToken::Literal(&template[cursor..]));
+    }
+    tokens
+}
+
+fn resolve_template_var(
+    var: TemplateVar,
+    ctx: &SnippetContext,
+    get_now: &mut impl FnMut() -> (i32, u32, u32, u32, u32, u32),
+) -> String {
+    match var {
+        TemplateVar::Date => {
+            let (y, m, d, _, _, _) = get_now();
+            format!("{y:04}-{m:02}-{d:02}")
+        }
+        TemplateVar::DateLong => {
+            let (y, m, d, _, _, _) = get_now();
+            let mon = month_short_name(m);
+            if mon.is_empty() {
+                format!("{y:04}-{m:02}-{d:02}")
+            } else {
+                format!("{mon} {d}, {y:04}")
+            }
+        }
+        TemplateVar::Time => {
+            let (_, _, _, h, min, _) = get_now();
+            format!("{h:02}:{min:02}")
+        }
+        TemplateVar::Weekday => {
+            let (y, m, d, _, _, _) = get_now();
+            weekday_name(y, m, d).to_owned()
+        }
+        TemplateVar::Clipboard => ctx.clipboard.clone().unwrap_or_default(),
+        TemplateVar::App => ctx.app_name.clone().unwrap_or_default(),
+    }
+}
+
 /// Deterministically resolves dynamic snippet variables (`{{date}}`, `{{date_long}}`, `{{time}}`,
 /// `{{weekday}}`, `{{clipboard}}`, `{{app}}`) in a single non-recursive pass.
 ///
@@ -281,58 +390,16 @@ pub fn expand_template(template: &str, ctx: &SnippetContext) -> String {
     };
 
     let mut out = String::with_capacity(template.len() + 32);
-    let mut cursor = 0usize;
-    while let Some(rel_open) = template[cursor..].find("{{") {
-        let open = cursor + rel_open;
-        out.push_str(&template[cursor..open]);
-        let after_open = open + 2;
-        let Some(rel_close) = template[after_open..].find("}}") else {
-            out.push_str(&template[open..]);
-            return out;
-        };
-        let close = after_open + rel_close;
-        let key = template[after_open..close].trim();
-        match key {
-            "date" => {
-                let (y, m, d, _, _, _) = get_now();
-                out.push_str(&format!("{y:04}-{m:02}-{d:02}"));
-            }
-            "date_long" => {
-                let (y, m, d, _, _, _) = get_now();
-                let mon = month_short_name(m);
-                if mon.is_empty() {
-                    out.push_str(&format!("{y:04}-{m:02}-{d:02}"));
-                } else {
-                    out.push_str(&format!("{mon} {d}, {y:04}"));
-                }
-            }
-            "time" => {
-                let (_, _, _, h, min, _) = get_now();
-                out.push_str(&format!("{h:02}:{min:02}"));
-            }
-            "weekday" => {
-                let (y, m, d, _, _, _) = get_now();
-                out.push_str(weekday_name(y, m, d));
-            }
-            "clipboard" => {
-                if let Some(clip) = ctx.clipboard.as_deref() {
-                    out.push_str(clip);
-                }
-            }
-            "app" => {
-                if let Some(app) = ctx.app_name.as_deref() {
-                    out.push_str(app);
-                }
-            }
-            _ => {
-                out.push_str(&template[open..close + 2]);
-            }
+    for token in tokenize_template(template) {
+        match token {
+            TemplateToken::Literal(lit) => out.push_str(lit),
+            TemplateToken::Var(var) => out.push_str(&resolve_template_var(var, ctx, &mut get_now)),
         }
-        cursor = close + 2;
     }
-    out.push_str(&template[cursor..]);
     out
 }
+
+const RICH_MARKER_CHAR: char = '\u{E000}';
 
 fn push_escaped_html_char(out: &mut String, ch: char) {
     match ch {
@@ -345,6 +412,28 @@ fn push_escaped_html_char(out: &mut String, ch: char) {
     }
 }
 
+fn push_escaped_html_with_br(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        if bytes[i] == b'\r' {
+            out.push_str("<br>");
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+        } else if bytes[i] == b'\n' {
+            out.push_str("<br>");
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            push_escaped_html_char(out, ch);
+            i += ch.len_utf8();
+        }
+    }
+}
+
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -353,107 +442,507 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn is_allowed_href(url: &str) -> bool {
-    if url.is_empty()
-        || url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\''))
-    {
-        return false;
-    }
-    let lower = url.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    {
-        !rest.is_empty()
-    } else if let Some(rest) = lower.strip_prefix("mailto:") {
-        !rest.is_empty()
-    } else {
-        false
-    }
+fn is_disallowed_href_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        )
 }
 
-fn render_inline_html(line: &str, allow_links: bool) -> String {
-    let mut out = String::with_capacity(line.len() + 16);
+fn has_allowed_scheme_prefix(url: &str) -> bool {
+    if url.len() > 8 && url.is_char_boundary(8) && url[..8].eq_ignore_ascii_case("https://") {
+        return true;
+    }
+    if url.len() > 7
+        && url.is_char_boundary(7)
+        && (url[..7].eq_ignore_ascii_case("http://") || url[..7].eq_ignore_ascii_case("mailto:"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_allowed_href(url: &str) -> bool {
+    has_allowed_scheme_prefix(url) && !url.chars().any(is_disallowed_href_char)
+}
+
+enum MarkerKind {
+    LiteralMarker,
+    Var(usize),
+}
+
+fn parse_marker(s: &str, pos: usize) -> Option<(usize, MarkerKind)> {
+    if !s[pos..].starts_with(RICH_MARKER_CHAR) {
+        return None;
+    }
+    let after = pos + RICH_MARKER_CHAR.len_utf8();
+    let rest = s.get(after..)?;
+    if rest.starts_with('L') {
+        return Some((after + 1, MarkerKind::LiteralMarker));
+    }
+    if rest.starts_with('V') {
+        let digits_start = after + 1;
+        let semi_rel = s[digits_start..].find(';')?;
+        let idx = s[digits_start..digits_start + semi_rel]
+            .parse::<usize>()
+            .ok()?;
+        return Some((digits_start + semi_rel + 1, MarkerKind::Var(idx)));
+    }
+    None
+}
+
+fn resolve_raw_markers(s: &str, has_markers: bool, vars: &[String]) -> String {
+    if !has_markers || !s.contains(RICH_MARKER_CHAR) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
-    while i < line.len() {
-        let rest = &line[i..];
-
-        // Markdown link: [label](url)
-        if allow_links && rest.starts_with('[') {
-            if let Some(close_bracket) = rest[1..].find(']') {
-                let label_end = 1 + close_bracket;
-                let label = &rest[1..label_end];
-                if !label.is_empty() && !label.contains('[') && rest[label_end + 1..].starts_with('(') {
-                    let url_start = label_end + 2;
-                    if let Some(rel_close_paren) = rest[url_start..].find(')') {
-                        let url = &rest[url_start..url_start + rel_close_paren];
-                        if is_allowed_href(url) {
-                            out.push_str("<a href=\"");
-                            out.push_str(&escape_html(url));
-                            out.push_str("\">");
-                            out.push_str(&render_inline_html(label, false));
-                            out.push_str("</a>");
-                            i += url_start + rel_close_paren + 1;
-                            continue;
-                        }
+    while i < s.len() {
+        if let Some((next_i, kind)) = parse_marker(s, i) {
+            match kind {
+                MarkerKind::LiteralMarker => out.push(RICH_MARKER_CHAR),
+                MarkerKind::Var(idx) => {
+                    if let Some(v) = vars.get(idx) {
+                        out.push_str(v);
                     }
                 }
             }
+            i = next_i;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
-
-        // Bold: **text**
-        if rest.starts_with("**") {
-            if let Some(rel_close) = rest[2..].find("**") {
-                if rel_close > 0 {
-                    let inner = &rest[2..2 + rel_close];
-                    out.push_str("<strong>");
-                    out.push_str(&render_inline_html(inner, allow_links));
-                    out.push_str("</strong>");
-                    i += 2 + rel_close + 2;
-                    continue;
-                }
-            }
-        }
-
-        // Italic: *text* (avoid matching ** or space-padded *)
-        if rest.starts_with('*') && !rest.starts_with("**") {
-            let after_open = &rest[1..];
-            if !after_open.starts_with(|c: char| c.is_whitespace()) {
-                if let Some(rel_close) = after_open.find('*') {
-                    if rel_close > 0 {
-                        let inner = &after_open[..rel_close];
-                        if !inner.ends_with(|c: char| c.is_whitespace()) {
-                            out.push_str("<em>");
-                            out.push_str(&render_inline_html(inner, allow_links));
-                            out.push_str("</em>");
-                            i += 1 + rel_close + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        let ch = rest.chars().next().unwrap();
-        push_escaped_html_char(&mut out, ch);
-        i += ch.len_utf8();
     }
     out
 }
 
-/// Converts simple Markdown (`**bold**`, `*italic*`, `[label](url)`, and `- ` bullet lists)
-/// into safe HTML suitable for Windows `CF_HTML` clipboard pasting.
-///
-/// All raw HTML characters (`&`, `<`, `>`, `"`, `'`) are escaped before formatting, and links
-/// are restricted strictly to `http://`, `https://`, and `mailto:` schemes.
-pub fn markdown_to_simple_html(md: &str) -> String {
-    if md.is_empty() {
-        return String::new();
+fn has_allowed_scheme_prefix_raw(url_raw: &str, has_markers: bool, vars: &[String]) -> bool {
+    if !has_markers || !url_raw.contains(RICH_MARKER_CHAR) {
+        return has_allowed_scheme_prefix(url_raw);
     }
-    let normalized = md.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::with_capacity(normalized.len() + 32);
+    let mut prefix = String::with_capacity(16);
+    let mut has_more_after_8 = false;
+    let mut i = 0usize;
+    while i < url_raw.len() {
+        if let Some((next_i, kind)) = parse_marker(url_raw, i) {
+            match kind {
+                MarkerKind::LiteralMarker => {
+                    if prefix.len() >= 8 {
+                        has_more_after_8 = true;
+                        break;
+                    }
+                    prefix.push(RICH_MARKER_CHAR);
+                }
+                MarkerKind::Var(idx) => {
+                    if let Some(v) = vars.get(idx) {
+                        for ch in v.chars() {
+                            if prefix.len() >= 8 {
+                                has_more_after_8 = true;
+                                break;
+                            }
+                            prefix.push(ch);
+                        }
+                        if has_more_after_8 {
+                            break;
+                        }
+                    }
+                }
+            }
+            i = next_i;
+        } else {
+            let ch = url_raw[i..].chars().next().unwrap();
+            if prefix.len() >= 8 {
+                has_more_after_8 = true;
+                break;
+            }
+            prefix.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if prefix.len() > 8 || (prefix.len() == 8 && has_more_after_8) {
+        if prefix[..8].eq_ignore_ascii_case("https://") {
+            return true;
+        }
+    }
+    if prefix.len() > 7 || (prefix.len() == 7 && has_more_after_8) {
+        if prefix.is_char_boundary(7)
+            && (prefix[..7].eq_ignore_ascii_case("http://")
+                || prefix[..7].eq_ignore_ascii_case("mailto:"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct LinkSpan {
+    start: usize,
+    end: usize,
+    label_start: usize,
+    label_end: usize,
+    href: String,
+}
+
+fn find_links(line: &str, has_markers: bool, vars: &[String], var_has_bad: &[bool]) -> Vec<LinkSpan> {
+    if !line.contains('[') || !line.contains("](") {
+        return Vec::new();
+    }
+
+    let bytes = line.as_bytes();
+    let mut paren_stack: Vec<(usize, bool)> = Vec::new();
+    let mut valid_parens: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut last_bad: Option<usize> = None;
+
+    let mut p = 0usize;
+    while p < line.len() {
+        if has_markers {
+            if let Some((next_p, kind)) = parse_marker(line, p) {
+                if let MarkerKind::Var(idx) = kind {
+                    if var_has_bad.get(idx).copied().unwrap_or(false) {
+                        last_bad = Some(p);
+                    }
+                }
+                p = next_p;
+                continue;
+            }
+        }
+        let b = bytes[p];
+        if b == b'(' {
+            let after_bracket = p > 0 && bytes[p - 1] == b']';
+            paren_stack.push((p, after_bracket));
+            p += 1;
+        } else if b == b')' {
+            if let Some((open_pos, after_bracket)) = paren_stack.pop() {
+                if after_bracket && last_bad.is_none_or(|bad| bad <= open_pos) {
+                    valid_parens.insert(open_pos, p);
+                }
+            }
+            p += 1;
+        } else {
+            let ch = line[p..].chars().next().unwrap();
+            if is_disallowed_href_char(ch) {
+                last_bad = Some(p);
+            }
+            p += ch.len_utf8();
+        }
+    }
+
+    if valid_parens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut links = Vec::new();
+    let mut i = 0usize;
+    while i < line.len() {
+        if has_markers {
+            if let Some((next_i, _)) = parse_marker(line, i) {
+                i = next_i;
+                continue;
+            }
+        }
+        if bytes[i] != b'[' {
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+
+        let mut j = i + 1;
+        let mut inner_open = None;
+        let mut close_bracket = None;
+        while j < line.len() {
+            if has_markers {
+                if let Some((next_j, _)) = parse_marker(line, j) {
+                    j = next_j;
+                    continue;
+                }
+            }
+            if bytes[j] == b'[' {
+                inner_open = Some(j);
+                break;
+            }
+            if bytes[j] == b']' {
+                close_bracket = Some(j);
+                break;
+            }
+            let ch = line[j..].chars().next().unwrap();
+            j += ch.len_utf8();
+        }
+
+        if let Some(next_open) = inner_open {
+            i = next_open;
+            continue;
+        }
+        let Some(label_end) = close_bracket else {
+            break;
+        };
+
+        let label_start = i + 1;
+        if label_start < label_end && bytes.get(label_end + 1) == Some(&b'(') {
+            let open_paren = label_end + 1;
+            if let Some(&close_paren) = valid_parens.get(&open_paren) {
+                let url_raw = &line[open_paren + 1..close_paren];
+                if has_allowed_scheme_prefix_raw(url_raw, has_markers, vars) {
+                    let href = resolve_raw_markers(url_raw, has_markers, vars);
+                    if is_allowed_href(&href) {
+                        links.push(LinkSpan {
+                            start: i,
+                            end: close_paren + 1,
+                            label_start,
+                            label_end,
+                            href,
+                        });
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+            i = open_paren + 1;
+        } else {
+            i = label_end + 1;
+        }
+    }
+
+    links
+}
+
+struct DelimRun {
+    start: usize,
+    end: usize,
+    count: usize,
+    can_open: bool,
+    can_close: bool,
+    open_tags: Vec<&'static str>,
+    close_tags: Vec<&'static str>,
+}
+
+fn render_inline_slice(
+    line: &str,
+    allow_links: bool,
+    has_markers: bool,
+    vars: &[String],
+    var_has_bad: &[bool],
+    out: &mut String,
+) {
+    if line.is_empty() {
+        return;
+    }
+
+    let links = if allow_links {
+        find_links(line, has_markers, vars, var_has_bad)
+    } else {
+        Vec::new()
+    };
+
+    let bytes = line.as_bytes();
+    let mut runs: Vec<DelimRun> = Vec::new();
+    let mut link_idx = 0usize;
+    let mut prev_is_non_ws = false;
+    let mut pos = 0usize;
+
+    while pos < line.len() {
+        if let Some(link) = links.get(link_idx) {
+            if pos == link.start {
+                pos = link.end;
+                link_idx += 1;
+                prev_is_non_ws = true;
+                continue;
+            }
+        }
+        if has_markers {
+            if let Some((next_pos, _)) = parse_marker(line, pos) {
+                pos = next_pos;
+                prev_is_non_ws = true;
+                continue;
+            }
+        }
+        if bytes[pos] == b'*' {
+            let mut end = pos + 1;
+            while end < line.len() && bytes[end] == b'*' {
+                end += 1;
+            }
+            let next_is_non_ws = if end >= line.len() {
+                false
+            } else if links.get(link_idx).is_some_and(|l| l.start == end) {
+                true
+            } else if has_markers && parse_marker(line, end).is_some() {
+                true
+            } else {
+                !line[end..].chars().next().unwrap().is_whitespace()
+            };
+            runs.push(DelimRun {
+                start: pos,
+                end,
+                count: end - pos,
+                can_open: next_is_non_ws,
+                can_close: prev_is_non_ws,
+                open_tags: Vec::new(),
+                close_tags: Vec::new(),
+            });
+            pos = end;
+            prev_is_non_ws = true;
+        } else {
+            let ch = line[pos..].chars().next().unwrap();
+            prev_is_non_ws = !ch.is_whitespace();
+            pos += ch.len_utf8();
+        }
+    }
+
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut bottom_ge2: usize = 0;
+
+    for ci in 0..runs.len() {
+        while runs[ci].can_close && runs[ci].count > 0 && !open_stack.is_empty() {
+            let closer_rem = runs[ci].count;
+            let top_oi = *open_stack.last().unwrap();
+            let top_count = runs[top_oi].count;
+
+            if closer_rem >= 3 && top_count >= 3 {
+                runs[top_oi].open_tags.push("<em>");
+                runs[top_oi].open_tags.push("<strong>");
+                runs[ci].close_tags.push("</em>");
+                runs[ci].close_tags.push("</strong>");
+                runs[top_oi].count -= 3;
+                runs[ci].count -= 3;
+                if runs[top_oi].count == 0 {
+                    open_stack.pop();
+                    bottom_ge2 = bottom_ge2.min(open_stack.len());
+                }
+                continue;
+            }
+
+            if closer_rem >= 2 && top_count >= 2 {
+                runs[top_oi].open_tags.push("<strong>");
+                runs[ci].close_tags.push("</strong>");
+                runs[top_oi].count -= 2;
+                runs[ci].count -= 2;
+                if runs[top_oi].count == 0 {
+                    open_stack.pop();
+                    bottom_ge2 = bottom_ge2.min(open_stack.len());
+                }
+                continue;
+            }
+
+            if closer_rem % 2 == 0 {
+                // Even closer (e.g. `**`): prefer matching an opener with `count >= 2`
+                // above `bottom_ge2` before falling back to `1`.
+                let found_k = (bottom_ge2..open_stack.len())
+                    .rev()
+                    .find(|&k| runs[open_stack[k]].count >= 2);
+                if let Some(k) = found_k {
+                    let oi = open_stack[k];
+                    open_stack.truncate(k + 1);
+                    bottom_ge2 = bottom_ge2.min(open_stack.len());
+                    runs[oi].open_tags.push("<strong>");
+                    runs[ci].close_tags.push("</strong>");
+                    runs[oi].count -= 2;
+                    runs[ci].count -= 2;
+                    if runs[oi].count == 0 {
+                        open_stack.pop();
+                        bottom_ge2 = bottom_ge2.min(open_stack.len());
+                    }
+                    continue;
+                }
+                bottom_ge2 = open_stack.len();
+            }
+
+            // Match 1 star (`*` italic) against top of stack.
+            runs[top_oi].open_tags.push("<em>");
+            runs[ci].close_tags.push("</em>");
+            runs[top_oi].count -= 1;
+            runs[ci].count -= 1;
+            if runs[top_oi].count == 0 {
+                open_stack.pop();
+                bottom_ge2 = bottom_ge2.min(open_stack.len());
+            }
+        }
+
+        if runs[ci].can_open && runs[ci].count > 0 {
+            open_stack.push(ci);
+        }
+    }
+
+    let mut next_link_idx = 0usize;
+    let mut next_run_idx = 0usize;
+    let mut emit_pos = 0usize;
+    while emit_pos < line.len() {
+        if let Some(link) = links.get(next_link_idx) {
+            if emit_pos == link.start {
+                out.push_str("<a href=\"");
+                out.push_str(&escape_html(&link.href));
+                out.push_str("\">");
+                render_inline_slice(
+                    &line[link.label_start..link.label_end],
+                    false,
+                    has_markers,
+                    vars,
+                    var_has_bad,
+                    out,
+                );
+                out.push_str("</a>");
+                emit_pos = link.end;
+                next_link_idx += 1;
+                continue;
+            }
+        }
+        if let Some(run) = runs.get(next_run_idx) {
+            if emit_pos == run.start {
+                for tag in &run.close_tags {
+                    out.push_str(tag);
+                }
+                for _ in 0..run.count {
+                    out.push('*');
+                }
+                for tag in run.open_tags.iter().rev() {
+                    out.push_str(tag);
+                }
+                emit_pos = run.end;
+                next_run_idx += 1;
+                continue;
+            }
+        }
+        if has_markers {
+            if let Some((next_pos, kind)) = parse_marker(line, emit_pos) {
+                match kind {
+                    MarkerKind::LiteralMarker => out.push(RICH_MARKER_CHAR),
+                    MarkerKind::Var(idx) => {
+                        if let Some(v) = vars.get(idx) {
+                            push_escaped_html_with_br(out, v);
+                        }
+                    }
+                }
+                emit_pos = next_pos;
+                continue;
+            }
+        }
+        let ch = line[emit_pos..].chars().next().unwrap();
+        push_escaped_html_char(out, ch);
+        emit_pos += ch.len_utf8();
+    }
+}
+
+fn render_inline_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    render_inline_slice(s, true, false, &[], &[], &mut out);
+    out
+}
+
+fn render_block_markdown_html(
+    normalized: &str,
+    has_markers: bool,
+    vars: &[String],
+    var_has_bad: &[bool],
+    out: &mut String,
+) {
     let mut in_list = false;
     let mut para_lines: Vec<String> = Vec::new();
 
@@ -474,27 +963,113 @@ pub fn markdown_to_simple_html(md: &str) -> String {
 
     for line in normalized.split('\n') {
         if line.trim().is_empty() {
-            flush_para(&mut para_lines, &mut out);
-            close_list(&mut in_list, &mut out);
+            flush_para(&mut para_lines, out);
+            close_list(&mut in_list, out);
             continue;
         }
         if let Some(item) = line.trim_start().strip_prefix("- ") {
-            flush_para(&mut para_lines, &mut out);
+            flush_para(&mut para_lines, out);
             if !in_list {
                 out.push_str("<ul>");
                 in_list = true;
             }
             out.push_str("<li>");
-            out.push_str(&render_inline_html(item, true));
+            render_inline_slice(item, true, has_markers, vars, var_has_bad, out);
             out.push_str("</li>");
         } else {
-            close_list(&mut in_list, &mut out);
-            para_lines.push(render_inline_html(line, true));
+            close_list(&mut in_list, out);
+            let mut rendered_line = String::with_capacity(line.len() + 16);
+            render_inline_slice(line, true, has_markers, vars, var_has_bad, &mut rendered_line);
+            para_lines.push(rendered_line);
         }
     }
 
-    flush_para(&mut para_lines, &mut out);
-    close_list(&mut in_list, &mut out);
+    flush_para(&mut para_lines, out);
+    close_list(&mut in_list, out);
+}
+
+fn encode_rich_literal_normalized(lit: &str, encoded: &mut String) {
+    let bytes = lit.as_bytes();
+    let mut i = 0usize;
+    while i < lit.len() {
+        if bytes[i] == b'\r' {
+            encoded.push('\n');
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+        } else {
+            let ch = lit[i..].chars().next().unwrap();
+            if ch == RICH_MARKER_CHAR {
+                encoded.push(RICH_MARKER_CHAR);
+                encoded.push('L');
+            } else {
+                encoded.push(ch);
+            }
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn render_rich_html_snippet(template: &str, ctx: Option<&SnippetContext>, out: &mut String) {
+    if template.is_empty() {
+        return;
+    }
+
+    let (encoded, vars, has_markers) = if let Some(c) = ctx {
+        let mut cached_now: Option<(i32, u32, u32, u32, u32, u32)> = c.now_local;
+        let mut get_now = || -> (i32, u32, u32, u32, u32, u32) {
+            *cached_now.get_or_insert_with(current_local_tuple)
+        };
+        let mut encoded = String::with_capacity(template.len() + 16);
+        let mut vars: Vec<String> = Vec::new();
+        for token in tokenize_template(template) {
+            match token {
+                TemplateToken::Literal(lit) => encode_rich_literal_normalized(lit, &mut encoded),
+                TemplateToken::Var(var) => {
+                    let idx = vars.len();
+                    vars.push(resolve_template_var(var, c, &mut get_now));
+                    encoded.push(RICH_MARKER_CHAR);
+                    encoded.push('V');
+                    encoded.push_str(&idx.to_string());
+                    encoded.push(';');
+                }
+            }
+        }
+        (encoded, vars, true)
+    } else {
+        (
+            template.replace("\r\n", "\n").replace('\r', "\n"),
+            Vec::new(),
+            false,
+        )
+    };
+
+    let var_has_bad: Vec<bool> = vars
+        .iter()
+        .map(|v| v.chars().any(is_disallowed_href_char))
+        .collect();
+
+    if !encoded.contains('\n') && !encoded.trim_start().starts_with("- ") {
+        render_inline_slice(&encoded, true, has_markers, &vars, &var_has_bad, out);
+    } else {
+        render_block_markdown_html(&encoded, has_markers, &vars, &var_has_bad, out);
+    }
+}
+
+/// Converts simple Markdown (`***bold italic***`, `**bold**`, `*italic*`, `[label](url)`,
+/// and `- ` bullet lists) into safe HTML suitable for Windows `CF_HTML` clipboard pasting.
+///
+/// All raw HTML characters (`&`, `<`, `>`, `"`, `'`) are escaped before formatting, and links
+/// are restricted strictly to `http://`, `https://`, and `mailto:` schemes.
+pub fn markdown_to_simple_html(md: &str) -> String {
+    if md.is_empty() {
+        return String::new();
+    }
+    let normalized = md.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 32);
+    render_block_markdown_html(&normalized, false, &[], &[], &mut out);
     out
 }
 
@@ -574,26 +1149,35 @@ pub fn expand_snippets_detailed(text: &str, snippets: &[Snippet]) -> SnippetResu
     }
 }
 
+/// Returns `true` when `template` contains an actual `{{clipboard}}` variable token
+/// (case-insensitive, respecting literal `{{` before `{{clipboard}}`).
+pub fn template_uses_clipboard(template: &str) -> bool {
+    template.contains("{{")
+        && tokenize_template(template)
+            .into_iter()
+            .any(|tok| matches!(tok, TemplateToken::Var(TemplateVar::Clipboard)))
+}
+
 /// Returns `true` when `text` could match at least one enabled snippet whose body uses `{{clipboard}}`.
 pub fn text_may_trigger_clipboard_snippet(text: &str, snippets: &[Snippet]) -> bool {
     if text.is_empty() || snippets.is_empty() {
         return false;
     }
-    let lower_text = text.to_lowercase();
+    let protected = crate::formatting::collect_protected_ranges(text);
     snippets.iter().any(|s| {
-        if !s.enabled {
-            return false;
-        }
-        let has_clip = s.expansion.to_ascii_lowercase().contains("{{clipboard}}");
-        if !has_clip {
+        if !s.enabled || s.expansion.trim().is_empty() || !template_uses_clipboard(&s.expansion) {
             return false;
         }
         let trigger = s.trigger.trim();
-        if trigger.is_empty() {
+        let Some(re) = compile_trigger_regex(trigger) else {
             return false;
-        }
-        let tokens: Vec<String> = trigger.split_whitespace().map(|p| p.to_lowercase()).collect();
-        tokens.iter().all(|tok| lower_text.contains(tok.as_str()))
+        };
+        let matched = re.find_iter(text).any(|m| {
+            let (start, end) = (m.start(), m.end());
+            has_valid_boundaries(text, start, end)
+                && !protected.iter().any(|&(rs, re)| start < re && end > rs)
+        });
+        matched
     })
 }
 
@@ -708,15 +1292,23 @@ pub fn expand_with_stats(
             let mut out = String::with_capacity(before.len() + expansion.len());
             out.push_str(before);
             out.push_str(&expansion);
-            if after_trimmed.is_empty() {
-                out.push_str(after);
+            let stripped_after = if after_trimmed.is_empty() {
+                after
             } else {
                 // Preserve any trailing whitespace after the stripped ASR period/comma.
-                let stripped = after.trim_start().trim_start_matches(['.', ',']);
-                out.push_str(stripped);
-            }
-            let html = (snippet.format == SnippetFormat::RichHtml)
-                .then(|| markdown_to_simple_html(&out));
+                after.trim_start().trim_start_matches(['.', ','])
+            };
+            out.push_str(stripped_after);
+            let html = (snippet.format == SnippetFormat::RichHtml
+                && out.len() <= MAX_HTML_INPUT_BYTES
+                && snippet.expansion.len() <= MAX_HTML_INPUT_BYTES)
+                .then(|| {
+                    let mut h = String::with_capacity(out.len() + 32);
+                    push_escaped_html_with_br(&mut h, before);
+                    render_rich_html_snippet(&snippet.expansion, ctx, &mut h);
+                    push_escaped_html_with_br(&mut h, stripped_after);
+                    h
+                });
             return SnippetExpandResult {
                 text: out,
                 html,
@@ -736,8 +1328,16 @@ pub fn expand_with_stats(
             out.push_str(&expansion);
             let stripped = after.trim_start().trim_start_matches(is_terminal_punct);
             out.push_str(stripped);
-            let html = (snippet.format == SnippetFormat::RichHtml)
-                .then(|| markdown_to_simple_html(&out));
+            let html = (snippet.format == SnippetFormat::RichHtml
+                && out.len() <= MAX_HTML_INPUT_BYTES
+                && snippet.expansion.len() <= MAX_HTML_INPUT_BYTES)
+                .then(|| {
+                    let mut h = String::with_capacity(out.len() + 32);
+                    push_escaped_html_with_br(&mut h, before);
+                    render_rich_html_snippet(&snippet.expansion, ctx, &mut h);
+                    push_escaped_html_with_br(&mut h, stripped);
+                    h
+                });
             return SnippetExpandResult {
                 text: out,
                 html,
@@ -749,10 +1349,24 @@ pub fn expand_with_stats(
         }
     }
 
+    enum HtmlSegment<'a> {
+        PlainSlice(&'a str),
+        PlainOwned(String),
+        RichTemplate(&'a str),
+    }
+
+    let may_emit_rich_html = text.len() <= MAX_HTML_INPUT_BYTES
+        && ordered
+            .iter()
+            .any(|(_, _, _, s)| s.format == SnippetFormat::RichHtml);
+
     let mut out = String::with_capacity(text.len() + 32);
     let mut cursor = 0usize;
     let mut matched_indices = Vec::with_capacity(matches.len());
     let mut any_rich_html = false;
+    let mut html_segments: Vec<HtmlSegment<'_>> = Vec::new();
+    let mut html_input_bytes = 0usize;
+
     for (start, end, idx, snippet) in matches {
         if start < cursor {
             continue;
@@ -762,8 +1376,23 @@ pub fn expand_with_stats(
             any_rich_html = true;
         }
         matched_indices.push(idx);
-        out.push_str(&text[cursor..start]);
+        let plain_before = &text[cursor..start];
+        out.push_str(plain_before);
         out.push_str(&expansion);
+
+        if may_emit_rich_html {
+            if !plain_before.is_empty() {
+                html_input_bytes = html_input_bytes.saturating_add(plain_before.len());
+                html_segments.push(HtmlSegment::PlainSlice(plain_before));
+            }
+            if snippet.format == SnippetFormat::RichHtml {
+                html_input_bytes = html_input_bytes.saturating_add(snippet.expansion.len());
+                html_segments.push(HtmlSegment::RichTemplate(&snippet.expansion));
+            } else {
+                html_input_bytes = html_input_bytes.saturating_add(expansion.len());
+                html_segments.push(HtmlSegment::PlainOwned(expansion.clone()));
+            }
+        }
 
         let suppress_terminal = expansion.contains('\n')
             || expansion
@@ -792,8 +1421,27 @@ pub fn expand_with_stats(
         }
         cursor = next_cursor;
     }
-    out.push_str(&text[cursor..]);
-    let html = any_rich_html.then(|| markdown_to_simple_html(&out));
+    let plain_tail = &text[cursor..];
+    out.push_str(plain_tail);
+    if may_emit_rich_html && !plain_tail.is_empty() {
+        html_input_bytes = html_input_bytes.saturating_add(plain_tail.len());
+        html_segments.push(HtmlSegment::PlainSlice(plain_tail));
+    }
+
+    let html = (any_rich_html
+        && out.len() <= MAX_HTML_INPUT_BYTES
+        && html_input_bytes <= MAX_HTML_INPUT_BYTES)
+        .then(|| {
+            let mut h = String::with_capacity(out.len() + 32);
+            for seg in html_segments {
+                match seg {
+                    HtmlSegment::PlainSlice(s) => push_escaped_html_with_br(&mut h, s),
+                    HtmlSegment::PlainOwned(s) => push_escaped_html_with_br(&mut h, &s),
+                    HtmlSegment::RichTemplate(tpl) => render_rich_html_snippet(tpl, ctx, &mut h),
+                }
+            }
+            h
+        });
     let count = matched_indices.len() as u32;
     SnippetExpandResult {
         text: out,
@@ -1278,5 +1926,188 @@ mod tests {
             SnippetFormat::Plain
         )
         .is_err());
+    }
+
+    #[test]
+    fn clipboard_markdown_and_raw_html_do_not_inject_links_or_tags_in_rich_html() {
+        let mut rich_note = validate_snippet(
+            "clip note",
+            "**Note** from {{app}}: {{clipboard}}",
+        )
+        .unwrap();
+        rich_note.format = SnippetFormat::RichHtml;
+
+        let mut rich_link = validate_snippet("clip link", "[Docs]({{clipboard}})").unwrap();
+        rich_link.format = SnippetFormat::RichHtml;
+
+        let mut legacy_md = validate_snippet("legacy md", "**Not bold**").unwrap();
+        legacy_md.format = SnippetFormat::Markdown;
+
+        let ctx_evil = SnippetContext {
+            app_name: Some("App <img src=x> *star*".into()),
+            clipboard: Some(
+                "**injected** *italic* [Evil](https://evil.example) <script>alert(1)</script>\n- hacked"
+                    .into(),
+            ),
+            now_local: None,
+        };
+        let res = expand_with_stats("clip note", &[rich_note.clone()], Some(&ctx_evil));
+        let html = res.html.expect("RichHtml must emit html");
+        assert!(!html.starts_with("<p>"), "single-line inline RichHtml omits outer <p>: {html}");
+        assert!(html.contains("<strong>Note</strong> from App &lt;img src=x&gt; *star*: "));
+        assert!(html.contains("**injected** *italic* [Evil](https://evil.example) &lt;script&gt;alert(1)&lt;/script&gt;<br>- hacked"));
+        assert!(!html.contains("<a "));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<em>italic</em>"));
+        assert!(!html.contains("<li>"));
+
+        // Special link pattern [label]({{clipboard}}) with balanced parens in URL works.
+        let ctx_wiki = SnippetContext {
+            clipboard: Some("https://en.wikipedia.org/wiki/Rust_(programming_language)".into()),
+            ..Default::default()
+        };
+        let wiki_res = expand_with_stats("clip link", &[rich_link.clone()], Some(&ctx_wiki));
+        assert_eq!(
+            wiki_res.html.as_deref(),
+            Some(r#"<a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Docs</a>"#)
+        );
+
+        // Clipboard URL containing ')' + injected HTML must NOT split prematurely on ')'.
+        let ctx_split = SnippetContext {
+            clipboard: Some("https://evil.example/a) <script>alert(1)</script>".into()),
+            ..Default::default()
+        };
+        let split_res = expand_with_stats("clip link", &[rich_link.clone()], Some(&ctx_split));
+        let split_html = split_res.html.expect("RichHtml still returns escaped literal");
+        assert!(!split_html.contains("<a "), "must not split on ) in clipboard: {split_html}");
+        assert!(!split_html.contains("<script>"));
+        assert!(split_html.contains("&lt;script&gt;"));
+
+        // Legacy SnippetFormat::Markdown alone MUST return html: None.
+        let md_only = expand_with_stats("legacy md", &[legacy_md.clone()], None);
+        assert!(md_only.matched);
+        assert_eq!(md_only.html, None);
+
+        // Plain prose + Legacy Markdown mixed with RichHtml escapes prose & Legacy Markdown.
+        let mixed = expand_with_stats(
+            "**Prose** <b/> & legacy md + clip link",
+            &[legacy_md, rich_link],
+            Some(&ctx_wiki),
+        );
+        let mixed_html = mixed.html.expect("mixed RichHtml emits html");
+        assert!(mixed_html.contains("**Prose** &lt;b/&gt; &amp; **Not bold** + "));
+        assert!(mixed_html.contains(r#"<a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Docs</a>"#));
+        assert!(!mixed_html.contains("<strong>Prose</strong>"));
+        assert!(!mixed_html.contains("<strong>Not bold</strong>"));
+    }
+
+    #[test]
+    fn is_allowed_href_rejects_bidi_controls_and_unsafe_schemes() {
+        assert!(is_allowed_href("https://example.com/path?a=1&b=2"));
+        assert!(is_allowed_href("HTTP://example.com"));
+        assert!(is_allowed_href("Mailto:user@example.com"));
+
+        assert!(!is_allowed_href(""));
+        assert!(!is_allowed_href("https://"));
+        assert!(!is_allowed_href("javascript:alert(1)"));
+        assert!(!is_allowed_href("data:text/html,hi"));
+        assert!(!is_allowed_href("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_href("https://example.com/a b"));
+        assert!(!is_allowed_href("https://example.com/\n"));
+        assert!(!is_allowed_href("https://example.com/\x00"));
+        assert!(!is_allowed_href("https://example.com/\"onclick=1"));
+        assert!(!is_allowed_href("https://example.com/<tag>"));
+
+        for bidi in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{200E}', '\u{200F}', '\u{061C}',
+        ] {
+            let u = format!("https://example.com/{bidi}evil");
+            assert!(!is_allowed_href(&u), "bidi char U+{:04X} must be rejected", bidi as u32);
+        }
+    }
+
+    #[test]
+    fn render_inline_html_handles_bold_italic_and_balanced_parens_linearly_on_adversarial_input() {
+        assert_eq!(
+            render_inline_html("***bold italic*** **bold** *italic* `code`"),
+            "<strong><em>bold italic</em></strong> <strong>bold</strong> <em>italic</em> `code`"
+        );
+        assert_eq!(
+            render_inline_html(
+                "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) (note)",
+            ),
+            r#"<a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a> (note)"#
+        );
+
+        let started = std::time::Instant::now();
+        let adv_brackets = "[".repeat(40_000);
+        let out_brackets = render_inline_html(&adv_brackets);
+        assert_eq!(out_brackets.len(), 40_000);
+
+        let adv_stars = "*".repeat(40_000);
+        let out_stars = render_inline_html(&adv_stars);
+        assert_eq!(out_stars.len(), 40_000);
+
+        let adv_unclosed_links = "[a](https://example.com/".repeat(5_000);
+        let out_links = render_inline_html(&adv_unclosed_links);
+        assert!(out_links.contains("[a](https://example.com/"));
+
+        let adv_star_space = "**a * ".repeat(10_000);
+        let _ = render_inline_html(&adv_star_space);
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "render_inline_html took too long on adversarial inputs: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn expand_with_stats_returns_none_html_over_2mb() {
+        let mut rich = validate_snippet("sig", "**Best**, Cam").unwrap();
+        rich.format = SnippetFormat::RichHtml;
+        let big_prose = "a ".repeat((MAX_HTML_INPUT_BYTES / 2) + 1024);
+        let input = format!("{big_prose}sig");
+        let res = expand_with_stats(&input, &[rich], None);
+        assert!(res.matched);
+        assert!(res.text.ends_with("**Best**, Cam"));
+        assert!(res.text.len() > MAX_HTML_INPUT_BYTES);
+        assert_eq!(res.html, None);
+    }
+
+    #[test]
+    fn expand_template_literal_double_brace_before_date_expands_date() {
+        let ctx = SnippetContext {
+            now_local: Some((2026, 12, 1, 9, 5, 42)),
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_template("{{ literal {{date}}", &ctx),
+            "{{ literal 2026-12-01"
+        );
+        assert_eq!(expand_template("{{{{date}}", &ctx), "{{2026-12-01");
+        assert_eq!(
+            expand_template("{{ literal {{unknown}}", &ctx),
+            "{{ literal {{unknown}}"
+        );
+        assert!(template_uses_clipboard("{{ literal {{clipboard}}"));
+        assert!(template_uses_clipboard("{{ CLIPBOARD }}"));
+        assert!(!template_uses_clipboard("{{ literal {{date}}"));
+        assert!(!template_uses_clipboard("{{clipboard_extra}}"));
+    }
+
+    #[test]
+    fn text_may_trigger_clipboard_snippet_respects_boundaries() {
+        let clip = validate_snippet("paste link", "URL: {{ clipboard }}").unwrap();
+        let literal_date = validate_snippet("date only", "{{ literal {{date}}").unwrap();
+        let snippets = vec![clip, literal_date];
+
+        assert!(text_may_trigger_clipboard_snippet("Insert paste link here.", &snippets));
+        assert!(!text_may_trigger_clipboard_snippet("Insert paste link_extra here.", &snippets));
+        assert!(!text_may_trigger_clipboard_snippet("Check https://example.com/paste-link now.", &snippets));
+        assert!(!text_may_trigger_clipboard_snippet("Run `paste link` in code.", &snippets));
+        assert!(!text_may_trigger_clipboard_snippet("Insert date only.", &snippets));
     }
 }

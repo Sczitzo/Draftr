@@ -22,9 +22,9 @@ pub(crate) fn clipboard_sequence() -> Option<u32> {
     { None }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn copy_if_clipboard_unchanged(text: &str, start: Option<u32>) -> bool {
-    write_clipboard_if_unchanged(text, start).is_some()
+    clipboard_paste::write_clipboard_if_unchanged(text, None, start).is_some()
 }
 
 #[cfg(windows)]
@@ -33,26 +33,41 @@ pub(crate) fn copy_for_manual_paste(
     start: Option<u32>,
     restore_clipboard: bool,
 ) -> bool {
-    if restore_clipboard {
-        clipboard_paste::stage_manual_paste(text, start, true)
-    } else {
-        copy_if_clipboard_unchanged(text, start)
-    }
+    copy_for_manual_paste_with_html(text, None, start, restore_clipboard)
 }
 
 #[cfg(windows)]
-fn write_clipboard_if_unchanged(text: &str, start: Option<u32>) -> Option<u32> {
-    clipboard_paste::write_plain_if_unchanged(text, start)
+pub(crate) fn copy_for_manual_paste_with_html(
+    text: &str,
+    html: Option<&str>,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    if restore_clipboard {
+        clipboard_paste::stage_manual_paste_with_html(text, html, start, true)
+    } else {
+        clipboard_paste::write_clipboard_if_unchanged(text, html, start).is_some()
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 pub(crate) fn copy_if_clipboard_unchanged(_text: &str, _start: Option<u32>) -> bool {
     false
 }
 
 #[cfg(not(windows))]
 pub(crate) fn copy_for_manual_paste(
+    text: &str,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    copy_for_manual_paste_with_html(text, None, start, restore_clipboard)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn copy_for_manual_paste_with_html(
     _text: &str,
+    _html: Option<&str>,
     _start: Option<u32>,
     _restore_clipboard: bool,
 ) -> bool {
@@ -1455,23 +1470,19 @@ mod imp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn deliver_with_transport(
+    fn prepare_delivery<'a>(
         text: &str,
         target: Option<Target>,
-        allow_ctrl_v: bool,
-        restore_clipboard: bool,
-        focus: &dyn Fn() -> (Option<Target>, bool),
+        focus: &'a dyn Fn() -> (Option<Target>, bool),
         check_uipi: impl FnOnce(Target) -> Result<(), DeliveryError>,
-        send_unicode: impl FnOnce(&str, Target, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
-        send_clipboard: impl FnOnce(&str, Target, bool, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
-    ) -> Result<Delivery, DeliveryError> {
+    ) -> Result<(Target, impl Fn() -> Result<(), DeliveryError> + 'a), DeliveryError> {
         let target = target.ok_or("No verified destination. Your text was kept in Draftr.")?;
         let count = text.encode_utf16().count();
         if count == 0
             || count > MAX_CLIPBOARD_UNITS
             || text.chars().any(|c| {
-                (c.is_control() && !matches!(c, '\r' | '\n' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+                (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                    || matches!(c, '\u{2028}' | '\u{2029}')
             })
         {
             return Err("This text needs manual paste. It was kept in Draftr.".into());
@@ -1485,15 +1496,30 @@ mod imp {
             }
             std::thread::sleep(Duration::from_millis(4));
         }
-        let ready = || {
+        let ready = move || {
             let (foreground, modifiers) = focus();
             admit_delivery(target, foreground, modifiers).map_err(DeliveryError::from)
         };
         ready()?;
         check_uipi(target)?;
+        Ok((target, ready))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_with_transport(
+        text: &str,
+        target: Option<Target>,
+        allow_ctrl_v: bool,
+        restore_clipboard: bool,
+        focus: &dyn Fn() -> (Option<Target>, bool),
+        check_uipi: impl FnOnce(Target) -> Result<(), DeliveryError>,
+        send_unicode: impl FnOnce(&str, Target, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
+        send_clipboard: impl FnOnce(&str, Target, bool, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
+    ) -> Result<Delivery, DeliveryError> {
+        let (target, ready) = prepare_delivery(text, target, focus, check_uipi)?;
 
         // Tier 1: Direct verified edit in classic Win32 Edit or plain-text Unicode RichEdit.
-        match super::multiline::try_deliver(text, target, ready) {
+        match super::multiline::try_deliver(text, target, &ready) {
             super::multiline::DirectResult::Confirmed => return Ok(Delivery::Confirmed),
             super::multiline::DirectResult::Failed(error) => return Err(error),
             super::multiline::DirectResult::Unsupported => {}
@@ -1523,6 +1549,37 @@ mod imp {
         Err("Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr.".into())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paste_rich_html_with_transport(
+        plain_text: &str,
+        html_fragment: &str,
+        target: Option<Target>,
+        allow_ctrl_v: bool,
+        restore_clipboard: bool,
+        focus: &dyn Fn() -> (Option<Target>, bool),
+        check_uipi: impl FnOnce(Target) -> Result<(), DeliveryError>,
+        recovery_pending: impl FnOnce() -> bool,
+        send_unicode: impl FnOnce(&str, Target, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
+        send_rich_clipboard: impl FnOnce(&str, &str, Target, bool, &dyn Fn() -> Result<(), DeliveryError>) -> Result<Delivery, DeliveryError>,
+    ) -> Result<Delivery, DeliveryError> {
+        let (target, ready) = prepare_delivery(plain_text, target, focus, check_uipi)?;
+        if !allow_ctrl_v {
+            return Err(
+                "Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr."
+                    .into(),
+            );
+        }
+        // Rich HTML must never be intercepted by `multiline::try_deliver` with plain text.
+        match send_rich_clipboard(plain_text, html_fragment, target, restore_clipboard, &ready) {
+            Err(DeliveryError::NotSentKeepClipboard(_))
+                if !recovery_pending() && can_send_unicode(plain_text) =>
+            {
+                send_unicode(plain_text, target, &ready)
+            }
+            other => other,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn paste_rich_html_and_restore(
         plain_text: &str,
@@ -1531,47 +1588,27 @@ mod imp {
         allow_ctrl_v: bool,
         restore_clipboard: bool,
     ) -> Result<Delivery, DeliveryError> {
-        let target = target.ok_or("No verified destination. Your text was kept in Draftr.")?;
-        let count = plain_text.encode_utf16().count();
-        if count == 0
-            || count > MAX_CLIPBOARD_UNITS
-            || plain_text.chars().any(|c| {
-                (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-                    || matches!(c, '\u{2028}' | '\u{2029}')
-            })
-        {
-            return Err("This text needs manual paste. It was kept in Draftr.".into());
-        }
-        if !allow_ctrl_v {
-            return Err(
-                "Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr."
-                    .into(),
-            );
-        }
-        let started = Instant::now();
-        loop {
-            let (foreground, modifiers) = (capture_target(), modifiers_down());
-            admit_delivery(target, foreground, false)?;
-            if !modifiers || started.elapsed() >= Duration::from_millis(1500) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(4));
-        }
-        let ready = || {
-            let (foreground, modifiers) = (capture_target(), modifiers_down());
-            admit_delivery(target, foreground, modifiers).map_err(DeliveryError::from)
-        };
-        ready()?;
-        check_target_uipi(target)?;
-        super::clipboard_paste::paste_rich_html_and_restore(
+        let focus = || (capture_target(), modifiers_down());
+        paste_rich_html_with_transport(
             plain_text,
             html_fragment,
             target,
+            allow_ctrl_v,
             restore_clipboard,
-            ready,
+            &focus,
+            check_target_uipi,
+            clipboard_recovery_pending,
+            |text, target, ready| send_unicode_real(text, target, ready),
+            |text, html, target, restore, ready| {
+                super::clipboard_paste::paste_rich_html_and_restore(
+                    text, html, target, restore, ready,
+                )
+            },
         )
     }
 
+    #[allow(unused_imports)]
+    pub(crate) use super::clipboard_paste::is_autolearn_denylisted_exe;
     #[allow(unused_imports)]
     pub use super::clipboard_paste::spawn_post_paste_edit_observer;
 
@@ -2061,6 +2098,10 @@ mod imp {
         Err("typing into other apps only works on Windows".into())
     }
     #[allow(dead_code)]
+    pub(crate) fn is_autolearn_denylisted_exe(_exe_name: &str) -> bool {
+        false
+    }
+    #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(
         _target: Target,
         _pasted_text: String,
@@ -2429,5 +2470,166 @@ mod tests {
             assert_ne!(unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }, 0);
             assert_eq!(affinity, WDA_NONE);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paste_rich_html_not_sent_keep_clipboard_falls_back_to_send_unicode() {
+        use windows_sys::w;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowThreadProcessId, ES_AUTOHSCROLL,
+            ES_MULTILINE, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DestroyWindow(self.0) };
+                }
+            }
+        }
+        // Classic Edit control ensures we prove `multiline::try_deliver` does NOT intercept RichHtml.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("Edit"),
+                w!(""),
+                WS_POPUP | (ES_MULTILINE | ES_AUTOHSCROLL) as u32,
+                -30_000,
+                -30_000,
+                320,
+                120,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let _guard = TestWindow(hwnd);
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let ext_pid = pid.wrapping_add(1);
+        let external = Target {
+            window: hwnd as isize,
+            focus: hwnd as isize,
+            thread,
+            pid: ext_pid,
+            focus_pid: ext_pid,
+        };
+        let focus = || (Some(external), false);
+
+        // 1. When allow_ctrl_v == true, RichHtml routes to send_rich_clipboard (never multiline::try_deliver).
+        let rich_called = std::cell::Cell::new(false);
+        let ok = imp::paste_rich_html_with_transport(
+            "Bold text",
+            "<strong>Bold</strong> text",
+            Some(external),
+            true,
+            true,
+            &focus,
+            |_| Ok(()),
+            || false,
+            |_, _, _| panic!("must not call send_unicode on rich clipboard success"),
+            |plain, html, target, restore, ready| {
+                ready()?;
+                assert_eq!(plain, "Bold text");
+                assert_eq!(html, "<strong>Bold</strong> text");
+                assert_eq!(target, external);
+                assert!(restore);
+                rich_called.set(true);
+                Ok(Delivery::Confirmed)
+            },
+        );
+        assert_eq!(ok, Ok(Delivery::Confirmed));
+        assert!(rich_called.get());
+
+        // 2. NotSentKeepClipboard falls back to send_unicode when !recovery_pending() && can_send_unicode().
+        let unicode_received = std::cell::RefCell::new(String::new());
+        let fallback_ok = imp::paste_rich_html_with_transport(
+            "Bold text",
+            "<strong>Bold</strong> text",
+            Some(external),
+            true,
+            true,
+            &focus,
+            |_| Ok(()),
+            || false,
+            |text, target, ready| {
+                ready()?;
+                assert_eq!(target, external);
+                *unicode_received.borrow_mut() = text.to_owned();
+                Ok(Delivery::Sent)
+            },
+            |_, _, _, _, _| {
+                Err(DeliveryError::NotSentKeepClipboard(
+                    "Clipboard kept untouched.".into(),
+                ))
+            },
+        );
+        assert_eq!(fallback_ok, Ok(Delivery::Sent));
+        assert_eq!(unicode_received.borrow().as_str(), "Bold text");
+
+        // 3. Recovery pending blocks send_unicode fallback and preserves NotSentKeepClipboard.
+        let blocked_pending = imp::paste_rich_html_with_transport(
+            "Bold text",
+            "<strong>Bold</strong> text",
+            Some(external),
+            true,
+            true,
+            &focus,
+            |_| Ok(()),
+            || true,
+            |_, _, _| panic!("must not call send_unicode when clipboard recovery is pending"),
+            |_, _, _, _, _| {
+                Err(DeliveryError::NotSentKeepClipboard(
+                    "Clipboard kept untouched.".into(),
+                ))
+            },
+        );
+        assert!(matches!(
+            blocked_pending,
+            Err(DeliveryError::NotSentKeepClipboard(_))
+        ));
+
+        // 4. Non-BMP / multiline text blocks send_unicode fallback and preserves NotSentKeepClipboard.
+        for non_unicode in ["Line 1\nLine 2", "Ship 🚀"] {
+            let blocked_text = imp::paste_rich_html_with_transport(
+                non_unicode,
+                "<p>Rich</p>",
+                Some(external),
+                true,
+                true,
+                &focus,
+                |_| Ok(()),
+                || false,
+                |_, _, _| panic!("must not call send_unicode when can_send_unicode is false"),
+                |_, _, _, _, _| {
+                    Err(DeliveryError::NotSentKeepClipboard(
+                        "Clipboard kept untouched.".into(),
+                    ))
+                },
+            );
+            assert!(matches!(
+                blocked_text,
+                Err(DeliveryError::NotSentKeepClipboard(_))
+            ));
+        }
+
+        // 5. allow_ctrl_v == false returns paused error without touching clipboard or unicode.
+        let paused = imp::paste_rich_html_with_transport(
+            "Bold text",
+            "<strong>Bold</strong> text",
+            Some(external),
+            false,
+            true,
+            &focus,
+            |_| Ok(()),
+            || false,
+            |_, _, _| panic!("must not send unicode when allow_ctrl_v is false"),
+            |_, _, _, _, _| panic!("must not paste when allow_ctrl_v is false"),
+        );
+        assert!(matches!(paused, Err(DeliveryError::NotSent(_))));
     }
 }

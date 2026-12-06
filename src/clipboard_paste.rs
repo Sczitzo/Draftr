@@ -40,6 +40,7 @@ const GMEM_MOVEABLE: u32 = 0x0002;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const RECEIPT_TIMEOUT: Duration = Duration::from_millis(1000);
 const NULL_READER_SETTLE: Duration = Duration::from_millis(25);
+const MULTI_FORMAT_SETTLE: Duration = Duration::from_millis(45);
 const CP_ACP: u32 = 0;
 const CP_OEMCP: u32 = 1;
 
@@ -592,20 +593,33 @@ fn is_safe_standard_format(fmt: u32) -> bool {
     matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5)
 }
 
+fn is_privacy_format_name(format_name: &str) -> bool {
+    format_name.eq_ignore_ascii_case("ExcludeClipboardContentFromMonitorProcessing")
+        || format_name.eq_ignore_ascii_case("Clipboard Viewer Ignore")
+        || format_name.eq_ignore_ascii_case("CanIncludeInClipboardHistory")
+        || format_name.eq_ignore_ascii_case("CanUploadToCloudClipboard")
+}
+
 fn classify_privacy_format(format_name: &str, data: Option<&[u8]>) -> bool {
-    match format_name {
+    if format_name.eq_ignore_ascii_case("ExcludeClipboardContentFromMonitorProcessing")
+        || format_name.eq_ignore_ascii_case("Clipboard Viewer Ignore")
+    {
         // Presence alone signals privacy exclusion (even when handle is NULL or 0-byte).
-        "ExcludeClipboardContentFromMonitorProcessing" | "Clipboard Viewer Ignore" => true,
+        return true;
+    }
+    if format_name.eq_ignore_ascii_case("CanIncludeInClipboardHistory")
+        || format_name.eq_ignore_ascii_case("CanUploadToCloudClipboard")
+    {
         // Per Windows Clipboard spec, DWORD == 0 disables history/cloud; DWORD == 1 explicitly allows.
         // Missing/unreadable/0-byte data fails closed.
-        "CanIncludeInClipboardHistory" | "CanUploadToCloudClipboard" => match data {
+        return match data {
             Some(bytes) if bytes.len() >= 4 => {
                 u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 1
             }
             _ => true,
-        },
-        _ => false,
+        };
     }
+    false
 }
 
 fn is_foreign_private_clipboard_open(owner: HWND) -> bool {
@@ -617,6 +631,9 @@ fn is_foreign_private_clipboard_open(owner: HWND) -> bool {
         unsafe { SetLastError(0) };
         fmt = unsafe { EnumClipboardFormats(fmt) };
         if fmt == 0 {
+            if unsafe { GetLastError() } != 0 {
+                return true;
+            }
             break;
         }
         if fmt < 0xC000 {
@@ -628,14 +645,7 @@ fn is_foreign_private_clipboard_open(owner: HWND) -> bool {
             continue;
         }
         let format_name = String::from_utf16_lossy(&name[..len as usize]);
-        let is_privacy_name = matches!(
-            format_name.as_str(),
-            "ExcludeClipboardContentFromMonitorProcessing"
-                | "Clipboard Viewer Ignore"
-                | "CanIncludeInClipboardHistory"
-                | "CanUploadToCloudClipboard"
-        );
-        if !is_privacy_name {
+        if !is_privacy_format_name(&format_name) {
             continue;
         }
         let handle = unsafe { GetClipboardData(fmt) };
@@ -678,13 +688,18 @@ fn extract_utf16_text_from_snapshot(snap: &[(u32, Vec<u8>)]) -> Option<String> {
         }
         units.push(u);
     }
-    let mut text = String::from_utf16_lossy(&units);
-    if text.len() > 16 * 1024 {
-        let mut end = 16 * 1024;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
+    let mut text = String::new();
+    for res in std::char::decode_utf16(units) {
+        let c = res.unwrap_or('\u{FFFD}');
+        if (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            || matches!(c, '\u{2028}' | '\u{2029}')
+        {
+            continue;
         }
-        text.truncate(end);
+        if text.len() + c.len_utf8() > 16 * 1024 {
+            break;
+        }
+        text.push(c);
     }
     Some(text)
 }
@@ -846,6 +861,7 @@ fn build_active(text: &str, target: Target) -> ActiveDelivery {
     build_active_full(text, None, target, false)
 }
 
+#[cfg(test)]
 fn build_active_with_manual(text: &str, target: Target, manual_restore: bool) -> ActiveDelivery {
     build_active_full(text, None, target, manual_restore)
 }
@@ -1092,9 +1108,45 @@ fn publish_delayed_clipboard_open(
     Ok(seq)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn stage_manual_paste_with<G, A, K, O, S, Q, P>(
     text: &str,
+    start_seq: Option<u32>,
+    restore_clipboard: bool,
+    acquire: A,
+    kill_timer: K,
+    owned_at: O,
+    snapshot: S,
+    current_seq: Q,
+    publish: P,
+) -> bool
+where
+    A: FnOnce() -> Option<G>,
+    K: FnOnce(),
+    O: FnOnce(u32) -> bool,
+    S: FnOnce() -> Result<Snapshot, SnapshotError>,
+    Q: FnOnce() -> u32,
+    P: FnOnce(ActiveDelivery, &Option<Snapshot>) -> Result<u32, ()>,
+{
+    stage_manual_paste_with_html_impl(
+        text,
+        None,
+        start_seq,
+        restore_clipboard,
+        acquire,
+        kill_timer,
+        owned_at,
+        snapshot,
+        current_seq,
+        publish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_manual_paste_with_html_impl<G, A, K, O, S, Q, P>(
+    text: &str,
+    html_fragment: Option<&str>,
     start_seq: Option<u32>,
     restore_clipboard: bool,
     acquire: A,
@@ -1147,7 +1199,7 @@ where
         thread: 0,
         focus: 0,
     };
-    let active = build_active_with_manual(text, dummy_target, true);
+    let active = build_active_full(text, html_fragment, dummy_target, true);
     let saved_opt = Some(saved.clone());
     let Ok(seq) = publish(active, &saved_opt) else {
         return false;
@@ -1273,8 +1325,9 @@ fn check_and_clear_stale_pending_locked() -> bool {
 /// Returns `false` (leaving the clipboard untouched) when `restore_clipboard` is `false`,
 /// `PENDING` recovery is active, another copy happened since `start_seq`, or the clipboard
 /// contains an unsnapshottable/oversized format.
-pub(super) fn stage_manual_paste(
+pub(super) fn stage_manual_paste_with_html(
     text: &str,
+    html_fragment: Option<&str>,
     start_seq: Option<u32>,
     restore_clipboard: bool,
 ) -> bool {
@@ -1285,8 +1338,9 @@ pub(super) fn stage_manual_paste(
     let Some(privacy) = privacy_formats() else {
         return false;
     };
-    stage_manual_paste_with(
+    stage_manual_paste_with_html_impl(
         text,
+        html_fragment,
         start_seq,
         restore_clipboard,
         || OpenClip::acquire(owner),
@@ -1344,6 +1398,7 @@ fn deliver_with_html(
 
     ready()?;
     let active = build_active_full(text, html_fragment, target, false);
+    let has_html = html_fragment.is_some() && active.html.is_some();
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
@@ -1515,6 +1570,7 @@ fn deliver_with_html(
 
     // Phase 3: wait for the target app to trigger WM_RENDERFORMAT and finish reading.
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
+    let mut first_read_at: Option<Instant> = None;
     let consumed = loop {
         let (read, null_read_at, error) = {
             let guard = ACTIVE.lock().unwrap();
@@ -1525,15 +1581,26 @@ fn deliver_with_html(
         if error {
             break false;
         }
+        if read && first_read_at.is_none() {
+            first_read_at = Some(Instant::now());
+        }
         if read && unsafe { GetOpenClipboardWindow() }.is_null() {
             // When the reader used OpenClipboard(NULL) (e.g., arboard/egui-winit), Windows reports
             // GetOpenClipboardWindow() == NULL even while the clipboard is open. Give a short settle
             // window so the receiver finishes reading and closes the clipboard before we restore.
-            if null_read_at.is_none_or(|t| t.elapsed() >= NULL_READER_SETTLE) {
+            let null_settled = null_read_at.is_none_or(|t| t.elapsed() >= NULL_READER_SETTLE);
+            let multi_settled =
+                !has_html || first_read_at.is_some_and(|t| t.elapsed() >= MULTI_FORMAT_SETTLE);
+            if null_settled && multi_settled {
                 break true;
             }
         }
-        if Instant::now() >= deadline {
+        let effective_deadline = if has_html {
+            first_read_at.map_or(deadline, |t| deadline.max(t + MULTI_FORMAT_SETTLE))
+        } else {
+            deadline
+        };
+        if Instant::now() >= effective_deadline {
             break false;
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -1761,7 +1828,11 @@ pub(crate) fn snapshot_for_command(
     )
 }
 
-pub(super) fn write_plain_if_unchanged(text: &str, expected_start: Option<u32>) -> Option<u32> {
+pub(super) fn write_clipboard_if_unchanged(
+    text: &str,
+    html_fragment: Option<&str>,
+    expected_start: Option<u32>,
+) -> Option<u32> {
     if expected_start.is_none() || text.is_empty() || text.contains('\0') {
         return None;
     }
@@ -1786,6 +1857,17 @@ pub(super) fn write_plain_if_unchanged(text: &str, expected_start: Option<u32>) 
     if unsafe { SetClipboardData(CF_UNICODETEXT, mem) }.is_null() {
         unsafe { GlobalFree(mem) };
         return None;
+    }
+    if let Some(frag) = html_fragment.filter(|f| !f.is_empty()) {
+        if let Some(html_fmt) = cf_html_format() {
+            let mut html_bytes = format_cf_html(frag).into_bytes();
+            html_bytes.push(0);
+            if let Some(html_mem) = alloc_global(&html_bytes) {
+                if unsafe { SetClipboardData(html_fmt, html_mem) }.is_null() {
+                    unsafe { GlobalFree(html_mem) };
+                }
+            }
+        }
     }
     Some(unsafe { GetClipboardSequenceNumber() })
 }
@@ -2038,6 +2120,64 @@ pub(crate) fn prewarm_owner() {
     let _ = ensure_owner();
 }
 
+pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "1password"
+            | "bitwarden"
+            | "keepass"
+            | "keepassxc"
+            | "dashlane"
+            | "enpass"
+            | "lastpass"
+            | "nordpass"
+            | "roboform"
+            | "keeperpasswordmanager"
+            | "keeper"
+            | "protonpass"
+            | "credentialuibroker"
+            | "mstsc"
+    )
+}
+
+fn is_pid_autolearn_denylisted(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return false;
+        }
+        let mut path = vec![0u16; 4096];
+        let mut length = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, path.as_mut_ptr(), &mut length) != 0;
+        CloseHandle(proc);
+        if !ok || length == 0 {
+            return false;
+        }
+        String::from_utf16(&path[..length as usize])
+            .ok()
+            .is_some_and(|p| is_autolearn_denylisted_exe(&p))
+    }
+}
+
 /// Fail-closed check: returns `true` if `pid` is elevated (admin) or cannot be inspected.
 #[allow(dead_code)]
 fn is_target_elevated_or_unreadable(pid: u32) -> bool {
@@ -2091,19 +2231,89 @@ fn is_foreground_still_target(target: Target) -> bool {
     thread == target.thread && pid == target.pid
 }
 
-/// Read-only Windows UI Automation text probe on the currently focused element.
-/// Fail-closed: returns `None` if `CurrentIsPassword` is true or errors, or if the
-/// focused element does not belong to `target.pid` / `target.focus_pid`.
-#[allow(dead_code)]
-fn read_focused_uia_text(target: Target) -> Option<String> {
+fn read_uia_runtime_id(
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<Vec<i32>> {
+    use windows::Win32::System::Com::SAFEARRAY;
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SafeArrayGetLBound(psa: *mut SAFEARRAY, n_dim: u32, pl_lbound: *mut i32) -> i32;
+        fn SafeArrayGetUBound(psa: *mut SAFEARRAY, n_dim: u32, pl_ubound: *mut i32) -> i32;
+        fn SafeArrayAccessData(psa: *mut SAFEARRAY, ppv_data: *mut *mut c_void) -> i32;
+        fn SafeArrayUnaccessData(psa: *mut SAFEARRAY) -> i32;
+        fn SafeArrayDestroy(psa: *mut SAFEARRAY) -> i32;
+    }
+
+    struct SafeArrayGuard(*mut SAFEARRAY);
+    impl Drop for SafeArrayGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SafeArrayDestroy(self.0);
+                }
+            }
+        }
+    }
+
+    struct SafeArrayAccessGuard(*mut SAFEARRAY);
+    impl Drop for SafeArrayAccessGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SafeArrayUnaccessData(self.0);
+                }
+            }
+        }
+    }
+
+    let psa = unsafe { elem.GetRuntimeId() }.ok()?;
+    if psa.is_null() {
+        return None;
+    }
+    let _destroy_guard = SafeArrayGuard(psa);
+    unsafe {
+        if (*psa).cDims != 1 || (*psa).cbElements != std::mem::size_of::<i32>() as u32 {
+            return None;
+        }
+        let mut lbound = 0i32;
+        let mut ubound = -1i32;
+        if SafeArrayGetLBound(psa, 1, &mut lbound) < 0
+            || SafeArrayGetUBound(psa, 1, &mut ubound) < 0
+        {
+            return None;
+        }
+        let count = ubound.checked_sub(lbound).and_then(|d| d.checked_add(1))?;
+        if count <= 0 || count > 1024 {
+            return None;
+        }
+        let mut data: *mut c_void = null_mut();
+        if SafeArrayAccessData(psa, &mut data) < 0 || data.is_null() {
+            return None;
+        }
+        let _access_guard = SafeArrayAccessGuard(psa);
+        let slice = std::slice::from_raw_parts(data.cast::<i32>(), count as usize);
+        Some(slice.to_vec())
+    }
+}
+
+enum UiaProbeResult {
+    Text(String),
+    Empty,
+    Abort,
+}
+
+fn open_verified_focused_uia(
+    target: Target,
+) -> Option<(
+    windows::Win32::UI::Accessibility::IUIAutomationElement,
+    Vec<i32>,
+)> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
-        UIA_TextPatternId, UIA_ValuePatternId,
-    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -2126,16 +2336,113 @@ fn read_focused_uia_text(target: Target) -> Option<String> {
         return None;
     }
 
-    if let Ok(elem_pid) = unsafe { elem.CurrentProcessId() } {
-        let elem_pid = elem_pid as u32;
-        if elem_pid != 0 && elem_pid != target.pid && elem_pid != target.focus_pid {
-            return None;
+    // Fail closed if CurrentProcessId() errors, is <= 0, belongs to an unrelated process,
+    // or belongs to a denylisted credential/password/remote process.
+    let elem_pid = unsafe { elem.CurrentProcessId() }.ok()?;
+    if elem_pid <= 0 {
+        return None;
+    }
+    let elem_pid = elem_pid as u32;
+    if elem_pid != target.pid && elem_pid != target.focus_pid {
+        return None;
+    }
+    if is_pid_autolearn_denylisted(elem_pid) {
+        return None;
+    }
+
+    let runtime_id = read_uia_runtime_id(&elem)?;
+    Some((elem, runtime_id))
+}
+
+fn probe_focused_uia_runtime_id(target: Target) -> Option<Vec<i32>> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
         }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+    open_verified_focused_uia(target).map(|(_, runtime_id)| runtime_id)
+}
+
+/// Read-only Windows UI Automation text probe on the currently focused element.
+/// Fail-closed: returns `UiaProbeResult::Abort` if `CurrentIsPassword` is true or errors,
+/// if `CurrentProcessId` fails / mismatches / is denylisted, or if `RuntimeId` mismatches
+/// `expected_runtime_id`.
+fn read_focused_uia_probe(target: Target, expected_runtime_id: &[i32]) -> UiaProbeResult {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+        TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId,
+        UIA_ValuePatternId,
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    let Some((elem, runtime_id)) = open_verified_focused_uia(target) else {
+        return UiaProbeResult::Abort;
+    };
+    if runtime_id != expected_runtime_id {
+        return UiaProbeResult::Abort;
     }
 
     const MAX_UIA_VALUE_UTF16: usize = 65_536;
     const MAX_UIA_TEXT_CHARS: usize = 16_384;
+    const TEXT_PATTERN_CARET_CONTEXT_CHARS: i32 = 2048;
 
+    // Anchor IUIAutomationTextPattern reads around GetSelection() rather than DocumentRange().
+    if let Ok(txt_pat) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    {
+        if let Ok(sel_arr) = unsafe { txt_pat.GetSelection() } {
+            if let Ok(len) = unsafe { sel_arr.Length() } {
+                if len > 0 {
+                    if let Ok(sel) = unsafe { sel_arr.GetElement(0) } {
+                        if let Ok(window_range) = unsafe { sel.Clone() } {
+                            let _ = unsafe {
+                                window_range.MoveEndpointByUnit(
+                                    TextPatternRangeEndpoint_Start,
+                                    TextUnit_Character,
+                                    -TEXT_PATTERN_CARET_CONTEXT_CHARS,
+                                )
+                            };
+                            let _ = unsafe {
+                                window_range.MoveEndpointByUnit(
+                                    TextPatternRangeEndpoint_End,
+                                    TextUnit_Character,
+                                    TEXT_PATTERN_CARET_CONTEXT_CHARS,
+                                )
+                            };
+                            if let Ok(bstr) = unsafe { window_range.GetText(4096) } {
+                                let s = bstr.to_string();
+                                if !s.trim().is_empty() {
+                                    return UiaProbeResult::Text(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fall back cleanly to ValuePattern (respecting length & password guards).
     if let Ok(val_pat) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
     {
@@ -2149,33 +2456,28 @@ fn read_focused_uia_text(target: Target) -> Option<String> {
                     } else {
                         s
                     };
-                    return Some(bounded);
+                    return UiaProbeResult::Text(bounded);
                 }
             }
         }
     }
 
-    if let Ok(txt_pat) =
-        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-    {
-        if let Ok(range) = unsafe { txt_pat.DocumentRange() } {
-            if let Ok(bstr) = unsafe { range.GetText(4096) } {
-                let s = bstr.to_string();
-                if !s.trim().is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-    }
-
-    None
+    UiaProbeResult::Empty
 }
 
 /// Extracts a bounded slice from `field_text` aligned around `pasted` so post-paste
 /// edit diffing works cleanly even inside multi-paragraph editors in `O(N)` time.
 #[allow(dead_code)]
 fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String> {
-    use std::collections::HashMap;
+    extract_relevant_edit_window_with(pasted, field_text, false)
+}
+
+fn extract_relevant_edit_window_with(
+    pasted: &str,
+    field_text: &str,
+    exact_runtime_id: bool,
+) -> Option<String> {
+    use std::collections::{HashMap, HashSet};
 
     const MAX_PASTED_WORDS: usize = 160;
     const MAX_FIELD_WORDS: usize = 2_000;
@@ -2210,19 +2512,33 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
     }
     let field_lower: Vec<String> = field_words.iter().map(|w| normalize_word(w)).collect();
 
+    if pasted_lower.len() < 2 {
+        if exact_runtime_id
+            && field_trim.chars().count() <= 4_000
+            && field_lower.len() <= 2
+        {
+            return Some(field_trim.to_owned());
+        }
+        return None;
+    }
+
+    let pasted_non_stop: HashSet<&str> = pasted_lower
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !crate::formatting::is_english_stopword(w))
+        .collect();
+    if pasted_non_stop.is_empty() {
+        return None;
+    }
+
     if field_trim.chars().count() <= 4_000
         && field_words.len() <= MAX_PASTED_WORDS
         && field_words.len() <= pasted_words.len().saturating_add(6)
     {
-        if pasted_lower.len() <= 1 && field_lower.len() <= 2 {
-            return Some(field_trim.to_owned());
-        }
-        let pasted_set: std::collections::HashSet<&str> =
-            pasted_lower.iter().map(String::as_str).collect();
-        let has_shared = field_lower
+        let has_shared_non_stop = field_lower
             .iter()
-            .any(|fw| !fw.is_empty() && pasted_set.contains(fw.as_str()));
-        return has_shared.then(|| field_trim.to_owned());
+            .any(|fw| !fw.is_empty() && pasted_non_stop.contains(fw.as_str()));
+        return has_shared_non_stop.then(|| field_trim.to_owned());
     }
 
     // O(N) sliding-window multiset overlap to locate the best-matching span without O(N * M^2) scans.
@@ -2297,7 +2613,15 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
         })
         .unwrap_or(0);
 
-    let slice = field_words[best_start..(best_start + win_len).min(field_words.len())].join(" ");
+    let end_idx = (best_start + win_len).min(field_words.len());
+    let has_shared_non_stop = field_lower[best_start..end_idx]
+        .iter()
+        .any(|fw| !fw.is_empty() && pasted_non_stop.contains(fw.as_str()));
+    if !has_shared_non_stop {
+        return None;
+    }
+
+    let slice = field_words[best_start..end_idx].join(" ");
     if slice.trim() == pasted_trim || slice.chars().count() > 4_000 {
         return None;
     }
@@ -2306,10 +2630,11 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
 
 /// Opt-in, strictly read-only Windows UI Automation post-paste edit observer.
 ///
-/// After a confirmed paste into an external non-elevated, non-password window, spawns a
-/// short-lived background thread that probes the focused UIA element at `t + 6s` and
-/// `t + 12s`, aborts immediately if focus changes or the control is password/elevated,
-/// and invokes `on_candidates` with any `dictionary::extract_edit_candidates` matches.
+/// After a confirmed paste into an external non-elevated, non-password window, captures
+/// the focused element's `RuntimeId` at paste time and spawns a short-lived background thread
+/// that probes the focused UIA element at `t + 6s` and `t + 12s`, aborts immediately if focus,
+/// process, password state, or `RuntimeId` changes, and invokes `on_candidates` with any
+/// `dictionary::extract_edit_candidates` matches.
 #[allow(dead_code)]
 pub fn spawn_post_paste_edit_observer<F>(
     target: Target,
@@ -2329,16 +2654,27 @@ pub fn spawn_post_paste_edit_observer<F>(
         return;
     }
 
+    if !is_foreground_still_target(target)
+        || is_target_elevated_or_unreadable(target.pid)
+        || (target.focus_pid != 0
+            && target.focus_pid != target.pid
+            && is_target_elevated_or_unreadable(target.focus_pid))
+        || is_pid_autolearn_denylisted(target.pid)
+        || (target.focus_pid != 0
+            && target.focus_pid != target.pid
+            && is_pid_autolearn_denylisted(target.focus_pid))
+    {
+        return;
+    }
+
+    let Some(initial_runtime_id) = probe_focused_uia_runtime_id(target) else {
+        return;
+    };
+
     let my_gen = OBSERVER_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let _ = std::thread::Builder::new()
         .name("uia-edit-observer".into())
         .spawn(move || {
-            if !is_foreground_still_target(target)
-                || is_target_elevated_or_unreadable(target.pid)
-            {
-                return;
-            }
-
             let wait_until = |deadline: Instant| -> bool {
                 while Instant::now() < deadline {
                     if OBSERVER_GEN.load(Ordering::Acquire) != my_gen
@@ -2357,12 +2693,21 @@ pub fn spawn_post_paste_edit_observer<F>(
             if !wait_until(start + Duration::from_secs(6)) {
                 return;
             }
-            let cands_6s = read_focused_uia_text(target)
-                .and_then(|field| extract_relevant_edit_window(&pasted_text, &field))
-                .map(|win| {
-                    crate::dictionary::extract_edit_candidates(&pasted_text, &win, &existing_entries)
-                })
-                .unwrap_or_default();
+            let cands_6s = match read_focused_uia_probe(target, &initial_runtime_id) {
+                UiaProbeResult::Abort => return,
+                UiaProbeResult::Empty => Vec::new(),
+                UiaProbeResult::Text(field) => {
+                    extract_relevant_edit_window_with(&pasted_text, &field, true)
+                        .map(|win| {
+                            crate::dictionary::extract_edit_candidates(
+                                &pasted_text,
+                                &win,
+                                &existing_entries,
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
 
             if !wait_until(start + Duration::from_secs(12)) {
                 if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
@@ -2370,12 +2715,26 @@ pub fn spawn_post_paste_edit_observer<F>(
                 }
                 return;
             }
-            let cands_12s = read_focused_uia_text(target)
-                .and_then(|field| extract_relevant_edit_window(&pasted_text, &field))
-                .map(|win| {
-                    crate::dictionary::extract_edit_candidates(&pasted_text, &win, &existing_entries)
-                })
-                .unwrap_or_default();
+            let cands_12s = match read_focused_uia_probe(target, &initial_runtime_id) {
+                UiaProbeResult::Abort => {
+                    if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
+                        on_candidates(cands_6s);
+                    }
+                    return;
+                }
+                UiaProbeResult::Empty => Vec::new(),
+                UiaProbeResult::Text(field) => {
+                    extract_relevant_edit_window_with(&pasted_text, &field, true)
+                        .map(|win| {
+                            crate::dictionary::extract_edit_candidates(
+                                &pasted_text,
+                                &win,
+                                &existing_entries,
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
 
             let best = if !cands_12s.is_empty() {
                 cands_12s
@@ -3393,5 +3752,150 @@ mod tests {
 
         // Non-privacy formats never block reads.
         assert!(!classify_privacy_format("CF_UNICODETEXT", None));
+    }
+
+    #[test]
+    fn extract_utf16_text_strips_disallowed_controls_and_unicode_line_seps() {
+        let raw = "Hello\x01\x07\x1B\x7F\u{0085}\tWorld\r\nNext\u{2028}Line\u{2029}End\0";
+        let bytes: Vec<u8> = raw
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(
+            extract_utf16_text_from_snapshot(&[(CF_UNICODETEXT, bytes)]).as_deref(),
+            Some("Hello\tWorld\r\nNextLineEnd")
+        );
+    }
+
+    #[test]
+    fn private_clipboard_marker_check_is_case_insensitive() {
+        let zero = 0u32.to_le_bytes();
+        let one = 1u32.to_le_bytes();
+        assert!(classify_privacy_format("excludeclipboardcontentfrommonitorprocessing", None));
+        assert!(classify_privacy_format("CLIPBOARD VIEWER IGNORE", None));
+        assert!(classify_privacy_format("canincludeinclipboardhistory", Some(&zero)));
+        assert!(!classify_privacy_format("canincludeinclipboardhistory", Some(&one)));
+        assert!(classify_privacy_format("CANUPLOADTOCLOUDCLIPBOARD", None));
+        assert!(!classify_privacy_format("CANUPLOADTOCLOUDCLIPBOARD", Some(&one)));
+        assert!(is_privacy_format_name("excludeclipboardcontentfrommonitorprocessing"));
+        assert!(is_privacy_format_name("CLIPBOARD VIEWER IGNORE"));
+        assert!(!is_privacy_format_name("HTML Format"));
+    }
+
+    #[test]
+    fn autolearn_denylist_blocks_password_managers() {
+        for blocked in [
+            "1password.exe",
+            r"C:\Program Files\1Password\app\8\1Password.exe",
+            "Bitwarden.exe",
+            "keepass.exe",
+            "KeePassXC.exe",
+            "dashlane.exe",
+            "enpass.exe",
+            "lastpass.exe",
+            "nordpass.exe",
+            "roboform.exe",
+            "KeeperPasswordManager.exe",
+            "keeper.exe",
+            "ProtonPass.exe",
+            "CredentialUIBroker.exe",
+            "mstsc.exe",
+            "1password",
+            "keepassxc",
+        ] {
+            assert!(
+                is_autolearn_denylisted_exe(blocked),
+                "expected denylisted: {blocked}"
+            );
+        }
+        for allowed in [
+            "notepad.exe",
+            r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            "Slack.exe",
+            "msedge.exe",
+            "chrome.exe",
+            "",
+        ] {
+            assert!(
+                !is_autolearn_denylisted_exe(allowed),
+                "unexpectedly denylisted: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_relevant_edit_window_isolates_caret_window() {
+        // Single-word paste is rejected without exact RuntimeId verification.
+        assert_eq!(
+            extract_relevant_edit_window("kubernetees", "Kubernetes"),
+            None
+        );
+        // With verified RuntimeId match on a short field, single-word edit is accepted.
+        assert_eq!(
+            extract_relevant_edit_window_with("kubernetees", "Kubernetes", true).as_deref(),
+            Some("Kubernetes")
+        );
+
+        // Stopword-only overlap is rejected even when pasted_lower.len() >= 2 and RuntimeId matches.
+        assert_eq!(
+            extract_relevant_edit_window_with("the and is", "the and was", true),
+            None
+        );
+        assert_eq!(extract_relevant_edit_window("the cat", "the dog"), None);
+
+        // Non-stopword shared token allows extracting the caret window.
+        let win = extract_relevant_edit_window(
+            "send the kubernetes draft",
+            "the and of in to with for on. send the Kubernetes draft",
+        )
+        .expect("should isolate window sharing non-stopword tokens");
+        assert!(win.contains("Kubernetes"));
+    }
+
+    #[test]
+    fn stage_manual_paste_preserves_html() {
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        struct ManualReset;
+        impl Drop for ManualReset {
+            fn drop(&mut self) {
+                *MANUAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LAST_SELF_RESTORE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _reset = ManualReset;
+        *MANUAL_RESTORE.lock().unwrap() = None;
+        *ACTIVE.lock().unwrap() = None;
+        *PENDING.lock().unwrap() = None;
+        *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
+
+        let original_snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])];
+        let snap_clone = original_snap.clone();
+        assert!(stage_manual_paste_with_html_impl(
+            "Bold text",
+            Some("<p><strong>Bold</strong> text</p>"),
+            Some(10),
+            true,
+            || Some(()),
+            || {},
+            |_| false,
+            move || Ok(snap_clone),
+            || 10,
+            |active, saved| {
+                assert!(active.manual_restore);
+                assert_eq!(saved.as_ref(), Some(&original_snap));
+                let (html_fmt, _) = active
+                    .html
+                    .as_ref()
+                    .expect("CF_HTML must be preserved on staged manual paste");
+                let served = active.format_bytes(*html_fmt).expect("CF_HTML payload");
+                assert_eq!(served.last(), Some(&0));
+                let html_str = std::str::from_utf8(&served[..served.len() - 1]).unwrap();
+                assert!(html_str.contains("<p><strong>Bold</strong> text</p>"));
+                *ACTIVE.lock().unwrap() = Some(active);
+                Ok(44)
+            },
+        ));
     }
 }

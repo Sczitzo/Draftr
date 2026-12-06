@@ -5895,7 +5895,7 @@ fn apply_dictation_outcome(
         target,
         None,
         |text, _rich_html, tgt| deliver(text, tgt),
-        copy_fallback,
+        |text, _rich_html| copy_fallback(text),
     )
 }
 
@@ -5914,7 +5914,48 @@ fn apply_pipeline_outcome(
         Option<&str>,
         Option<Target>,
     ) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
-    copy_fallback: impl FnOnce(&str) -> bool,
+    copy_fallback: impl FnOnce(&str, Option<&str>) -> bool,
+) -> Option<String> {
+    apply_pipeline_outcome_with_store(
+        core,
+        raw,
+        outcome,
+        secs,
+        speech_secs,
+        total_secs,
+        target,
+        capture,
+        deliver,
+        copy_fallback,
+        storage::append_history,
+        |entry, hist_outcome| {
+            if core.preview {
+                let _ = storage::update_latest_history_outcome(entry, hist_outcome);
+            } else {
+                storage::update_latest_history_outcome_async(entry.clone(), hist_outcome.to_owned());
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pipeline_outcome_with_store(
+    core: &Core,
+    raw: String,
+    outcome: PipelineOutcome,
+    secs: f32,
+    speech_secs: f32,
+    total_secs: f32,
+    target: Option<Target>,
+    capture: Option<CapturedDictation>,
+    deliver: impl FnOnce(
+        &str,
+        Option<&str>,
+        Option<Target>,
+    ) -> Result<crate::winput::Delivery, crate::winput::DeliveryError>,
+    copy_fallback: impl FnOnce(&str, Option<&str>) -> bool,
+    append_history: impl FnOnce(&HistoryEntry) -> std::io::Result<()>,
+    update_history_outcome: impl FnOnce(&HistoryEntry, &str),
 ) -> Option<String> {
     let PipelineOutcome::Deliver {
         cleaned,
@@ -5929,7 +5970,7 @@ fn apply_pipeline_outcome(
         core.cue(Cue::Cancel);
         return None;
     };
-    let delivered = save_and_deliver_inner_with_fixes(
+    let delivered = save_and_deliver_with_store_and_fixes(
         core,
         raw,
         cleaned,
@@ -5940,7 +5981,9 @@ fn apply_pipeline_outcome(
         fixes,
         capture,
         |text, tgt| deliver(text, rich_html.as_deref(), tgt),
-        copy_fallback,
+        |text| copy_fallback(text, rich_html.as_deref()),
+        append_history,
+        update_history_outcome,
     )?;
     let restore_note = if delivered == "copied to clipboard" && core.settings.lock().unwrap().restore_clipboard {
         " Previous clipboard will restore after you paste."
@@ -6629,10 +6672,10 @@ fn record_pipeline_side_effects(core: &Core, outcome: &PipelineOutcome) {
 fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     let restore_clipboard = job.restore_clipboard;
     let clipboard = job.clipboard;
-    let copy = |text: &str| {
+    let copy = |text: &str, html: Option<&str>| {
         !core.preview
             && !crate::winput::clipboard_recovery_pending()
-            && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
+            && crate::winput::copy_for_manual_paste_with_html(text, html, clipboard, restore_clipboard)
     };
     let allow_ctrl_v = job.allow_ctrl_v;
     let auto_learn_edits = !core.preview && core.settings().auto_learn_edits;
@@ -12060,5 +12103,90 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, UiEvent::HomeSandbox(t) if t == "testing one two")));
         assert!(!events.iter().any(|e| matches!(e, UiEvent::ToWorkspace { .. })));
         assert!(events.iter().any(|e| matches!(e, UiEvent::History(h) if h.outcome == "voice test")));
+    }
+
+    #[test]
+    fn apply_pipeline_outcome_forwards_rich_html_on_manual_paste_fallback() {
+        let (core, _rx) = Core::new(
+            Settings {
+                destination: Destination::LastApp,
+                sounds: false,
+                restore_clipboard: true,
+                ..Settings::default()
+            },
+            true,
+        );
+        let pipeline = PipelineOutcome::Deliver {
+            cleaned: "Best, Cam".into(),
+            note: String::new(),
+            fixes: FixCounts::default(),
+            rich_html: Some("<strong>Best</strong>, Cam".into()),
+            matched_dict_ids: Vec::new(),
+            matched_snippet_indices: Vec::new(),
+            matched_transform_id: None,
+        };
+        let mut delivered_html: Option<String> = None;
+        let mut copied_payload: Option<(String, Option<String>)> = None;
+        let outcome = apply_pipeline_outcome_with_store(
+            &core,
+            "my sig".into(),
+            pipeline,
+            1.2,
+            0.2,
+            0.3,
+            Some(Target::fixture()),
+            None,
+            |_text, html, _tgt| {
+                delivered_html = html.map(str::to_owned);
+                Err(crate::winput::DeliveryError::NotSent("target unfocused".into()))
+            },
+            |text, html| {
+                copied_payload = Some((text.to_owned(), html.map(str::to_owned)));
+                true
+            },
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("copied to clipboard"));
+        assert_eq!(delivered_html.as_deref(), Some("<strong>Best</strong>, Cam"));
+        assert_eq!(
+            copied_payload,
+            Some(("Best, Cam".into(), Some("<strong>Best</strong>, Cam".into())))
+        );
+
+        // NotSentKeepClipboard must not invoke copy_fallback even when rich_html is present.
+        let pipeline_keep = PipelineOutcome::Deliver {
+            cleaned: "Best, Cam".into(),
+            note: String::new(),
+            fixes: FixCounts::default(),
+            rich_html: Some("<strong>Best</strong>, Cam".into()),
+            matched_dict_ids: Vec::new(),
+            matched_snippet_indices: Vec::new(),
+            matched_transform_id: None,
+        };
+        let mut copy_called = false;
+        let kept_outcome = apply_pipeline_outcome_with_store(
+            &core,
+            "my sig".into(),
+            pipeline_keep,
+            1.2,
+            0.2,
+            0.3,
+            Some(Target::fixture()),
+            None,
+            |_text, _html, _tgt| {
+                Err(crate::winput::DeliveryError::NotSentKeepClipboard(
+                    "pending recovery".into(),
+                ))
+            },
+            |_text, _html| {
+                copy_called = true;
+                true
+            },
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(kept_outcome.as_deref(), Some("kept in Draftr"));
+        assert!(!copy_called);
     }
 }
