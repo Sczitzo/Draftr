@@ -137,6 +137,25 @@ impl StyleLevel {
             Self::Excited => "Warm, upbeat, enthusiastic tone with energetic phrasing and natural exclamation punctuation where fitting.",
         }
     }
+
+    pub fn instruction_for_style(self, style: crate::storage::Style) -> &'static str {
+        match style {
+            crate::storage::Style::Tighten => self.instruction(),
+            crate::storage::Style::Clean => match self {
+                Self::VeryCasual => {
+                    "Very casual chat cadence without changing words or punctuation."
+                }
+                Self::Casual => "Casual conversational cadence without changing words.",
+                Self::Neutral => "Clean neutral cadence.",
+                Self::Formal => {
+                    "Formal professional cadence without changing contractions or wording."
+                }
+                Self::Excited => {
+                    "Warm, upbeat cadence without changing words or terminal punctuation."
+                }
+            },
+        }
+    }
 }
 
 /// Default `(lowercase_start, drop_trailing_period, keep_contractions)` partner switches for a [`StyleLevel`].
@@ -385,29 +404,42 @@ impl StyleProfileStore {
     /// Generate a compact Tier-1 LLM prompt block with the active category's style switches
     /// and up to 3 authentic writing samples safely wrapped inside `<writing_style_examples>`.
     pub fn build_style_prompt_block(&self, category: StyleCategory) -> String {
+        self.build_style_prompt_block_for_style(category, crate::storage::Style::Tighten)
+    }
+
+    /// Generate a compact Tier-1 LLM prompt block tailored to `style` (`Clean` vs `Tighten`):
+    /// under `Style::Clean`, omit mechanical contraction/casing/trailing-period instructions
+    /// that deterministic post-processing handles, preventing false `is_safe` rejections.
+    pub fn build_style_prompt_block_for_style(
+        &self,
+        category: StyleCategory,
+        style: crate::storage::Style,
+    ) -> String {
         let cfg = self.config_for(category);
         let mut block = format!(
             "Target context: {}. Style: {} ({})",
             category.label(),
             cfg.level.label(),
-            cfg.level.instruction()
+            cfg.level.instruction_for_style(style)
         );
-        let mut prefs = Vec::new();
-        if cfg.lowercase_start || cfg.level == StyleLevel::VeryCasual {
-            prefs.push("prefer lowercase sentence starts");
-        }
-        if cfg.level != StyleLevel::Excited
-            && (cfg.drop_trailing_period || cfg.level == StyleLevel::VeryCasual)
-        {
-            prefs.push("omit trailing period on short single-line replies");
-        }
-        if cfg.keep_contractions {
-            prefs.push("keep natural contractions");
-        } else {
-            prefs.push("prefer uncontracted formal wording");
-        }
-        if !prefs.is_empty() {
-            block.push_str(&format!(" Preferences: {}.", prefs.join("; ")));
+        if style == crate::storage::Style::Tighten {
+            let mut prefs = Vec::new();
+            if cfg.lowercase_start || cfg.level == StyleLevel::VeryCasual {
+                prefs.push("prefer lowercase sentence starts");
+            }
+            if cfg.level != StyleLevel::Excited
+                && (cfg.drop_trailing_period || cfg.level == StyleLevel::VeryCasual)
+            {
+                prefs.push("omit trailing period on short single-line replies");
+            }
+            if cfg.keep_contractions {
+                prefs.push("keep natural contractions");
+            } else {
+                prefs.push("prefer uncontracted formal wording");
+            }
+            if !prefs.is_empty() {
+                block.push_str(&format!(" Preferences: {}.", prefs.join("; ")));
+            }
         }
 
         let samples: Vec<&WritingSample> = self.samples_for(category).into_iter().take(3).collect();
@@ -431,10 +463,21 @@ impl StyleProfileStore {
 /// Apply deterministic Tier-0 styling (0 MB VRAM, <1 ms) according to `config`:
 /// - Optional auto-cleanup (`Light` vocal fillers / `Medium` self-corrections + fillers)
 /// - Contraction preservation (or formal expansion when `!keep_contractions`)
-/// - Lowercase sentence start (`lowercase_start` or `VeryCasual`) preserving `"I"` / acronyms
-/// - Drop trailing period (`drop_trailing_period` or `VeryCasual`) preserving `...` / `?` / `!`
+/// - Lowercase sentence start (`lowercase_start` or `VeryCasual`) preserving `"I"` / acronyms / protected spans
+/// - Drop trailing period (`drop_trailing_period` or `VeryCasual`) preserving `...` / `?` / `!` / abbreviations / protected spans
 /// - Exclamation tone for `StyleLevel::Excited`
 pub fn apply_deterministic_style(text: &str, config: &CategoryStyleConfig) -> String {
+    apply_deterministic_style_with_vocab(text, config, "", true)
+}
+
+/// Apply deterministic Tier-0 styling with explicit saved `vocabulary` protection and
+/// optional self-correction pass (`run_self_corrections = false` when `prepare_dictation` already ran).
+pub fn apply_deterministic_style_with_vocab(
+    text: &str,
+    config: &CategoryStyleConfig,
+    vocabulary: &str,
+    run_self_corrections: bool,
+) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -443,19 +486,33 @@ pub fn apply_deterministic_style(text: &str, config: &CategoryStyleConfig) -> St
     // 1. Optional auto-cleanup pass
     let out = match config.auto_cleanup {
         AutoCleanupLevel::None => trimmed.to_owned(),
-        AutoCleanupLevel::Light => formatting::strip_vocal_fillers(trimmed, "").0,
+        AutoCleanupLevel::Light => formatting::strip_vocal_fillers(trimmed, vocabulary).0,
         AutoCleanupLevel::Medium => {
-            let sc = formatting::apply_self_corrections(trimmed);
-            formatting::strip_vocal_fillers(&sc, "").0
+            if run_self_corrections {
+                let sc = formatting::apply_self_corrections(trimmed);
+                formatting::strip_vocal_fillers(&sc, vocabulary).0
+            } else {
+                formatting::strip_vocal_fillers(trimmed, vocabulary).0
+            }
         }
     };
-    apply_style_switches(&out, config)
+    apply_style_switches_with_context(&out, config, vocabulary)
 }
 
 /// Apply deterministic Style switches (`keep_contractions`, `lowercase_start`,
 /// `drop_trailing_period`, and `Excited` `!`) without running Tier-0 auto-cleanup
 /// (so AI cleanup's vocab-aware filler stripping remains authoritative).
 pub fn apply_style_switches(text: &str, config: &CategoryStyleConfig) -> String {
+    apply_style_switches_with_context(text, config, "")
+}
+
+/// Apply deterministic Style switches while protecting code, CLI commands, paths,
+/// URLs, emails, quotes/backticks, exact-case/CamelCase vocabulary, and standard abbreviations.
+pub fn apply_style_switches_with_context(
+    text: &str,
+    config: &CategoryStyleConfig,
+    vocabulary: &str,
+) -> String {
     let mut out = text.trim().to_owned();
     if out.is_empty() {
         return String::new();
@@ -463,39 +520,57 @@ pub fn apply_style_switches(text: &str, config: &CategoryStyleConfig) -> String 
 
     // 2. Contraction expansion whenever `keep_contractions` is false
     if !config.keep_contractions {
-        out = expand_common_contractions(&out);
+        out = expand_common_contractions_with_context(&out, vocabulary);
     }
 
     // 3. Sentence start casing
+    let protected = formatting::collect_protected_ranges(&out);
+    let vocab_ranges = formatting::collect_vocab_ranges(&out, vocabulary);
     let want_lowercase_start = config.lowercase_start || config.level == StyleLevel::VeryCasual;
     if want_lowercase_start {
-        out = lowercase_sentence_start(&out);
+        out = lowercase_sentence_start_with_context(&out, &protected, &vocab_ranges, vocabulary);
     } else if matches!(config.level, StyleLevel::Neutral | StyleLevel::Formal | StyleLevel::Excited) {
-        out = uppercase_sentence_start(&out);
+        out = uppercase_sentence_start_with_context(
+            &out,
+            config.category,
+            &protected,
+            &vocab_ranges,
+            vocabulary,
+        );
     }
 
     // 4. Terminal punctuation
+    let protected = formatting::collect_protected_ranges(&out);
+    let vocab_ranges = formatting::collect_vocab_ranges(&out, vocabulary);
     let single_line = !out.contains('\n');
     let want_drop_period = config.drop_trailing_period || config.level == StyleLevel::VeryCasual;
-    match config.level {
-        StyleLevel::Excited => {
-            if out.ends_with('.') && !out.ends_with("..") {
-                out.pop();
-                out.push('!');
-            } else if out.chars().last().is_some_and(char::is_alphanumeric) {
-                out.push('!');
+    let terminal_protected =
+        ends_with_protected_terminal(&out, config.category, &protected, &vocab_ranges);
+
+    if !terminal_protected {
+        match config.level {
+            StyleLevel::Excited => {
+                if out.ends_with('.') && !out.ends_with("..") {
+                    out.pop();
+                    out.push('!');
+                } else if out.chars().last().is_some_and(char::is_alphanumeric) {
+                    out.push('!');
+                }
             }
-        }
-        StyleLevel::Formal => {
-            if single_line && !want_drop_period && out.chars().last().is_some_and(char::is_alphanumeric) {
-                out.push('.');
-            } else if single_line && want_drop_period && out.ends_with('.') && !out.ends_with("..") {
-                out.pop();
+            StyleLevel::Formal => {
+                if single_line
+                    && !want_drop_period
+                    && out.chars().last().is_some_and(char::is_alphanumeric)
+                {
+                    out.push('.');
+                } else if single_line && want_drop_period && out.ends_with('.') && !out.ends_with("..") {
+                    out.pop();
+                }
             }
-        }
-        StyleLevel::VeryCasual | StyleLevel::Casual | StyleLevel::Neutral => {
-            if single_line && want_drop_period && out.ends_with('.') && !out.ends_with("..") {
-                out.pop();
+            StyleLevel::VeryCasual | StyleLevel::Casual | StyleLevel::Neutral => {
+                if single_line && want_drop_period && out.ends_with('.') && !out.ends_with("..") {
+                    out.pop();
+                }
             }
         }
     }
@@ -523,8 +598,239 @@ fn should_preserve_initial_uppercase(text: &str) -> bool {
             .all(char::is_uppercase)
 }
 
-fn lowercase_sentence_start(s: &str) -> String {
-    if should_preserve_initial_uppercase(s) {
+fn leading_word_token(s: &str) -> &str {
+    let end = s
+        .char_indices()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?'))
+        .map_or(s.len(), |(i, _)| i);
+    s[..end].trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+}
+
+fn has_uppercase_after_first(word: &str) -> bool {
+    word.chars().skip(1).any(char::is_uppercase)
+}
+
+fn starts_with_protected_span(s: &str, protected: &[(usize, usize)]) -> bool {
+    if matches!(s.chars().next(), Some('"' | '\'' | '“' | '‘' | '`')) {
+        return true;
+    }
+    protected.iter().any(|&(rs, _)| rs == 0)
+}
+
+fn starts_with_exact_vocab_term(
+    text: &str,
+    vocab_ranges: &[(usize, usize)],
+    vocabulary: &str,
+) -> bool {
+    if vocab_ranges.is_empty() || vocabulary.trim().is_empty() {
+        return false;
+    }
+    let vocab_entries = crate::storage::vocab_words(vocabulary);
+    vocab_ranges.iter().any(|&(rs, re)| {
+        if rs != 0 {
+            return false;
+        }
+        let span_norm: String = text[rs..re].split_whitespace().collect::<Vec<_>>().join(" ");
+        vocab_entries.iter().any(|entry| {
+            let entry_norm: String = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+            !entry_norm.is_empty() && span_norm == entry_norm
+        })
+    })
+}
+
+fn is_cli_or_technical_command_start(text: &str, protected: &[(usize, usize)]) -> bool {
+    let first_line = text.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let Some(first_raw) = parts.next() else {
+        return false;
+    };
+    if !first_raw.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    let first_clean = first_raw.trim_end_matches([',', ';', ':']);
+    let second_raw = parts.next();
+    let known_cli = matches!(
+        first_clean,
+        "cargo"
+            | "rustc"
+            | "rustup"
+            | "git"
+            | "gh"
+            | "npm"
+            | "npx"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "deno"
+            | "node"
+            | "python"
+            | "python3"
+            | "py"
+            | "pip"
+            | "pip3"
+            | "uv"
+            | "poetry"
+            | "docker"
+            | "kubectl"
+            | "helm"
+            | "terraform"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "curl"
+            | "wget"
+            | "rg"
+            | "fd"
+            | "grep"
+            | "sed"
+            | "awk"
+            | "cat"
+            | "ls"
+            | "cd"
+            | "mkdir"
+            | "rm"
+            | "cp"
+            | "mv"
+            | "chmod"
+            | "chown"
+            | "touch"
+            | "echo"
+            | "export"
+            | "make"
+            | "cmake"
+            | "ninja"
+            | "go"
+            | "brew"
+            | "winget"
+            | "choco"
+            | "scoop"
+            | "apt"
+            | "sudo"
+            | "systemctl"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "netstat"
+            | "taskkill"
+            | "ping"
+            | "tracert"
+            | "ipconfig"
+    );
+    if known_cli && second_raw.is_some() {
+        return true;
+    }
+    let first_is_cmd_ident = !first_clean.is_empty()
+        && first_clean
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
+    if !first_is_cmd_ident {
+        return false;
+    }
+    let second_is_path = second_raw.is_some_and(|arg| {
+        arg.starts_with("./")
+            || arg.starts_with(".\\")
+            || arg.starts_with("~/")
+            || arg.contains('/')
+            || arg.contains('\\')
+    });
+    let has_flag_arg = second_raw
+        .into_iter()
+        .chain(parts)
+        .any(|p| p.starts_with('-') && p.len() >= 2 && p[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-'));
+    let line_len = first_line.len();
+    let second_is_protected = second_raw.is_some_and(|arg| {
+        let arg_start = arg.as_ptr() as usize - first_line.as_ptr() as usize;
+        let arg_end = arg_start + arg.len();
+        arg_end <= line_len
+            && protected
+                .iter()
+                .any(|&(rs, re)| rs <= arg_start && re >= arg_end)
+    });
+    has_flag_arg || second_is_path || second_is_protected
+}
+
+fn ends_with_standard_dot_abbrev(text: &str) -> bool {
+    const MULTI_DOT_ABBREVS: &[&str] = &[
+        "p.m.", "a.m.", "e.g.", "i.e.", "u.s.", "u.k.", "m.p.h.",
+    ];
+    const SINGLE_DOT_ABBREVS: &[&str] = &[
+        "etc.", "dr.", "mr.", "mrs.", "ms.", "prof.", "inc.", "ltd.", "jr.", "sr.", "st.",
+        "approx.", "dept.", "est.", "fig.", "vs.",
+    ];
+    if !text.ends_with('.') {
+        return false;
+    }
+    for abbr in MULTI_DOT_ABBREVS {
+        if text.len() >= abbr.len() {
+            let start = text.len() - abbr.len();
+            if text.is_char_boundary(start)
+                && text[start..].eq_ignore_ascii_case(abbr)
+                && text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphabetic() && c != '_')
+            {
+                return true;
+            }
+        }
+    }
+    for abbr in SINGLE_DOT_ABBREVS {
+        if text.len() >= abbr.len() {
+            let start = text.len() - abbr.len();
+            if text.is_char_boundary(start)
+                && text[start..].eq_ignore_ascii_case(abbr)
+                && text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ends_with_protected_terminal(
+    text: &str,
+    category: StyleCategory,
+    protected: &[(usize, usize)],
+    vocab_ranges: &[(usize, usize)],
+) -> bool {
+    if text.ends_with(['"', '”', '`', '\'', '’']) {
+        return true;
+    }
+    if protected.iter().any(|&(_, re)| re == text.len()) {
+        return true;
+    }
+    if vocab_ranges
+        .iter()
+        .any(|&(rs, re)| re == text.len() && text[rs..re].ends_with('.'))
+    {
+        return true;
+    }
+    if ends_with_standard_dot_abbrev(text) {
+        return true;
+    }
+    if category == StyleCategory::CodeAndTechnical
+        && is_cli_or_technical_command_start(text, protected)
+    {
+        return true;
+    }
+    false
+}
+
+fn lowercase_sentence_start_with_context(
+    s: &str,
+    protected: &[(usize, usize)],
+    vocab_ranges: &[(usize, usize)],
+    vocabulary: &str,
+) -> String {
+    if starts_with_protected_span(s, protected)
+        || should_preserve_initial_uppercase(s)
+        || has_uppercase_after_first(leading_word_token(s))
+        || starts_with_exact_vocab_term(s, vocab_ranges, vocabulary)
+    {
         return s.to_owned();
     }
     let mut chars = s.chars();
@@ -537,6 +843,24 @@ fn lowercase_sentence_start(s: &str) -> String {
     }
     out.push_str(chars.as_str());
     out
+}
+
+fn uppercase_sentence_start_with_context(
+    s: &str,
+    category: StyleCategory,
+    protected: &[(usize, usize)],
+    vocab_ranges: &[(usize, usize)],
+    vocabulary: &str,
+) -> String {
+    if starts_with_protected_span(s, protected)
+        || has_uppercase_after_first(leading_word_token(s))
+        || starts_with_exact_vocab_term(s, vocab_ranges, vocabulary)
+        || (category == StyleCategory::CodeAndTechnical
+            && is_cli_or_technical_command_start(s, protected))
+    {
+        return s.to_owned();
+    }
+    uppercase_sentence_start(s)
 }
 
 fn uppercase_sentence_start(s: &str) -> String {
@@ -555,7 +879,7 @@ fn uppercase_sentence_start(s: &str) -> String {
     out
 }
 
-fn expand_common_contractions(input: &str) -> String {
+fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> String {
     const MAP: &[(&str, &str)] = &[
         ("can't", "cannot"),
         ("won't", "will not"),
@@ -587,13 +911,47 @@ fn expand_common_contractions(input: &str) -> String {
         ("there's", "there is"),
     ];
 
+    let protected = formatting::collect_protected_ranges(input);
+    let vocab_ranges = formatting::collect_vocab_ranges(input, vocabulary);
+    let overlaps = |ranges: &[(usize, usize)], s: usize, e: usize| {
+        ranges.iter().any(|&(rs, re)| s < re && e > rs)
+    };
+
     let mut out = String::with_capacity(input.len() + 16);
-    let mut tok = String::new();
-    let flush = |tok: &mut String, out: &mut String| {
-        if tok.is_empty() {
+    let mut tok_start: Option<usize> = None;
+
+    let flush = |tok_start: &mut Option<usize>, tok_end: usize, out: &mut String| {
+        let Some(s) = tok_start.take() else {
+            return;
+        };
+        let tok = &input[s..tok_end];
+        let lower = tok.to_lowercase().replace('’', "'");
+        let has_outer_quote_or_backtick = (s > 0
+            && matches!(
+                input[..s].chars().next_back(),
+                Some('"' | '\'' | '“' | '‘' | '`')
+            ))
+            || matches!(
+                input[tok_end..].chars().next(),
+                Some('"' | '\'' | '”' | '’' | '`')
+            );
+        let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's") && {
+            let rest = input[tok_end..].trim_start_matches(|c: char| c == ' ' || c == '\t');
+            let next_word: String = rest
+                .chars()
+                .take_while(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
+                .collect::<String>()
+                .to_lowercase();
+            matches!(next_word.as_str(), "been" | "got" | "gotten" | "had")
+        };
+        if has_outer_quote_or_backtick
+            || formatting::is_protected_span(input, &protected, s, tok_end)
+            || overlaps(&vocab_ranges, s, tok_end)
+            || skip_ambiguous_s
+        {
+            out.push_str(tok);
             return;
         }
-        let lower = tok.to_lowercase().replace('’', "'");
         if let Some(&(_, expanded)) = MAP.iter().find(|&&(k, _)| k == lower) {
             let starts_upper = tok.chars().next().is_some_and(char::is_uppercase);
             if starts_upper {
@@ -604,18 +962,19 @@ fn expand_common_contractions(input: &str) -> String {
         } else {
             out.push_str(tok);
         }
-        tok.clear();
     };
 
-    for ch in input.chars() {
+    for (idx, ch) in input.char_indices() {
         if ch.is_alphabetic() || matches!(ch, '\'' | '’') {
-            tok.push(ch);
+            if tok_start.is_none() {
+                tok_start = Some(idx);
+            }
         } else {
-            flush(&mut tok, &mut out);
+            flush(&mut tok_start, idx, &mut out);
             out.push(ch);
         }
     }
-    flush(&mut tok, &mut out);
+    flush(&mut tok_start, input.len(), &mut out);
     out
 }
 
@@ -879,5 +1238,266 @@ mod tests {
             ..CategoryStyleConfig::default_for(StyleCategory::Other)
         };
         assert_eq!(apply_style_switches("Ship it today.", &excited), "Ship it today!");
+    }
+
+    #[test]
+    fn style_protection_preserves_code_cli_paths_urls_quotes_abbrevs_vocab_and_ambiguous_s() {
+        let code_neutral = CategoryStyleConfig::default_for(StyleCategory::CodeAndTechnical);
+        let code_formal = CategoryStyleConfig {
+            category: StyleCategory::CodeAndTechnical,
+            level: StyleLevel::Formal,
+            auto_cleanup: AutoCleanupLevel::Light,
+            lowercase_start: false,
+            drop_trailing_period: false,
+            keep_contractions: false,
+        };
+        let code_excited = CategoryStyleConfig {
+            level: StyleLevel::Excited,
+            ..code_neutral.clone()
+        };
+        for cfg in [&code_neutral, &code_formal, &code_excited] {
+            assert_eq!(
+                apply_style_switches_with_context("cargo test --locked", cfg, ""),
+                "cargo test --locked"
+            );
+            assert_eq!(
+                apply_style_switches_with_context("npm run dev", cfg, ""),
+                "npm run dev"
+            );
+            assert_eq!(
+                apply_style_switches_with_context("src/main.rs", cfg, ""),
+                "src/main.rs"
+            );
+            assert_eq!(
+                apply_style_switches_with_context("https://example.com", cfg, ""),
+                "https://example.com"
+            );
+        }
+
+        // Outer quotes / backticks protect contractions & casing & punctuation
+        assert_eq!(
+            apply_style_switches_with_context("\"don't\"", &code_formal, ""),
+            "\"don't\""
+        );
+        assert_eq!(
+            apply_style_switches_with_context("`don't`", &code_formal, ""),
+            "`don't`"
+        );
+        assert_eq!(
+            apply_style_switches_with_context("He said \"don't\" today.", &code_formal, ""),
+            "He said \"don't\" today."
+        );
+
+        // Paths, URLs, and quoted contractions stay intact outside CodeAndTechnical too
+        let email_formal = CategoryStyleConfig::default_for(StyleCategory::Email);
+        let personal_very_casual = CategoryStyleConfig {
+            category: StyleCategory::PersonalMessages,
+            level: StyleLevel::VeryCasual,
+            auto_cleanup: AutoCleanupLevel::Light,
+            lowercase_start: true,
+            drop_trailing_period: true,
+            keep_contractions: true,
+        };
+        let personal_excited = CategoryStyleConfig {
+            level: StyleLevel::Excited,
+            ..CategoryStyleConfig::default_for(StyleCategory::PersonalMessages)
+        };
+        for cfg in [&email_formal, &personal_very_casual, &personal_excited] {
+            assert_eq!(
+                apply_style_switches_with_context("src/main.rs", cfg, ""),
+                "src/main.rs"
+            );
+            assert_eq!(
+                apply_style_switches_with_context("https://example.com", cfg, ""),
+                "https://example.com"
+            );
+            assert_eq!(
+                apply_style_switches_with_context("\"don't\"", cfg, ""),
+                "\"don't\""
+            );
+        }
+        assert_eq!(
+            apply_style_switches_with_context("Check src/main.rs", &email_formal, ""),
+            "Check src/main.rs"
+        );
+        assert_eq!(
+            apply_style_switches_with_context("Visit https://example.com", &personal_excited, ""),
+            "Visit https://example.com"
+        );
+        assert_eq!(
+            apply_style_switches_with_context("\"Don't\"", &personal_very_casual, ""),
+            "\"Don't\""
+        );
+
+        // Standard dot abbreviations stay intact with drop_trailing_period == true and Excited
+        let casual_drop = CategoryStyleConfig {
+            category: StyleCategory::PersonalMessages,
+            level: StyleLevel::Casual,
+            auto_cleanup: AutoCleanupLevel::Light,
+            lowercase_start: false,
+            drop_trailing_period: true,
+            keep_contractions: true,
+        };
+        assert_eq!(
+            apply_style_switches_with_context("at 3 p.m.", &casual_drop, ""),
+            "at 3 p.m."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("At 3 p.m.", &casual_drop, ""),
+            "At 3 p.m."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("Meet at 3 p.m.", &code_excited, ""),
+            "Meet at 3 p.m."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("Logs, metrics, etc.", &casual_drop, ""),
+            "Logs, metrics, etc."
+        );
+        assert_eq!(
+            apply_deterministic_style_with_vocab("at 3 p.m.", &casual_drop, "", true),
+            "at 3 p.m."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("At 3 p.m.", &personal_very_casual, ""),
+            "at 3 p.m."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("at 3 p.m.", &email_formal, ""),
+            "At 3 p.m."
+        );
+
+        // Ambiguous 's guard: "it's been sent" stays unexpanded, "until it's verified" expands
+        let formal_email = CategoryStyleConfig::default_for(StyleCategory::Email);
+        let casual_expand = CategoryStyleConfig {
+            keep_contractions: false,
+            ..casual_drop.clone()
+        };
+        assert_eq!(
+            apply_style_switches_with_context("it's been sent", &casual_expand, ""),
+            "it's been sent"
+        );
+        assert_eq!(
+            apply_style_switches_with_context("It's been sent.", &formal_email, ""),
+            "It's been sent."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("We confirmed it's been sent.", &formal_email, ""),
+            "We confirmed it's been sent."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("That's got a fix.", &formal_email, ""),
+            "That's got a fix."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("There's had to be a delay.", &formal_email, ""),
+            "There's had to be a delay."
+        );
+        assert_eq!(
+            apply_style_switches_with_context("We can't ship until it's verified", &formal_email, ""),
+            "We cannot ship until it is verified."
+        );
+
+        // Exact/mixed-case vocab and CamelCase terms protected from casing & filler stripping
+        let very_casual = CategoryStyleConfig {
+            category: StyleCategory::PersonalMessages,
+            level: StyleLevel::VeryCasual,
+            auto_cleanup: AutoCleanupLevel::Light,
+            lowercase_start: true,
+            drop_trailing_period: true,
+            keep_contractions: true,
+        };
+        assert_eq!(
+            apply_deterministic_style_with_vocab("Draftr is fast.", &very_casual, "Draftr", true),
+            "Draftr is fast"
+        );
+        assert_eq!(
+            apply_deterministic_style_with_vocab("GitHub is green.", &very_casual, "", true),
+            "GitHub is green"
+        );
+        assert_eq!(
+            apply_deterministic_style_with_vocab("iPhone builds pass.", &formal_email, "", true),
+            "iPhone builds pass."
+        );
+        assert_eq!(
+            apply_deterministic_style_with_vocab("macOS builds pass.", &formal_email, "", true),
+            "macOS builds pass."
+        );
+        // Case-insensitive vocab match must NOT suppress capitalizing lowercase prose "draftr" when "Draftr" is saved
+        assert_eq!(
+            apply_deterministic_style_with_vocab("draftr is fast.", &formal_email, "Draftr", true),
+            "Draftr is fast."
+        );
+        // Lowercase-saved "draftr" IS preserved
+        assert_eq!(
+            apply_deterministic_style_with_vocab("draftr is fast.", &formal_email, "draftr", true),
+            "draftr is fast."
+        );
+        // Saved filler word "um" is preserved in deterministic cleanup, while "uh" is stripped
+        assert_eq!(
+            apply_deterministic_style_with_vocab("Uh, keep um in this note.", &formal_email, "um", true),
+            "Keep um in this note."
+        );
+        // run_self_corrections = false skips duplicate self-corrections
+        let medium_cfg = CategoryStyleConfig {
+            auto_cleanup: AutoCleanupLevel::Medium,
+            ..formal_email.clone()
+        };
+        assert_eq!(
+            apply_deterministic_style_with_vocab("Keep this no wait that.", &medium_cfg, "", false),
+            "Keep this no wait that."
+        );
+    }
+
+    #[test]
+    fn clean_style_prompt_block_omits_mechanical_switches_and_keeps_samples() {
+        let mut store = StyleProfileStore::default();
+        {
+            let cfg = store.config_for_mut(StyleCategory::Email);
+            cfg.level = StyleLevel::Formal;
+            cfg.keep_contractions = false;
+        }
+        store
+            .add_sample(StyleCategory::Email, "Thanks for the quick turnaround.", 100)
+            .unwrap();
+
+        let clean_block = store.build_style_prompt_block_for_style(
+            StyleCategory::Email,
+            crate::storage::Style::Clean,
+        );
+        assert!(!clean_block.contains("Preferences:"));
+        assert!(!clean_block.contains("prefer uncontracted formal wording"));
+        assert!(!clean_block.contains("prefer lowercase sentence starts"));
+        assert!(!clean_block.contains("omit trailing period"));
+        assert!(clean_block.contains("<writing_style_examples>"));
+        assert!(clean_block.contains("Thanks for the quick turnaround."));
+
+        let tighten_block = store.build_style_prompt_block(StyleCategory::Email);
+        assert!(tighten_block.contains("Preferences: prefer uncontracted formal wording."));
+
+        {
+            let cfg = store.config_for_mut(StyleCategory::PersonalMessages);
+            cfg.level = StyleLevel::VeryCasual;
+            cfg.lowercase_start = true;
+            cfg.drop_trailing_period = true;
+        }
+        let vc_clean = store.build_style_prompt_block_for_style(
+            StyleCategory::PersonalMessages,
+            crate::storage::Style::Clean,
+        );
+        assert!(!vc_clean.contains("Preferences:"));
+        assert!(!vc_clean.contains("prefer lowercase sentence starts"));
+        assert!(!vc_clean.contains("omit trailing period"));
+
+        {
+            let cfg = store.config_for_mut(StyleCategory::WorkMessages);
+            cfg.level = StyleLevel::Excited;
+        }
+        let excited_clean = store.build_style_prompt_block_for_style(
+            StyleCategory::WorkMessages,
+            crate::storage::Style::Clean,
+        );
+        assert!(!excited_clean.contains("Preferences:"));
+        assert!(!excited_clean.contains("exclamation punctuation"));
     }
 }

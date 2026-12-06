@@ -6,8 +6,8 @@ use crate::dictionary::{DictSource, DictionaryEntry};
 use crate::snippets::{Snippet, SnippetFormat};
 use crate::storage::Style;
 use crate::style_profile::{
-    apply_deterministic_style, level_preset, AutoCleanupLevel, CategoryStyleConfig, StyleCategory,
-    StyleLevel, MAX_SAMPLES_PER_CATEGORY, MAX_SAMPLE_CHARS,
+    apply_deterministic_style_with_vocab, level_preset, AutoCleanupLevel, CategoryStyleConfig,
+    StyleCategory, StyleLevel, MAX_SAMPLES_PER_CATEGORY, MAX_SAMPLE_CHARS,
 };
 use crate::theme::{blend, Palette};
 use crate::transforms::TransformRecipe;
@@ -1408,7 +1408,8 @@ pub(super) fn render_style_tone_and_preferences(
                 t
             }
         };
-        let output = apply_deterministic_style(input, &cfg_preview);
+        let output =
+            apply_deterministic_style_with_vocab(input, &cfg_preview, &view.settings.vocab, true);
         let diff = compute_proof_diff(input, &output);
         let compact = ui.available_width() < 540.0;
 
@@ -1702,7 +1703,12 @@ pub(super) fn render_style_tone_and_preferences(
                         drop_trailing_period: drop,
                         keep_contractions: keep,
                     };
-                    let det_preview = apply_deterministic_style(drawer_source, &preset_cfg);
+                    let det_preview = apply_deterministic_style_with_vocab(
+                        drawer_source,
+                        &preset_cfg,
+                        &view.settings.vocab,
+                        true,
+                    );
 
                     let row = Frame::default()
                         .fill(if selected {
@@ -3459,5 +3465,30 @@ mod tests {
             .join("\n");
         assert!(full_joined.contains("5 of 5"));
         assert!(full_joined.contains("5 of 5. Remove one to add another."));
+
+        // 7. Proof preview & drawer preview preserve saved `view.settings.vocab` ("Draftr, GitHub, um")
+        //    under VeryCasual (lowercase_start=true) while stripping unsaved filler "Uh".
+        state.tone_comparison.open = true;
+        state.preview_input = "Uh, Draftr and GitHub keep um.".into();
+        state.tone_comparison.source = "Uh, Draftr and GitHub keep um.".into();
+        let mut vocab_settings = settings_on.clone();
+        vocab_settings.vocab = "Draftr, GitHub, um".into();
+        let mut vocab_profile = StyleProfileStore::default();
+        {
+            let cfg = vocab_profile.config_for_mut(StyleCategory::Other);
+            cfg.level = StyleLevel::VeryCasual;
+            cfg.lowercase_start = true;
+            cfg.drop_trailing_period = true;
+        }
+        let (vocab_texts, _) = run_style(&vocab_settings, &vocab_profile, &mut state, 900.0, Vec::new());
+        let vocab_joined: String = vocab_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            vocab_joined.contains("Draftr and GitHub keep um"),
+            "Proof preview must preserve saved vocab Draftr/GitHub/um: {vocab_joined}"
+        );
     }
 }

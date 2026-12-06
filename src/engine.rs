@@ -2292,6 +2292,33 @@ fn resolve_target_tone(settings: &Settings, target: Option<Target>) -> crate::ap
     )
 }
 
+fn resolve_finish_browser_title_and_tone(
+    settings: &Settings,
+    to_workspace: bool,
+    is_ours: bool,
+    app_name: Option<&str>,
+    read_browser_title: impl FnOnce() -> Option<String>,
+) -> (Option<String>, crate::app_tone::TonePreset) {
+    // Privacy invariant: gate browser window title reads strictly on `auto_app_tone`
+    // and read at most once per Finish pass for both tone and Style category.
+    let can_read_browser_title = !to_workspace
+        && !settings.dictation_only
+        && settings.auto_app_tone
+        && app_name.is_some_and(crate::app_tone::is_browser_app);
+    let browser_title = if can_read_browser_title {
+        read_browser_title()
+    } else {
+        None
+    };
+    let tone = resolve_target_tone_with(
+        settings,
+        is_ours,
+        app_name.map(str::to_owned),
+        || browser_title.clone(),
+    );
+    (browser_title, tone)
+}
+
 #[cfg(test)]
 fn standalone_snippet_expansion(raw: &str, snippets: &[crate::snippets::Snippet]) -> Option<String> {
     if snippets.is_empty() {
@@ -4853,6 +4880,7 @@ fn resolve_style_prompt_block(
     cleanup_enabled: bool,
     style_store: Option<&crate::style_profile::StyleProfileStore>,
     style_category: Option<crate::style_profile::StyleCategory>,
+    style: crate::storage::Style,
 ) -> Option<String> {
     if !cleanup_enabled {
         return None;
@@ -4865,7 +4893,8 @@ fn resolve_style_prompt_block(
             || cfg.lowercase_start != default_cat.lowercase_start
             || cfg.drop_trailing_period != default_cat.drop_trailing_period
             || cfg.keep_contractions != default_cat.keep_contractions;
-        (has_samples || llm_style_customized).then(|| store.build_style_prompt_block(cat))
+        (has_samples || llm_style_customized)
+            .then(|| store.build_style_prompt_block_for_style(cat, style))
     })
 }
 
@@ -5007,8 +5036,12 @@ fn run_dictation_pipeline_with(
             .filter(|a| !a.trim().is_empty())
             .map(|a| crate::style_profile::StyleCategory::from_app(a, browser_title));
 
-        let style_prompt_block =
-            resolve_style_prompt_block(settings.cleanup, style_store, style_category);
+        let style_prompt_block = resolve_style_prompt_block(
+            settings.cleanup,
+            style_store,
+            style_category,
+            settings.style,
+        );
 
         let mut used_llm = false;
         if let Some((pc_cleaned, pc_note)) =
@@ -5109,9 +5142,18 @@ fn run_dictation_pipeline_with(
         if let (Some(store), Some(cat)) = (style_store, style_category) {
             let cfg = store.config_for(cat);
             let styled = if used_llm {
-                crate::style_profile::apply_style_switches(&current_text, &cfg)
+                crate::style_profile::apply_style_switches_with_context(
+                    &current_text,
+                    &cfg,
+                    &effective_vocab,
+                )
             } else {
-                crate::style_profile::apply_deterministic_style(&current_text, &cfg)
+                crate::style_profile::apply_deterministic_style_with_vocab(
+                    &current_text,
+                    &cfg,
+                    &effective_vocab,
+                    false,
+                )
             };
             if !styled.is_empty() {
                 current_text = styled;
@@ -6249,17 +6291,13 @@ fn process_dictation_into_delivery(
     let to_workspace = capture.in_app || s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
     let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
-    let browser_title = if !to_workspace
-        && !s.dictation_only
-        && app_name
-            .as_deref()
-            .is_some_and(crate::app_tone::is_browser_app)
-    {
-        target.and_then(Target::browser_tone_title)
-    } else {
-        None
-    };
-    let tone = resolve_target_tone(&s, target);
+    let (browser_title, tone) = resolve_finish_browser_title_and_tone(
+        &s,
+        to_workspace,
+        target.is_some_and(Target::is_ours),
+        app_name.as_deref(),
+        || target.and_then(Target::browser_tone_title),
+    );
 
     let (dict_store, style_store, transform_store) = if core.preview {
         (
@@ -9849,7 +9887,7 @@ mod tests {
         let mut store = StyleProfileStore::default();
         for cat in StyleCategory::ALL {
             assert!(
-                resolve_style_prompt_block(true, Some(&store), Some(cat)).is_none(),
+                resolve_style_prompt_block(true, Some(&store), Some(cat), crate::storage::Style::Clean).is_none(),
                 "default {cat:?} with 0 samples must not emit a style_prompt_block"
             );
         }
@@ -9857,14 +9895,14 @@ mod tests {
         // Changing Tier-0-only `auto_cleanup` must NOT force an LLM style prompt block.
         store.config_for_mut(StyleCategory::CodeAndTechnical).auto_cleanup = AutoCleanupLevel::Medium;
         assert!(
-            resolve_style_prompt_block(true, Some(&store), Some(StyleCategory::CodeAndTechnical))
+            resolve_style_prompt_block(true, Some(&store), Some(StyleCategory::CodeAndTechnical), crate::storage::Style::Clean)
                 .is_none()
         );
 
         // Changing any LLM-relevant field DOES emit a style prompt block.
         store.config_for_mut(StyleCategory::CodeAndTechnical).level = StyleLevel::Formal;
         assert!(
-            resolve_style_prompt_block(true, Some(&store), Some(StyleCategory::CodeAndTechnical))
+            resolve_style_prompt_block(true, Some(&store), Some(StyleCategory::CodeAndTechnical), crate::storage::Style::Clean)
                 .is_some()
         );
 
@@ -10558,5 +10596,336 @@ mod tests {
         let _ = core.stacked_queue.complete_and_drain(seq, None, |_, _| {});
         core.set_phase(Phase::Idle);
         assert!(core.can_reload_engine());
+    }
+
+    #[test]
+    fn finish_browser_title_gate_reads_zero_times_when_auto_app_tone_off_and_once_when_on() {
+        use crate::app_tone::TonePreset;
+
+        let auto_off = Settings {
+            auto_app_tone: false,
+            dictation_only: false,
+            destination: Destination::LastApp,
+            ..Settings::default()
+        };
+        let mut reads = 0usize;
+        let (title_off, tone_off) = resolve_finish_browser_title_and_tone(
+            &auto_off,
+            false,
+            false,
+            Some("chrome.exe"),
+            || {
+                reads += 1;
+                Some("Inbox - Gmail - Google Chrome".into())
+            },
+        );
+        assert_eq!(reads, 0, "auto_app_tone=false must never read browser title");
+        assert_eq!(title_off, None);
+        assert_eq!(tone_off, TonePreset::Default);
+
+        let auto_on = Settings {
+            auto_app_tone: true,
+            ..auto_off
+        };
+        let mut on_reads = 0usize;
+        let (title_on, tone_on) = resolve_finish_browser_title_and_tone(
+            &auto_on,
+            false,
+            false,
+            Some("chrome.exe"),
+            || {
+                on_reads += 1;
+                Some("Inbox - Gmail - Google Chrome".into())
+            },
+        );
+        assert_eq!(on_reads, 1, "auto_app_tone=true must read browser title at most once");
+        assert_eq!(title_on.as_deref(), Some("Inbox - Gmail - Google Chrome"));
+        assert_eq!(tone_on, TonePreset::Polished);
+
+        // Even with auto_app_tone=true, workspace destination, dictation_only, is_ours (app_name=None), or non-browser apps must read 0 times.
+        for (to_ws, dict_only, is_ours, app) in [
+            (true, false, false, Some("chrome.exe")),
+            (false, true, false, Some("chrome.exe")),
+            (false, false, true, None),
+            (false, false, false, Some("notepad.exe")),
+        ] {
+            let mut s = auto_on.clone();
+            s.dictation_only = dict_only;
+            let mut extra_reads = 0usize;
+            let (title, tone) = resolve_finish_browser_title_and_tone(
+                &s,
+                to_ws,
+                is_ours,
+                app,
+                || {
+                    extra_reads += 1;
+                    Some("Inbox - Gmail - Google Chrome".into())
+                },
+            );
+            assert_eq!(extra_reads, 0, "unexpected browser title read for ({to_ws}, {dict_only}, {is_ours}, {app:?})");
+            assert_eq!(title, None);
+            assert_eq!(tone, TonePreset::Default);
+        }
+    }
+
+    #[test]
+    fn slice1_vocab_clean_style_and_text_protection_work_across_all_pipeline_paths() {
+        use crate::app_tone::TonePreset;
+        use crate::style_profile::{StyleCategory, StyleLevel, StyleProfileStore};
+
+        let mut store = StyleProfileStore::default();
+        store
+            .add_sample(StyleCategory::Email, "Thanks for confirming.", 100)
+            .unwrap();
+
+        let clean_settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Clean,
+            vocab: "Draftr, GitHub, um".into(),
+            ..Settings::default()
+        };
+
+        // 1. Clean + Email (Formal, keep_contractions=false) omits mechanical expansion prompt
+        //    so LLM keeps contractions and is_safe does NOT reject, then deterministic switch expands.
+        let ok_clean = run_dictation_pipeline(
+            &clean_settings,
+            "We can't ship um on Draftr until it's verified and it's been sent.",
+            TonePreset::Default,
+            Some("Outlook.exe"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            None,
+            |_input, style_block, _vocab| {
+                let block = style_block.expect("samples present");
+                assert!(!block.contains("prefer uncontracted formal wording"));
+                assert!(block.contains("<writing_style_examples>"));
+                Ok("We can't ship um on Draftr until it's verified and it's been sent.".into())
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        match ok_clean {
+            PipelineOutcome::Deliver { cleaned, note, .. } => {
+                assert!(!note.contains("Formatting changed too much"), "unexpected note: {note}");
+                assert_eq!(
+                    cleaned,
+                    "We cannot ship um on Draftr until it is verified and it's been sent."
+                );
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 2. Clean + Excited does NOT trigger false rejection and converts trailing '.' to '!'
+        {
+            let cfg = store.config_for_mut(StyleCategory::WorkMessages);
+            cfg.level = StyleLevel::Excited;
+        }
+        let ok_excited = run_dictation_pipeline(
+            &clean_settings,
+            "GitHub build is green.",
+            TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            None,
+            |_input, style_block, _vocab| {
+                let block = style_block.expect("level customized");
+                assert!(!block.contains("exclamation punctuation"));
+                Ok("GitHub build is green.".into())
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        match ok_excited {
+            PipelineOutcome::Deliver { cleaned, note, .. } => {
+                assert!(!note.contains("Formatting changed too much"));
+                assert_eq!(cleaned, "GitHub build is green!");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 3. Saved vocab "um" is preserved on AI-rejection, AI-error fallback, and AI-off paths
+        for mode in ["reject", "error", "off"] {
+            let mut s = clean_settings.clone();
+            if mode == "off" {
+                s.cleanup = false;
+            }
+            let out = run_dictation_pipeline(
+                &s,
+                "Uh, keep um for Draftr and GitHub.",
+                TonePreset::Default,
+                Some("Slack.exe"),
+                None,
+                false,
+                &[],
+                Some(&store),
+                None,
+                None,
+                None,
+                None,
+                |_, _, _| match mode {
+                    "reject" => Ok("Invented completely different text.".into()),
+                    "error" => Err("timeout".into()),
+                    _ => panic!("cleanup off must not call LLM"),
+                },
+                |_, _, _| panic!("no transforms"),
+            );
+            match out {
+                PipelineOutcome::Deliver { cleaned, .. } => {
+                    assert!(
+                        cleaned.contains("um") && cleaned.contains("Draftr") && cleaned.contains("GitHub"),
+                        "mode={mode} lost saved vocab in: {cleaned}"
+                    );
+                    assert!(!cleaned.to_lowercase().contains("uh"), "mode={mode} kept filler uh: {cleaned}");
+                }
+                PipelineOutcome::Discarded => panic!("unexpected discard"),
+            }
+        }
+
+        // 4. Protected literals & CLI commands survive CodeAndTechnical & Email end-to-end
+        // When `current_text == raw` (unmodified), `PipelineOutcome::Deliver.cleaned` is empty.
+        let cli_unchanged = run_dictation_pipeline(
+            &clean_settings,
+            "cargo test --locked",
+            TonePreset::Default,
+            Some("Code.exe"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            None,
+            |_, _, _| Ok("cargo test --locked".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match cli_unchanged {
+            PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, ""),
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+        let cli_stripped = run_dictation_pipeline(
+            &clean_settings,
+            "Uh, cargo test --locked",
+            TonePreset::Default,
+            Some("Code.exe"),
+            None,
+            false,
+            &[],
+            Some(&store),
+            None,
+            None,
+            None,
+            None,
+            |_, _, _| Ok("cargo test --locked".into()),
+            |_, _, _| panic!("no transforms"),
+        );
+        match cli_stripped {
+            PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, "cargo test --locked"),
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 5. Clean + VeryCasual (lowercase_start=true, drop_trailing_period=true) preserves saved
+        //    vocab "Draftr", "GitHub", "um" across AI-success, rejection, error, and AI-off paths,
+        //    while Medium auto-cleanup with AI off skips duplicate self-corrections.
+        {
+            let cfg = store.config_for_mut(StyleCategory::PersonalMessages);
+            cfg.level = StyleLevel::VeryCasual;
+            cfg.lowercase_start = true;
+            cfg.drop_trailing_period = true;
+            cfg.auto_cleanup = crate::style_profile::AutoCleanupLevel::Medium;
+        }
+        for mode in ["ok", "reject", "error", "off"] {
+            let mut s = clean_settings.clone();
+            if mode == "off" {
+                s.cleanup = false;
+            }
+            let out = run_dictation_pipeline(
+                &s,
+                "Uh, Draftr and GitHub keep um.",
+                TonePreset::Default,
+                Some("WhatsApp.exe"),
+                None,
+                false,
+                &[],
+                Some(&store),
+                None,
+                None,
+                None,
+                None,
+                |_, style_block, _| match mode {
+                    "ok" => {
+                        let block = style_block.expect("VeryCasual customized");
+                        assert!(!block.contains("Preferences:"));
+                        assert!(!block.contains("prefer lowercase sentence starts"));
+                        assert!(!block.contains("omit trailing period"));
+                        Ok("Draftr and GitHub keep um.".into())
+                    }
+                    "reject" => Ok("Completely unrelated hallucinated sentence.".into()),
+                    "error" => Err("timeout".into()),
+                    _ => panic!("cleanup off must not call LLM"),
+                },
+                |_, _, _| panic!("no transforms"),
+            );
+            match out {
+                PipelineOutcome::Deliver { cleaned, note, .. } => {
+                    if mode == "reject" {
+                        assert!(
+                            note.contains("Formatting changed too much"),
+                            "mode=reject expected rejection note, got: {note}"
+                        );
+                    } else {
+                        assert!(
+                            !note.contains("Formatting changed too much"),
+                            "mode={mode} had unexpected rejection note: {note}"
+                        );
+                    }
+                    assert_eq!(
+                        cleaned, "Draftr and GitHub keep um",
+                        "mode={mode} failed to preserve Draftr/GitHub/um"
+                    );
+                }
+                PipelineOutcome::Discarded => panic!("unexpected discard"),
+            }
+        }
+
+        // 6. URL, path, dot-abbreviation, and quoted contraction survive Email & PersonalMessages end-to-end.
+        for (app, raw_text, expected) in [
+            ("Outlook.exe", "https://example.com", ""),
+            ("Outlook.exe", "src/main.rs", ""),
+            ("Outlook.exe", "\"don't\"", ""),
+            ("WhatsApp.exe", "Logs, metrics, etc.", "logs, metrics, etc."),
+        ] {
+            let out = run_dictation_pipeline(
+                &clean_settings,
+                raw_text,
+                TonePreset::Default,
+                Some(app),
+                None,
+                false,
+                &[],
+                Some(&store),
+                None,
+                None,
+                None,
+                None,
+                |_, _, _| Ok(raw_text.trim_start_matches("Uh, ").into()),
+                |_, _, _| panic!("no transforms"),
+            );
+            match out {
+                PipelineOutcome::Deliver { cleaned, .. } => {
+                    assert_eq!(cleaned, expected, "app={app} raw={raw_text:?}");
+                }
+                PipelineOutcome::Discarded => panic!("unexpected discard"),
+            }
+        }
     }
 }

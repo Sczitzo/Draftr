@@ -2945,20 +2945,7 @@ pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32
             .into_iter()
             .map(|(s, e, _)| (s, e))
             .collect();
-        let mut vocab_ranges: Vec<(usize, usize)> = Vec::new();
-        for term in &vocab_entries {
-            if term.is_empty() {
-                continue;
-            }
-            let pat = build_exact_vocab_pattern(term);
-            if let Ok(re) = Regex::new(&pat) {
-                for m in re.find_iter(&current) {
-                    if has_whole_word_boundaries(&current, m.start(), m.end()) {
-                        vocab_ranges.push((m.start(), m.end()));
-                    }
-                }
-            }
-        }
+        let vocab_ranges = collect_vocab_ranges_from_entries(&current, &vocab_entries);
 
         let target = VOCAL_FILLER.find_iter(&current).find_map(|m| {
             let (s, e) = (m.start(), m.end());
@@ -4894,7 +4881,33 @@ fn format_grouped_u64(n: u64) -> String {
     out
 }
 
-fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+fn collect_vocab_ranges_from_entries(text: &str, vocab_entries: &[String]) -> Vec<(usize, usize)> {
+    let mut vocab_ranges = Vec::new();
+    for term in vocab_entries {
+        if term.is_empty() {
+            continue;
+        }
+        let pat = build_exact_vocab_pattern(term);
+        if let Ok(re) = Regex::new(&pat) {
+            for m in re.find_iter(text) {
+                if has_whole_word_boundaries(text, m.start(), m.end()) {
+                    vocab_ranges.push((m.start(), m.end()));
+                }
+            }
+        }
+    }
+    vocab_ranges
+}
+
+pub(crate) fn collect_vocab_ranges(text: &str, vocabulary: &str) -> Vec<(usize, usize)> {
+    if text.is_empty() || vocabulary.trim().is_empty() {
+        return Vec::new();
+    }
+    let vocab_entries = crate::storage::vocab_words(vocabulary);
+    collect_vocab_ranges_from_entries(text, &vocab_entries)
+}
+
+pub(crate) fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = inline_code_full_ranges(text);
     for m in FENCED_CODE.find_iter(text) {
         ranges.push((m.start(), m.end()));
@@ -4913,7 +4926,7 @@ fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usize) -> bool {
+pub(crate) fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usize) -> bool {
     is_inside_quotes_or_backticks(text, s, e)
         || protected.iter().any(|&(rs, re)| s < re && e > rs)
 }
@@ -6144,5 +6157,42 @@ mod tests {
                 "expected Tighten to reject polarity flip: {raw} -> {bad}"
             );
         }
+    }
+
+    #[test]
+    fn collect_protected_and_vocab_ranges_cover_code_urls_emails_paths_quotes_and_vocab() {
+        let sample = "Check `don't` and https://example.com and src/main.rs or a@b.com plus Draftr and um.";
+        let protected = collect_protected_ranges(sample);
+        let code_start = sample.find("`don't`").unwrap();
+        assert!(is_protected_span(sample, &protected, code_start + 1, code_start + 6));
+        let url_start = sample.find("https://example.com").unwrap();
+        assert!(is_protected_span(
+            sample,
+            &protected,
+            url_start,
+            url_start + "https://example.com".len()
+        ));
+        let path_start = sample.find("src/main.rs").unwrap();
+        assert!(is_protected_span(
+            sample,
+            &protected,
+            path_start,
+            path_start + "src/main.rs".len()
+        ));
+        let email_start = sample.find("a@b.com").unwrap();
+        assert!(is_protected_span(
+            sample,
+            &protected,
+            email_start,
+            email_start + "a@b.com".len()
+        ));
+
+        let quoted = "\"don't\"";
+        assert!(is_protected_span(quoted, &collect_protected_ranges(quoted), 1, 6));
+
+        let vocab_ranges = collect_vocab_ranges(sample, "Draftr, um");
+        assert_eq!(vocab_ranges.len(), 2);
+        assert!(vocab_ranges.iter().any(|&(s, e)| &sample[s..e] == "Draftr"));
+        assert!(vocab_ranges.iter().any(|&(s, e)| &sample[s..e] == "um"));
     }
 }
