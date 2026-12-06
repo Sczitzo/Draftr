@@ -818,19 +818,6 @@ impl DraftrApp {
         if let Some(w) = dict_warn {
             storage_warnings.push(w);
         }
-        if !preview && (!dictionary.migrated_vocab || !settings.vocab.trim().is_empty()) {
-            let added = crate::dictionary::migrate_from_vocab_csv(&mut dictionary, &settings.vocab);
-            if added > 0 || !dictionary.migrated_vocab {
-                let _io = core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::dictionary::save(&dictionary);
-            }
-            let synced_vocab = dictionary.to_vocab_csv_clamped(crate::settings_bridge::MAX_VOCAB);
-            if settings.vocab != synced_vocab {
-                settings.vocab = synced_vocab;
-                let _ = storage::save_settings_checked(&settings);
-                *core.settings.lock().unwrap() = settings.clone();
-            }
-        }
         let folders = if preview {
             FolderStore::default()
         } else {
@@ -873,7 +860,19 @@ impl DraftrApp {
         };
         let unified_tasks =
             tasks::aggregate_tasks(&tasks_store, &scratchpad_store.notes, &meeting_ui.notes);
-        let checklist = SetupChecklist::from_settings(&settings);
+        let checklist = if preview {
+            SetupChecklist::from_settings(&settings)
+        } else {
+            let cl = reconcile_startup_stores_at(
+                &mut dictionary,
+                &mut settings,
+                &core.dictionary_io,
+                &crate::dictionary::dictionary_path(),
+                &storage::data_dir().join("settings.json"),
+            );
+            *core.settings.lock().unwrap() = settings.clone();
+            cl
+        };
         let local_llm_status = local_llm::supervisor().status();
         let installed_local_llm_ids: HashSet<String> = if preview {
             HashSet::new()
@@ -2590,25 +2589,38 @@ impl DraftrApp {
         if self.preview() && disk_path.is_none() {
             return f(&mut self.dictionary);
         }
-        let (store, res, save_res) = {
+        let outcome: Result<(DictionaryStore, R), (bool, String)> = (|| {
             let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut store, _) = match disk_path {
-                Some(path) => crate::dictionary::load_from(path),
-                None => crate::dictionary::load(),
+            let _write_lock = if disk_path.is_none() {
+                Some(storage::DataWriteLock::acquire().map_err(|e| (true, e))?)
+            } else {
+                None
             };
-            let res = f(&mut store)?;
-            let save_res = match disk_path {
+            let mut store = match disk_path {
+                Some(path) => crate::dictionary::load_from_strict(path).map_err(|e| (true, e))?,
+                None => crate::dictionary::load_from_strict(&crate::dictionary::dictionary_path())
+                    .map_err(|e| (true, e))?,
+            };
+            let res = f(&mut store).map_err(|e| (false, e))?;
+            match disk_path {
                 Some(path) => crate::dictionary::save_to(path, &store),
                 None => crate::dictionary::save(&store),
-            };
-            (store, res, save_res)
-        };
-        if let Err(e) = save_res {
-            self.push_storage_warning(format!("Could not save dictionary: {e}"));
-            return Err(format!("Could not save dictionary: {e}"));
+            }
+            .map_err(|e| (true, format!("Could not save dictionary: {e}")))?;
+            Ok((store, res))
+        })();
+        match outcome {
+            Ok((store, res)) => {
+                self.dictionary = store;
+                Ok(res)
+            }
+            Err((is_storage_err, msg)) => {
+                if is_storage_err {
+                    self.push_storage_warning(msg.clone());
+                }
+                Err(msg)
+            }
         }
-        self.dictionary = store;
-        Ok(res)
     }
 
     fn try_mutate_dictionary<R>(
@@ -2842,42 +2854,83 @@ impl DraftrApp {
         if self.preview() {
             return;
         }
-        let mut dict = {
+        self.reload_external_stores_in(&storage::data_dir(), true);
+    }
+
+    fn reload_external_stores_in(&mut self, dir: &std::path::Path, reload_other_live_stores: bool) {
+        let reloaded: Result<(DictionaryStore, Settings), String> = (|| {
             let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut d, _) = crate::dictionary::load();
-            if !self.settings.vocab.trim().is_empty()
-                && crate::dictionary::migrate_from_vocab_csv(&mut d, &self.settings.vocab) > 0
-            {
-                let _ = crate::dictionary::save(&d);
+            let _write_lock = storage::DataWriteLock::acquire()?;
+            let dict_path = dir.join("dictionary.json");
+            let settings_path = dir.join("settings.json");
+            let mut d = crate::dictionary::load_from_strict(&dict_path)?;
+            let mut ext_settings = storage::load_settings_from_strict(&settings_path)?;
+            if !d.migrated_vocab {
+                let vocab_src = if !ext_settings.vocab.trim().is_empty() {
+                    ext_settings.vocab.as_str()
+                } else {
+                    self.settings.vocab.as_str()
+                };
+                if !vocab_src.trim().is_empty()
+                    && crate::dictionary::migrate_from_vocab_csv(&mut d, vocab_src) > 0
+                {
+                    crate::dictionary::save_to(&dict_path, &d)
+                        .map_err(|e| format!("Could not save dictionary: {e}"))?;
+                    ext_settings.vocab = d.to_vocab_csv_clamped(crate::storage::MAX_VOCAB_BYTES);
+                }
             }
-            d
+            Ok((d, ext_settings))
+        })();
+
+        let (dict, ext_settings) = match reloaded {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.push_storage_warning(msg);
+                return;
+            }
         };
-        std::mem::swap(&mut self.dictionary, &mut dict);
+
+        self.dictionary = dict;
+        self.settings.snippets = ext_settings.snippets.clone();
+        self.settings.vocab = ext_settings.vocab.clone();
+        self.settings.checklist_completed = ext_settings.checklist_completed.clone();
+
+        self.saved.snippets = ext_settings.snippets.clone();
+        self.saved.vocab = ext_settings.vocab.clone();
+        self.saved.checklist_completed = ext_settings.checklist_completed.clone();
+
+        {
+            let mut core_settings = self.core.settings.lock().unwrap();
+            core_settings.snippets = ext_settings.snippets;
+            core_settings.vocab = ext_settings.vocab;
+            core_settings.checklist_completed = ext_settings.checklist_completed;
+        }
+
+        self.checklist = SetupChecklist::from_settings(&self.settings);
+        self.invalidate_vocab_cache();
+        // NOTE(Slice 4): also clear self.dictionary_ui.last_removed = None once added to DictionaryUiState.
         self.insights_ui.vocab_undo = None;
         self.insights_ui.vocab_session_reviewed = 0;
-        let synced_vocab = self
-            .dictionary
-            .to_vocab_csv_clamped(crate::settings_bridge::MAX_VOCAB);
-        if self.settings.vocab != synced_vocab {
-            self.settings.vocab = synced_vocab;
-            self.persist();
+        self.insights_dirty = true;
+
+        if reload_other_live_stores {
+            self.folders = scratchpad::load_folders();
+            self.scratchpad = scratchpad::load_scratchpad();
+            if !self.scratchpad_ui.dirty {
+                self.sync_selected_scratchpad_editor();
+            }
+            self.tasks_store = tasks::load_tasks();
+            self.transforms = transforms::load_transforms();
+            self.style_profile = style_profile::load_style_profile();
+            self.voice_profile_cache = voice_profile::load_cache();
+            self.meeting_templates = meeting_qa::all_templates();
+            self.meeting_skills = meeting_qa::all_skills();
+            self.meeting_ui.notes = crate::meeting::load_meetings();
+            self.history = storage::load_history();
+            self.invalidate_history_cache();
+            self.refresh_unified_tasks();
+            self.refresh_insights_cache();
         }
-        self.folders = scratchpad::load_folders();
-        self.scratchpad = scratchpad::load_scratchpad();
-        if !self.scratchpad_ui.dirty {
-            self.sync_selected_scratchpad_editor();
-        }
-        self.tasks_store = tasks::load_tasks();
-        self.transforms = transforms::load_transforms();
-        self.style_profile = style_profile::load_style_profile();
-        self.voice_profile_cache = voice_profile::load_cache();
-        self.meeting_templates = meeting_qa::all_templates();
-        self.meeting_skills = meeting_qa::all_skills();
-        self.meeting_ui.notes = crate::meeting::load_meetings();
-        self.history = storage::load_history();
-        self.invalidate_history_cache();
-        self.refresh_unified_tasks();
-        self.refresh_insights_cache();
     }
 
     fn open_writing_preferences(&mut self) {
@@ -5413,9 +5466,7 @@ impl DraftrApp {
                                 .iter()
                                 .find(|s| s.id == sugg_id)
                                 .cloned();
-                            let entry_id = store
-                                .accept_suggestion(sugg_id)
-                                .ok_or_else(|| "Could not add learned suggestion to Dictionary.".to_owned())?;
+                            let entry_id = store.accept_suggestion(sugg_id)?;
                             Ok((entry_id, cloned))
                         }) {
                             Ok((entry_id, cloned)) => {
@@ -5718,17 +5769,20 @@ impl DraftrApp {
                     });
                 }
                 UiAction::DictAcceptSuggestion(id) => {
-                    if self.try_mutate_dictionary(|store| {
-                        store
-                            .accept_suggestion(id)
-                            .ok_or_else(|| "Could not add learned correction to Dictionary.".to_owned())
-                    }).is_ok() {
-                        self.insights_ui.vocab_undo = None;
-                        self.insights_ui.vocab_session_reviewed = 0;
-                        self.checklist.mark_done("dict_or_snippet");
-                        self.checklist.sync_to_settings(&mut self.settings);
-                        self.sync_vocab_from_dictionary(true);
-                        self.toast("Added learned correction to Dictionary");
+                    match self.try_mutate_dictionary(|store| store.accept_suggestion(id)) {
+                        Ok(_) => {
+                            self.dictionary_ui.error = None;
+                            self.insights_ui.vocab_undo = None;
+                            self.insights_ui.vocab_session_reviewed = 0;
+                            self.checklist.mark_done("dict_or_snippet");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                            self.sync_vocab_from_dictionary(true);
+                            self.toast("Added learned correction to Dictionary");
+                        }
+                        Err(msg) => {
+                            self.dictionary_ui.error = Some(msg.clone());
+                            self.toast(msg);
+                        }
                     }
                 }
                 UiAction::DictDismissSuggestion(id) => {
@@ -5749,35 +5803,21 @@ impl DraftrApp {
                     expansion,
                     category,
                     format,
-                } => match crate::snippets::validate_snippet(&trigger, &expansion) {
-                    Ok(mut snip) => {
-                        if self
-                            .settings
-                            .snippets
-                            .iter()
-                            .any(|s| crate::snippets::triggers_equal(&s.trigger, &snip.trigger))
-                        {
-                            self.dictionary_ui.snippet_error =
-                                Some(format!("A snippet named “{}” already exists.", snip.trigger));
-                        } else if self.settings.snippets.len() >= crate::snippets::MAX_SNIPPETS {
-                            self.dictionary_ui.snippet_error = Some(format!(
-                                "You can save up to {} snippets.",
-                                crate::snippets::MAX_SNIPPETS
-                            ));
-                        } else {
-                            snip.category = category.trim().to_owned();
-                            snip.format = format;
-                            snip.enabled = true;
-                            snip.created_unix = crate::storage::now_stamp().1;
-                            self.settings.snippets.push(snip);
-                            self.insights_dirty = true;
-                            self.dictionary_ui.snippet_trigger.clear();
-                            self.dictionary_ui.snippet_expansion.clear();
-                            self.dictionary_ui.snippet_error = None;
-                            self.checklist.mark_done("dict_or_snippet");
-                            self.checklist.sync_to_settings(&mut self.settings);
-                            self.toast("Snippet added");
-                        }
+                } => match crate::snippets::add_snippet(
+                    &mut self.settings.snippets,
+                    &trigger,
+                    &expansion,
+                    &category,
+                    format,
+                ) {
+                    Ok(()) => {
+                        self.insights_dirty = true;
+                        self.dictionary_ui.snippet_trigger.clear();
+                        self.dictionary_ui.snippet_expansion.clear();
+                        self.dictionary_ui.snippet_error = None;
+                        self.checklist.mark_done("dict_or_snippet");
+                        self.checklist.sync_to_settings(&mut self.settings);
+                        self.toast("Snippet added");
                     }
                     Err(e) => self.dictionary_ui.snippet_error = Some(e),
                 },
@@ -5788,10 +5828,13 @@ impl DraftrApp {
                     category,
                     format,
                     enabled,
-                } => match update_snippet_at(&mut self.settings.snippets, index, &trigger, &expansion) {
-                    Ok(()) => {
+                } => match crate::snippets::validate_snippet_category(&category).and_then(|cat| {
+                    update_snippet_at(&mut self.settings.snippets, index, &trigger, &expansion)
+                        .map(|()| cat)
+                }) {
+                    Ok(cat) => {
                         if let Some(snip) = self.settings.snippets.get_mut(index) {
-                            snip.category = category.trim().to_owned();
+                            snip.category = cat;
                             snip.format = format;
                             snip.enabled = enabled;
                         }
@@ -6482,7 +6525,17 @@ impl DraftrApp {
     fn persist(&mut self) {
         if self.settings != self.saved {
             if !self.preview() {
-                if let Err(e) = storage::save_settings_checked(&self.settings) {
+                let save_res = {
+                    let _write_lock = match storage::DataWriteLock::acquire() {
+                        Ok(lock) => lock,
+                        Err(e) => {
+                            self.push_storage_warning(format!("Could not save settings: {e}"));
+                            return;
+                        }
+                    };
+                    storage::save_settings_checked(&self.settings)
+                };
+                if let Err(e) = save_res {
                     self.push_storage_warning(format!("Could not save settings: {e}"));
                     return;
                 }
@@ -11796,6 +11849,49 @@ fn palette_clip(text: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+pub(crate) fn reconcile_startup_stores_at(
+    dictionary: &mut DictionaryStore,
+    settings: &mut Settings,
+    dictionary_io: &std::sync::Mutex<()>,
+    dict_path: &std::path::Path,
+    settings_path: &std::path::Path,
+) -> SetupChecklist {
+    if !dictionary.migrated_vocab {
+        let was_migrated = dictionary.migrated_vocab;
+        let added = crate::dictionary::migrate_from_vocab_csv(dictionary, &settings.vocab);
+        if added > 0 || !was_migrated {
+            let _io = dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(_write_lock) = storage::DataWriteLock::acquire() {
+                let _ = crate::dictionary::save_to(dict_path, dictionary);
+            }
+        }
+    }
+    let mut checklist = SetupChecklist::from_settings(settings);
+    let before_vocab = settings.vocab.clone();
+    let before_completed = settings.checklist_completed.clone();
+    let before_skipped = settings.checklist_skipped.clone();
+
+    let synced_vocab = dictionary.to_vocab_csv_clamped(crate::storage::MAX_VOCAB_BYTES);
+    if settings.vocab != synced_vocab {
+        settings.vocab = synced_vocab;
+    }
+    if !dictionary.entries.is_empty() || !settings.snippets.is_empty() {
+        checklist.mark_done("dict_or_snippet");
+        checklist.sync_to_settings(settings);
+    }
+    if settings.vocab != before_vocab
+        || settings.checklist_completed != before_completed
+        || settings.checklist_skipped != before_skipped
+    {
+        if let Ok(_write_lock) = storage::DataWriteLock::acquire() {
+            if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+                let _ = storage::atomic_write(settings_path, &bytes);
+            }
+        }
+    }
+    checklist
 }
 
 pub(crate) fn update_snippet_at(
@@ -18189,5 +18285,178 @@ mod close_policy_tests {
         assert_eq!(app.hotkey_display_parts(), ("Mouse Forward".into(), vec!["Mouse Forward".into()]));
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn reload_external_stores_picks_up_external_snippets_and_clears_undo() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::snippets::SnippetFormat;
+        use crate::tour::MilestoneStatus;
+        use crate::ui::VocabTriageUndoRecord;
+
+        let path = test_profile("reload-external-stores");
+        let mut app = make_test_app(&path);
+
+        // Seed unrelated in-flight UI state + stale undo state.
+        app.settings.quiet_mode = true;
+        app.insights_ui.vocab_undo = Some(VocabTriageUndoRecord::DismissedTerm("TempTerm".into()));
+        app.insights_ui.vocab_session_reviewed = 4;
+
+        // Write external dictionary.json & settings.json with a new snippet, vocab, and checklist completion.
+        let mut ext_dict = DictionaryStore {
+            migrated_vocab: true,
+            ..Default::default()
+        };
+        ext_dict
+            .add_entry("draftrr", "Draftr", false, DictSource::Manual)
+            .unwrap();
+        crate::dictionary::save_to(&path.join("dictionary.json"), &ext_dict).unwrap();
+
+        let mut ext_settings = Settings::default();
+        crate::snippets::add_snippet(
+            &mut ext_settings.snippets,
+            "my sig",
+            "Best, Cam",
+            "Email",
+            SnippetFormat::RichHtml,
+        )
+        .unwrap();
+        ext_settings.vocab = "Draftr".into();
+        ext_settings.checklist_completed.push("dict_or_snippet".into());
+        ext_settings.quiet_mode = false;
+        let bytes = serde_json::to_vec_pretty(&ext_settings).unwrap();
+        crate::storage::atomic_write(&path.join("settings.json"), &bytes).unwrap();
+
+        app.reload_external_stores_in(&path, false);
+
+        assert_eq!(app.dictionary.entries.len(), 1);
+        assert_eq!(app.dictionary.entries[0].right, "Draftr");
+        assert_eq!(app.settings.snippets.len(), 1);
+        assert_eq!(app.settings.snippets[0].trigger, "my sig");
+        assert_eq!(app.saved.snippets.len(), 1);
+        assert_eq!(app.core.settings.lock().unwrap().snippets.len(), 1);
+        assert_eq!(app.settings.vocab, "Draftr");
+        assert_eq!(app.saved.vocab, "Draftr");
+        assert_eq!(app.core.settings.lock().unwrap().vocab, "Draftr");
+        assert!(app
+            .settings
+            .checklist_completed
+            .iter()
+            .any(|k| k == "dict_or_snippet"));
+        assert!(app
+            .saved
+            .checklist_completed
+            .iter()
+            .any(|k| k == "dict_or_snippet"));
+        assert!(app
+            .core
+            .settings
+            .lock()
+            .unwrap()
+            .checklist_completed
+            .iter()
+            .any(|k| k == "dict_or_snippet"));
+        assert_eq!(app.checklist.status("dict_or_snippet"), MilestoneStatus::Done);
+        // Unrelated in-flight UI settings stay intact.
+        assert!(app.settings.quiet_mode);
+        // Undo & session triage counters reset.
+        assert!(app.insights_ui.vocab_undo.is_none());
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+
+        // Corrupt settings.json must abort cleanly without wiping loaded stores or disk file.
+        std::fs::write(path.join("settings.json"), "{corrupt settings").unwrap();
+        let warn_before = app.storage_warnings.len();
+        app.reload_external_stores_in(&path, false);
+        assert!(app.storage_warnings.len() > warn_before);
+        assert_eq!(app.settings.snippets.len(), 1);
+        assert_eq!(app.dictionary.entries.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(path.join("settings.json")).unwrap(),
+            "{corrupt settings"
+        );
+
+        let _ = std::fs::remove_file(path.join("dictionary.json"));
+        let _ = std::fs::remove_file(path.join("settings.json"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn startup_checklist_marks_dict_or_snippet_when_store_nonempty() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::snippets::SnippetFormat;
+        use crate::tour::MilestoneStatus;
+
+        let path = test_profile("startup-checklist-reconcile");
+        let io_lock = std::sync::Mutex::new(());
+
+        // 1. Empty store with migrated_vocab == false persists migrated_vocab = true and keeps dict_or_snippet pending.
+        let dict_path_empty = path.join("dict-empty.json");
+        let settings_path_empty = path.join("settings-empty.json");
+        let mut dict_empty = DictionaryStore::default();
+        let mut settings_empty = Settings::default();
+        let cl_empty = super::reconcile_startup_stores_at(
+            &mut dict_empty,
+            &mut settings_empty,
+            &io_lock,
+            &dict_path_empty,
+            &settings_path_empty,
+        );
+        assert!(dict_empty.migrated_vocab);
+        let persisted_empty = crate::dictionary::load_from_strict(&dict_path_empty).unwrap();
+        assert!(persisted_empty.migrated_vocab);
+        assert_eq!(cl_empty.status("dict_or_snippet"), MilestoneStatus::Pending);
+
+        // 2. Non-empty dictionary or snippets marks dict_or_snippet done and persists settings.json.
+        let dict_path = path.join("dictionary.json");
+        let settings_path = path.join("settings.json");
+        let mut dict = DictionaryStore {
+            migrated_vocab: true,
+            ..Default::default()
+        };
+        dict.add_entry("teh", "the", false, DictSource::Manual).unwrap();
+        let mut settings = Settings::default();
+        let cl_dict = super::reconcile_startup_stores_at(
+            &mut dict,
+            &mut settings,
+            &io_lock,
+            &dict_path,
+            &settings_path,
+        );
+        assert_eq!(cl_dict.status("dict_or_snippet"), MilestoneStatus::Done);
+        assert!(settings
+            .checklist_completed
+            .iter()
+            .any(|k| k == "dict_or_snippet"));
+        let persisted_settings = crate::storage::load_settings_from_strict(&settings_path).unwrap();
+        assert!(persisted_settings
+            .checklist_completed
+            .iter()
+            .any(|k| k == "dict_or_snippet"));
+
+        // 3. Non-empty snippets alone also marks dict_or_snippet done.
+        let settings_path_snip = path.join("settings-snip.json");
+        let mut empty_dict = DictionaryStore {
+            migrated_vocab: true,
+            ..Default::default()
+        };
+        let mut snip_settings = Settings::default();
+        crate::snippets::add_snippet(
+            &mut snip_settings.snippets,
+            "standup",
+            "Yesterday / Today / Blockers",
+            "",
+            SnippetFormat::Plain,
+        )
+        .unwrap();
+        let cl_snip = super::reconcile_startup_stores_at(
+            &mut empty_dict,
+            &mut snip_settings,
+            &io_lock,
+            &path.join("dict-snip.json"),
+            &settings_path_snip,
+        );
+        assert_eq!(cl_snip.status("dict_or_snippet"), MilestoneStatus::Done);
+
+        let _ = std::fs::remove_dir_all(&path);
     }
 }

@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 /// Maximum length (in Unicode scalar values) for a dictionary term.
 pub const MAX_DICT_TERM_LEN: usize = 200;
 
+/// Maximum number of saved entries in `dictionary.json`.
+pub const MAX_DICT_ENTRIES: usize = 2_000;
+
+/// Maximum number of dismissed auto-learn suggestion pairs remembered across sessions.
+pub const MAX_DISMISSED_SUGGESTIONS: usize = 500;
+
 /// Maximum number of edit candidates extracted from a single post-paste edit.
 pub const MAX_EDIT_CANDIDATES: usize = 4;
 
@@ -74,6 +80,8 @@ pub struct DictionaryStore {
     pub next_id: u64,
     pub entries: Vec<DictionaryEntry>,
     pub suggestions: Vec<AutoLearnSuggestion>,
+    #[serde(default)]
+    pub dismissed_suggestions: Vec<(String, String)>,
     pub migrated_vocab: bool,
 }
 
@@ -84,6 +92,7 @@ impl Default for DictionaryStore {
             next_id: 1,
             entries: Vec::new(),
             suggestions: Vec::new(),
+            dismissed_suggestions: Vec::new(),
             migrated_vocab: false,
         }
     }
@@ -104,17 +113,12 @@ impl DictionaryStore {
         id
     }
 
-    /// Adds a validated dictionary entry, rejecting empty `right`, NUL bytes, overlong terms,
-    /// or duplicate rules.
-    pub fn add_entry(
-        &mut self,
-        wrong: &str,
-        right: &str,
-        case_sensitive: bool,
-        source: DictSource,
-    ) -> Result<u64, String> {
+    fn validate_terms(wrong: &str, right: &str) -> Result<(String, String), String> {
         if wrong.contains('\0') || right.contains('\0') {
             return Err("Dictionary terms cannot contain NUL bytes.".into());
+        }
+        if wrong.chars().any(char::is_control) || right.chars().any(char::is_control) {
+            return Err("Dictionary terms cannot contain control characters.".into());
         }
         let wrong_norm = normalize_spaces(wrong);
         let right_norm = normalize_spaces(right);
@@ -128,23 +132,57 @@ impl DictionaryStore {
                 "Dictionary term is too long (maximum {MAX_DICT_TERM_LEN} characters)."
             ));
         }
+        if !wrong_norm.is_empty() && wrong_norm == right_norm {
+            return Err("Spoken and replacement words must differ.".into());
+        }
+        Ok((wrong_norm, right_norm))
+    }
 
-        let duplicate = self.entries.iter().any(|existing| {
+    fn has_duplicate_conflict(
+        &self,
+        exclude_id: Option<u64>,
+        wrong_norm: &str,
+        right_norm: &str,
+        case_sensitive: bool,
+    ) -> bool {
+        self.entries.iter().any(|existing| {
+            if exclude_id == Some(existing.id) {
+                return false;
+            }
             if wrong_norm.is_empty() {
                 existing.wrong.trim().is_empty()
-                    && existing.right.to_lowercase() == right_norm.to_lowercase()
+                    && existing.right.trim().to_lowercase() == right_norm.to_lowercase()
             } else if case_sensitive || existing.case_sensitive {
                 existing.wrong == wrong_norm
             } else {
                 existing.wrong.to_lowercase() == wrong_norm.to_lowercase()
             }
-        });
-        if duplicate {
+        })
+    }
+
+    /// Adds a validated dictionary entry, rejecting empty `right`, NUL/control characters,
+    /// overlong terms, no-op pairs, duplicate rules, or exceeding [`MAX_DICT_ENTRIES`].
+    pub fn add_entry(
+        &mut self,
+        wrong: &str,
+        right: &str,
+        case_sensitive: bool,
+        source: DictSource,
+    ) -> Result<u64, String> {
+        let (wrong_norm, right_norm) = Self::validate_terms(wrong, right)?;
+
+        if self.has_duplicate_conflict(None, &wrong_norm, &right_norm, case_sensitive) {
             return Err(if wrong_norm.is_empty() {
                 format!("“{right_norm}” is already in your dictionary.")
             } else {
                 format!("A replacement rule for “{wrong_norm}” already exists.")
             });
+        }
+
+        if self.entries.len() >= MAX_DICT_ENTRIES {
+            return Err(format!(
+                "You can save up to {MAX_DICT_ENTRIES} dictionary entries."
+            ));
         }
 
         let id = self.allocate_id();
@@ -160,6 +198,35 @@ impl DictionaryStore {
             created_unix: unix,
         });
         Ok(id)
+    }
+
+    /// Updates an existing dictionary entry in place, preserving metadata (`id`, `starred`,
+    /// `hits`, `source`, `created_unix`) and enforcing validation & duplicate checks against other entries.
+    pub fn update_entry(
+        &mut self,
+        id: u64,
+        wrong: &str,
+        right: &str,
+        case_sensitive: bool,
+    ) -> Result<(), String> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| "That dictionary entry no longer exists.".to_owned())?;
+        let (wrong_norm, right_norm) = Self::validate_terms(wrong, right)?;
+        if self.has_duplicate_conflict(Some(id), &wrong_norm, &right_norm, case_sensitive) {
+            return Err(if wrong_norm.is_empty() {
+                format!("“{right_norm}” is already in your dictionary.")
+            } else {
+                format!("A replacement rule for “{wrong_norm}” already exists.")
+            });
+        }
+        let entry = &mut self.entries[pos];
+        entry.wrong = wrong_norm;
+        entry.right = right_norm;
+        entry.case_sensitive = case_sensitive;
+        Ok(())
     }
 
     /// Removes an entry by ID. Returns `true` if removed.
@@ -192,12 +259,19 @@ impl DictionaryStore {
         if wrong_norm.is_empty() || right_norm.is_empty() || wrong_norm == right_norm {
             return;
         }
-        let w_key = wrong_norm.to_lowercase();
-        let r_key = right_norm.to_lowercase();
+        let w_key = wrong_norm.trim().to_lowercase();
+        let r_key = right_norm.trim().to_lowercase();
+        if self
+            .dismissed_suggestions
+            .iter()
+            .any(|(dw, dr)| dw.trim().to_lowercase() == w_key && dr.trim().to_lowercase() == r_key)
+        {
+            return;
+        }
         if let Some(existing) = self
             .suggestions
             .iter_mut()
-            .find(|s| s.wrong.to_lowercase() == w_key && s.right.to_lowercase() == r_key)
+            .find(|s| s.wrong.trim().to_lowercase() == w_key && s.right.trim().to_lowercase() == r_key)
         {
             existing.count = existing.count.saturating_add(1);
             existing.right = right_norm;
@@ -227,24 +301,64 @@ impl DictionaryStore {
     }
 
     /// Promotes a pending suggestion into an active `AutoLearned` dictionary rule.
-    pub fn accept_suggestion(&mut self, id: u64) -> Option<u64> {
-        let pos = self.suggestions.iter().position(|s| s.id == id)?;
+    pub fn accept_suggestion(&mut self, id: u64) -> Result<u64, String> {
+        let pos = self
+            .suggestions
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or_else(|| "That learned suggestion is no longer pending.".to_owned())?;
         let (wrong, right) = {
             let s = &self.suggestions[pos];
             (s.wrong.clone(), s.right.clone())
         };
-        let entry_id = self
-            .add_entry(&wrong, &right, false, DictSource::AutoLearned)
-            .ok()?;
+        let entry_id = self.add_entry(&wrong, &right, false, DictSource::AutoLearned)?;
         self.suggestions.remove(pos);
-        Some(entry_id)
+        let w_key = wrong.trim().to_lowercase();
+        let r_key = right.trim().to_lowercase();
+        self.dismissed_suggestions.retain(|(dw, dr)| {
+            !(dw.trim().to_lowercase() == w_key && dr.trim().to_lowercase() == r_key)
+        });
+        Ok(entry_id)
     }
 
-    /// Dismisses a pending suggestion by ID.
+    /// Dismisses a pending suggestion by ID and remembers the normalized pair across sessions.
     pub fn dismiss_suggestion(&mut self, id: u64) -> bool {
-        let before = self.suggestions.len();
-        self.suggestions.retain(|s| s.id != id);
-        self.suggestions.len() < before
+        let Some(pos) = self.suggestions.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let removed = self.suggestions.remove(pos);
+        let w_key = removed.wrong.trim().to_lowercase();
+        let r_key = removed.right.trim().to_lowercase();
+        if !w_key.is_empty() && !r_key.is_empty() {
+            self.dismissed_suggestions.retain(|(dw, dr)| {
+                !(dw.trim().to_lowercase() == w_key && dr.trim().to_lowercase() == r_key)
+            });
+            self.dismissed_suggestions.push((w_key, r_key));
+            if self.dismissed_suggestions.len() > MAX_DISMISSED_SUGGESTIONS {
+                let drop_n = self.dismissed_suggestions.len() - MAX_DISMISSED_SUGGESTIONS;
+                self.dismissed_suggestions.drain(0..drop_n);
+            }
+        }
+        true
+    }
+
+    /// Restores a previously dismissed auto-learn suggestion into `suggestions` and clears it
+    /// from `dismissed_suggestions` without creating duplicates.
+    pub fn restore_dismissed_suggestion(&mut self, s: AutoLearnSuggestion) {
+        let w_key = s.wrong.trim().to_lowercase();
+        let r_key = s.right.trim().to_lowercase();
+        self.dismissed_suggestions.retain(|(dw, dr)| {
+            !(dw.trim().to_lowercase() == w_key && dr.trim().to_lowercase() == r_key)
+        });
+        let already_pending = self.suggestions.iter().any(|existing| {
+            existing.id == s.id
+                || (existing.wrong.trim().to_lowercase() == w_key
+                    && existing.right.trim().to_lowercase() == r_key)
+        });
+        if !already_pending {
+            self.next_id = self.next_id.max(s.id.saturating_add(1)).max(1);
+            self.suggestions.push(s);
+        }
     }
 
     /// Exports canonical replacement terms as comma-separated vocabulary hints, bounded to `max_bytes`.
@@ -253,7 +367,10 @@ impl DictionaryStore {
         let mut out = String::new();
         for entry in &self.entries {
             let term = entry.right.trim();
-            if !term.is_empty() && seen.insert(term.to_lowercase()) {
+            if term.is_empty() || term.contains([',', ';', '\n', '\r', '\0']) {
+                continue;
+            }
+            if seen.insert(term.to_lowercase()) {
                 let sep = if out.is_empty() { "" } else { ", " };
                 if out.len() + sep.len() + term.len() > max_bytes {
                     break;
@@ -287,6 +404,28 @@ pub fn load_from(path: &Path) -> (DictionaryStore, Option<String>) {
     )
 }
 
+/// Strictly loads `dictionary.json` without quarantining or defaulting on I/O or parse errors.
+pub fn load_from_strict(path: &Path) -> Result<DictionaryStore, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DictionaryStore::default());
+        }
+        Err(e) => return Err(format!("Could not read dictionary: {e}")),
+    };
+    let mut store = serde_json::from_str::<DictionaryStore>(&raw)
+        .map_err(|e| format!("Could not parse dictionary.json: {e}"))?;
+    let max_existing = store
+        .entries
+        .iter()
+        .map(|e| e.id)
+        .chain(store.suggestions.iter().map(|s| s.id))
+        .max()
+        .unwrap_or(0);
+    store.next_id = store.next_id.max(max_existing.saturating_add(1)).max(1);
+    Ok(store)
+}
+
 /// Loads `%APPDATA%\Draftr\dictionary.json` with quarantine-on-corrupt protection.
 pub fn load() -> (DictionaryStore, Option<String>) {
     load_from(&dictionary_path())
@@ -308,6 +447,9 @@ pub fn save(store: &DictionaryStore) -> std::io::Result<()> {
 ///
 /// Returns the number of newly imported entries.
 pub fn migrate_from_vocab_csv(store: &mut DictionaryStore, vocab: &str) -> usize {
+    if store.migrated_vocab {
+        return 0;
+    }
     let mut existing_keys: HashSet<String> = store
         .entries
         .iter()
@@ -646,7 +788,7 @@ fn is_candidate_pair_valid(orig: &str, edit: &str, existing: &[DictionaryEntry])
     let edit_lower = edit.to_lowercase();
     let already_exists = existing.iter().any(|e| {
         if e.wrong.trim().is_empty() {
-            e.right.eq_ignore_ascii_case(edit) && orig_lower == edit_lower
+            e.right.trim().to_lowercase() == edit_lower && orig_lower == edit_lower
         } else {
             e.wrong.trim().to_lowercase() == orig_lower
                 && e.right.trim().to_lowercase() == edit_lower
@@ -849,11 +991,11 @@ mod tests {
         assert_eq!(store.entries.len(), 3);
         assert!(store.entries.iter().all(|e| e.wrong.is_empty()));
 
-        // Re-migrating overlapping vocab adds only brand-new terms.
+        // Strictly one-time: subsequent call is a no-op once migrated_vocab is true.
         let second = migrate_from_vocab_csv(&mut store, "parakeet, Draftr, CLAUDE.md");
-        assert_eq!(second, 1);
-        assert_eq!(store.entries.len(), 4);
-        assert_eq!(store.to_vocab_csv(), "Parakeet, Ollama, CLAUDE.md, Draftr");
+        assert_eq!(second, 0);
+        assert_eq!(store.entries.len(), 3);
+        assert_eq!(store.to_vocab_csv(), "Parakeet, Ollama, CLAUDE.md");
     }
 
     #[test]
@@ -948,5 +1090,252 @@ mod tests {
         // Consonant-skeleton match (e.g. "parakit" -> "Parakeet").
         let phonetic = extract_edit_candidates("run parakit locally", "run Parakeet locally", &[]);
         assert_eq!(phonetic, vec![("parakit".into(), "Parakeet".into())]);
+    }
+
+    #[test]
+    fn load_from_strict_errors_on_corrupt_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-dict-strict-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dictionary.json");
+
+        // Missing file returns default store.
+        let missing = load_from_strict(&path).expect("missing file should default");
+        assert!(missing.entries.is_empty());
+        assert_eq!(missing.next_id, 1);
+
+        // Stale next_id is normalized in memory without touching disk.
+        let raw_valid = serde_json::json!({
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "next_id": 2,
+            "entries": [entry(7, "teh", "the", false)],
+            "suggestions": []
+        });
+        let valid_str = serde_json::to_string_pretty(&raw_valid).unwrap();
+        std::fs::write(&path, &valid_str).unwrap();
+        let loaded = load_from_strict(&path).expect("valid dictionary should load");
+        assert_eq!(loaded.entries.len(), 1);
+        assert!(loaded.next_id >= 8);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid_str);
+
+        // Corrupt JSON errors without quarantining or mutating disk.
+        std::fs::write(&path, "{corrupt dict").unwrap();
+        assert!(load_from_strict(&path).is_err());
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt dict");
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(quarantined.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_entry_and_update_entry_enforce_max_entries_and_reject_noop() {
+        let mut store = DictionaryStore::default();
+
+        // Reject empty replacement, NUL/control characters, overlong terms, and no-op rules.
+        assert!(store.add_entry("teh", "   ", false, DictSource::Manual).is_err());
+        assert!(store.add_entry("teh\0", "the", false, DictSource::Manual).is_err());
+        assert!(store.add_entry("teh\n", "the", false, DictSource::Manual).is_err());
+        assert!(store.add_entry("teh", "the\t", false, DictSource::Manual).is_err());
+        assert!(store
+            .add_entry(&"é".repeat(MAX_DICT_TERM_LEN + 1), "ok", false, DictSource::Manual)
+            .is_err());
+        assert!(store
+            .add_entry("wispr", "wispr", false, DictSource::Manual)
+            .is_err());
+        assert!(store
+            .add_entry("  wispr ", "wispr", true, DictSource::Manual)
+            .is_err());
+
+        // Case-only normalization and vocabulary hints remain allowed.
+        let id_gh = store
+            .add_entry("github", "GitHub", false, DictSource::Manual)
+            .unwrap();
+        store.toggle_star(id_gh);
+        store.record_hits(&[id_gh, id_gh]);
+        let id_hint = store
+            .add_entry("", "GraphQL", false, DictSource::Manual)
+            .unwrap();
+        assert!(id_hint > id_gh);
+
+        // Fill up to MAX_DICT_ENTRIES.
+        while store.entries.len() < MAX_DICT_ENTRIES {
+            let n = store.entries.len();
+            store
+                .add_entry(&format!("w{n}"), &format!("r{n}"), false, DictSource::Manual)
+                .unwrap();
+        }
+        assert_eq!(store.entries.len(), MAX_DICT_ENTRIES);
+
+        // Adding another entry fails at MAX_DICT_ENTRIES.
+        let cap_err = store
+            .add_entry("overflow", "Overflow", false, DictSource::Manual)
+            .unwrap_err();
+        assert!(cap_err.contains(&MAX_DICT_ENTRIES.to_string()));
+
+        // In-place update still succeeds at MAX_DICT_ENTRIES and preserves metadata.
+        store
+            .update_entry(id_gh, "git hub", "GitHub", true)
+            .expect("update_entry should work at capacity");
+        let updated = store.entries.iter().find(|e| e.id == id_gh).unwrap();
+        assert_eq!(updated.wrong, "git hub");
+        assert_eq!(updated.right, "GitHub");
+        assert!(updated.case_sensitive);
+        assert!(updated.starred);
+        assert_eq!(updated.hits, 2);
+        assert_eq!(updated.source, DictSource::Manual);
+
+        // update_entry rejects missing ID, no-op, control chars, and duplicate conflicts.
+        assert!(store.update_entry(999_999, "a", "b", false).is_err());
+        assert!(store.update_entry(id_gh, "same", "same", false).is_err());
+        assert!(store.update_entry(id_gh, "bad\n", "ok", false).is_err());
+        assert!(store.update_entry(id_gh, "", "GraphQL", false).is_err());
+    }
+
+    #[test]
+    fn accept_suggestion_returns_result_and_preserves_suggestion_on_error() {
+        let mut store = DictionaryStore::default();
+        assert!(store.accept_suggestion(42).is_err());
+
+        // Duplicate conflict preserves the suggestion.
+        store
+            .add_entry("teh", "the", false, DictSource::Manual)
+            .unwrap();
+        store.record_suggestion("teh", "the!", "Notepad", 100);
+        let dup_sugg_id = store.suggestions[0].id;
+        assert!(store.accept_suggestion(dup_sugg_id).is_err());
+        assert_eq!(store.suggestions.len(), 1);
+        assert_eq!(store.suggestions[0].id, dup_sugg_id);
+
+        // Capacity error preserves the suggestion.
+        let mut full = DictionaryStore::default();
+        full.record_suggestion("wisper", "Wispr", "Cursor", 100);
+        let full_sugg_id = full.suggestions[0].id;
+        for i in 0..MAX_DICT_ENTRIES {
+            full.add_entry(&format!("w{i}"), &format!("r{i}"), false, DictSource::Manual)
+                .unwrap();
+        }
+        assert!(full.accept_suggestion(full_sugg_id).is_err());
+        assert_eq!(full.suggestions.len(), 1);
+        assert_eq!(full.suggestions[0].id, full_sugg_id);
+
+        // Happy path accepts and cleans matching dismissed pair if present.
+        let mut ok_store = DictionaryStore::default();
+        ok_store.record_suggestion("draftrr", "Draftr", "Code", 100);
+        let s = ok_store.suggestions[0].clone();
+        ok_store.dismissed_suggestions.push(("draftrr".into(), "draftr".into()));
+        let entry_id = ok_store.accept_suggestion(s.id).expect("should accept");
+        assert!(ok_store.suggestions.is_empty());
+        assert!(ok_store.dismissed_suggestions.is_empty());
+        assert!(ok_store.entries.iter().any(|e| e.id == entry_id && e.source == DictSource::AutoLearned));
+    }
+
+    #[test]
+    fn dismissed_suggestions_persist_cap_500_and_block_resurrection() {
+        let mut store = DictionaryStore::default();
+        store.record_suggestion("kuber netes", "Kubernetes", "VS Code", 100);
+        let sug_id = store.suggestions[0].id;
+        let saved_sug = store.suggestions[0].clone();
+        assert!(store.dismiss_suggestion(sug_id));
+        assert!(store.suggestions.is_empty());
+        assert_eq!(
+            store.dismissed_suggestions,
+            vec![("kuber netes".to_string(), "kubernetes".to_string())]
+        );
+
+        // Case/whitespace variations are blocked from resurrecting.
+        store.record_suggestion("  Kuber   Netes ", "KUBERNETES", "Slack", 200);
+        assert!(store.suggestions.is_empty());
+
+        // Serialization preserves dismissed_suggestions.
+        let json = serde_json::to_string(&store).unwrap();
+        let mut roundtrip: DictionaryStore = serde_json::from_str(&json).unwrap();
+        roundtrip.record_suggestion("KUBER NETES", "Kubernetes", "Slack", 300);
+        assert!(roundtrip.suggestions.is_empty());
+
+        // restore_dismissed_suggestion removes from dismissed_suggestions and re-inserts cleanly.
+        roundtrip.restore_dismissed_suggestion(saved_sug.clone());
+        assert!(roundtrip.dismissed_suggestions.is_empty());
+        assert_eq!(roundtrip.suggestions.len(), 1);
+        // Calling restore again avoids duplicating the pending suggestion.
+        roundtrip.restore_dismissed_suggestion(saved_sug);
+        assert_eq!(roundtrip.suggestions.len(), 1);
+
+        // FIFO cap at MAX_DISMISSED_SUGGESTIONS (500).
+        let mut cap_store = DictionaryStore::default();
+        for i in 0..(MAX_DISMISSED_SUGGESTIONS + 5) {
+            cap_store.record_suggestion(&format!("wrong{i}"), &format!("right{i}"), "App", i as u64);
+            let id = cap_store.suggestions.last().unwrap().id;
+            assert!(cap_store.dismiss_suggestion(id));
+        }
+        assert_eq!(cap_store.dismissed_suggestions.len(), MAX_DISMISSED_SUGGESTIONS);
+        // Oldest 5 were evicted so wrong0->right0 can be recorded again; newest 500 stay blocked.
+        cap_store.record_suggestion("wrong0", "right0", "App", 999);
+        assert_eq!(cap_store.suggestions.len(), 1);
+        cap_store.record_suggestion(
+            &format!("wrong{}", MAX_DISMISSED_SUGGESTIONS + 4),
+            &format!("right{}", MAX_DISMISSED_SUGGESTIONS + 4),
+            "App",
+            999,
+        );
+        assert_eq!(cap_store.suggestions.len(), 1);
+    }
+
+    #[test]
+    fn is_candidate_pair_valid_uses_unicode_lowercase() {
+        let existing = vec![entry(1, "", "Café", false)];
+        assert!(
+            !is_candidate_pair_valid("CAFÉ", "café", &existing),
+            "Unicode case-folding should recognize Café == café"
+        );
+        assert!(
+            is_candidate_pair_valid("Cafe", "Café", &existing),
+            "accent correction Cafe -> Café remains valid"
+        );
+    }
+
+    #[test]
+    fn migrate_from_vocab_csv_is_strictly_one_time_when_flag_true() {
+        let mut store = DictionaryStore::default();
+        assert_eq!(migrate_from_vocab_csv(&mut store, "Parakeet, Ollama"), 2);
+        assert!(store.migrated_vocab);
+        let ollama_id = store
+            .entries
+            .iter()
+            .find(|e| e.right == "Ollama")
+            .unwrap()
+            .id;
+        assert!(store.remove_entry(ollama_id));
+
+        // Even with non-empty vocab, migration must not run again once migrated_vocab == true.
+        assert_eq!(
+            migrate_from_vocab_csv(&mut store, "Parakeet, Ollama, BrandNewTerm"),
+            0
+        );
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].right, "Parakeet");
+    }
+
+    #[test]
+    fn to_vocab_csv_clamped_skips_comma_and_semicolon_entries() {
+        let mut store = DictionaryStore::default();
+        store.add_entry("", "Alpha", false, DictSource::Manual).unwrap();
+        store
+            .add_entry("acme", "Acme, Inc.", false, DictSource::Manual)
+            .unwrap();
+        store
+            .add_entry("semi", "Foo; Bar", false, DictSource::Manual)
+            .unwrap();
+        store.add_entry("", "Beta", false, DictSource::Manual).unwrap();
+
+        assert_eq!(store.to_vocab_csv_clamped(1000), "Alpha, Beta");
     }
 }

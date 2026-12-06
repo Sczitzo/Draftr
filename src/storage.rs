@@ -810,6 +810,93 @@ pub fn save_settings_checked(s: &Settings) -> std::io::Result<()> {
     write_settings(&data_dir().join("settings.json"), s)
 }
 
+pub fn load_settings_from_strict(path: &Path) -> Result<Settings, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(format!("Could not read settings: {e}")),
+    };
+    serde_json::from_str::<Settings>(&raw)
+        .map_err(|e| format!("Could not parse settings.json: {e}"))
+}
+
+pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
+const LOCK_TIMEOUT_MS: u32 = 3_000;
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
+pub struct DataWriteLock {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl DataWriteLock {
+    /// Acquire `Local\DraftrDataWriteLock` with a 3-second timeout.
+    pub fn acquire() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            };
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+            let name = to_wide_null(DATA_WRITE_LOCK_NAME);
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err("Could not open Draftr cross-process data write lock.".into());
+            }
+            let wait = unsafe { WaitForSingleObject(handle, LOCK_TIMEOUT_MS) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Ok(Self { handle })
+            } else {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if wait == WAIT_TIMEOUT {
+                    Err(
+                        "Timed out waiting 3s for Draftr data write lock (Local\\DraftrDataWriteLock). Please retry."
+                            .into(),
+                    )
+                } else {
+                    Err(format!(
+                        "Failed to acquire Draftr data write lock (WaitForSingleObject status {wait})."
+                    ))
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let guard = LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Ok(Self { _guard: guard })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DataWriteLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        if !self.handle.is_null() {
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 fn write_settings(path: &Path, settings: &Settings) -> std::io::Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(settings)?)
 }
@@ -2039,5 +2126,60 @@ mod tests {
         assert!(empty_warn.is_none());
         assert!(!empty_fresh);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_settings_from_strict_errors_on_corrupt_json_without_quarantining() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-strict-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Missing file returns defaults cleanly.
+        let missing = load_settings_from_strict(&path).expect("missing file should default");
+        assert_eq!(missing.schema_version, CURRENT_SCHEMA_VERSION);
+
+        // Valid JSON returns parsed Settings.
+        let mut custom = Settings::default();
+        custom.quiet_mode = true;
+        write_settings(&path, &custom).unwrap();
+        let loaded = load_settings_from_strict(&path).expect("valid JSON should parse");
+        assert!(loaded.quiet_mode);
+
+        // Corrupt JSON returns Err and leaves the file untouched (no quarantine, no overwrite).
+        std::fs::write(&path, "{corrupt settings").unwrap();
+        let err = load_settings_from_strict(&path).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(path.exists(), "corrupt file must remain in place");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt settings");
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(quarantined.is_empty(), "strict loader must not quarantine");
+
+        // Empty existing file also errors instead of defaulting.
+        std::fs::write(&path, "").unwrap();
+        assert!(load_settings_from_strict(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_write_lock_acquires_and_releases_cleanly() {
+        let lock = DataWriteLock::acquire().expect("first DataWriteLock acquire");
+        drop(lock);
+        let handle = std::thread::spawn(|| {
+            let thread_lock = DataWriteLock::acquire().expect("cross-thread acquire after drop");
+            drop(thread_lock);
+        });
+        handle.join().expect("lock worker thread should finish cleanly");
+        let reacquired = DataWriteLock::acquire().expect("re-acquire after worker thread");
+        drop(reacquired);
     }
 }

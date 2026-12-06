@@ -29,10 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// Named session-local Win32 mutex guarding all mutating writes to `%APPDATA%\Draftr`.
-pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
-/// Timeout waiting to acquire `Local\DraftrDataWriteLock`.
-pub const DATA_WRITE_LOCK_TIMEOUT_MS: u32 = 3_000;
+/// Shared cross-process write lock guarding all mutating writes to `%APPDATA%\Draftr`.
+pub use crate::storage::DataWriteLock;
 /// Registered Win32 window message name broadcast to running Draftr windows after any write.
 pub const DATA_CHANGED_MESSAGE_NAME: &str = "DraftrDataChanged";
 
@@ -132,75 +130,6 @@ impl std::fmt::Display for ToolError {
 #[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
-pub struct DataWriteLock {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    #[cfg(not(windows))]
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-impl DataWriteLock {
-    /// Acquire `Local\DraftrDataWriteLock` with a 3-second timeout.
-    pub fn acquire() -> Result<Self, String> {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Foundation::{
-                CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-            };
-            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-
-            let name = to_wide_null(DATA_WRITE_LOCK_NAME);
-            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-            if handle.is_null() {
-                return Err("Could not open Draftr cross-process data write lock.".into());
-            }
-            let wait = unsafe { WaitForSingleObject(handle, DATA_WRITE_LOCK_TIMEOUT_MS) };
-            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-                Ok(Self { handle })
-            } else {
-                unsafe {
-                    CloseHandle(handle);
-                }
-                if wait == WAIT_TIMEOUT {
-                    Err(
-                        "Timed out waiting 3s for Draftr data write lock (Local\\DraftrDataWriteLock). Please retry."
-                            .into(),
-                    )
-                } else {
-                    Err(format!(
-                        "Failed to acquire Draftr data write lock (WaitForSingleObject status {wait})."
-                    ))
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            let guard = LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            Ok(Self { _guard: guard })
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for DataWriteLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::ReleaseMutex;
-        if !self.handle.is_null() {
-            unsafe {
-                ReleaseMutex(self.handle);
-                CloseHandle(self.handle);
-            }
-            self.handle = std::ptr::null_mut();
-        }
-    }
 }
 
 /// Returns the registered Win32 message ID for `"DraftrDataChanged"` (`0` on non-Windows).
@@ -331,11 +260,7 @@ fn save_tasks_in(dir: &Path, store: &TaskStore) -> Result<(), ToolError> {
 }
 
 fn load_dictionary_in(dir: &Path) -> dictionary::DictionaryStore {
-    let path = dir.join("dictionary.json");
-    match std::fs::read_to_string(&path) {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
-        _ => dictionary::DictionaryStore::default(),
-    }
+    dictionary::load_from(&dir.join("dictionary.json")).0
 }
 
 fn save_dictionary_in(dir: &Path, store: &dictionary::DictionaryStore) -> Result<(), ToolError> {
@@ -1532,9 +1457,12 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let case_sensitive = opt_bool(args, "case_sensitive", false)?;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let mut store = load_dictionary_in(&ctx.data_dir);
-            let mut settings = load_settings_in(&ctx.data_dir);
-            if !settings.vocab.trim().is_empty() {
+            let mut store = dictionary::load_from_strict(&ctx.data_dir.join("dictionary.json"))
+                .map_err(ToolError::Execution)?;
+            let mut settings =
+                storage::load_settings_from_strict(&ctx.data_dir.join("settings.json"))
+                    .map_err(ToolError::Execution)?;
+            if !store.migrated_vocab {
                 dictionary::migrate_from_vocab_csv(&mut store, &settings.vocab);
             }
             let id = store
@@ -1543,6 +1471,13 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let entry = store.entries.iter().find(|e| e.id == id).cloned();
             save_dictionary_in(&ctx.data_dir, &store)?;
             settings.vocab = store.to_vocab_csv_clamped(crate::storage::MAX_VOCAB_BYTES);
+            if !settings
+                .checklist_completed
+                .iter()
+                .any(|item| item == "dict_or_snippet")
+            {
+                settings.checklist_completed.push("dict_or_snippet".into());
+            }
             save_settings_in(&ctx.data_dir, &settings)?;
             maybe_notify_gui(ctx);
 
@@ -1564,34 +1499,34 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             require_writes_allowed(ctx)?;
             let trigger = req_str(args, "trigger")?;
             let expansion = req_str(args, "expansion")?;
-            let category = opt_str(args, "category")?.unwrap_or("").trim().to_owned();
+            let category = opt_str(args, "category")?.unwrap_or("");
             let format = parse_snippet_format(opt_str(args, "format")?)?;
 
-            let mut snippet = snippets::validate_snippet(trigger, expansion)
+            let _ = snippets::validate_snippet(trigger, expansion)
                 .map_err(ToolError::InvalidParams)?;
-            snippet.category = category;
-            snippet.format = format;
-            snippet.created_unix = storage::now_stamp().1;
+            let _ = snippets::validate_snippet_category(category)
+                .map_err(ToolError::InvalidParams)?;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let mut settings = load_settings_in(&ctx.data_dir);
-            if settings
-                .snippets
+            let mut settings =
+                storage::load_settings_from_strict(&ctx.data_dir.join("settings.json"))
+                    .map_err(ToolError::Execution)?;
+            snippets::add_snippet(
+                &mut settings.snippets,
+                trigger,
+                expansion,
+                category,
+                format,
+            )
+            .map_err(ToolError::Execution)?;
+            let snippet = settings.snippets.last().cloned();
+            if !settings
+                .checklist_completed
                 .iter()
-                .any(|existing| snippets::triggers_equal(&existing.trigger, &snippet.trigger))
+                .any(|item| item == "dict_or_snippet")
             {
-                return Err(ToolError::Execution(format!(
-                    "A snippet with trigger '{}' already exists.",
-                    snippet.trigger
-                )));
+                settings.checklist_completed.push("dict_or_snippet".into());
             }
-            if settings.snippets.len() >= snippets::MAX_SNIPPETS {
-                return Err(ToolError::Execution(format!(
-                    "You can save up to {} snippets.",
-                    snippets::MAX_SNIPPETS
-                )));
-            }
-            settings.snippets.push(snippet.clone());
             save_settings_in(&ctx.data_dir, &settings)?;
             maybe_notify_gui(ctx);
 
@@ -2184,6 +2119,187 @@ mod tests {
             ins["current_streak_days"]
         );
         let _ = today_days;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_personalization_corrupt_json_fails_closed_without_wipe() {
+        let dir = temp_data_dir("corrupt-fail-closed");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // 1. Corrupt settings.json fails add_snippet without wiping or quarantining.
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, "{broken settings").unwrap();
+        let err = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_snippet", "trigger": "sig", "expansion": "Best, Cam"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ToolError::Execution(_)),
+            "expected Execution error on corrupt settings.json, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            "{broken settings"
+        );
+
+        // 2. Corrupt settings.json with valid dictionary.json fails add_dict without mutating either file.
+        let mut dict_store = dictionary::DictionaryStore::default();
+        dict_store
+            .add_entry("teh", "the", false, DictSource::Manual)
+            .unwrap();
+        save_dictionary_in(&dir, &dict_store).unwrap();
+        let err_dict_settings = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "wisper", "right": "Whisper"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_dict_settings, ToolError::Execution(_)),
+            "expected Execution error on corrupt settings.json in add_dict, got {err_dict_settings:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            "{broken settings"
+        );
+        let intact_dict = dictionary::load_from_strict(&dir.join("dictionary.json")).unwrap();
+        assert_eq!(intact_dict.entries.len(), 1);
+        assert_eq!(intact_dict.entries[0].right, "the");
+
+        // 3. Corrupt dictionary.json with valid settings.json fails add_dict without wiping or quarantining.
+        let mut valid_settings = Settings::default();
+        valid_settings.snippets.push(
+            snippets::validate_snippet("keep", "Keep this snippet").unwrap(),
+        );
+        save_settings_in(&dir, &valid_settings).unwrap();
+        let dict_path = dir.join("dictionary.json");
+        std::fs::write(&dict_path, "{broken dictionary").unwrap();
+        let err_dict = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "wisper", "right": "Whisper"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_dict, ToolError::Execution(_)),
+            "expected Execution error on corrupt dictionary.json, got {err_dict:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dict_path).unwrap(),
+            "{broken dictionary"
+        );
+        let reloaded_settings = storage::load_settings_from_strict(&settings_path).unwrap();
+        assert_eq!(reloaded_settings.snippets.len(), 1);
+        assert_eq!(reloaded_settings.snippets[0].trigger, "keep");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_personalization_add_dict_and_add_snippet_mark_checklist_dict_or_snippet() {
+        let dir_dict = temp_data_dir("checklist-dict");
+        let ctx_dict = AutomationContext::for_dir(dir_dict.clone(), Some(true));
+        execute_tool(
+            &ctx_dict,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "draftrr", "right": "Draftr"}),
+        )
+        .unwrap();
+        execute_tool(
+            &ctx_dict,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "githb", "right": "GitHub"}),
+        )
+        .unwrap();
+        let s_dict = storage::load_settings_from_strict(&dir_dict.join("settings.json")).unwrap();
+        assert_eq!(
+            s_dict
+                .checklist_completed
+                .iter()
+                .filter(|k| k.as_str() == "dict_or_snippet")
+                .count(),
+            1
+        );
+
+        let dir_snip = temp_data_dir("checklist-snip");
+        let ctx_snip = AutomationContext::for_dir(dir_snip.clone(), Some(true));
+        // Invalid snippet category with control char or > 64 chars must be rejected.
+        let bad_cat = execute_tool(
+            &ctx_snip,
+            "manage_personalization",
+            &json!({
+                "action": "add_snippet",
+                "trigger": "badcat",
+                "expansion": "body",
+                "category": "Bad\nCat"
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(bad_cat, ToolError::InvalidParams(_)));
+
+        execute_tool(
+            &ctx_snip,
+            "manage_personalization",
+            &json!({
+                "action": "add_snippet",
+                "trigger": "my sig",
+                "expansion": "Best, Cam",
+                "category": "  Email  ",
+                "format": "rich_html"
+            }),
+        )
+        .unwrap();
+        let s_snip = storage::load_settings_from_strict(&dir_snip.join("settings.json")).unwrap();
+        assert_eq!(
+            s_snip
+                .checklist_completed
+                .iter()
+                .filter(|k| k.as_str() == "dict_or_snippet")
+                .count(),
+            1
+        );
+        assert_eq!(s_snip.snippets.len(), 1);
+        assert_eq!(s_snip.snippets[0].category, "Email");
+        assert_eq!(s_snip.snippets[0].format, SnippetFormat::RichHtml);
+
+        let _ = std::fs::remove_dir_all(&dir_dict);
+        let _ = std::fs::remove_dir_all(&dir_snip);
+    }
+
+    #[test]
+    fn manage_personalization_add_dict_respects_migrated_vocab() {
+        let dir = temp_data_dir("respect-migrated-vocab");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // Seed already-migrated empty dictionary + stale settings.vocab: deleted legacy terms must NOT return.
+        let seeded_dict = dictionary::DictionaryStore {
+            migrated_vocab: true,
+            ..Default::default()
+        };
+        save_dictionary_in(&dir, &seeded_dict).unwrap();
+        let seeded_settings = Settings {
+            vocab: "DeletedLegacyWord, AnotherDeleted".into(),
+            ..Default::default()
+        };
+        save_settings_in(&dir, &seeded_settings).unwrap();
+
+        execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "right": "FreshTerm"}),
+        )
+        .unwrap();
+
+        let reloaded_dict = dictionary::load_from_strict(&dir.join("dictionary.json")).unwrap();
+        assert_eq!(reloaded_dict.entries.len(), 1);
+        assert_eq!(reloaded_dict.entries[0].right, "FreshTerm");
+        assert!(reloaded_dict.migrated_vocab);
+        let reloaded_settings = storage::load_settings_from_strict(&dir.join("settings.json")).unwrap();
+        assert_eq!(reloaded_settings.vocab, "FreshTerm");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

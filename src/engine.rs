@@ -4669,12 +4669,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         .unwrap_or_default();
                     let now_unix = storage::now_unix();
                     let _io = core.dictionary_io.lock().unwrap();
-                    let (mut store, _) = crate::dictionary::load();
-                    for (wrong, right) in candidates {
-                        store.record_suggestion(&wrong, &right, &app_name, now_unix);
+                    if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+                        if let Ok(mut store) = crate::dictionary::load_from_strict(
+                            &crate::dictionary::dictionary_path(),
+                        ) {
+                            for (wrong, right) in candidates {
+                                store.record_suggestion(&wrong, &right, &app_name, now_unix);
+                            }
+                            if crate::dictionary::save(&store).is_ok() {
+                                core.emit(UiEvent::DictionaryUpdated);
+                            }
+                        }
                     }
-                    let _ = crate::dictionary::save(&store);
-                    core.emit(UiEvent::DictionaryUpdated);
                 }
             }
         }
@@ -6557,25 +6563,58 @@ fn record_pipeline_side_effects(core: &Core, outcome: &PipelineOutcome) {
         return;
     };
 
-    if !matched_snippet_indices.is_empty() {
+    let matched_triggers: Vec<String> = if !matched_snippet_indices.is_empty() {
         let mut s = core.settings.lock().unwrap();
+        let mut triggers = Vec::with_capacity(matched_snippet_indices.len());
         for &idx in matched_snippet_indices {
             if let Some(sn) = s.snippets.get_mut(idx) {
                 sn.use_count = sn.use_count.saturating_add(1);
+                triggers.push(sn.trigger.clone());
             }
         }
-    }
+        triggers
+    } else {
+        Vec::new()
+    };
 
     if core.preview {
         return;
     }
 
+    if !matched_triggers.is_empty() {
+        if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+            let settings_path = storage::data_dir().join("settings.json");
+            if let Ok(mut disk_settings) = storage::load_settings_from_strict(&settings_path) {
+                let mut changed = false;
+                for trig in &matched_triggers {
+                    if let Some(sn) = disk_settings
+                        .snippets
+                        .iter_mut()
+                        .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
+                    {
+                        sn.use_count = sn.use_count.saturating_add(1);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = storage::save_settings_checked(&disk_settings);
+                }
+            }
+        }
+    }
+
     if !matched_dict_ids.is_empty() {
         let _io = core.dictionary_io.lock().unwrap();
-        let (mut store, _) = crate::dictionary::load();
-        store.record_hits(matched_dict_ids);
-        let _ = crate::dictionary::save(&store);
-        core.emit(UiEvent::DictionaryUpdated);
+        if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+            if let Ok(mut store) =
+                crate::dictionary::load_from_strict(&crate::dictionary::dictionary_path())
+            {
+                store.record_hits(matched_dict_ids);
+                if crate::dictionary::save(&store).is_ok() {
+                    core.emit(UiEvent::DictionaryUpdated);
+                }
+            }
+        }
     }
 
     if let Some(recipe_id) = matched_transform_id.as_deref() {

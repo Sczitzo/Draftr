@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum allowed length (in Unicode scalar values) for a snippet trigger or expansion.
 pub const MAX_SNIPPET_LEN: usize = 4000;
+/// Maximum allowed length (in Unicode scalar values) for a snippet category label.
+pub const MAX_SNIPPET_CATEGORY_LEN: usize = 64;
 /// Maximum number of saved voice snippets allowed in `Settings.snippets`.
 pub const MAX_SNIPPETS: usize = 200;
 
@@ -149,6 +151,54 @@ pub fn validate_snippet(trigger: &str, expansion: &str) -> Result<Snippet, Strin
         expansion: expansion.to_owned(),
         ..Default::default()
     })
+}
+
+/// Validates and normalizes a snippet category label (trims, rejects NUL/control chars,
+/// and enforces [`MAX_SNIPPET_CATEGORY_LEN`]).
+pub fn validate_snippet_category(category: &str) -> Result<String, String> {
+    if category.contains('\0') {
+        return Err("Snippet category cannot contain NUL bytes.".into());
+    }
+    if category.chars().any(char::is_control) {
+        return Err("Snippet category cannot contain control characters.".into());
+    }
+    let trimmed = category.trim();
+    if trimmed.chars().count() > MAX_SNIPPET_CATEGORY_LEN {
+        return Err(format!(
+            "Snippet category is too long (maximum {MAX_SNIPPET_CATEGORY_LEN} characters)."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates, deduplicates, and appends a new snippet to `snippets`, enforcing [`MAX_SNIPPETS`].
+pub fn add_snippet(
+    snippets: &mut Vec<Snippet>,
+    trigger: &str,
+    expansion: &str,
+    category: &str,
+    format: SnippetFormat,
+) -> Result<(), String> {
+    let mut snippet = validate_snippet(trigger, expansion)?;
+    let cat = validate_snippet_category(category)?;
+    if snippets
+        .iter()
+        .any(|existing| triggers_equal(&existing.trigger, &snippet.trigger))
+    {
+        return Err(format!(
+            "A snippet for “{}” already exists.",
+            snippet.trigger
+        ));
+    }
+    if snippets.len() >= MAX_SNIPPETS {
+        return Err(format!("You can save up to {MAX_SNIPPETS} snippets."));
+    }
+    snippet.category = cat;
+    snippet.format = format;
+    snippet.enabled = true;
+    snippet.created_unix = crate::storage::now_stamp().1;
+    snippets.push(snippet);
+    Ok(())
 }
 
 fn current_local_tuple() -> (i32, u32, u32, u32, u32, u32) {
@@ -1154,5 +1204,79 @@ mod tests {
         assert!(text_may_trigger_clipboard_snippet("Here is the paste review link please.", &snippets));
         assert!(!text_may_trigger_clipboard_snippet("Run my sig and disabled note.", &snippets));
         assert!(!text_may_trigger_clipboard_snippet("Just normal dictation with no match.", &snippets));
+    }
+
+    #[test]
+    fn validate_snippet_category_rejects_control_and_overlong() {
+        assert_eq!(validate_snippet_category("  Work  ").unwrap(), "Work");
+        assert_eq!(validate_snippet_category("   ").unwrap(), "");
+        assert_eq!(
+            validate_snippet_category(&"é".repeat(MAX_SNIPPET_CATEGORY_LEN)).unwrap(),
+            "é".repeat(MAX_SNIPPET_CATEGORY_LEN)
+        );
+        assert!(validate_snippet_category(&"é".repeat(MAX_SNIPPET_CATEGORY_LEN + 1)).is_err());
+        assert!(validate_snippet_category("Work\0").is_err());
+        assert!(validate_snippet_category("Work\nLine").is_err());
+        assert!(validate_snippet_category("Work\tTab").is_err());
+        assert!(validate_snippet_category("Work\x07").is_err());
+    }
+
+    #[test]
+    fn add_snippet_shared_enforces_dedup_and_limit() {
+        let mut snippets = Vec::new();
+        add_snippet(
+            &mut snippets,
+            "my email",
+            "cam@example.com",
+            "  Contact  ",
+            SnippetFormat::RichHtml,
+        )
+        .expect("first snippet should add");
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].category, "Contact");
+        assert_eq!(snippets[0].format, SnippetFormat::RichHtml);
+        assert!(snippets[0].enabled);
+        assert!(snippets[0].created_unix > 0);
+
+        // Duplicate trigger (ignoring whitespace/case) is rejected.
+        assert!(add_snippet(
+            &mut snippets,
+            "  MY   EMAIL ",
+            "other@example.com",
+            "",
+            SnippetFormat::Plain
+        )
+        .is_err());
+
+        // Invalid category is rejected.
+        assert!(add_snippet(
+            &mut snippets,
+            "bad cat",
+            "value",
+            "bad\ncat",
+            SnippetFormat::Plain
+        )
+        .is_err());
+
+        // Limit MAX_SNIPPETS (200) is enforced.
+        for i in 1..MAX_SNIPPETS {
+            add_snippet(
+                &mut snippets,
+                &format!("trig {i}"),
+                &format!("exp {i}"),
+                "",
+                SnippetFormat::Plain,
+            )
+            .unwrap();
+        }
+        assert_eq!(snippets.len(), MAX_SNIPPETS);
+        assert!(add_snippet(
+            &mut snippets,
+            "overflow trig",
+            "overflow exp",
+            "",
+            SnippetFormat::Plain
+        )
+        .is_err());
     }
 }
