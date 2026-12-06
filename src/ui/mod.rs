@@ -157,17 +157,6 @@ impl InsightsTab {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum VocabSortColumn {
-    #[default]
-    Frequency,
-    Term,
-    Category,
-    FirstUsed,
-}
-
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VocabTriageUndoRecord {
     AddedTerm {
@@ -195,9 +184,6 @@ pub struct InsightsUiState {
     pub category_filter: Option<crate::insights::AppCategory>,
     pub show_all_kpis: bool,
     pub vocab_undo: Option<VocabTriageUndoRecord>,
-    pub vocab_sort: VocabSortColumn,
-    pub vocab_sort_asc: bool,
-    pub vocab_show_all: bool,
 }
 
 impl Default for InsightsUiState {
@@ -212,9 +198,6 @@ impl Default for InsightsUiState {
             category_filter: None,
             show_all_kpis: false,
             vocab_undo: None,
-            vocab_sort: VocabSortColumn::Frequency,
-            vocab_sort_asc: false,
-            vocab_show_all: false,
         }
     }
 }
@@ -964,7 +947,6 @@ pub enum UiAction {
         fixes_only: bool,
         query: Option<String>,
     },
-    HistoryClearDrill,
     GoSettingsSection(SettingsSection),
     VocabTriageAccept(crate::insights::VocabTriageCandidate),
     VocabTriageDismiss(crate::insights::VocabTriageCandidate),

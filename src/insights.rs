@@ -462,18 +462,6 @@ pub enum VocabOrigin {
     VibeCode,
 }
 
-impl VocabOrigin {
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Spoken => "Spoken",
-            Self::Dictionary => "Dictionary",
-            Self::AutoLearned => "Auto-learned",
-            Self::VibeCode => "Vibe Code",
-        }
-    }
-}
-
 /// Unified vocabulary term row combining saved Dictionary entries and recurring spoken phrases.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1385,8 +1373,10 @@ fn collect_triage_tokens(text: &str, out: &mut Vec<String>) {
     flush(&mut tok, &mut start_of_sentence);
 }
 
+type TriageSpokenAcc = HashMap<String, (HashMap<String, u32>, HashMap<AppCategory, u32>, Option<i64>)>;
+
 fn build_triage_candidates(
-    spoken_acc: HashMap<String, (HashMap<String, u32>, HashMap<AppCategory, u32>, Option<i64>)>,
+    spoken_acc: TriageSpokenAcc,
     dictionary: &[DictionaryEntry],
     dismissed_vocab: &[String],
     known_vocab: &str,
@@ -1556,7 +1546,8 @@ pub fn compute_insights_with_options(
     let mut recent_7d_secs: f64 = 0.0;
 
     let mut cur30_buckets: Vec<WindowAcc> = vec![WindowAcc::default(); SERIES_DAYS_30];
-    let mut cur_win_buckets: Vec<WindowAcc> = vec![WindowAcc::default(); cur_span];
+    let mut cur_win_buckets: Option<Vec<WindowAcc>> =
+        (cur_span != SERIES_DAYS_30).then(|| vec![WindowAcc::default(); cur_span]);
     let mut cur_win_acc = WindowAcc::default();
     let mut prev_win_acc = WindowAcc::default();
     let mut cur30_acc = WindowAcc::default();
@@ -1564,10 +1555,7 @@ pub fn compute_insights_with_options(
     let mut word_vocab: HashMap<String, VocabAcc> = HashMap::new();
     let mut bigram_vocab: HashMap<String, VocabAcc> = HashMap::new();
     let mut trigram_vocab: HashMap<String, VocabAcc> = HashMap::new();
-    let mut triage_spoken_acc: HashMap<
-        String,
-        (HashMap<String, u32>, HashMap<AppCategory, u32>, Option<i64>),
-    > = HashMap::new();
+    let mut triage_spoken_acc: TriageSpokenAcc = HashMap::new();
 
     for (idx, entry) in entries.iter().enumerate() {
         let is_command = entry.kind == "command";
@@ -1747,14 +1735,16 @@ pub fn compute_insights_with_options(
             }
 
             if st.days_since_epoch >= cur_win_start && st.days_since_epoch <= today_days {
-                let offset = (st.days_since_epoch - cur_win_start) as usize;
-                cur_win_buckets[offset].add_entry(
-                    word_count,
-                    secs,
-                    entry.fixes.snippets,
-                    proc_secs,
-                    quality_fixes,
-                );
+                if let Some(buckets) = cur_win_buckets.as_mut() {
+                    let offset = (st.days_since_epoch - cur_win_start) as usize;
+                    buckets[offset].add_entry(
+                        word_count,
+                        secs,
+                        entry.fixes.snippets,
+                        proc_secs,
+                        quality_fixes,
+                    );
+                }
                 cur_win_acc.add_entry(
                     word_count,
                     secs,
@@ -1854,10 +1844,9 @@ pub fn compute_insights_with_options(
     };
 
     let daily_30d = buckets_to_series(cur30_buckets, cur30_start);
-    let window_series = if cur_span == SERIES_DAYS_30 {
-        daily_30d.clone()
-    } else {
-        buckets_to_series(cur_win_buckets, cur_win_start)
+    let window_series = match cur_win_buckets {
+        Some(buckets) => buckets_to_series(buckets, cur_win_start),
+        None => daily_30d.clone(),
     };
 
     // Period deltas aligned to active window (7d vs prior 7d, or 30d vs prior 30d)

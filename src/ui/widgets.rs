@@ -1568,63 +1568,6 @@ fn frame_titled_ext_with_badges(
     (rect, legend_rect, badge_rects)
 }
 
-/// Bordered card with an inline top-border pill badge that supports click/keyboard
-/// pinning as well as hover breakdown tooltips. Preserves the resting badge style while
-/// adding focus ring, `>= 28px` vertical hit area, and accessible button semantics.
-pub fn frame_titled_interactive_badge(
-    ui: &mut Ui,
-    p: &Palette,
-    id_salt: &str,
-    title: &str,
-    badge_text: &str,
-    badge_tint: Option<Color32>,
-    focused: bool,
-    add: impl FnOnce(&mut Ui),
-) -> Response {
-    let badge_id = ui.make_persistent_id(("frame_badge_hover", id_salt));
-    let prev_active = ui.ctx().data(|d| d.get_temp::<bool>(badge_id).unwrap_or(false));
-    let badges = [LegendBadge { text: badge_text, tint: badge_tint }];
-    let cfg = TitledFrame {
-        title,
-        lead: LegendLead::None,
-        badges: &badges,
-        focused,
-        compact: false,
-        width: None,
-        margin: None,
-        help: None,
-    };
-    let (card_rect, _legend_rect, badge_rects) =
-        frame_titled_ext_with_badges(ui, p, &cfg, &[prev_active], add);
-    if let Some(&b_rect) = badge_rects.first() {
-        let hit_h = b_rect.height().max(28.0);
-        let hit_rect = Rect::from_center_size(b_rect.center(), vec2(b_rect.width() + 4.0, hit_h));
-        let resp = ui
-            .interact(hit_rect, badge_id, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, badge_text)
-        });
-        if resp.has_focus() {
-            ui.painter().rect_stroke(
-                b_rect.expand(2.5),
-                CornerRadius::same(99),
-                Stroke::new(2.0_f32, p.accent),
-                StrokeKind::Outside,
-            );
-        }
-        let active = resp.hovered() || resp.has_focus();
-        if active != prev_active {
-            ui.ctx().request_repaint();
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(badge_id, active));
-        resp
-    } else {
-        ui.ctx().data_mut(|d| d.insert_temp(badge_id, false));
-        ui.interact(Rect::from_min_size(card_rect.right_top(), Vec2::ZERO), badge_id, Sense::hover())
-    }
-}
-
 fn frame_titled_inner(
     ui: &mut Ui,
     p: &Palette,

@@ -294,7 +294,7 @@ fn render_overview_tab(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_meetings_summary_card(ui, p, rep, actions, true);
+                render_meetings_summary_card(ui, p, rep, actions);
             });
         });
     } else {
@@ -304,7 +304,7 @@ fn render_overview_tab(
         ui.add_space(10.0);
         render_desktop_usage_card(ui, p, rep, insights_ui, actions);
         ui.add_space(10.0);
-        render_meetings_summary_card(ui, p, rep, actions, true);
+        render_meetings_summary_card(ui, p, rep, actions);
     }
 }
 
@@ -2108,7 +2108,6 @@ fn render_meetings_summary_card(
     p: &Palette,
     rep: &InsightsSnapshot,
     actions: &mut Vec<UiAction>,
-    compact: bool,
 ) {
     let avg_mins = if rep.meeting_count > 0 {
         rep.meeting_minutes / rep.meeting_count as f64
@@ -2159,13 +2158,6 @@ fn render_meetings_summary_card(
                     );
                 }
             });
-        } else if !compact {
-            for (i, (lbl, val)) in metrics.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(6.0);
-                }
-                render_meeting_metric_tile(ui, p, lbl, val);
-            }
         } else {
             for (i, (lbl, val)) in metrics.iter().enumerate() {
                 if i > 0 {
@@ -3701,7 +3693,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         render_system_activity_strip(ui, &p, &rep, ui_state, &mut frame_actions, false);
                         render_vocabulary_triage_card(ui, &p, &view, &rep, ui_state, &mut frame_actions);
-                        render_meetings_summary_card(ui, &p, &rep, &mut frame_actions, false);
+                        render_meetings_summary_card(ui, &p, &rep, &mut frame_actions);
                     });
                 },
             );

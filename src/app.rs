@@ -5245,7 +5245,6 @@ impl DraftrApp {
                 UiAction::InsightsSetCategoryFilter(cat) => {
                     if self.insights_ui.category_filter != cat {
                         self.insights_ui.category_filter = cat;
-                        self.insights_ui.vocab_show_all = false;
                         self.insights_dirty = true;
                     }
                 }
@@ -5281,9 +5280,6 @@ impl DraftrApp {
                     self.history_ui.jump_target = None;
                     self.insights_ui.tab = InsightsTab::History;
                     self.switch_page(Page::Insights);
-                }
-                UiAction::HistoryClearDrill => {
-                    self.history_ui.clear_drill();
                 }
                 UiAction::VocabTriageAccept(cand) => {
                     if let Some(sugg_id) = cand.suggestion_id {

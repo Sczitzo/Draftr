@@ -1905,7 +1905,6 @@ pub fn render_history(
                                 .clicked()
                             {
                                 state.clear_drill();
-                                actions.push(UiAction::HistoryClearDrill);
                             }
                         });
                     });
@@ -1918,7 +1917,6 @@ pub fn render_history(
                             .clicked()
                         {
                             state.clear_drill();
-                            actions.push(UiAction::HistoryClearDrill);
                         }
                     });
                 }
@@ -2007,7 +2005,6 @@ pub fn render_history(
                     state.filter.clear();
                     state.clear_drill();
                     state.display_limit = HISTORY_PAGE_SIZE;
-                    actions.push(UiAction::HistoryClearDrill);
                 }
                 ui.add_space(8.0);
             });
