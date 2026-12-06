@@ -231,7 +231,7 @@ fn render_folder_creator_card(
         ui.horizontal(|ui| {
             ui.label(RichText::new("New folder").size(13.0).strong().color(p.fg));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if close_icon_btn(ui, p, "Cancel new folder").clicked() {
+                if close_icon_btn(ui, p, None, 24.0, "Cancel new folder").clicked() {
                     state.show_folder_creator = false;
                     state.error = None;
                 }
@@ -301,7 +301,7 @@ fn render_scratchpad_search(ui: &mut Ui, p: &Palette, state: &mut ScratchpadUiSt
                         .frame(false)
                         .desired_width(input_w),
                 );
-                if !state.filter.is_empty() && close_icon_btn(ui, p, "Clear search").clicked() {
+                if !state.filter.is_empty() && close_icon_btn(ui, p, None, 24.0, "Clear search").clicked() {
                     state.filter.clear();
                 }
             });
@@ -1053,7 +1053,7 @@ pub fn render_tasks(
                         .frame(false)
                         .desired_width(input_w),
                 );
-                if !state.search.is_empty() && close_icon_btn(ui, p, "Clear search").clicked() {
+                if !state.search.is_empty() && close_icon_btn(ui, p, None, 24.0, "Clear search").clicked() {
                     state.search.clear();
                 }
             });
@@ -1181,7 +1181,7 @@ fn render_task_row(
                                 actions.push(jump_act);
                             }
                         } else if let Some(standalone_id) = task.standalone_id {
-                            if close_icon_btn(ui, p, "Delete task").clicked() {
+                            if close_icon_btn(ui, p, None, 24.0, "Delete task").clicked() {
                                 actions.push(UiAction::TaskDelete(standalone_id));
                             }
                         }
@@ -1198,7 +1198,7 @@ fn render_task_row(
                                     actions.push(jump_act);
                                 }
                             } else if let Some(standalone_id) = task.standalone_id {
-                                if close_icon_btn(ui, p, "Delete task").clicked() {
+                                if close_icon_btn(ui, p, None, 24.0, "Delete task").clicked() {
                                     actions.push(UiAction::TaskDelete(standalone_id));
                                 }
                             }
@@ -1377,19 +1377,42 @@ pub(crate) fn icon_toggle_btn(
         .on_hover_text(tooltip)
 }
 
-pub(crate) fn close_icon_btn(ui: &mut Ui, p: &Palette, tooltip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+pub(crate) fn close_icon_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    id: Option<Id>,
+    size: f32,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (_, rect) = ui.allocate_space(vec2(size, size));
+            (rect, ui.interact(rect, id, Sense::click()))
+        }
+        None => ui.allocate_exact_size(vec2(size, size), Sense::click()),
+    };
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), p.surface2);
     }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
     widgets::draw_close_x(
         ui.painter(),
-        rect,
+        if size > 24.0 { rect.shrink(2.0) } else { rect },
         if resp.hovered() { p.fg } else { p.muted },
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    resp
 }
 
 fn clip_inline(text: &str, max_chars: usize) -> String {

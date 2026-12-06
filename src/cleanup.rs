@@ -2,13 +2,13 @@
 //! when the person turns cloud on and has ANTHROPIC_API_KEY set.
 
 use base64::Engine as _;
-use crate::storage::{PromptProvider, PromptTarget, Settings, Style};
+use crate::storage::{lock_unpoisoned, PromptProvider, PromptTarget, Settings, Style};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -155,15 +155,7 @@ pub(crate) fn is_coding_app_context(app_name: &str) -> bool {
 }
 
 pub fn resolve_prompt_target(target: PromptTarget, draft: &str) -> ResolvedTarget {
-    resolve_prompt_target_with_context(target, draft, None)
-}
-
-pub fn resolve_prompt_target_with_context(
-    target: PromptTarget,
-    text: &str,
-    app_name: Option<&str>,
-) -> ResolvedTarget {
-    resolve_prompt_target_with_project(target, text, app_name, false)
+    resolve_prompt_target_with_project(target, draft, None, false)
 }
 
 pub fn resolve_prompt_target_with_project(
@@ -826,10 +818,6 @@ fn model_cache() -> &'static Mutex<LocalModelCache> {
     CACHE.get_or_init(|| Mutex::new(LocalModelCache::default()))
 }
 
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn cache_key(url: &str, model: &str) -> (String, String) {
     (url.to_owned(), model.to_owned())
 }
@@ -1128,6 +1116,7 @@ fn read_ollama_ndjson_stream<R: BufRead>(
     }
 }
 
+#[cfg(test)]
 fn ollama_chat(
     url: &str,
     model: &str,
@@ -3412,6 +3401,7 @@ fn cloud_text(provider: PromptProvider, response: &Value) -> Option<String> {
 }
 
 /// Cleanup for a fresh dictation (short timeout; the caller falls back to the raw text).
+#[cfg(test)]
 pub fn clean_dictation(s: &Settings, raw: &str) -> Result<String, String> {
     clean_dictation_with_tone(s, raw, crate::app_tone::TonePreset::Default)
 }
@@ -3438,6 +3428,7 @@ pub fn clean_dictation_cancelable(
 }
 
 /// Cleanup for a fresh dictation with an app-aware tone preset.
+#[cfg(test)]
 pub fn clean_dictation_with_tone(
     s: &Settings,
     raw: &str,
@@ -5378,11 +5369,11 @@ mod local_tests {
         // Single broadened unambiguous cue promotes to CodingAgent with IDE context, or with an ambiguous cue,
         // while repeating the same canonical term ("front-end" + "frontend") stays General without IDE context.
         assert_eq!(
-            resolve_prompt_target_with_context(PromptTarget::Auto, "Polish the front-end layout", Some("VS Code")),
+            resolve_prompt_target_with_project(PromptTarget::Auto, "Polish the front-end layout", Some("VS Code"), false),
             ResolvedTarget::CodingAgent
         );
         assert_eq!(
-            resolve_prompt_target_with_context(PromptTarget::Auto, "Polish the front-end and frontend copy", None),
+            resolve_prompt_target_with_project(PromptTarget::Auto, "Polish the front-end and frontend copy", None, false),
             ResolvedTarget::General
         );
         // Zero-cue non-coding prose stays General even when an IDE/terminal is active.
@@ -5391,27 +5382,27 @@ mod local_tests {
             "Summarize the quarterly budget meeting notes",
         ] {
             assert_eq!(
-                resolve_prompt_target_with_context(PromptTarget::Auto, prose, Some("VS Code")),
+                resolve_prompt_target_with_project(PromptTarget::Auto, prose, Some("VS Code"), false),
                 ResolvedTarget::General,
                 "expected General for non-coding prose with VS Code: {prose}"
             );
             assert_eq!(
-                resolve_prompt_target_with_context(PromptTarget::Auto, prose, Some("WindowsTerminal.exe")),
+                resolve_prompt_target_with_project(PromptTarget::Auto, prose, Some("WindowsTerminal.exe"), false),
                 ResolvedTarget::General,
                 "expected General for non-coding prose with WindowsTerminal: {prose}"
             );
         }
         // Single-cue drafts stay General without IDE context, and promote to CodingAgent with coding app context.
         assert_eq!(
-            resolve_prompt_target_with_context(PromptTarget::Auto, "Fix the login bug", None),
+            resolve_prompt_target_with_project(PromptTarget::Auto, "Fix the login bug", None, false),
             ResolvedTarget::General
         );
         assert_eq!(
-            resolve_prompt_target_with_context(PromptTarget::Auto, "Explain this API", None),
+            resolve_prompt_target_with_project(PromptTarget::Auto, "Explain this API", None, false),
             ResolvedTarget::General
         );
         assert_eq!(
-            resolve_prompt_target_with_context(PromptTarget::Auto, "Explain this API", Some("VS Code")),
+            resolve_prompt_target_with_project(PromptTarget::Auto, "Explain this API", Some("VS Code"), false),
             ResolvedTarget::CodingAgent
         );
         for app in [
@@ -5429,13 +5420,13 @@ mod local_tests {
             "codex",
         ] {
             assert_eq!(
-                resolve_prompt_target_with_context(PromptTarget::Auto, "Fix the login bug", Some(app)),
+                resolve_prompt_target_with_project(PromptTarget::Auto, "Fix the login bug", Some(app), false),
                 ResolvedTarget::CodingAgent,
                 "expected CodingAgent for {app}"
             );
         }
         assert_eq!(
-            resolve_prompt_target_with_context(PromptTarget::General, "Fix src/main.rs", Some("Cursor.exe")),
+            resolve_prompt_target_with_project(PromptTarget::General, "Fix src/main.rs", Some("Cursor.exe"), false),
             ResolvedTarget::General
         );
         let injected = engineer_system_with_context(ResolvedTarget::CodingAgent, "draftr-rs; Parakeet", Some("Cursor.exe"));
@@ -7036,6 +7027,7 @@ mod local_tests {
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
                 let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"title\":\"Sync\",\"summary\":\"Done.\",\"action_items\":[]}"}}]}"#;
@@ -7146,12 +7138,13 @@ mod local_tests {
                 let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         let t0 = Instant::now();
         let err = execute_cloud_with_retry(
             PromptProvider::OpenAi,
-            Instant::now() + Duration::from_millis(600),
+            Instant::now() + Duration::from_millis(1500),
             None,
             |rem| {
                 local_agent()
@@ -7166,7 +7159,7 @@ mod local_tests {
         assert!(err.contains("timed out before retrying"), "got: {err}");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(
-            elapsed < Duration::from_millis(350),
+            elapsed < Duration::from_millis(900),
             "must fail fast instead of sleeping remaining deadline: {elapsed:?}"
         );
     }

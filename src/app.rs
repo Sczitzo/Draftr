@@ -1240,7 +1240,7 @@ impl DraftrApp {
         if had_custom_switches {
             self.toast(format!(
                 "{} preset applied — Fine-tune switches updated",
-                level.display_label()
+                level.label()
             ));
         }
     }
@@ -4336,7 +4336,7 @@ impl DraftrApp {
                             self.toast(format!(
                                 "{} -> {}",
                                 app.trim(),
-                                crate::ui::tone_preset_ui_label(tone)
+                                tone.ui_label()
                             ));
                         }
                         Err(e) => match source {
@@ -4353,7 +4353,7 @@ impl DraftrApp {
                         let app_name = rule.app.clone();
                         self.toast(format!(
                             "{app_name} -> {}",
-                            crate::ui::tone_preset_ui_label(tone)
+                            tone.ui_label()
                         ));
                     }
                 }

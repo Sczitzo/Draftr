@@ -573,39 +573,6 @@ fn norm_edit_key(s: &str) -> String {
         .collect()
 }
 
-fn damerau_levenshtein(a: &str, b: &str) -> usize {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let n = ac.len();
-    let m = bc.len();
-    if n == 0 {
-        return m;
-    }
-    if m == 0 {
-        return n;
-    }
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=n {
-        for j in 1..=m {
-            let cost = usize::from(ac[i - 1] != bc[j - 1]);
-            let mut best = (d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1)
-                .min(d[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
-                best = best.min(d[i - 2][j - 2] + 1);
-            }
-            d[i][j] = best;
-        }
-    }
-    d[n][m]
-}
-
 fn consonant_skeleton(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -699,7 +666,7 @@ fn is_candidate_pair_valid(orig: &str, edit: &str, existing: &[DictionaryEntry])
     }
 
     let max_len = an.chars().count().max(bn.chars().count());
-    let dist = damerau_levenshtein(&an, &bn);
+    let dist = crate::formatting::damerau_levenshtein(&an, &bn);
     let dl_ok = dist <= 3 && dist < max_len && (max_len >= 4 || dist <= 1);
     if dl_ok {
         return true;

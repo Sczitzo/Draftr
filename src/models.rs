@@ -4,7 +4,7 @@
 use crate::cleanup;
 use crate::formatting;
 use crate::local_llm;
-use crate::storage::{self, Settings, SpeechChoice, Style};
+use crate::storage::{self, lock_unpoisoned, Settings, SpeechChoice, Style};
 use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PARAKEET_ID: &str = "parakeet-unified-en-0.6b";
@@ -378,10 +378,6 @@ impl InstallState {
             "error": self.error,
         })
     }
-}
-
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct InstallManager {

@@ -1372,7 +1372,7 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         && same_words(raw, &content, vocabulary)
 }
 
-pub fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
+pub(crate) fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
     if vocabulary.trim().is_empty() {
         return is_safe_strict(raw, formatted, "");
     }
@@ -2397,7 +2397,7 @@ fn is_safe_tighten(
     true
 }
 
-pub fn is_safe_for_style(
+fn is_safe_for_style(
     raw: &str,
     formatted: &str,
     vocabulary: &str,
@@ -2598,7 +2598,7 @@ fn split_list_body(body: &str, numbered: bool) -> (&str, &str, &str) {
     (body, "", "")
 }
 
-pub fn spoken_list(raw: &str, vocabulary: &str) -> Option<String> {
+pub(crate) fn spoken_list(raw: &str, vocabulary: &str) -> Option<String> {
     // shortcut: handles explicit lists without corrections, until original-source span handling is ported.
     if raw.len() > 2_000_000
         || LIST_AMBIGUITY.is_match(raw)
@@ -2739,7 +2739,7 @@ fn list_item(line: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-pub fn keeps_list_lines(local: &str, candidate: &str, vocabulary: &str) -> bool {
+fn keeps_list_lines(local: &str, candidate: &str, vocabulary: &str) -> bool {
     keeps_list_lines_for_style(
         local,
         candidate,
@@ -2779,21 +2779,21 @@ pub(crate) fn keeps_list_lines_for_style(
 /// any model output with [`Self::is_safe_output`] (which validates against the self-corrected
 /// source rather than the uncorrected raw transcript).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedDictation {
+pub(crate) struct PreparedDictation {
     /// Transcript after deterministic spoken self-corrections (equal to `raw` when none applied).
-    pub corrected: String,
+    pub(crate) corrected: String,
     /// Optional locally formatted spoken list derived from [`Self::corrected`].
-    pub local_list: Option<String>,
+    pub(crate) local_list: Option<String>,
     /// True when [`apply_self_corrections`] resolved at least one spoken self-correction.
-    pub self_corrected: bool,
+    pub(crate) self_corrected: bool,
     /// True when any deterministic local transform (self-correction, spoken command, or vocab post-pass) modified the transcript.
-    pub locally_edited: bool,
+    pub(crate) locally_edited: bool,
     /// True when a spoken scratch/delete command discarded the entire utterance.
-    pub discarded: bool,
+    pub(crate) discarded: bool,
     /// True when [`spoken_list`] formatted an explicit spoken list.
-    pub list_formatted: bool,
+    pub(crate) list_formatted: bool,
     /// Telemetry counts of deterministic fixes applied during preparation.
-    pub fixes: crate::storage::FixCounts,
+    pub(crate) fixes: crate::storage::FixCounts,
     vocabulary: String,
 }
 
@@ -2909,13 +2909,13 @@ pub(crate) fn is_english_stopword(word: &str) -> bool {
 /// `erm`, `hmm`, etc.) outside quotes, backticks, URLs, emails, technical literals, and
 /// configured vocabulary entries, repairing surrounding punctuation, whitespace, and sentence
 /// capitalization. Returns `(text, changed)`.
-pub fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
+pub(crate) fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
     let (out, count) = strip_vocal_fillers_counted(text, vocabulary);
     (out, count > 0)
 }
 
 /// Same as [`strip_vocal_fillers`], returning `(text, removed_filler_count)` for fix telemetry.
-pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
+fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || !VOCAL_FILLER.is_match(text) {
         return (text.to_owned(), 0);
     }
@@ -3105,7 +3105,7 @@ pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32
 }
 
 /// Runs deterministic spoken self-corrections, spoken commands, vocab post-pass, and explicit spoken-list formatting on `raw`.
-pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
+pub(crate) fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
     let (after_self, self_count) = apply_self_corrections_counted(raw);
     let self_corrected = self_count > 0;
     let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
@@ -4300,7 +4300,7 @@ fn apply_self_corrections_counted(raw: &str) -> (String, u32) {
 /// value/clause and followed by a clear replacement. Leaves sentence-initial pivots, normal adverb
 /// uses, apologies, and incomplete pivots untouched.
 #[allow(dead_code)]
-pub fn apply_self_corrections(raw: &str) -> String {
+pub(crate) fn apply_self_corrections(raw: &str) -> String {
     apply_self_corrections_counted(raw).0
 }
 
@@ -4938,7 +4938,7 @@ pub(crate) fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usi
 ///
 /// Strictly skips matches inside quotes, inline/fenced code, URLs, emails, and technical literals.
 /// Returns `(normalized_text, changed)`.
-pub fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
+fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
     if text.is_empty() || text.len() > 2_000_000 {
         return (text.to_owned(), false);
     }

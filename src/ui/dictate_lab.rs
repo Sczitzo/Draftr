@@ -8937,10 +8937,8 @@ mod tests {
             runtime_installed: false,
             running: false,
             model_id: None,
-            port: None,
             cpu_fallback: false,
             in_flight: 0,
-            idle_secs: 0,
             idle_unload_secs: 180,
             last_error: None,
         }));
@@ -8958,10 +8956,8 @@ mod tests {
             runtime_installed: true,
             running: false,
             model_id: None,
-            port: None,
             cpu_fallback: false,
             in_flight: 0,
-            idle_secs: 0,
             idle_unload_secs: 180,
             last_error: None,
         }));
@@ -8979,10 +8975,8 @@ mod tests {
             runtime_installed: true,
             running: true,
             model_id: Some("qwen2.5-1.5b".into()),
-            port: Some(12345),
             cpu_fallback: false,
             in_flight: 0,
-            idle_secs: 12,
             idle_unload_secs: 180,
             last_error: None,
         }));

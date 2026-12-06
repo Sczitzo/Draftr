@@ -326,26 +326,12 @@ fn render_setup_strip(
         view.hotkey_display
     };
     let speech_val = active_speech_short_label(view);
+    let ai_summary;
     let cleanup_val = if !view.settings.cleanup {
         "Off"
-    } else if view.local_llm_status.runtime_installed {
-        if let Some(entry) =
-            local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
-        {
-            entry.name
-        } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
-            "Built-in AI (not installed)"
-        } else if view.settings.local_model.trim().is_empty() {
-            "Ollama default"
-        } else {
-            view.settings.local_model.as_str()
-        }
-    } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
-        "Built-in AI (not installed)"
-    } else if view.settings.local_model.trim().is_empty() {
-        "Ollama default"
     } else {
-        view.settings.local_model.as_str()
+        ai_summary = resolve_active_ai_summary(view);
+        ai_summary.strip_label.as_str()
     };
     let theme_val = view.settings.theme.label();
 
@@ -2348,6 +2334,7 @@ pub(super) struct ActiveAiSummary {
     pub(super) backend_tag: &'static str,
     pub(super) model_label: String,
     pub(super) status_label: String,
+    pub(super) strip_label: String,
     ollama_offline_warning: bool,
 }
 
@@ -2393,12 +2380,22 @@ pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
         } else {
             "needs 1-click install".to_owned()
         };
+        let strip_label = if builtin_ready || matches_running {
+            model_label.clone()
+        } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
+            "Built-in AI (not installed)".to_owned()
+        } else if view.settings.local_model.trim().is_empty() {
+            "Ollama default".to_owned()
+        } else {
+            view.settings.local_model.clone()
+        };
         ActiveAiSummary {
             selected_builtin: true,
             using_builtin: true,
             backend_tag: "Built-in",
             model_label,
             status_label,
+            strip_label,
             ollama_offline_warning: false,
         }
     } else {
@@ -2424,12 +2421,18 @@ pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
         } else {
             ("ready on Ollama".to_owned(), false)
         };
+        let strip_label = if configured.is_empty() {
+            "Ollama default".to_owned()
+        } else {
+            configured.to_owned()
+        };
         ActiveAiSummary {
             selected_builtin: false,
             using_builtin: false,
             backend_tag: "Ollama",
             model_label,
             status_label,
+            strip_label,
             ollama_offline_warning: warn,
         }
     }

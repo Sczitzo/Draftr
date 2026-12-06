@@ -14,7 +14,7 @@ use crate::transforms::TransformRecipe;
 use crate::ui::scratchpad_tasks::{close_icon_btn, filter_chip, icon_toggle_btn, painter_checkbox};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{
-    tone_preset_ui_label, DictionaryTab, DictionaryUiState, StyleUiState, ToneRuleSource,
+    DictionaryTab, DictionaryUiState, StyleUiState, ToneRuleSource,
     TransformsUiState, UiAction, UiView, DICT_SNIPPET_EXPANSION_ID, STYLE_SAMPLE_ID,
     TONE_COMPARISON_INPUT_ID, TRANSFORMS_INPUT_ID,
 };
@@ -517,7 +517,7 @@ fn render_recipe_settings(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(RichText::new(app).size(11.5).strong().color(p.fg));
-                        if close_icon_btn(ui, p, "Remove auto-apply app").clicked() {
+                        if close_icon_btn(ui, p, None, 24.0, "Remove auto-apply app").clicked() {
                             actions.push(UiAction::TransformRemoveAutoApplyApp {
                                 recipe_id: recipe.id.clone(),
                                 app: app.clone(),
@@ -851,7 +851,7 @@ fn render_dictionary_tab(
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if close_icon_btn(ui, p, "Delete rule").clicked() {
+                        if close_icon_btn(ui, p, None, 24.0, "Delete rule").clicked() {
                             actions.push(UiAction::DictRemoveEntry(entry.id));
                         }
                         if icon_toggle_btn(
@@ -1142,7 +1142,7 @@ fn render_snippets_tab(
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if close_icon_btn(ui, p, "Delete snippet").clicked() {
+                        if close_icon_btn(ui, p, None, 24.0, "Delete snippet").clicked() {
                             actions.push(UiAction::DeleteSnippet(*orig_idx));
                         }
                         if widgets::secondary_btn(ui, p, "Edit", true).clicked() {
@@ -1247,38 +1247,6 @@ fn recent_apps_without_rule(view: &UiView<'_>) -> Vec<String> {
         }
     }
     out
-}
-
-fn remove_icon_btn_28(
-    ui: &mut Ui,
-    p: &Palette,
-    id: Id,
-    tooltip: &str,
-) -> egui::Response {
-    let (_, rect) = ui.allocate_space(vec2(28.0, 28.0));
-    let resp = ui.interact(rect, id, Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.surface2);
-    }
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(2.0_f32, p.accent),
-            StrokeKind::Inside,
-        );
-    }
-    widgets::draw_close_x(
-        ui.painter(),
-        rect.shrink(2.0),
-        if resp.hovered() { p.fg } else { p.muted },
-    );
-    let resp = resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
-    resp
 }
 
 pub(super) fn render_ai_rewording_row(
@@ -1416,7 +1384,7 @@ pub(super) fn render_style_tone_and_preferences(
 
         widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
             // Row 1: Eyebrow + Edit sentence toggle
-            let level_upper = active_level.display_label().to_ascii_uppercase();
+            let level_upper = active_level.label().to_ascii_uppercase();
             let eyebrow = if preview_hover_level.is_some() {
                 format!("PREVIEWING · {level_upper} (CLICK TO APPLY)")
             } else {
@@ -1716,7 +1684,7 @@ pub(super) fn render_style_tone_and_preferences(
                 for (idx, level) in StyleLevel::ALL.into_iter().enumerate() {
                     widgets::hline_soft(ui, p);
                     let selected = cfg.level == level;
-                    let level_lbl = level.display_label();
+                    let level_lbl = level.label();
                     let (low, drop, keep) = level_preset(level);
                     let preset_cfg = CategoryStyleConfig {
                         category,
@@ -1806,7 +1774,7 @@ pub(super) fn render_style_tone_and_preferences(
         ui.add_space(10.0);
 
         // Level segmented bar (D3, D9)
-        let level_labels = StyleLevel::ALL.map(StyleLevel::display_label);
+        let level_labels = StyleLevel::ALL.map(StyleLevel::label);
         let level_tips_owned = StyleLevel::ALL.map(|lvl| {
             if lvl == cfg.level && switches_custom {
                 format!(
@@ -2079,7 +2047,7 @@ pub(super) fn render_style_tone_and_preferences(
                             ui.set_width(ui.available_width());
                             ui.horizontal_top(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                    if close_icon_btn(ui, p, "Delete writing sample").clicked() {
+                                    if close_icon_btn(ui, p, None, 24.0, "Delete writing sample").clicked() {
                                         actions.push(UiAction::StyleRemoveSample(sample.id));
                                     }
                                     let text_w = (ui.available_width() - 6.0).max(100.0);
@@ -2297,7 +2265,7 @@ pub(super) fn render_app_exceptions_card(
                             format!(
                                 "{} context · {} — App exception overrides context style when AI cleanup is on.",
                                 ctx_cat.short_label(),
-                                ctx_level.display_label()
+                                ctx_level.label()
                             ),
                             p.amber,
                         )
@@ -2306,7 +2274,7 @@ pub(super) fn render_app_exceptions_card(
                             format!(
                                 "{} context · {}",
                                 ctx_cat.short_label(),
-                                ctx_level.display_label()
+                                ctx_level.label()
                             ),
                             p.muted,
                         )
@@ -2328,7 +2296,7 @@ pub(super) fn render_app_exceptions_card(
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let combo_w = (row_w - 36.0).max(80.0);
                                     let mut selected_tone = rule.tone;
-                                    let cur_lbl = tone_preset_ui_label(selected_tone);
+                                    let cur_lbl = selected_tone.ui_label();
                                     let mut changed = false;
                                     widgets::bounded_combo(
                                         ui,
@@ -2342,7 +2310,7 @@ pub(super) fn render_app_exceptions_card(
                                                     .selectable_value(
                                                         &mut selected_tone,
                                                         preset,
-                                                        tone_preset_ui_label(preset),
+                                                        preset.ui_label(),
                                                     )
                                                     .changed()
                                                 {
@@ -2357,10 +2325,11 @@ pub(super) fn render_app_exceptions_card(
                                             tone: selected_tone,
                                         });
                                     }
-                                    if remove_icon_btn_28(
+                                    if close_icon_btn(
                                         ui,
                                         p,
-                                        Id::new(("app_tone_remove", idx)),
+                                        Some(Id::new(("app_tone_remove", idx))),
+                                        28.0,
                                         &format!("Remove {app_name}"),
                                     )
                                     .clicked()
@@ -2402,7 +2371,7 @@ pub(super) fn render_app_exceptions_card(
                     submit_add = true;
                 }
 
-                let tone_lbl = tone_preset_ui_label(state.exception_tone);
+                let tone_lbl = state.exception_tone.ui_label();
                 widgets::bounded_combo(
                     ui,
                     "style_exception_tone_add",
@@ -2414,7 +2383,7 @@ pub(super) fn render_app_exceptions_card(
                             ui.selectable_value(
                                 &mut state.exception_tone,
                                 preset,
-                                tone_preset_ui_label(preset),
+                                preset.ui_label(),
                             );
                         }
                     },

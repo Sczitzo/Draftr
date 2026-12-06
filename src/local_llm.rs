@@ -14,6 +14,7 @@
 
 // Wave 1 public supervisor/catalog APIs consumed by Wave 2 UI and engine wiring.
 
+use crate::storage::lock_unpoisoned;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::VecDeque;
 use std::fmt;
@@ -22,13 +23,13 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
-pub const LOCAL_LLM_CTX_SIZE: u32 = 8192;
-pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
+const LOCAL_LLM_CTX_SIZE: u32 = 8192;
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const STARTUP_SETTLE_DELAY: Duration = Duration::from_millis(150);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -40,31 +41,31 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
 const MIN_GGUF_FILE_BYTES: u64 = 1_000_000;
 
 /// Pinned MIT `ggml-org/llama.cpp` Windows Vulkan x64 release metadata.
-pub const LLAMA_CPP_PINNED_TAG: &str = "b12900";
-pub const LLAMA_CPP_WIN_VULKAN_SHA256: &str =
+pub(crate) const LLAMA_CPP_PINNED_TAG: &str = "b12900";
+pub(crate) const LLAMA_CPP_WIN_VULKAN_SHA256: &str =
     "7434b12aca65439475cf5c91d7cc48d08c3e4ee13ca804aaab0dc21aae9e4585";
-pub const LLAMA_CPP_WIN_VULKAN_URL: &str =
+pub(crate) const LLAMA_CPP_WIN_VULKAN_URL: &str =
     "https://github.com/ggml-org/llama.cpp/releases/download/b12900/llama-b12900-bin-win-vulkan-x64.zip";
 #[cfg(test)]
-pub const LLAMA_CPP_LICENSE: &str = "MIT";
+const LLAMA_CPP_LICENSE: &str = "MIT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalLlmCatalogEntry {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub filename: &'static str,
-    pub tier: &'static str,
-    pub disk_mb: u32,
-    pub est_vram_mb: u32,
-    pub download_url: &'static str,
-    pub license: &'static str,
-    pub disable_thinking: bool,
-    pub note: &'static str,
+pub(crate) struct LocalLlmCatalogEntry {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) filename: &'static str,
+    pub(crate) tier: &'static str,
+    pub(crate) disk_mb: u32,
+    pub(crate) est_vram_mb: u32,
+    pub(crate) download_url: &'static str,
+    pub(crate) license: &'static str,
+    pub(crate) disable_thinking: bool,
+    pub(crate) note: &'static str,
 }
 
 /// Strictly verified **Apache-2.0** GGUF model catalog.
 /// (`Qwen2.5-3B` is intentionally excluded because it uses the non-Apache-2.0 Qwen Research License.)
-pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
+pub(crate) const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
     LocalLlmCatalogEntry {
         id: "qwen2.5-1.5b",
         name: "Qwen 2.5 1.5B Instruct (Q4_K_M)",
@@ -103,12 +104,12 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
     },
 ];
 
-pub fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
+pub(crate) fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
     LOCAL_LLM_CATALOG.iter().find(|entry| entry.id == model_id)
 }
 
 /// Resolves the active Built-in Local AI catalog entry consistently with `engine::uses_builtin_local_ai`.
-pub fn active_builtin_model_entry(
+pub(crate) fn active_builtin_model_entry(
     settings: &crate::storage::Settings,
     installed_ids: &std::collections::HashSet<String>,
 ) -> Option<&'static LocalLlmCatalogEntry> {
@@ -128,7 +129,7 @@ pub fn active_builtin_model_entry(
 }
 
 /// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
-pub fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -136,11 +137,11 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 /// `%APPDATA%\Draftr\models\llm`
-pub fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     crate::storage::data_dir().join("models").join("llm")
 }
 
-pub fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
     let direct = dir.join(exe_name);
     if direct.is_file() {
@@ -167,20 +168,20 @@ pub fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn runtime_exe_path() -> Option<PathBuf> {
+fn runtime_exe_path() -> Option<PathBuf> {
     find_llama_server_in(&runtime_dir())
 }
 
-pub fn runtime_installed() -> bool {
+pub(crate) fn runtime_installed() -> bool {
     runtime_exe_path().is_some()
 }
 
-pub fn model_path(model_id: &str) -> Option<PathBuf> {
+pub(crate) fn model_path(model_id: &str) -> Option<PathBuf> {
     let entry = find_catalog_entry(model_id)?;
     Some(models_dir().join(entry.filename))
 }
 
-pub fn is_valid_gguf_file(path: &Path) -> bool {
+pub(crate) fn is_valid_gguf_file(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
@@ -194,19 +195,19 @@ pub fn is_valid_gguf_file(path: &Path) -> bool {
     file.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
 }
 
-pub fn model_file_installed(model_id: &str) -> bool {
+fn model_file_installed(model_id: &str) -> bool {
     model_path(model_id).is_some_and(|p| is_valid_gguf_file(&p))
 }
 
 /// Returns `true` when both the managed `llama-server.exe` runtime and the selected Apache-2.0 GGUF
 /// model file are installed and ready to run.
-pub fn is_installed(model_id: &str) -> bool {
+pub(crate) fn is_installed(model_id: &str) -> bool {
     runtime_installed() && model_file_installed(model_id)
 }
 
 /// Returns the first catalog model ID that is fully installed (runtime + GGUF), preferring the
 /// fast default entry first.
-pub fn any_installed_model_id() -> Option<&'static str> {
+pub(crate) fn any_installed_model_id() -> Option<&'static str> {
     if !runtime_installed() {
         return None;
     }
@@ -217,7 +218,7 @@ pub fn any_installed_model_id() -> Option<&'static str> {
 }
 
 /// Generates a 32-byte (64 lowercase hex characters) cryptographically random API key via `ring`.
-pub fn generate_api_key() -> Result<String, String> {
+fn generate_api_key() -> Result<String, String> {
     let rng = SystemRandom::new();
     let mut bytes = [0u8; 32];
     rng.fill(&mut bytes)
@@ -273,13 +274,9 @@ fn build_llama_server_args(
     ]
 }
 
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Pure watchdog decision function: determines whether an active `llama-server.exe` child should
 /// be terminated to drop VRAM usage back to 0 MB.
-pub fn should_unload_idle(
+fn should_unload_idle(
     running: bool,
     in_flight: usize,
     idle_elapsed: Duration,
@@ -297,7 +294,7 @@ pub fn should_unload_idle(
 
 /// Detects Windows fullscreen Direct3D games or exclusive busy apps via `SHQueryUserNotificationState`.
 #[cfg(windows)]
-pub fn is_fullscreen_3d_app_active() -> bool {
+fn is_fullscreen_3d_app_active() -> bool {
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
@@ -310,7 +307,7 @@ pub fn is_fullscreen_3d_app_active() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn is_fullscreen_3d_app_active() -> bool {
+fn is_fullscreen_3d_app_active() -> bool {
     false
 }
 
@@ -370,7 +367,7 @@ impl Drop for JobGuard {
 
 /// RAII guard tracking an active in-flight inference request against `LocalLlmSupervisor`.
 /// While any guard is alive, `in_flight > 0` and the idle watchdog will never terminate the child.
-pub struct InFlightGuard {
+struct InFlightGuard {
     in_flight: Arc<AtomicUsize>,
     last_activity: Arc<Mutex<Instant>>,
 }
@@ -394,12 +391,12 @@ impl Drop for InFlightGuard {
 
 /// Active loopback connection handle for the managed `llama-server.exe` child process.
 /// Holds an RAII `InFlightGuard` for the lifetime of the request.
-pub struct LocalLlmEndpoint {
-    pub base_url: String,
-    pub api_key: String,
-    pub model_id: String,
-    pub disable_thinking: bool,
-    pub cpu_fallback: bool,
+pub(crate) struct LocalLlmEndpoint {
+    pub(crate) base_url: String,
+    pub(crate) api_key: String,
+    pub(crate) model_id: String,
+    pub(crate) disable_thinking: bool,
+    pub(crate) cpu_fallback: bool,
     _in_flight: Option<InFlightGuard>,
 }
 
@@ -436,16 +433,14 @@ impl fmt::Debug for LocalLlmEndpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalLlmStatus {
-    pub runtime_installed: bool,
-    pub running: bool,
-    pub model_id: Option<String>,
-    pub port: Option<u16>,
-    pub cpu_fallback: bool,
-    pub in_flight: usize,
-    pub idle_secs: u64,
-    pub idle_unload_secs: u64,
-    pub last_error: Option<String>,
+pub(crate) struct LocalLlmStatus {
+    pub(crate) runtime_installed: bool,
+    pub(crate) running: bool,
+    pub(crate) model_id: Option<String>,
+    pub(crate) cpu_fallback: bool,
+    pub(crate) in_flight: usize,
+    pub(crate) idle_unload_secs: u64,
+    pub(crate) last_error: Option<String>,
 }
 
 struct RunningChild {
@@ -479,7 +474,7 @@ struct SupervisorState {
     cached_runtime_installed: Option<(bool, Instant)>,
 }
 
-pub struct LocalLlmSupervisor {
+pub(crate) struct LocalLlmSupervisor {
     /// Serializes process spawn/unload transitions without blocking `status()` or `request_unload()`.
     lifecycle_lock: Mutex<()>,
     state: Arc<Mutex<SupervisorState>>,
@@ -493,7 +488,7 @@ pub struct LocalLlmSupervisor {
 }
 
 impl LocalLlmSupervisor {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             lifecycle_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(SupervisorState {
@@ -538,7 +533,7 @@ impl LocalLlmSupervisor {
     }
 
     /// Immediately updates the active idle watchdog threshold (`0` normalizes to `DEFAULT_IDLE_UNLOAD_SECS`).
-    pub fn set_idle_unload_secs(&self, secs: u64) {
+    pub(crate) fn set_idle_unload_secs(&self, secs: u64) {
         let effective = if secs == 0 {
             DEFAULT_IDLE_UNLOAD_SECS
         } else {
@@ -548,17 +543,17 @@ impl LocalLlmSupervisor {
     }
 
     /// Invalidates the 5-second `runtime_installed` cache used by `status()`.
-    pub fn invalidate_runtime_cache(&self) {
+    pub(crate) fn invalidate_runtime_cache(&self) {
         lock_unpoisoned(&self.state).cached_runtime_installed = None;
     }
 
     /// Acquires an RAII in-flight guard manually (primarily for tests or multi-step sessions).
-    pub fn acquire_in_flight(&self) -> InFlightGuard {
+    fn acquire_in_flight(&self) -> InFlightGuard {
         InFlightGuard::acquire(Arc::clone(&self.in_flight), Arc::clone(&self.last_activity))
     }
 
     #[cfg(test)]
-    pub fn in_flight_count(&self) -> usize {
+    fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
 
@@ -639,7 +634,7 @@ impl LocalLlmSupervisor {
 
     /// Ensures the managed `llama-server.exe` child process is running and healthy for `model_id`,
     /// returning an authenticated loopback endpoint holding an RAII `InFlightGuard`.
-    pub fn ensure_ready(
+    pub(crate) fn ensure_ready(
         &self,
         model_id: &str,
         idle_unload_secs: u64,
@@ -811,7 +806,7 @@ impl LocalLlmSupervisor {
     /// Non-blocking unload for UI and controller paths: cancels any in-flight startup generation
     /// and reaps any running `llama-server.exe` child on a tracked background reaper thread
     /// without acquiring `lifecycle_lock`.
-    pub fn request_unload(&self) -> bool {
+    pub(crate) fn request_unload(&self) -> bool {
         struct ReaperChild(Option<RunningChild>);
         impl Drop for ReaperChild {
             fn drop(&mut self) {
@@ -850,7 +845,7 @@ impl LocalLlmSupervisor {
 
     /// Immediately terminates the managed `llama-server.exe` child process, joins any tracked
     /// async unload reaper threads, and frees 100% of VRAM / file locks.
-    pub fn unload_now(&self) {
+    pub(crate) fn unload_now(&self) {
         self.startup_gen.fetch_add(1, Ordering::AcqRel);
         {
             let mut st = lock_unpoisoned(&self.state);
@@ -874,7 +869,7 @@ impl LocalLlmSupervisor {
 
     /// Cancels any startup, stops the watchdog thread, terminates any owned `llama-server.exe`
     /// child, and joins all tracked reaper threads before process exit.
-    pub fn shutdown_blocking(&self) {
+    pub(crate) fn shutdown_blocking(&self) {
         self.startup_gen.fetch_add(1, Ordering::AcqRel);
         {
             let mut st = lock_unpoisoned(&self.state);
@@ -906,7 +901,7 @@ impl LocalLlmSupervisor {
     }
 
     /// Non-blocking snapshot of the local LLM supervisor state for UI and diagnostics.
-    pub fn status(&self) -> LocalLlmStatus {
+    pub(crate) fn status(&self) -> LocalLlmStatus {
         let mut st = lock_unpoisoned(&self.state);
         if let Some(ref mut proc) = st.running {
             if !proc.is_alive() {
@@ -923,19 +918,12 @@ impl LocalLlmSupervisor {
                 val
             }
         };
-        let idle_secs = if st.running.is_some() {
-            lock_unpoisoned(&self.last_activity).elapsed().as_secs()
-        } else {
-            0
-        };
         LocalLlmStatus {
             runtime_installed,
             running: st.running.is_some(),
             model_id: st.running.as_ref().map(|r| r.model_id.clone()),
-            port: st.running.as_ref().map(|r| r.port),
             cpu_fallback: st.running.as_ref().is_some_and(|r| r.cpu_fallback),
             in_flight: self.in_flight.load(Ordering::Acquire),
-            idle_secs,
             idle_unload_secs: st.idle_unload_secs,
             last_error: st.last_error.clone(),
         }
@@ -955,7 +943,7 @@ impl Drop for LocalLlmSupervisor {
 }
 
 /// Process-wide singleton supervisor for the managed `llama-server.exe` child process.
-pub fn supervisor() -> &'static LocalLlmSupervisor {
+pub(crate) fn supervisor() -> &'static LocalLlmSupervisor {
     static SUPERVISOR: OnceLock<LocalLlmSupervisor> = OnceLock::new();
     SUPERVISOR.get_or_init(LocalLlmSupervisor::new)
 }

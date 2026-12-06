@@ -2777,7 +2777,7 @@ fn render_history_entry_card(
                         .position(|r| crate::app_tone::same_app_rule(&r.app, app));
                     let explicit_tone = rule_idx.map(|i| view.settings.app_tone_rules[i].tone);
                     let current_label = match explicit_tone {
-                        Some(t) => super::tone_preset_ui_label(t),
+                        Some(t) => t.ui_label(),
                         None => "Auto",
                     };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2821,7 +2821,7 @@ fn render_history_entry_card(
                                         crate::app_tone::TonePreset::Technical,
                                         crate::app_tone::TonePreset::Default,
                                     ] {
-                                        let lbl = super::tone_preset_ui_label(preset);
+                                        let lbl = preset.ui_label();
                                         let active = explicit_tone == Some(preset);
                                         if ui.selectable_label(active, lbl).clicked() && !active {
                                             actions.push(UiAction::AddAppToneRule {

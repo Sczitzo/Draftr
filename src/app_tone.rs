@@ -43,6 +43,13 @@ impl TonePreset {
         }
     }
 
+    pub fn ui_label(self) -> &'static str {
+        match self {
+            TonePreset::Default => "Neutral",
+            other => other.label(),
+        }
+    }
+
     pub fn from_id(id: &str) -> Option<Self> {
         match id.trim().to_ascii_lowercase().as_str() {
             "default" => Some(TonePreset::Default),
@@ -157,34 +164,13 @@ pub fn is_browser_app(app_name: &str) -> bool {
     )
 }
 
-fn is_alnum_ascii(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-}
-
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Checks whether `needle` appears in `haystack` bounded on both sides by start/end
-/// or non-alphanumeric ASCII characters.
-fn contains_bounded_phrase(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = haystack[offset..].find(needle) {
-        let start = offset + pos;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_alnum_ascii(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_alnum_ascii(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-/// Like [`contains_bounded_phrase`], but also treats `_` as a word character so
-/// identifiers/filenames like `gmail_client.rs` or `slack_notes.docx` do not match.
+/// or non-word characters (treating `_` as a word character so identifiers/filenames
+/// like `gmail_client.rs` or `slack_notes.docx` do not match).
 fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let mut offset = 0;
@@ -383,7 +369,7 @@ fn matches_chat_app(norm: &str) -> bool {
 }
 
 fn matches_email_or_docs_app(norm: &str) -> bool {
-    if contains_bounded_phrase(norm, "google docs") || norm.contains("googledocs") {
+    if contains_word_phrase(norm, "google docs") || norm.contains("googledocs") {
         return true;
     }
     const BRAND_SUBSTR: &[&str] = &["outlook", "thunderbird", "gmail", "notion", "obsidian"];

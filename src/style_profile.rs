@@ -110,16 +110,6 @@ impl StyleLevel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::VeryCasual => "Very Casual",
-            Self::Casual => "Casual",
-            Self::Neutral => "Neutral",
-            Self::Formal => "Formal",
-            Self::Excited => "Excited",
-        }
-    }
-
-    pub fn display_label(self) -> &'static str {
-        match self {
             Self::VeryCasual => "Very casual",
             Self::Casual => "Casual",
             Self::Neutral => "Neutral",
@@ -1181,7 +1171,7 @@ mod tests {
             "Excited prompt block must not instruct omitting trailing period: {block}"
         );
 
-        // 4. level_preset, short_label, and display_label match spec
+        // 4. level_preset, short_label, and label match spec
         assert_eq!(level_preset(StyleLevel::VeryCasual), (true, true, true));
         assert_eq!(level_preset(StyleLevel::Casual), (false, true, true));
         assert_eq!(level_preset(StyleLevel::Neutral), (false, false, true));
@@ -1194,11 +1184,11 @@ mod tests {
         assert_eq!(StyleCategory::CodeAndTechnical.short_label(), "Code");
         assert_eq!(StyleCategory::Other.short_label(), "Other");
 
-        assert_eq!(StyleLevel::VeryCasual.display_label(), "Very casual");
-        assert_eq!(StyleLevel::Casual.display_label(), "Casual");
-        assert_eq!(StyleLevel::Neutral.display_label(), "Neutral");
-        assert_eq!(StyleLevel::Formal.display_label(), "Formal");
-        assert_eq!(StyleLevel::Excited.display_label(), "Excited");
+        assert_eq!(StyleLevel::VeryCasual.label(), "Very casual");
+        assert_eq!(StyleLevel::Casual.label(), "Casual");
+        assert_eq!(StyleLevel::Neutral.label(), "Neutral");
+        assert_eq!(StyleLevel::Formal.label(), "Formal");
+        assert_eq!(StyleLevel::Excited.label(), "Excited");
     }
 
     #[test]

@@ -304,13 +304,6 @@ pub enum ToneRuleSource {
     History,
 }
 
-pub fn tone_preset_ui_label(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "Neutral",
-        other => other.label(),
-    }
-}
-
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct StyleUiState {
@@ -718,10 +711,8 @@ impl Default for TestUiStores {
                 runtime_installed: false,
                 running: false,
                 model_id: None,
-                port: None,
                 cpu_fallback: false,
                 in_flight: 0,
-                idle_secs: 0,
                 idle_unload_secs: crate::local_llm::DEFAULT_IDLE_UNLOAD_SECS,
                 last_error: None,
             },
