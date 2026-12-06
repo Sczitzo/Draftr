@@ -33,7 +33,6 @@ pub enum Action {
 }
 
 /// A single missed-delivery or retained recovery entry displayed in the stacked Lantern card.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryItem {
     pub id: u64,
@@ -42,7 +41,6 @@ pub struct RecoveryItem {
 }
 
 /// Per-item action emitted by [`State::draw_recovery_stack`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RecoveryAction {
     #[default]
@@ -54,13 +52,13 @@ pub enum RecoveryAction {
 }
 
 /// Bounded LIFO stack holding up to [`MAX_RECOVERY_STACK`] (3) missed-delivery recovery items.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryStack {
     items: Vec<RecoveryItem>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl RecoveryStack {
     pub fn new() -> Self {
         Self::default()
@@ -93,18 +91,62 @@ impl RecoveryStack {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-
-    pub fn get(&self, id: u64) -> Option<&RecoveryItem> {
-        self.items.iter().find(|item| item.id == id)
-    }
 }
 
 /// Stacked recovery card view passed to [`State::draw_recovery_stack`].
-#[allow(dead_code)]
 pub struct RecoveryCard<'a> {
     pub generation: u64,
     pub items: &'a [RecoveryItem],
     pub show_lab_action: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LanternPalette {
+    bg: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    chip_bg: Color32,
+}
+
+impl LanternPalette {
+    const fn new(high_contrast: bool) -> Self {
+        if high_contrast {
+            Self {
+                bg: Color32::from_rgb(10, 10, 14),
+                border: Color32::from_rgb(235, 235, 245),
+                text: Color32::from_rgb(255, 255, 255),
+                muted: Color32::from_rgb(215, 222, 235),
+                accent: Color32::from_rgb(255, 214, 70),
+                chip_bg: Color32::from_rgb(28, 28, 36),
+            }
+        } else {
+            Self {
+                bg: BG,
+                border: BORDER,
+                text: TEXT,
+                muted: MUTED,
+                accent: ACCENT,
+                chip_bg: Color32::from_rgb(64, 58, 52),
+            }
+        }
+    }
+
+    fn voice_palette(self, high_contrast: bool) -> VoicePalette {
+        if high_contrast {
+            VoicePalette {
+                tile_bg: self.bg,
+                well_bg: Color32::from_rgb(6, 6, 9),
+                grid: Color32::from_rgba_unmultiplied(235, 235, 245, 45),
+                border: self.border,
+                accent: self.accent,
+                secondary: self.text,
+            }
+        } else {
+            VoicePalette::for_lantern()
+        }
+    }
 }
 
 pub struct Card<'a> {
@@ -129,6 +171,8 @@ pub struct State {
     style: LanternStyle,
     anim: VoiceAnimState,
     animated: bool,
+    high_contrast: bool,
+    hovered: bool,
     exclude_from_capture: bool,
     demo_mode: bool,
     #[cfg(windows)]
@@ -146,6 +190,16 @@ impl State {
             self.style = style;
             self.anim.reset();
         }
+    }
+
+    /// Toggles the high-contrast Lantern palette to align with the High Contrast app theme.
+    pub fn set_high_contrast(&mut self, high_contrast: bool) {
+        self.high_contrast = high_contrast;
+    }
+
+    /// Returns true while the desktop cursor is positioned inside the floating Lantern window.
+    pub fn is_hovered(&self) -> bool {
+        self.hovered
     }
 
     /// Toggles `WDA_EXCLUDEFROMCAPTURE` on the Lantern window (bypassed automatically in demo/screenshot mode).
@@ -190,11 +244,13 @@ impl State {
             self.window_seq
         };
         let style = self.style;
+        let high_contrast = self.high_contrast;
         let exclude_from_capture = self.exclude_from_capture;
         let demo_mode = self.demo_mode;
         *self = Self {
             window_seq,
             style,
+            high_contrast,
             exclude_from_capture,
             demo_mode,
             ..Self::default()
@@ -204,6 +260,8 @@ impl State {
     pub fn update(&mut self, card: &Card<'_>, t: f64, level: f32, animated: bool) {
         if self.generation != Some(card.generation) {
             let style = self.style;
+            let high_contrast = self.high_contrast;
+            let hovered = self.hovered;
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
             #[cfg(windows)]
@@ -212,6 +270,8 @@ impl State {
                 generation: Some(card.generation),
                 window_seq: self.window_seq,
                 style,
+                high_contrast,
+                hovered,
                 exclude_from_capture,
                 demo_mode,
                 #[cfg(windows)]
@@ -274,17 +334,18 @@ impl State {
 
     pub fn draw(&self, ctx: &egui::Context, card: &Card<'_>, t: f64, demo: bool) -> Action {
         let mut action = Action::None;
+        let pal = LanternPalette::new(self.high_contrast);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let rect = ui.max_rect().shrink(1.0);
             let painter = ui.painter().clone();
             let dent = if demo || card.recovery { None } else { self.avoid.active_dent(rect) };
-            let contour = draw_card_surface(&painter, rect, dent);
+            let contour = draw_card_surface(&painter, rect, dent, &pal);
 
             let header = if card.recording { HEADER } else { 0.0 };
             let footer_top = rect.bottom() - FOOTER;
             if card.recording {
                 let center = rect.left_top() + vec2(14.0 + 42.0, 6.0 + 42.0);
-                let pal = VoicePalette::for_lantern();
+                let voice_pal = pal.voice_palette(self.high_contrast);
                 self.anim.draw(
                     &painter,
                     center,
@@ -293,18 +354,23 @@ impl State {
                     self.energy,
                     t as f32,
                     self.animated,
-                    &pal,
+                    &voice_pal,
                 );
                 let x = center.x + 54.0;
-                painter.text(pos2(x, center.y - 6.0), Align2::LEFT_BOTTOM, "Listening", FontId::new(16.0, FontFamily::Name("humanist".into())), TEXT);
-                painter.text(pos2(x, center.y - 2.0), Align2::LEFT_TOP, card.caption, FontId::proportional(13.0), MUTED);
+                let status_heading = if card.status.is_empty() {
+                    "Listening"
+                } else {
+                    card.status
+                };
+                painter.text(pos2(x, center.y - 6.0), Align2::LEFT_BOTTOM, status_heading, FontId::new(16.0, FontFamily::Name("humanist".into())), pal.text);
+                painter.text(pos2(x, center.y - 2.0), Align2::LEFT_TOP, card.caption, FontId::proportional(13.0), pal.muted);
             }
             if !card.text.is_empty() && footer_top > rect.top() + header + 10.0 {
                 let x_range = contour
                     .as_deref()
                     .and_then(|pts| horizontal_span_at_y(pts, footer_top))
                     .unwrap_or_else(|| rect.x_range());
-                painter.hline(x_range, footer_top, Stroke::new(1.0_f32, BORDER));
+                painter.hline(x_range, footer_top, Stroke::new(1.0_f32, pal.border));
                 let body = Rect::from_min_max(rect.left_top() + vec2(16.0, header + 6.0), pos2(rect.right() - 16.0, footer_top - 8.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                     ui.set_clip_rect(body);
@@ -317,16 +383,22 @@ impl State {
                         .stick_to_bottom(!card.recovery)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(card.text).font(transcript_font()).color(TEXT)).wrap().selectable(false));
+                            ui.add(egui::Label::new(egui::RichText::new(card.text).font(transcript_font()).color(pal.text)).wrap().selectable(false));
                         });
                 });
             }
 
             let footer_y = rect.bottom() - 24.0;
             if card.recording {
-                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Draftr", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
+                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Draftr", FontId::new(13.0, FontFamily::Name("humanist".into())), pal.muted);
                 let button_rect = cancel_button_rect(rect);
-                let button = ui.put(button_rect, egui::Button::new(egui::RichText::new("Cancel").size(13.0).color(TEXT)).frame(false));
+                if ui.rect_contains_pointer(button_rect) {
+                    painter.rect_filled(button_rect, 7.0, pal.chip_bg);
+                }
+                let button = ui
+                    .put(button_rect, egui::Button::new(egui::RichText::new("Cancel").size(13.0).color(pal.text)).frame(false))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Cancel recording (Esc)");
                 if !demo {
                     let (pressed_here, released) = ui.input(|i| {
                         let pressed = i.events.iter().any(|event| matches!(event,
@@ -352,13 +424,23 @@ impl State {
                 } else {
                     "Kept · Ready to copy"
                 };
-                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, footer_label, FontId::proportional(12.5), ACCENT);
                 let dismiss_rect = Rect::from_min_size(pos2(rect.right() - 36.0, footer_y - 13.0), vec2(26.0, 26.0));
                 let lab_rect = card.show_lab_action.then(|| {
                     Rect::from_min_size(pos2(dismiss_rect.left() - 62.0, footer_y - 13.0), vec2(58.0, 26.0))
                 });
                 let copy_anchor_left = lab_rect.map_or(dismiss_rect.left(), |r| r.left());
                 let copy_rect = Rect::from_min_size(pos2(copy_anchor_left - 58.0, footer_y - 13.0), vec2(54.0, 26.0));
+                let label_clip = Rect::from_min_max(
+                    pos2(rect.left() + 14.0, footer_top),
+                    pos2((copy_rect.left() - 6.0).max(rect.left() + 14.0), rect.bottom()),
+                );
+                painter.with_clip_rect(label_clip).text(
+                    pos2(rect.left() + 14.0, footer_y),
+                    Align2::LEFT_CENTER,
+                    footer_label,
+                    FontId::proportional(12.5),
+                    pal.accent,
+                );
                 let copy_tip = if card.status == "Screen Assistant" {
                     "Copy answer to clipboard"
                 } else {
@@ -372,8 +454,8 @@ impl State {
                 let copy_btn = ui
                     .put(
                         copy_rect,
-                        egui::Button::new(egui::RichText::new("Copy").size(12.5).strong().color(BG))
-                            .fill(ACCENT)
+                        egui::Button::new(egui::RichText::new("Copy").size(12.5).strong().color(pal.bg))
+                            .fill(pal.accent)
                             .corner_radius(egui::CornerRadius::same(7)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -381,22 +463,29 @@ impl State {
                 let lab_btn = lab_rect.map(|rect| {
                     ui.put(
                         rect,
-                        egui::Button::new(egui::RichText::new("to Lab").size(12.0).color(TEXT))
-                            .fill(Color32::from_rgb(64, 58, 52))
-                            .stroke(Stroke::new(1.0_f32, BORDER))
+                        egui::Button::new(egui::RichText::new("to Lab").size(12.0).color(pal.text))
+                            .fill(pal.chip_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
                             .corner_radius(egui::CornerRadius::same(7)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Open in Prompt Lab")
                 });
                 let dismiss_btn = ui
-                    .put(
-                        dismiss_rect,
-                        egui::Button::new(egui::RichText::new("×").size(14.0).strong().color(MUTED))
-                            .frame(false),
-                    )
+                    .allocate_rect(dismiss_rect, egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(dismiss_tip);
+                let c = dismiss_rect.center();
+                let d = 4.0_f32;
+                let cross_color = if dismiss_btn.hovered() { pal.text } else { pal.muted };
+                painter.line_segment(
+                    [pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)],
+                    Stroke::new(1.5_f32, cross_color),
+                );
+                painter.line_segment(
+                    [pos2(c.x + d, c.y - d), pos2(c.x - d, c.y + d)],
+                    Stroke::new(1.5_f32, cross_color),
+                );
                 if copy_btn.clicked() {
                     action = Action::Copy;
                 } else if lab_btn.as_ref().is_some_and(egui::Response::clicked) {
@@ -405,15 +494,34 @@ impl State {
                     action = Action::Dismiss;
                 }
             } else {
-                painter.text(pos2(rect.left() + 14.0, footer_y), Align2::LEFT_CENTER, "Draftr", FontId::new(13.0, FontFamily::Name("humanist".into())), MUTED);
-                painter.text(pos2(rect.right() - 14.0, footer_y), Align2::RIGHT_CENTER, card.status, FontId::proportional(13.0), MUTED);
+                let draftr_clip = Rect::from_min_max(
+                    pos2(rect.left() + 14.0, footer_top),
+                    pos2((rect.left() + 90.0).min(rect.right()), rect.bottom()),
+                );
+                painter.with_clip_rect(draftr_clip).text(
+                    pos2(rect.left() + 14.0, footer_y),
+                    Align2::LEFT_CENTER,
+                    "Draftr",
+                    FontId::new(13.0, FontFamily::Name("humanist".into())),
+                    pal.muted,
+                );
+                let status_clip = Rect::from_min_max(
+                    pos2((rect.left() + 94.0).min(rect.right() - 14.0), footer_top),
+                    pos2(rect.right() - 14.0, rect.bottom()),
+                );
+                painter.with_clip_rect(status_clip).text(
+                    pos2(rect.right() - 14.0, footer_y),
+                    Align2::RIGHT_CENTER,
+                    card.status,
+                    FontId::proportional(13.0),
+                    pal.muted,
+                );
             }
         });
         action
     }
 
     /// Computes the logical card size for up to [`MAX_RECOVERY_STACK`] (3) stacked recovery items.
-    #[allow(dead_code)]
     pub fn size_recovery_stack(
         &mut self,
         ctx: &egui::Context,
@@ -450,7 +558,6 @@ impl State {
 
     /// Renders up to [`MAX_RECOVERY_STACK`] (3) stacked missed-delivery recovery items with
     /// per-item Copy, To Lab, and Dismiss controls (non-dodging for reliable clicking).
-    #[allow(dead_code)]
     pub fn draw_recovery_stack(
         &self,
         ctx: &egui::Context,
@@ -458,12 +565,13 @@ impl State {
         demo: bool,
     ) -> RecoveryAction {
         let mut action = RecoveryAction::None;
+        let pal = LanternPalette::new(self.high_contrast);
         let visible = &card.items[..card.items.len().min(MAX_RECOVERY_STACK)];
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let rect = ui.max_rect().shrink(1.0);
             let painter = ui.painter().clone();
             // Recovery cards never dent or dodge clicks.
-            let _ = draw_card_surface(&painter, rect, None);
+            let _ = draw_card_surface(&painter, rect, None, &pal);
 
             if visible.is_empty() {
                 return;
@@ -477,7 +585,7 @@ impl State {
                     Align2::LEFT_CENTER,
                     format!("Kept · {} items", visible.len()),
                     FontId::proportional(12.5),
-                    ACCENT,
+                    pal.accent,
                 );
                 let clear_rect = Rect::from_min_size(
                     pos2(rect.right() - 74.0, header_mid - 11.0),
@@ -486,7 +594,7 @@ impl State {
                 let clear_btn = ui
                     .put(
                         clear_rect,
-                        egui::Button::new(egui::RichText::new("Clear all").size(11.5).color(MUTED))
+                        egui::Button::new(egui::RichText::new("Clear all").size(11.5).color(pal.muted))
                             .frame(false),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -495,7 +603,7 @@ impl State {
                     action = RecoveryAction::DismissAll;
                 }
                 cursor_y += STACK_HEADER;
-                painter.hline(rect.x_range(), cursor_y, Stroke::new(1.0_f32, BORDER));
+                painter.hline(rect.x_range(), cursor_y, Stroke::new(1.0_f32, pal.border));
             } else {
                 cursor_y += 6.0;
             }
@@ -515,7 +623,7 @@ impl State {
                     painter.hline(
                         egui::Rangef::new(rect.left() + 10.0, rect.right() - 10.0),
                         row_top,
-                        Stroke::new(1.0_f32, BORDER),
+                        Stroke::new(1.0_f32, pal.border),
                     );
                 }
 
@@ -538,7 +646,7 @@ impl State {
                                 egui::Label::new(
                                     egui::RichText::new(&item.text)
                                         .font(transcript_font())
-                                        .color(TEXT),
+                                        .color(pal.text),
                                 )
                                 .wrap()
                                 .selectable(false),
@@ -574,7 +682,7 @@ impl State {
                     Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(11.5),
-                    if visible.len() == 1 { ACCENT } else { MUTED },
+                    if visible.len() == 1 { pal.accent } else { pal.muted },
                 );
 
                 ui.push_id(item.id, |ui| {
@@ -582,9 +690,9 @@ impl State {
                         .put(
                             copy_rect,
                             egui::Button::new(
-                                egui::RichText::new("Copy").size(12.0).strong().color(BG),
+                                egui::RichText::new("Copy").size(12.0).strong().color(pal.bg),
                             )
-                            .fill(ACCENT)
+                            .fill(pal.accent)
                             .corner_radius(egui::CornerRadius::same(7)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -593,10 +701,10 @@ impl State {
                         ui.put(
                             rect,
                             egui::Button::new(
-                                egui::RichText::new("to Lab").size(11.5).color(TEXT),
+                                egui::RichText::new("to Lab").size(11.5).color(pal.text),
                             )
-                            .fill(Color32::from_rgb(64, 58, 52))
-                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .fill(pal.chip_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
                             .corner_radius(egui::CornerRadius::same(7)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -608,7 +716,7 @@ impl State {
                         .on_hover_text("Dismiss recovery item");
                     let c = dismiss_rect.center();
                     let d = 4.0_f32;
-                    let cross_color = if dismiss_resp.hovered() { TEXT } else { MUTED };
+                    let cross_color = if dismiss_resp.hovered() { pal.text } else { pal.muted };
                     painter.line_segment(
                         [pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)],
                         Stroke::new(1.5_f32, cross_color),
@@ -647,7 +755,7 @@ impl State {
     ) -> bool {
         #[cfg(windows)]
         {
-            if let Some(hwnd) = protected_window_with_avoidance(
+            if let Some((hwnd, hovered)) = protected_window_with_avoidance(
                 _title,
                 _anchor,
                 _scale,
@@ -658,6 +766,7 @@ impl State {
                 _animated,
                 _pointer_down,
             ) {
+                self.hovered = hovered;
                 self.shadow.update(hwnd);
                 let want_exclude = self.effective_exclude_from_capture();
                 let shadow_hwnd = self.shadow.hwnd as isize;
@@ -685,10 +794,12 @@ impl State {
                 }
                 return true;
             }
+            self.hovered = false;
             self.applied_capture_exclusion = None;
             self.last_excluded_shadow_hwnd = 0;
             self.shadow = native_shadow::Shadow::default();
         }
+        self.hovered = false;
         false
     }
 }
@@ -1224,28 +1335,33 @@ fn rounded_rect_sdf(rect: Rect, radius: f32, p: Pos2) -> (f32, Pos2, Vec2) {
     }
 }
 
-fn draw_card_surface(painter: &egui::Painter, rect: Rect, dent: Option<EdgeDent>) -> Option<Vec<Pos2>> {
+fn draw_card_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    dent: Option<EdgeDent>,
+    pal: &LanternPalette,
+) -> Option<Vec<Pos2>> {
     let Some(dent) = dent else {
-        painter.rect_filled(rect, CARD_RADIUS, BG);
-        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        painter.rect_filled(rect, CARD_RADIUS, pal.bg);
+        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
         return None;
     };
     let points = deformed_rounded_rect_points(rect, CARD_RADIUS, dent);
     let triangles = triangulate_simple_polygon(&points);
     if points.len() < 3 || triangles.is_empty() {
-        painter.rect_filled(rect, CARD_RADIUS, BG);
-        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        painter.rect_filled(rect, CARD_RADIUS, pal.bg);
+        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
         return None;
     }
     let mut mesh = egui::Mesh::default();
     for &pt in &points {
-        mesh.colored_vertex(pt, BG);
+        mesh.colored_vertex(pt, pal.bg);
     }
     for [a, b, c] in triangles {
         mesh.add_triangle(a, b, c);
     }
     painter.add(egui::Shape::mesh(mesh));
-    painter.add(egui::Shape::closed_line(points.clone(), Stroke::new(1.0_f32, BORDER)));
+    painter.add(egui::Shape::closed_line(points.clone(), Stroke::new(1.0_f32, pal.border)));
     Some(points)
 }
 
@@ -1550,6 +1666,7 @@ fn protected_window(
 ) -> Option<windows_sys::Win32::Foundation::HWND> {
     let mut avoid = Avoidance::default();
     protected_window_with_avoidance(title, anchor, scale, &mut avoid, false, false, 0.0, false, false)
+        .map(|(hwnd, _)| hwnd)
 }
 
 #[cfg(windows)]
@@ -1564,7 +1681,7 @@ fn protected_window_with_avoidance(
     t: f64,
     animated: bool,
     pointer_down: bool,
-) -> Option<windows_sys::Win32::Foundation::HWND> {
+) -> Option<(windows_sys::Win32::Foundation::HWND, bool)> {
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::Threading::GetCurrentThreadId,
@@ -1637,9 +1754,10 @@ fn protected_window_with_avoidance(
             pos2(work.right as f32 / scale, work.bottom as f32 / scale),
         );
         let card_logical = vec2(width as f32 / scale, height as f32 / scale);
+        let mut pt = POINT { x: 0, y: 0 };
+        let cursor_physical = (GetCursorPos(&mut pt) != 0).then_some(pt);
         let cursor_logical = if t > 0.0 {
-            let mut pt = POINT { x: 0, y: 0 };
-            (GetCursorPos(&mut pt) != 0).then(|| pos2(pt.x as f32 / scale, pt.y as f32 / scale))
+            cursor_physical.map(|pt| pos2(pt.x as f32 / scale, pt.y as f32 / scale))
         } else {
             None
         };
@@ -1667,7 +1785,10 @@ fn protected_window_with_avoidance(
                 return None;
             }
         }
-        Some(hwnd)
+        let hovered = cursor_physical.is_some_and(|p| {
+            p.x >= x && p.x < x + width && p.y >= y && p.y < y + height
+        });
+        Some((hwnd, hovered))
     }
 }
 
@@ -2909,5 +3030,30 @@ mod tests {
         assert_eq!(click_stack(old_copy_x, row_footer_y(0), &mut saw_stack_to_lab), RecoveryAction::None);
         assert_eq!(click_stack(dismiss_x, row_footer_y(1), &mut saw_stack_to_lab), RecoveryAction::Dismiss(20));
         assert!(!saw_stack_to_lab, "draw_recovery_stack must omit 'to Lab' when show_lab_action is false");
+    }
+
+    #[test]
+    fn high_contrast_lantern_palette_meets_wcag_aa_contrast() {
+        fn luminance(c: Color32) -> f64 {
+            fn lin(v: u8) -> f64 {
+                let s = v as f64 / 255.0;
+                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            }
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (l1, l2) = (luminance(a), luminance(b));
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+
+        let pal = LanternPalette::new(true);
+        assert!(contrast(pal.text, pal.bg) >= 7.0);
+        assert!(contrast(pal.muted, pal.bg) >= 7.0);
+        assert!(contrast(pal.accent, pal.bg) >= 7.0);
+        assert!(contrast(pal.bg, pal.accent) >= 7.0);
+        assert!(contrast(pal.text, pal.chip_bg) >= 7.0);
+        let voice = pal.voice_palette(true);
+        assert!(contrast(voice.secondary, voice.tile_bg) >= 7.0);
+        assert!(contrast(voice.accent, voice.well_bg) >= 7.0);
     }
 }

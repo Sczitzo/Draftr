@@ -447,6 +447,7 @@ pub struct Core {
     transform_state: Mutex<TransformRunState>,
     meeting_qa_state: Mutex<MeetingQaState>,
     stacked_queue: Arc<OrderedDeliveryQueue<QueuedDelivery>>,
+    controller_working: AtomicBool,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
@@ -543,6 +544,7 @@ impl Core {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
+            controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -662,6 +664,8 @@ impl Core {
     pub(crate) fn can_reload_engine(&self) -> bool {
         !self.engine_loading.load(Ordering::Acquire)
             && self.phase() == Phase::Idle
+            && !self.controller_working.load(Ordering::Acquire)
+            && self.stacked_queue.in_flight() == 0
             && !self.meeting_active()
             && !self.file_import_active()
             && !self.benchmark_active.load(Ordering::Acquire)
@@ -677,6 +681,8 @@ impl Core {
         }
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.phase() != Phase::Idle
+            || self.controller_working.load(Ordering::SeqCst)
+            || self.stacked_queue.in_flight() > 0
             || self.meeting_active()
             || self.file_import_active()
             || self.benchmark_active.load(Ordering::Acquire)
@@ -1431,6 +1437,17 @@ impl Core {
     #[allow(dead_code)]
     pub fn stacked_in_flight(&self) -> usize {
         self.stacked_queue.in_flight()
+    }
+
+    pub fn can_accept_stacked_start(&self) -> bool {
+        if self.preview
+            || self.controller_working.load(Ordering::Acquire)
+            || self.stacked_queue.in_flight() == 0
+        {
+            return false;
+        }
+        let sh = self.shared.lock().unwrap();
+        sh.phase == Phase::Working && !sh.captured_in_app
     }
 }
 
@@ -3018,7 +3035,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let allow_stacked_start =
                     phase == Phase::Working
                         && !target.is_some_and(Target::is_ours)
-                        && core.settings.lock().unwrap().stacked_messages;
+                        && core.settings.lock().unwrap().stacked_messages
+                        && core.can_accept_stacked_start();
                 if (phase != Phase::Idle && !allow_stacked_start)
                     || core.capture_paused.load(Ordering::Acquire)
                     || core.draft_delivery_pending.load(Ordering::Acquire)
@@ -3434,6 +3452,25 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if core.phase() != Phase::Recording {
                     continue;
                 }
+                struct ControllerWorkingGuard<'a>(&'a Core);
+                impl Drop for ControllerWorkingGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.controller_working.store(false, Ordering::SeqCst);
+                        let mut sh = self.0.shared.lock().unwrap();
+                        if sh.phase == Phase::Working
+                            && !sh.captured_in_app
+                            && self.0.stacked_queue.in_flight() == 0
+                        {
+                            sh.live_text.clear();
+                            sh.phase = Phase::Idle;
+                            sh.started = None;
+                            drop(sh);
+                            self.0.repaint();
+                        }
+                    }
+                }
+                core.controller_working.store(true, Ordering::SeqCst);
+                let _cw_guard = ControllerWorkingGuard(&core);
                 let (held, target, gen, capture) = {
                     let mut state = core.shared.lock().unwrap();
                     let held = state.started.map(|started| started.elapsed()).unwrap_or_default();
@@ -3450,9 +3487,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 };
                 core.repaint();
                 let samples = recorder.stop();
-                let (auto_resume, stacked_messages, snippets_for_clip) = {
+                let (auto_resume, stacked_messages) = {
                     let s = core.settings.lock().unwrap();
-                    (s.auto_resume_media, s.stacked_messages, s.snippets.clone())
+                    (s.auto_resume_media, s.stacked_messages)
                 };
                 core.media_duck.resume(gen, auto_resume);
                 core.cue(Cue::Stop);
@@ -3471,7 +3508,6 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 } else if stacked_messages && !core.preview && !capture.in_app && !target.is_some_and(Target::is_ours) {
                     let clip_seq = recording_clipboard.take();
-                    let clip_text = read_clipboard_text_for_snippets(&snippets_for_clip);
                     let seq = core.stacked_queue.enqueue();
                     let worker_core = core.clone();
                     let spawn_res = std::thread::Builder::new()
@@ -3483,15 +3519,14 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 completed: bool,
                             }
                             impl StackedSeqGuard {
-                                fn finish(mut self, payload: Option<QueuedDelivery>) {
-                                    self.completed = true;
-                                    let c = &self.core;
+                                fn complete(c: &Core, seq: u64, payload: Option<QueuedDelivery>) {
                                     let remaining = c.stacked_queue.complete_and_drain(
-                                        self.seq,
+                                        seq,
                                         payload,
                                         |_delivered_seq, job| deliver_queued_dictation(c, job),
                                     );
-                                    if remaining == 0 {
+                                    std::sync::atomic::fence(Ordering::SeqCst);
+                                    if remaining == 0 && !c.controller_working.load(Ordering::SeqCst) {
                                         let mut sh = c.shared.lock().unwrap();
                                         if sh.phase == Phase::Working
                                             && !sh.captured_in_app
@@ -3505,29 +3540,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         }
                                     }
                                 }
+
+                                fn finish(mut self, payload: Option<QueuedDelivery>) {
+                                    self.completed = true;
+                                    Self::complete(&self.core, self.seq, payload);
+                                }
                             }
                             impl Drop for StackedSeqGuard {
                                 fn drop(&mut self) {
                                     if !self.completed {
-                                        let c = &self.core;
-                                        let remaining = c.stacked_queue.complete_and_drain(
-                                            self.seq,
-                                            None,
-                                            |_delivered_seq, job| deliver_queued_dictation(c, job),
-                                        );
-                                        if remaining == 0 {
-                                            let mut sh = c.shared.lock().unwrap();
-                                            if sh.phase == Phase::Working
-                                                && !sh.captured_in_app
-                                                && c.stacked_queue.in_flight() == 0
-                                            {
-                                                sh.live_text.clear();
-                                                sh.phase = Phase::Idle;
-                                                sh.started = None;
-                                                drop(sh);
-                                                c.repaint();
-                                            }
-                                        }
+                                        Self::complete(&self.core, self.seq, None);
                                     }
                                 }
                             }
@@ -3543,7 +3565,6 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 held,
                                 target,
                                 clip_seq,
-                                clip_text,
                                 capture,
                             );
                             guard.finish(delivery);
@@ -4790,32 +4811,30 @@ fn run_transform_resolved(
     crate::transforms::run_tier0_fallback(recipe, input, vocab)
 }
 
-fn read_clipboard_text_for_snippets(snippets: &[crate::snippets::Snippet]) -> Option<String> {
-    if !snippets
-        .iter()
-        .any(|sn| sn.enabled && sn.expansion.contains("{{clipboard}}"))
+fn expand_with_lazy_clipboard(
+    text: &str,
+    snippets: &[crate::snippets::Snippet],
+    snippet_ctx: Option<&crate::snippets::SnippetContext>,
+    fetched_clip: &mut bool,
+    loaded_clip: &mut Option<String>,
+    fetch_clipboard: &mut impl FnMut() -> Option<String>,
+) -> crate::snippets::SnippetExpandResult {
+    let Some(ctx) = snippet_ctx else {
+        return crate::snippets::expand_with_stats(text, snippets, None);
+    };
+    if ctx.clipboard.is_none()
+        && !*fetched_clip
+        && crate::snippets::text_may_trigger_clipboard_snippet(text, snippets)
     {
-        return None;
+        *fetched_clip = true;
+        *loaded_clip = fetch_clipboard();
     }
-    #[cfg(windows)]
-    {
-        let _clip = clipboard_win::Clipboard::new_attempts(2).ok()?;
-        let mut bytes = Vec::new();
-        clipboard_win::raw::get_string(&mut bytes).ok()?;
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if text.len() > 16 * 1024 {
-            let mut end = 16 * 1024;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
-        Some(text)
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    let step_ctx = loaded_clip.as_ref().map(|clip| crate::snippets::SnippetContext {
+        clipboard: Some(clip.clone()),
+        app_name: ctx.app_name.clone(),
+        now_local: ctx.now_local,
+    });
+    crate::snippets::expand_with_stats(text, snippets, Some(step_ctx.as_ref().unwrap_or(ctx)))
 }
 
 fn merge_effective_vocab(base_vocab: &str, dict_entries: &[crate::dictionary::DictionaryEntry]) -> String {
@@ -4858,6 +4877,7 @@ fn resolve_style_prompt_block(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn run_dictation_pipeline(
     settings: &Settings,
@@ -4875,9 +4895,55 @@ fn run_dictation_pipeline(
     clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
     run_auto_transform: impl FnOnce(&crate::transforms::TransformRecipe, &str, &str) -> crate::transforms::TransformResult,
 ) -> PipelineOutcome {
+    run_dictation_pipeline_with(
+        settings,
+        raw,
+        tone,
+        app_name,
+        browser_title,
+        to_workspace,
+        dict_entries,
+        style_store,
+        transform_store,
+        vibe_index,
+        snippet_ctx,
+        || None,
+        precleaned,
+        clean,
+        run_auto_transform,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dictation_pipeline_with(
+    settings: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    app_name: Option<&str>,
+    browser_title: Option<&str>,
+    to_workspace: bool,
+    dict_entries: &[crate::dictionary::DictionaryEntry],
+    style_store: Option<&crate::style_profile::StyleProfileStore>,
+    transform_store: Option<&crate::transforms::TransformStore>,
+    vibe_index: Option<&crate::vibe_code::WorkspaceCodeIndex>,
+    snippet_ctx: Option<&crate::snippets::SnippetContext>,
+    mut fetch_clipboard: impl FnMut() -> Option<String>,
+    precleaned: Option<(String, String)>,
+    clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
+    run_auto_transform: impl FnOnce(&crate::transforms::TransformRecipe, &str, &str) -> crate::transforms::TransformResult,
+) -> PipelineOutcome {
+    let mut fetched_clip = false;
+    let mut loaded_clip: Option<String> = None;
     // 1. Standalone snippet fast-path (supports dynamic variables + RichHtml + use_count).
     if !settings.snippets.is_empty() {
-        let standalone_res = crate::snippets::expand_with_stats(raw, &settings.snippets, snippet_ctx);
+        let standalone_res = expand_with_lazy_clipboard(
+            raw,
+            &settings.snippets,
+            snippet_ctx,
+            &mut fetched_clip,
+            &mut loaded_clip,
+            &mut fetch_clipboard,
+        );
         if standalone_res.standalone {
             return PipelineOutcome::Deliver {
                 cleaned: standalone_res.text,
@@ -5083,8 +5149,14 @@ fn run_dictation_pipeline(
     let mut rich_html: Option<String> = None;
     let mut matched_snippet_indices: Vec<usize> = Vec::new();
     if !settings.snippets.is_empty() {
-        let snip_res =
-            crate::snippets::expand_with_stats(&current_text, &settings.snippets, snippet_ctx);
+        let snip_res = expand_with_lazy_clipboard(
+            &current_text,
+            &settings.snippets,
+            snippet_ctx,
+            &mut fetched_clip,
+            &mut loaded_clip,
+            &mut fetch_clipboard,
+        );
         if snip_res.matched {
             current_text = snip_res.text;
             fixes.snippets = fixes.snippets.saturating_add(snip_res.count);
@@ -6068,6 +6140,20 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
     );
 }
 
+fn set_live_note_for_gen(core: &Core, gen: u64, note: impl Into<String>) {
+    let mut sh = core.shared.lock().unwrap();
+    if sh.rec_gen == gen {
+        sh.live_note = note.into();
+    }
+}
+
+fn set_live_text_for_gen(core: &Core, gen: u64, text: String) {
+    let mut sh = core.shared.lock().unwrap();
+    if sh.rec_gen == gen {
+        sh.live_text = text;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_dictation_into_delivery(
     core: &Arc<Core>,
@@ -6076,7 +6162,6 @@ fn process_dictation_into_delivery(
     held: Duration,
     target: Option<Target>,
     clipboard: Option<u32>,
-    clipboard_text: Option<String>,
     capture: CapturedDictation,
 ) -> Option<QueuedDelivery> {
     struct ProcessCacheGuard<'a> {
@@ -6103,7 +6188,7 @@ fn process_dictation_into_delivery(
         return None;
     }
     core.set_status(format!("Recognising {secs:.1} s of speech…"));
-    core.shared.lock().unwrap().live_note = "Finishing".into();
+    set_live_note_for_gen(core, gen, "Finishing");
     let t0 = Instant::now();
     let transcription = {
         // Locking `core.engine` waits if `live_preview` is finishing a short chunk, and
@@ -6167,7 +6252,7 @@ fn process_dictation_into_delivery(
         core.set_outcome("No speech heard", 3.0);
         return None;
     }
-    core.shared.lock().unwrap().live_text = raw.clone();
+    set_live_text_for_gen(core, gen, raw.clone());
 
     let to_workspace = capture.in_app || s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
@@ -6211,7 +6296,7 @@ fn process_dictation_into_delivery(
     };
 
     let snippet_ctx = crate::snippets::SnippetContext {
-        clipboard: clipboard_text,
+        clipboard: None,
         app_name: app_name.clone(),
         now_local: None,
     };
@@ -6280,7 +6365,7 @@ fn process_dictation_into_delivery(
                 tone,
                 |text| {
                     core.set_status("Formatting…");
-                    core.shared.lock().unwrap().live_note = "Formatting".into();
+                    set_live_note_for_gen(core, gen, "Formatting");
                     core.repaint();
                     clean_dictation_resolved(&s, text, tone, None, &s.vocab)
                 },
@@ -6290,7 +6375,7 @@ fn process_dictation_into_delivery(
         abandon_live_cache(core, gen);
     }
 
-    let outcome = run_dictation_pipeline(
+    let outcome = run_dictation_pipeline_with(
         &s,
         &raw,
         tone,
@@ -6302,10 +6387,11 @@ fn process_dictation_into_delivery(
         transform_store.as_ref(),
         vibe_index.as_deref(),
         Some(&snippet_ctx),
+        || if core.preview { None } else { crate::winput::read_clipboard_text_safely() },
         precleaned_result,
         |text, style_block, eff_vocab| {
             core.set_status("Formatting…");
-            core.shared.lock().unwrap().live_note = "Formatting".into();
+            set_live_note_for_gen(core, gen, "Formatting");
             core.repaint();
             let cleaned = clean_dictation_resolved(&s, text, tone, style_block, eff_vocab)?;
             if transcript.repaired_question_pause {
@@ -6316,7 +6402,7 @@ fn process_dictation_into_delivery(
         },
         |recipe, text, eff_vocab| {
             core.set_status(format!("Applying {}…", recipe.name));
-            core.shared.lock().unwrap().live_note = recipe.name.clone();
+            set_live_note_for_gen(core, gen, &recipe.name);
             core.repaint();
             run_transform_resolved(&s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT)
         },
@@ -6344,11 +6430,6 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
         let sh = core.shared.lock().unwrap();
         (sh.rec_gen, CapturedDictation { draft: sh.captured_draft, in_app: sh.captured_in_app })
     };
-    let clipboard_text = if core.preview {
-        None
-    } else {
-        read_clipboard_text_for_snippets(&core.settings().snippets)
-    };
     if let Some(job) = process_dictation_into_delivery(
         core,
         gen,
@@ -6356,7 +6437,6 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
         held,
         target,
         clipboard,
-        clipboard_text,
         capture,
     ) {
         deliver_queued_dictation(core, job);
@@ -6377,10 +6457,11 @@ fn save_and_deliver_command(
 }
 
 pub(crate) fn resolve_delivery_target(start: Option<Target>, live: Option<Target>) -> Option<Target> {
-    if live.is_some_and(|l| !l.is_ours() || start.is_none_or(Target::is_ours)) {
+    let start = start?;
+    if live.is_some_and(|l| !l.is_ours() || start.is_ours()) {
         live
     } else {
-        start
+        Some(start)
     }
 }
 
@@ -6530,7 +6611,7 @@ fn save_and_deliver_with_store_and_fixes(
     let text = entry.text().to_owned();
     if let Err(error) = append_history(&entry) {
         core.emit(UiEvent::Retained { text, reason: "History could not be saved. Copy your text before closing Draftr.".into() });
-        core.set_outcome("Open Draftr to recover text", 3.0);
+        core.set_outcome("Open Draftr to recover text", 15.0);
         core.set_status(format!("Couldn't save dictation. No text was sent ({:?}).", error.kind()));
         core.cue(Cue::Error);
         return None;
@@ -6578,7 +6659,7 @@ fn save_and_deliver_with_store_and_fixes(
             }
             Err(crate::winput::DeliveryError::Uncertain(reason)) => {
                 core.emit(UiEvent::Retained { text: text.clone(), reason });
-                core.set_outcome("Check the original app first", 3.0);
+                core.set_outcome("Check the original app first", 15.0);
                 core.cue(Cue::DeliveryMissed);
                 "sent to Windows · paste not confirmed".to_string()
             }
@@ -6589,7 +6670,7 @@ fn save_and_deliver_with_store_and_fixes(
             }
             Err(crate::winput::DeliveryError::NotSent(reason) | crate::winput::DeliveryError::NotSentKeepClipboard(reason)) => {
                 core.emit(UiEvent::Retained { text: text.clone(), reason });
-                core.set_outcome("Open Draftr to recover text", 3.0);
+                core.set_outcome("Open Draftr to recover text", 15.0);
                 core.cue(Cue::DeliveryMissed);
                 "kept in Draftr".to_string()
             }
@@ -6742,6 +6823,10 @@ mod offline_flow {
         assert_eq!(resolve_delivery_target(Some(external), None), Some(external));
         assert_eq!(resolve_delivery_target(Some(external), Some(external_other)), Some(external_other));
         assert_eq!(resolve_delivery_target(Some(ours), Some(ours)), Some(ours));
+        // Missing initial target must never be promoted to a live target clicked mid-flight.
+        assert_eq!(resolve_delivery_target(None, Some(external)), None);
+        assert_eq!(resolve_delivery_target(None, Some(ours)), None);
+        assert_eq!(resolve_delivery_target(None, None), None);
 
         // Destination::LastApp + our window focused with NO active in-app dictation target
         // must copy to clipboard and NOT emit UiEvent::ToWorkspace.
@@ -8703,6 +8788,7 @@ mod tests {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
+            controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -8998,6 +9084,7 @@ mod tests {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
+            controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -9119,6 +9206,7 @@ mod tests {
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
+            controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
             tx,
@@ -10299,5 +10387,184 @@ mod tests {
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
         }
+    }
+
+    #[test]
+    fn lazy_clipboard_fetch_runs_only_when_clipboard_snippet_can_match() {
+        let settings = Settings {
+            cleanup: false,
+            snippets: vec![crate::snippets::validate_snippet("paste link", "URL: {{clipboard}}").unwrap()],
+            ..Settings::default()
+        };
+        let ctx = crate::snippets::SnippetContext {
+            clipboard: None,
+            app_name: Some("notepad.exe".into()),
+            now_local: None,
+        };
+        let mut fetches = 0usize;
+        let out_miss = run_dictation_pipeline_with(
+            &settings,
+            "Regular dictated sentence",
+            crate::app_tone::TonePreset::Default,
+            Some("notepad.exe"),
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            Some(&ctx),
+            || {
+                fetches += 1;
+                Some("https://secret.example".into())
+            },
+            None,
+            |text, _, _| Ok(text.to_owned()),
+            |_, _, _| panic!("no transform"),
+        );
+        assert_eq!(fetches, 0, "clipboard must not be touched when no clipboard snippet matches");
+        assert!(matches!(out_miss, PipelineOutcome::Deliver { .. }));
+
+        let out_hit = run_dictation_pipeline_with(
+            &settings,
+            "paste link",
+            crate::app_tone::TonePreset::Default,
+            Some("notepad.exe"),
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            Some(&ctx),
+            || {
+                fetches += 1;
+                Some("https://example.com".into())
+            },
+            None,
+            |text, _, _| Ok(text.to_owned()),
+            |_, _, _| panic!("no transform"),
+        );
+        assert_eq!(fetches, 1);
+        match out_hit {
+            PipelineOutcome::Deliver { cleaned, .. } => assert_eq!(cleaned, "URL: https://example.com"),
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn stacked_start_reload_guards_and_rec_gen_live_buffer_isolation() {
+        let (preview_core, _prx) = Core::new(Settings::default(), true);
+        assert!(preview_core.preview);
+        assert!(!preview_core.can_accept_stacked_start());
+
+        let (tx, _rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let core = Arc::new(Core {
+            shared: Mutex::new(Shared {
+                phase: Phase::Idle,
+                started: None,
+                engine: EngineState::Ready("Test".into()),
+                status: String::new(),
+                last_target: None,
+                live_text: String::new(),
+                live_note: String::new(),
+                outcome: None,
+                rec_gen: 0,
+                hands_free: false,
+                recording_error: String::new(),
+                shortcut_error: String::new(),
+                paste_waiting: false,
+                active_draft: None,
+                captured_draft: None,
+                captured_in_app: false,
+            }),
+            settings: Mutex::new(Settings::default()),
+            level: Arc::new(AtomicU32::new(0)),
+            engine: Mutex::new(None),
+            meeting: Mutex::new(MeetingState {
+                active: false,
+                transcribing: false,
+                started: None,
+                elapsed_secs: 0,
+                loopback_active: false,
+                loopback_warning: None,
+                status: String::new(),
+                notes: Vec::new(),
+                notes_ver: 0,
+                gen: 0,
+                draft_id: 0,
+                draft_ts: String::new(),
+                active_template_id: None,
+            }),
+            meetings_io: Mutex::new(()),
+            draft_io: Mutex::new(()),
+            dictionary_io: Mutex::new(()),
+            transforms_io: Mutex::new(()),
+            file_import: Mutex::new(FileImportState::default()),
+            live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
+            preview: false,
+            capture_paused: AtomicBool::new(false),
+            draft_delivery_pending: AtomicBool::new(false),
+            benchmark_active: AtomicBool::new(false),
+            engine_loading: AtomicBool::new(false),
+            in_app_dictation_target: AtomicBool::new(false),
+            media_duck: crate::media_duck::MediaDuck::disabled(),
+            tts: crate::tts::TtsSpeaker::disabled(),
+            live: crate::gemini_live::LiveManager::disabled(),
+            assistant_cancel: Mutex::new(None),
+            vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
+            vibe_indexing: AtomicBool::new(false),
+            transform_state: Mutex::new(TransformRunState::default()),
+            meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
+            controller_working: AtomicBool::new(false),
+            #[cfg(windows)]
+            controller_capture: Mutex::new(None),
+            tx,
+            ui_tx,
+            ctx: Mutex::new(None),
+        });
+        assert!(!core.can_accept_stacked_start());
+        assert!(core.can_reload_engine());
+
+        // Simulated Phase::Working + 1 in-flight stacked item + controller idle allows stacked start,
+        // and blocks model reloads.
+        {
+            let mut sh = core.shared.lock().unwrap();
+            sh.phase = Phase::Working;
+            sh.captured_in_app = false;
+            sh.rec_gen = 4;
+        }
+        let seq = core.stacked_queue.enqueue();
+        assert!(core.can_accept_stacked_start());
+        assert!(!core.can_reload_engine());
+        assert!(core.begin_engine_reload().is_none());
+
+        // While controller thread is still inside synchronous Cmd::Finish, stacked start is refused.
+        core.controller_working.store(true, Ordering::SeqCst);
+        assert!(!core.can_accept_stacked_start());
+        core.controller_working.store(false, Ordering::SeqCst);
+        assert!(core.can_accept_stacked_start());
+
+        // Stale rec_gen workers must never overwrite newer recording's live buffers.
+        set_live_note_for_gen(&core, 3, "Stale note");
+        set_live_text_for_gen(&core, 3, "Stale text".into());
+        {
+            let sh = core.shared.lock().unwrap();
+            assert!(sh.live_note.is_empty());
+            assert!(sh.live_text.is_empty());
+        }
+        set_live_note_for_gen(&core, 4, "Current note");
+        set_live_text_for_gen(&core, 4, "Current text".into());
+        {
+            let sh = core.shared.lock().unwrap();
+            assert_eq!(sh.live_note, "Current note");
+            assert_eq!(sh.live_text, "Current text");
+        }
+
+        let _ = core.stacked_queue.complete_and_drain(seq, None, |_, _| {});
+        core.set_phase(Phase::Idle);
+        assert!(core.can_reload_engine());
     }
 }

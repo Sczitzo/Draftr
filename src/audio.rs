@@ -1,7 +1,7 @@
 //! Microphone capture and the little sound cues.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,7 @@ pub fn apply_quiet_gain(samples: &mut [f32]) {
 }
 
 enum Cmd {
-    Start(String, bool, mpsc::Sender<Result<String, String>>),
+    Start(String, bool, Arc<AtomicBool>, mpsc::Sender<Result<String, String>>),
     Stop(mpsc::Sender<Vec<f32>>),
     Cancel,
 }
@@ -173,9 +173,20 @@ impl Recorder {
 
     pub fn start_with_options(&self, device: &str, quiet_mode: bool) -> Result<String, String> {
         let (t, r) = mpsc::channel();
-        let _ = self.tx.send(Cmd::Start(device.to_string(), quiet_mode, t));
-        r.recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| Err("the microphone didn't respond".into()))
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let _ = self.tx.send(Cmd::Start(
+            device.to_string(),
+            quiet_mode,
+            abandoned.clone(),
+            t,
+        ));
+        match r.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => res,
+            Err(_) => {
+                abandoned.store(true, Ordering::Release);
+                Err("the microphone didn't respond".into())
+            }
+        }
     }
 
     /// Stop and return 16 kHz mono samples.
@@ -201,23 +212,32 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, level: Arc<AtomicU32>, tap: LiveTap) {
     let mut current: Option<Capture> = None;
     for cmd in rx {
         match cmd {
-            Cmd::Start(name, quiet_mode, reply) => {
+            Cmd::Start(name, quiet_mode, abandoned, reply) => {
                 current = None;
                 tap.set(None);
+                if abandoned.load(Ordering::Acquire) {
+                    continue;
+                }
                 match open(&name, level.clone(), quiet_mode) {
                     Ok((stream, buf, rate, label)) => {
-                        tap.set(Some(LiveTapState {
-                            buf: buf.clone(),
-                            rate,
-                            quiet_mode,
-                        }));
-                        current = Some(Capture {
-                            stream,
-                            buf,
-                            rate,
-                            quiet_mode,
-                        });
-                        let _ = reply.send(Ok(label));
+                        if abandoned.load(Ordering::Acquire) || reply.send(Ok(label)).is_err() {
+                            // Drop the stream BEFORE resetting level so callbacks never re-dirty it.
+                            drop(stream);
+                            tap.set(None);
+                            level.store(0, Ordering::Relaxed);
+                        } else {
+                            tap.set(Some(LiveTapState {
+                                buf: buf.clone(),
+                                rate,
+                                quiet_mode,
+                            }));
+                            current = Some(Capture {
+                                stream,
+                                buf,
+                                rate,
+                                quiet_mode,
+                            });
+                        }
                     }
                     Err(e) => {
                         let _ = reply.send(Err(e));
@@ -1181,7 +1201,7 @@ impl MeetingLevels {
 }
 
 enum MeetingCmd {
-    Start(String, bool, u64, mpsc::Sender<Result<MeetingStartInfo, String>>),
+    Start(String, bool, u64, Arc<AtomicBool>, mpsc::Sender<Result<MeetingStartInfo, String>>),
     Stop(mpsc::Sender<MeetingTracksChunk>),
     Cancel,
 }
@@ -1220,14 +1240,21 @@ impl MeetingRecorder {
         gen: u64,
     ) -> Result<MeetingStartInfo, String> {
         let (t, r) = mpsc::channel();
+        let abandoned = Arc::new(AtomicBool::new(false));
         let _ = self.tx.send(MeetingCmd::Start(
             device.to_string(),
             include_system_audio,
             gen,
+            abandoned.clone(),
             t,
         ));
-        r.recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| Err("the meeting recorder didn't respond".into()))
+        match r.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => res,
+            Err(_) => {
+                abandoned.store(true, Ordering::Release);
+                Err("the meeting recorder didn't respond".into())
+            }
+        }
     }
 
     /// Start capturing the selected microphone and optionally default system output loopback.
@@ -1323,9 +1350,13 @@ fn meeting_audio_thread(
 
     for cmd in rx {
         match cmd {
-            MeetingCmd::Start(device_name, include_system_audio, gen, reply) => {
+            MeetingCmd::Start(device_name, include_system_audio, gen, abandoned, reply) => {
                 current = None;
                 levels.reset();
+                if abandoned.load(Ordering::Acquire) {
+                    mix.lock().unwrap().reset_for_gen(0);
+                    continue;
+                }
                 mix.lock().unwrap().reset_for_gen(gen);
 
                 match open_meeting_streams(
@@ -1333,11 +1364,24 @@ fn meeting_audio_thread(
                     include_system_audio,
                     mix.clone(),
                     levels.clone(),
+                    &abandoned,
                 ) {
                     Ok((active, info)) => {
+                        if abandoned.load(Ordering::Acquire) {
+                            drop(active);
+                            levels.reset();
+                            mix.lock().unwrap().reset_for_gen(0);
+                            continue;
+                        }
                         mix.lock().unwrap().set_loopback_active(info.loopback_active);
-                        current = Some(active);
-                        let _ = reply.send(Ok(info));
+                        if reply.send(Ok(info)).is_err() {
+                            // Drop both streams before resetting levels and mix buffer.
+                            drop(active);
+                            levels.reset();
+                            mix.lock().unwrap().reset_for_gen(0);
+                        } else {
+                            current = Some(active);
+                        }
                     }
                     Err(e) => {
                         mix.lock().unwrap().reset_for_gen(0);
@@ -1371,6 +1415,7 @@ fn open_meeting_streams(
     include_system_audio: bool,
     mix: Arc<Mutex<MeetingMixBuffer>>,
     levels: MeetingLevels,
+    abandoned: &AtomicBool,
 ) -> Result<(ActiveMeeting, MeetingStartInfo), String> {
     let host = cpal::default_host();
     let mic_device = select_input(
@@ -1397,6 +1442,10 @@ fn open_meeting_streams(
         levels.clone(),
     )?;
     mic_stream.play().map_err(|e| format!("microphone: {e}"))?;
+    if abandoned.load(Ordering::Acquire) {
+        drop(mic_stream);
+        return Err("the meeting recorder didn't respond".into());
+    }
 
     let (loopback_stream, loopback_label, loopback_warning) = if include_system_audio {
         match open_loopback_stream(&host, mix, levels) {
@@ -1557,7 +1606,10 @@ pub(crate) fn resample_recording(data: &[f32], rate: u32) -> Vec<f32> {
 }
 
 pub fn resample(data: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || data.is_empty() {
+    if data.is_empty() || from == 0 || to == 0 {
+        return Vec::new();
+    }
+    if from == to {
         return data.to_vec();
     }
     let ratio = from as f64 / to as f64;
@@ -2155,5 +2207,13 @@ mod tests {
                 .skip(12_800)
                 .all(|&s| (s - 0.4).abs() < 1e-5)
         );
+    }
+
+    #[test]
+    fn resample_zero_rates_return_empty_without_panic() {
+        let input = [0.25f32, -0.5, 0.75, 0.1];
+        assert!(resample(&input, 0, 16_000).is_empty());
+        assert!(resample(&input, 48_000, 0).is_empty());
+        assert!(resample(&[], 48_000, 16_000).is_empty());
     }
 }

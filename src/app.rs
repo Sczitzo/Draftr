@@ -498,6 +498,8 @@ pub struct DraftrApp {
     history: Vec<HistoryEntry>,
     favorites: Vec<Favorite>,
     retained: Vec<(String, String)>,
+    retained_ids: Vec<u64>,
+    next_retained_id: u64,
     workspace_retained: Vec<(u64, String, String)>,
     dictate_ui: DictateUiState,
     focused_draftr_field: FocusedDraftrField,
@@ -606,11 +608,15 @@ pub struct DraftrApp {
     shot_requested: bool,
     toast: Option<(String, Instant)>,
     snap: Snap,
+    snap_hands_free: bool,
     demo_recording: bool,
     demo_lantern: bool,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
+    last_anim_check: Instant,
+    last_frame_instant: Option<Instant>,
+    prev_esc_down: bool,
     hwnd: isize,
     #[cfg(windows)]
     windows_icon: Option<crate::windows_icon::WindowIcon>,
@@ -980,6 +986,8 @@ impl DraftrApp {
             history,
             favorites,
             retained: Vec::new(),
+            retained_ids: Vec::new(),
+            next_retained_id: 1,
             workspace_retained: Vec::new(),
             dictate_ui: DictateUiState::default(),
             focused_draftr_field: FocusedDraftrField::None,
@@ -1106,11 +1114,15 @@ impl DraftrApp {
                 recording_error: String::new(),
                 outcome: None,
             },
+            snap_hands_free: false,
             demo_recording: preview && opts.demo_recording,
             demo_lantern: preview && opts.demo_lantern,
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
+            last_anim_check: Instant::now(),
+            last_frame_instant: None,
+            prev_esc_down: false,
             hwnd,
             #[cfg(windows)]
             windows_icon,
@@ -1249,35 +1261,22 @@ impl DraftrApp {
 
     fn hotkey_display_parts(&self) -> (String, Vec<String>) {
         if let Some(reg) = self.settings.registered_hotkey.as_deref() {
-            let parts: Vec<String> = reg
-                .split('+')
-                .map(|part| match part.to_ascii_lowercase().as_str() {
-                    "ctrl" => "Ctrl".into(),
-                    "alt" => "Alt".into(),
-                    "shift" => "Shift".into(),
-                    "arrow_right" => "→".into(),
-                    "arrow_left" => "←".into(),
-                    "arrow_up" => "↑".into(),
-                    "arrow_down" => "↓".into(),
-                    "space" => "Space".into(),
-                    "enter" => "Enter".into(),
-                    other => other.to_uppercase(),
-                })
-                .collect();
-            let readable: Vec<String> = reg
-                .split('+')
-                .map(|part| match part.to_ascii_lowercase().as_str() {
-                    "ctrl" => "Ctrl".into(),
-                    "alt" => "Alt".into(),
-                    "shift" => "Shift".into(),
-                    "arrow_right" => "Right Arrow".into(),
-                    "arrow_left" => "Left Arrow".into(),
-                    "arrow_up" => "Up Arrow".into(),
-                    "arrow_down" => "Down Arrow".into(),
-                    other => other.to_uppercase(),
-                })
-                .collect();
-            (readable.join(" + "), parts)
+            let label = winput::hotkey_label(reg);
+            let parts: Vec<String> = if label.contains(" + ") {
+                label
+                    .split(" + ")
+                    .map(|part| match part {
+                        "Right Arrow" => "→".into(),
+                        "Left Arrow" => "←".into(),
+                        "Up Arrow" => "↑".into(),
+                        "Down Arrow" => "↓".into(),
+                        other => other.to_owned(),
+                    })
+                    .collect()
+            } else {
+                vec![label.clone()]
+            };
+            (label, parts)
         } else {
             let lbl = self.settings.hotkey.label().to_owned();
             (lbl.clone(), vec![lbl])
@@ -3307,7 +3306,7 @@ impl DraftrApp {
                 }
                 UiAction::DismissRetained(idx) => {
                     if idx < self.retained.len() {
-                        self.retained.remove(idx);
+                        self.remove_retained_at(idx);
                     } else {
                         let ws_idx = idx - self.retained.len();
                         if let Some((id, _, _)) = self.workspace_retained.get(ws_idx).cloned() {
@@ -6055,11 +6054,34 @@ impl DraftrApp {
     }
 
     fn refresh_snap(&mut self) {
-        let sh = self.core.shared.lock().unwrap();
+        let now = Instant::now();
+        let frame_dt = self
+            .last_frame_instant
+            .replace(now)
+            .map_or(Duration::ZERO, |prev| now.saturating_duration_since(prev))
+            .min(Duration::from_secs(1));
+        if !self.preview() && self.last_anim_check.elapsed() >= Duration::from_secs(2) {
+            self.lantern_animation = lantern::animations_enabled();
+            self.last_anim_check = now;
+        }
+        let hover_pause_outcome = self.lantern.is_hovered();
+        let mut sh = self.core.shared.lock().unwrap();
+        if hover_pause_outcome && sh.phase == Phase::Idle {
+            if let Some((t, until)) = sh.outcome.as_mut() {
+                if now < *until
+                    && (is_missed_delivery_outcome(t)
+                        || t == "Screen Assistant"
+                        || t == "Copied · Press Ctrl+V")
+                {
+                    *until += frame_dt;
+                }
+            }
+        }
         let outcome = match &sh.outcome {
-            Some((t, until)) if Instant::now() < *until => Some(t.clone()),
+            Some((t, until)) if now < *until => Some(t.clone()),
             _ => None,
         };
+        self.snap_hands_free = sh.hands_free;
         let engine_changed = self.snap.engine != sh.engine;
         self.snap = Snap {
             phase: sh.phase,
@@ -6744,6 +6766,8 @@ impl DraftrApp {
                 TrayAction::Settings => self.switch_page(Page::Settings),
                 TrayAction::CopyLastDictation => {
                     if !self.preview() && winput::clipboard_recovery_pending() {
+                        winput::show_window(self.hwnd);
+                        self.core.cue(audio::Cue::Error);
                         self.toast("Resolve clipboard recovery in Draftr first");
                     } else if let Some(entry) = self.history.last() {
                         let text = entry.text().to_owned();
@@ -6753,6 +6777,8 @@ impl DraftrApp {
                             self.core.cue(audio::Cue::Copied);
                             self.toast("Copied last dictation");
                         } else {
+                            winput::show_window(self.hwnd);
+                            self.core.cue(audio::Cue::Error);
                             self.toast("Could not reach the clipboard.");
                         }
                     } else {
@@ -6787,6 +6813,8 @@ impl DraftrApp {
                         continue;
                     }
                     if !self.preview() && winput::clipboard_recovery_pending() {
+                        winput::show_window(self.hwnd);
+                        self.core.cue(audio::Cue::Error);
                         self.toast("Resolve clipboard recovery in Draftr first");
                     } else if let Some(f) = self.favorites.get_mut(i) {
                         let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(f.text.clone())).is_ok();
@@ -6802,6 +6830,10 @@ impl DraftrApp {
                             }
                             self.core.cue(audio::Cue::Copied);
                             self.toast(format!("Copied “{name}”"));
+                        } else {
+                            winput::show_window(self.hwnd);
+                            self.core.cue(audio::Cue::Error);
+                            self.toast("Could not reach the clipboard.");
                         }
                     }
                 }
@@ -6819,18 +6851,32 @@ impl DraftrApp {
             (EngineState::Ready(_), Phase::Idle) => TrayState::Idle,
             _ => TrayState::Loading,
         };
-        let status = match (&self.snap.engine, self.snap.phase) {
+        let base_status = match (&self.snap.engine, self.snap.phase) {
             (_, Phase::Recording) => "listening",
             (_, Phase::Working) => "working",
             (EngineState::Loading, _) => "loading",
             (EngineState::Unavailable(_), _) => "no speech engine",
             (EngineState::Ready(_), _) => "ready",
         };
+        let mut status_parts = vec![base_status.to_owned()];
+        if self.meeting_ui.active {
+            status_parts.push("Meeting recording".into());
+        } else if self.meeting_ui.summarizing {
+            status_parts.push("Summarizing meeting".into());
+        }
+        if self.settings.quiet_mode {
+            status_parts.push("Quiet".into());
+        }
+        let kept_count = self.retained.len() + self.workspace_retained.len();
+        if kept_count > 0 {
+            status_parts.push(format!("{kept_count} kept"));
+        }
+        let status = status_parts.join(" · ");
         if let Some(t) = self.tray.as_mut() {
             t.sync(
                 state,
                 crate::mark::theme_accent(self.settings.theme),
-                status,
+                &status,
                 &self.favorites,
                 !self.history.is_empty(),
                 self.meeting_ui.active,
@@ -9918,123 +9964,374 @@ impl DraftrApp {
         );
     }
 
-    fn latest_retained_source(&self) -> Option<(RetainedSource, String)> {
-        if let Some((idx, (text, _))) = self.retained.iter().enumerate().last() {
-            if !text.trim().is_empty() {
-                return Some((RetainedSource::App(idx), text.clone()));
+    const WORKSPACE_STACK_ID_BIT: u64 = 1_u64 << 63;
+
+    fn sync_retained_ids(&mut self) {
+        if self.retained_ids.len() > self.retained.len() {
+            self.retained_ids.truncate(self.retained.len());
+        }
+        while self.retained_ids.len() < self.retained.len() {
+            let id = self.next_retained_id.max(1) & !Self::WORKSPACE_STACK_ID_BIT;
+            let id = if id == 0 { 1 } else { id };
+            self.next_retained_id = (id.wrapping_add(1) & !Self::WORKSPACE_STACK_ID_BIT).max(1);
+            self.retained_ids.push(id);
+        }
+    }
+
+    fn remove_retained_at(&mut self, idx: usize) -> Option<(String, String)> {
+        self.sync_retained_ids();
+        if idx >= self.retained.len() {
+            return None;
+        }
+        self.retained_ids.remove(idx);
+        Some(self.retained.remove(idx))
+    }
+
+    fn remove_retained_source(&mut self, src: RetainedSource) {
+        match src {
+            RetainedSource::App(idx) => {
+                self.remove_retained_at(idx);
+            }
+            RetainedSource::Workspace(id) => {
+                let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
+                self.sync_lab_ui();
             }
         }
-        if let Some((id, text, _)) = self.workspace_retained.last() {
+    }
+
+    fn resolve_recovery_stack_id(&mut self, stack_id: u64) -> Option<(RetainedSource, String)> {
+        self.sync_retained_ids();
+        if stack_id & Self::WORKSPACE_STACK_ID_BIT != 0 {
+            let ws_id = stack_id & !Self::WORKSPACE_STACK_ID_BIT;
+            return self
+                .workspace_retained
+                .iter()
+                .find(|(id, _, _)| *id == ws_id)
+                .map(|(id, text, _)| (RetainedSource::Workspace(*id), text.clone()));
+        }
+        self.retained_ids
+            .iter()
+            .position(|id| *id == stack_id)
+            .and_then(|idx| {
+                self.retained
+                    .get(idx)
+                    .map(|(text, _)| (RetainedSource::App(idx), text.clone()))
+            })
+    }
+
+    fn recovery_stack_items(&mut self) -> Vec<lantern::RecoveryItem> {
+        self.sync_retained_ids();
+        let mut items = Vec::with_capacity(lantern::MAX_RECOVERY_STACK);
+        for (idx, (text, reason)) in self.retained.iter().enumerate().rev() {
             if !text.trim().is_empty() {
-                return Some((RetainedSource::Workspace(*id), text.clone()));
+                items.push(lantern::RecoveryItem {
+                    id: self.retained_ids[idx],
+                    label: reason.clone(),
+                    text: text.clone(),
+                });
+                if items.len() >= lantern::MAX_RECOVERY_STACK {
+                    return items;
+                }
             }
         }
-        None
+        for (id, text, reason) in self.workspace_retained.iter().rev() {
+            if !text.trim().is_empty() {
+                items.push(lantern::RecoveryItem {
+                    id: Self::WORKSPACE_STACK_ID_BIT | (*id),
+                    label: reason.clone(),
+                    text: text.clone(),
+                });
+                if items.len() >= lantern::MAX_RECOVERY_STACK {
+                    return items;
+                }
+            }
+        }
+        items
+    }
+
+    fn move_retained_item_to_lab(&mut self, src: RetainedSource, text: String) {
+        if self.settings.dictation_only {
+            return;
+        }
+        if self.workspace.is_read_only() {
+            self.lab_ui.show_recovery = true;
+            self.switch_page(Page::Lab);
+            winput::show_window(self.hwnd);
+            self.core.shared.lock().unwrap().outcome = None;
+            self.toast("Prompt Lab is read-only · opened Recovery");
+            return;
+        }
+        self.cancel_active_lab_job();
+        self.flush_lab_edits();
+        if !self.lab_ui.draft.trim().is_empty() {
+            let _ = self.workspace.call("new_draft", &[]);
+        }
+        self.remove_retained_source(src);
+        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+        self.lab_app_context = None;
+        self.clear_lab_unsaved_guards();
+        self.lab_ui.draft = text.clone();
+        self.lab_ui.gaps_signature.clear();
+        self.lab_ui.custom_annotations.clear();
+        self.lab_ui.annotation_draft.clear();
+        self.lab_ui.expanded_annotations.clear();
+        self.lab_ui.floating_annotation = None;
+        self.lab_ui.draft_selection = None;
+        let _ = self.save_lab_text(&text);
+        self.sync_lab_ui();
+        self.switch_page(Page::Lab);
+        winput::show_window(self.hwnd);
+        if self.retained.is_empty() && self.workspace_retained.is_empty() {
+            self.core.shared.lock().unwrap().outcome = None;
+        }
+        self.toast("Sent to Prompt Lab");
+    }
+
+    fn hide_lantern_reply_without_deleting_retained(&mut self) {
+        self.core.shared.lock().unwrap().outcome = None;
+        self.lantern.clear();
     }
 
     fn floating_card(&mut self, ctx: &egui::Context) {
-        let snap = &self.snap;
-        let recording = snap.phase == Phase::Recording;
-        let retained_outcome = snap
+        let raw_esc = winput::is_escape_down();
+        let esc_edge = (raw_esc && !self.prev_esc_down)
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        self.prev_esc_down = raw_esc;
+
+        self.lantern.set_high_contrast(
+            self.settings.theme == crate::theme::ThemeId::HighContrast,
+        );
+        self.lantern.set_style(self.settings.lantern_style);
+
+        let recording = self.snap.phase == Phase::Recording;
+        let has_retained_outcome = self
+            .snap
             .outcome
             .as_deref()
-            .filter(|o| !matches!(*o, "Text typed" | "Text pasted"));
-        let recovery_src = if !recording && retained_outcome.is_some_and(is_missed_delivery_outcome) {
-            self.latest_retained_source()
+            .is_some_and(|o| !matches!(o, "Text typed" | "Text pasted"));
+        let is_missed_outcome = self
+            .snap
+            .outcome
+            .as_deref()
+            .is_some_and(is_missed_delivery_outcome);
+        let is_assistant_outcome = self.snap.outcome.as_deref() == Some("Screen Assistant");
+        let stack_items = if !recording && has_retained_outcome && is_missed_outcome {
+            self.recovery_stack_items()
         } else {
-            None
+            Vec::new()
         };
-        let recovery = recovery_src.is_some();
-        let assistant_answer = (!recording
-            && !recovery
-            && snap.outcome.as_deref() == Some("Screen Assistant"))
-        .then(|| {
-            self.assistant_reply
-                .as_ref()
-                .filter(|r| !r.answer.trim().is_empty())
-                .map(|r| r.answer.clone())
-        })
-        .flatten();
+        let recovery = !stack_items.is_empty();
+        let assistant_answer = (!recording && !recovery && is_assistant_outcome)
+            .then(|| {
+                self.assistant_reply
+                    .as_ref()
+                    .filter(|r| !r.answer.trim().is_empty())
+                    .map(|r| r.answer.clone())
+            })
+            .flatten();
         let show_reply_card = recovery || assistant_answer.is_some();
         if self.preview()
             || !self.settings.floating_card
-            || (snap.phase == Phase::Idle && retained_outcome.is_none())
+            || (self.snap.phase == Phase::Idle && !has_retained_outcome)
         {
             self.lantern.clear();
             return;
         }
-        let caption = if snap.live_note == "Screen Assistant"
-            || snap.live_note == "Screen Assistant Live"
-        {
+        if show_reply_card && esc_edge && (self.lantern.is_hovered() || self.was_window_focused) {
+            self.hide_lantern_reply_without_deleting_retained();
+            return;
+        }
+
+        let snap = &self.snap;
+        let is_assistant_live = snap.live_note == "Screen Assistant"
+            || snap.live_note == "Screen Assistant Live";
+        let caption = if is_assistant_live {
             snap.live_note.as_str()
+        } else if snap.live_note == "Preview paused" {
+            "Preview paused"
+        } else if self.snap_hands_free {
+            "Tap hotkey to finish"
         } else if self.settings.live_preview {
-            if snap.live_note == "Preview paused" { "Preview paused" } else { "Live preview" }
+            "Live preview"
         } else {
             "Recording"
         };
         let status = match (&snap.engine, snap.phase) {
+            (_, Phase::Recording) if is_assistant_live => "Screen Assistant",
+            (_, Phase::Recording) if self.snap_hands_free => "Hands-free",
             (_, Phase::Recording) => "Listening",
             (_, Phase::Working) if snap.live_note == "Thinking…" => "Thinking…",
             (_, Phase::Working) if snap.live_note == "Speaking…" => "Speaking…",
             (_, Phase::Working) => "Working…",
             _ => snap.outcome.as_deref().unwrap_or("Ready"),
         };
-        let body_text = if recording && self.settings.live_preview {
-            snap.live_text.as_str()
-        } else if let Some((_, text)) = recovery_src.as_ref() {
-            text.as_str()
-        } else {
-            assistant_answer.as_deref().unwrap_or_default()
-        };
-        let card = lantern::Card {
-            generation: snap.generation,
-            recording,
-            recovery: show_reply_card,
-            caption,
-            text: body_text,
-            status,
-            show_lab_action: !self.settings.dictation_only,
-        };
         let t = ctx.input(|i| i.time);
-        self.lantern.set_style(self.settings.lantern_style);
-        self.lantern.update(&card, t, self.core.level(), self.lantern_animation);
-        let size = self.lantern.size(ctx, lantern::work_area_size(ctx, snap.anchor), &card);
         let title = self.lantern.window_title();
-        let action = ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("draftr-lantern"),
-            egui::ViewportBuilder::default()
-                .with_title(&title)
-                .with_inner_size(size)
-                .with_decorations(false)
-                .with_transparent(true)
-                .with_always_on_top()
-                .with_resizable(false)
-                .with_taskbar(false)
-                .with_active(false)
-                .with_visible(false),
-            |ctx, class| {
-                let pointer_down = ctx.input(|i| i.pointer.primary_down());
-                if class == egui::ViewportClass::Embedded
-                    || !self.lantern.show_without_focus(
-                        &title,
-                        snap.anchor,
-                        ctx.pixels_per_point(),
-                        recording,
-                        show_reply_card,
-                        t,
-                        self.lantern_animation,
-                        pointer_down,
-                    )
-                {
-                    return lantern::Action::None;
+        let work = lantern::work_area_size(ctx, snap.anchor);
+
+        if recovery {
+            let rec_card = lantern::RecoveryCard {
+                generation: snap.generation,
+                items: &stack_items,
+                show_lab_action: !self.settings.dictation_only,
+            };
+            let single_card = lantern::Card {
+                generation: snap.generation,
+                recording: false,
+                recovery: true,
+                show_lab_action: rec_card.show_lab_action,
+                caption,
+                text: stack_items[0].text.as_str(),
+                status,
+            };
+            self.lantern.update(&single_card, t, 0.0, self.lantern_animation);
+            let size = self.lantern.size_recovery_stack(ctx, work, &stack_items);
+            let anchor = snap.anchor;
+            let animated = self.lantern_animation;
+            let action = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("draftr-lantern"),
+                egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_inner_size(size)
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_always_on_top()
+                    .with_resizable(false)
+                    .with_taskbar(false)
+                    .with_active(false)
+                    .with_visible(false),
+                |ctx, class| {
+                    let pointer_down = ctx.input(|i| i.pointer.primary_down());
+                    if class == egui::ViewportClass::Embedded
+                        || !self.lantern.show_without_focus(
+                            &title,
+                            anchor,
+                            ctx.pixels_per_point(),
+                            false,
+                            true,
+                            t,
+                            animated,
+                            pointer_down,
+                        )
+                    {
+                        return lantern::RecoveryAction::None;
+                    }
+                    let delay = self.lantern.repaint_delay(false);
+                    ctx.request_repaint_after(delay);
+                    self.lantern.draw_recovery_stack(ctx, &rec_card, false)
+                },
+            );
+            ctx.request_repaint_after(self.lantern.repaint_delay(false));
+            self.handle_recovery_stack_action(action);
+        } else {
+            let body_text = if recording && self.settings.live_preview {
+                snap.live_text.as_str()
+            } else {
+                assistant_answer.as_deref().unwrap_or_default()
+            };
+            let card = lantern::Card {
+                generation: snap.generation,
+                recording,
+                recovery: show_reply_card,
+                caption,
+                text: body_text,
+                status,
+                show_lab_action: !self.settings.dictation_only,
+            };
+            let generation = card.generation;
+            let anchor = snap.anchor;
+            let animated = self.lantern_animation;
+            self.lantern.update(&card, t, self.core.level(), animated);
+            let size = self.lantern.size(ctx, work, &card);
+            let action = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("draftr-lantern"),
+                egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_inner_size(size)
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_always_on_top()
+                    .with_resizable(false)
+                    .with_taskbar(false)
+                    .with_active(false)
+                    .with_visible(false),
+                |ctx, class| {
+                    let pointer_down = ctx.input(|i| i.pointer.primary_down());
+                    if class == egui::ViewportClass::Embedded
+                        || !self.lantern.show_without_focus(
+                            &title,
+                            anchor,
+                            ctx.pixels_per_point(),
+                            recording,
+                            show_reply_card,
+                            t,
+                            animated,
+                            pointer_down,
+                        )
+                    {
+                        return lantern::Action::None;
+                    }
+                    let delay = self.lantern.repaint_delay(recording);
+                    ctx.request_repaint_after(delay);
+                    self.lantern.draw(ctx, &card, t, false)
+                },
+            );
+            ctx.request_repaint_after(self.lantern.repaint_delay(recording));
+            self.handle_lantern_action(action, generation, None, assistant_answer);
+        }
+    }
+
+    fn handle_recovery_stack_action(&mut self, action: lantern::RecoveryAction) {
+        match action {
+            lantern::RecoveryAction::None => {}
+            lantern::RecoveryAction::Copy(stack_id) => {
+                if !self.preview() && winput::clipboard_recovery_pending() {
+                    winput::show_window(self.hwnd);
+                    self.core.cue(audio::Cue::Error);
+                    self.toast("Resolve clipboard recovery in Draftr first.");
+                } else if let Some((src, text)) = self.resolve_recovery_stack_id(stack_id) {
+                    if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
+                        self.remove_retained_source(src);
+                        self.core.cue(audio::Cue::Copied);
+                        if self.retained.is_empty() && self.workspace_retained.is_empty() {
+                            self.core.shared.lock().unwrap().outcome = None;
+                        }
+                        self.toast("Copied recovery text");
+                    } else {
+                        winput::show_window(self.hwnd);
+                        self.core.cue(audio::Cue::Error);
+                        self.toast("Could not reach the clipboard.");
+                    }
                 }
-                let delay = self.lantern.repaint_delay(recording);
-                ctx.request_repaint_after(delay);
-                self.lantern.draw(ctx, &card, t, false)
-            },
-        );
-        ctx.request_repaint_after(self.lantern.repaint_delay(recording));
-        self.handle_lantern_action(action, card.generation, recovery_src, assistant_answer);
+            }
+            lantern::RecoveryAction::SendToLab(stack_id) => {
+                if let Some((src, text)) = self.resolve_recovery_stack_id(stack_id) {
+                    self.move_retained_item_to_lab(src, text);
+                }
+            }
+            lantern::RecoveryAction::Dismiss(stack_id) => {
+                self.core.stop_tts();
+                if let Some((src, _)) = self.resolve_recovery_stack_id(stack_id) {
+                    self.remove_retained_source(src);
+                }
+                if self.retained.is_empty() && self.workspace_retained.is_empty() {
+                    self.core.shared.lock().unwrap().outcome = None;
+                }
+            }
+            lantern::RecoveryAction::DismissAll => {
+                self.core.stop_tts();
+                self.retained.clear();
+                self.retained_ids.clear();
+                let ws_ids: Vec<u64> = self.workspace_retained.iter().map(|(id, _, _)| *id).collect();
+                for id in ws_ids {
+                    let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
+                }
+                if !self.workspace_retained.is_empty() {
+                    self.sync_lab_ui();
+                }
+                self.core.shared.lock().unwrap().outcome = None;
+            }
+        }
     }
 
     fn handle_lantern_action(
@@ -10050,25 +10347,21 @@ impl DraftrApp {
                 self.core.send(Cmd::CancelLantern { generation });
             }
             lantern::Action::Copy => {
-                if winput::clipboard_recovery_pending() {
+                if !self.preview() && winput::clipboard_recovery_pending() {
                     winput::show_window(self.hwnd);
+                    self.core.cue(audio::Cue::Error);
                     self.toast("Resolve clipboard recovery in Draftr first.");
                 } else if let Some((src, text)) = recovery_src {
                     if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
-                        match src {
-                            RetainedSource::App(idx) if idx < self.retained.len() => {
-                                self.retained.remove(idx);
-                            }
-                            RetainedSource::Workspace(id) => {
-                                let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
-                                self.sync_lab_ui();
-                            }
-                            _ => {}
-                        }
+                        self.remove_retained_source(src);
                         self.core.cue(audio::Cue::Copied);
-                        self.core.shared.lock().unwrap().outcome = None;
+                        if self.retained.is_empty() && self.workspace_retained.is_empty() {
+                            self.core.shared.lock().unwrap().outcome = None;
+                        }
                         self.toast("Copied recovery text");
                     } else {
+                        winput::show_window(self.hwnd);
+                        self.core.cue(audio::Cue::Error);
                         self.toast("Could not reach the clipboard.");
                     }
                 } else if let Some(ans) = assistant_answer {
@@ -10077,6 +10370,8 @@ impl DraftrApp {
                         self.core.shared.lock().unwrap().outcome = None;
                         self.toast("Copied answer");
                     } else {
+                        winput::show_window(self.hwnd);
+                        self.core.cue(audio::Cue::Error);
                         self.toast("Could not reach the clipboard.");
                     }
                 }
@@ -10086,44 +10381,7 @@ impl DraftrApp {
                     return;
                 }
                 if let Some((src, text)) = recovery_src {
-                    if self.workspace.is_read_only() {
-                        self.lab_ui.show_recovery = true;
-                        self.switch_page(Page::Lab);
-                        winput::show_window(self.hwnd);
-                        self.core.shared.lock().unwrap().outcome = None;
-                        self.toast("Prompt Lab is read-only · opened Recovery");
-                    } else {
-                        self.cancel_active_lab_job();
-                        self.flush_lab_edits();
-                        if !self.lab_ui.draft.trim().is_empty() {
-                            let _ = self.workspace.call("new_draft", &[]);
-                        }
-                        match src {
-                            RetainedSource::App(idx) if idx < self.retained.len() => {
-                                self.retained.remove(idx);
-                            }
-                            RetainedSource::Workspace(id) => {
-                                let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
-                            }
-                            _ => {}
-                        }
-                        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                        self.lab_app_context = None;
-                        self.clear_lab_unsaved_guards();
-                        self.lab_ui.draft = text.clone();
-                        self.lab_ui.gaps_signature.clear();
-                        self.lab_ui.custom_annotations.clear();
-                        self.lab_ui.annotation_draft.clear();
-                        self.lab_ui.expanded_annotations.clear();
-                        self.lab_ui.floating_annotation = None;
-                        self.lab_ui.draft_selection = None;
-                        let _ = self.save_lab_text(&text);
-                        self.sync_lab_ui();
-                        self.switch_page(Page::Lab);
-                        winput::show_window(self.hwnd);
-                        self.core.shared.lock().unwrap().outcome = None;
-                        self.toast("Sent to Prompt Lab");
-                    }
+                    self.move_retained_item_to_lab(src, text);
                 } else if let Some(ans) = assistant_answer {
                     let _ = self.send_text_to_lab(
                         ans,
@@ -10139,16 +10397,7 @@ impl DraftrApp {
             lantern::Action::Dismiss => {
                 self.core.stop_tts();
                 if let Some((src, _)) = recovery_src {
-                    match src {
-                        RetainedSource::App(idx) if idx < self.retained.len() => {
-                            self.retained.remove(idx);
-                        }
-                        RetainedSource::Workspace(id) => {
-                            let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
-                            self.sync_lab_ui();
-                        }
-                        _ => {}
-                    }
+                    self.remove_retained_source(src);
                 }
                 self.core.shared.lock().unwrap().outcome = None;
             }
@@ -11370,22 +11619,7 @@ pub(crate) fn update_snippet_at(
 }
 
 fn format_hotkey_label(val: &str) -> String {
-    if let Some(hk) = crate::settings_bridge::parse_hotkey(val) {
-        return hk.label().to_owned();
-    }
-    val.split('+')
-        .map(|part| match part.to_ascii_lowercase().as_str() {
-            "ctrl" => "Ctrl".into(),
-            "alt" => "Alt".into(),
-            "shift" => "Shift".into(),
-            "arrow_right" => "Right Arrow".into(),
-            "arrow_left" => "Left Arrow".into(),
-            "arrow_up" => "Up Arrow".into(),
-            "arrow_down" => "Down Arrow".into(),
-            other => other.to_uppercase(),
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
+    winput::hotkey_label(val)
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -11822,6 +12056,8 @@ mod close_policy_tests {
             history: Vec::new(),
             favorites: Vec::new(),
             retained: Vec::new(),
+            retained_ids: Vec::new(),
+            next_retained_id: 1,
             workspace_retained: Vec::new(),
             dictate_ui: crate::ui::DictateUiState::default(),
             focused_draftr_field: super::FocusedDraftrField::None,
@@ -11937,11 +12173,15 @@ mod close_policy_tests {
                 recording_error: String::new(),
                 outcome: None,
             },
+            snap_hands_free: false,
             demo_recording: false,
             demo_lantern: false,
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,
+            last_anim_check: std::time::Instant::now(),
+            last_frame_instant: None,
+            prev_esc_down: false,
             hwnd: 0,
             #[cfg(windows)]
             windows_icon: None,
@@ -17368,6 +17608,48 @@ mod close_policy_tests {
         );
         assert!(app.history_ui.filter.is_empty());
         assert!(!app.history_ui.collapsed_groups.contains("2026-12-05"));
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn recovery_stack_namespacing_esc_hide_and_hotkey_labels() {
+        let path = test_profile("recovery-stack-labels");
+        let mut app = make_test_app(&path);
+
+        // App & workspace retained IDs never collide, newest-first up to 3 items.
+        app.retained.push(("App text one".into(), "Missed paste".into()));
+        app.retained.push(("App text two".into(), String::new()));
+        app.workspace_retained.push((1, "Workspace text".into(), "Lab recovery".into()));
+        let items = app.recovery_stack_items();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].text, "App text two");
+        assert_eq!(items[1].text, "App text one");
+        assert_eq!(items[2].text, "Workspace text");
+        assert_ne!(items[0].id, items[2].id);
+        assert_eq!(items[2].id, super::DraftrApp::WORKSPACE_STACK_ID_BIT | 1);
+        assert!(matches!(
+            app.resolve_recovery_stack_id(items[2].id),
+            Some((super::RetainedSource::Workspace(1), ref t)) if t == "Workspace text"
+        ));
+
+        // Esc hide clears visible outcome without deleting retained recovery items.
+        app.core.shared.lock().unwrap().outcome = Some((
+            "Open Draftr to recover text".into(),
+            std::time::Instant::now() + std::time::Duration::from_secs(15),
+        ));
+        app.hide_lantern_reply_without_deleting_retained();
+        assert!(app.core.shared.lock().unwrap().outcome.is_none());
+        assert_eq!(app.retained.len(), 2);
+        assert_eq!(app.workspace_retained.len(), 1);
+
+        // Hotkey labels route through winput::hotkey_label for mouse, controller, and chords.
+        assert_eq!(super::format_hotkey_label("mouse_back"), "Mouse Back");
+        assert_eq!(super::format_hotkey_label("controller_dpad_up"), "Controller D-Pad Up");
+        app.settings.registered_hotkey = Some("ctrl+arrow_right".into());
+        assert_eq!(app.hotkey_display_parts(), ("Ctrl + Right Arrow".into(), vec!["Ctrl".into(), "→".into()]));
+        app.settings.registered_hotkey = Some("mouse_forward".into());
+        assert_eq!(app.hotkey_display_parts(), ("Mouse Forward".into(), vec!["Mouse Forward".into()]));
 
         remove_test_profile(&path);
     }

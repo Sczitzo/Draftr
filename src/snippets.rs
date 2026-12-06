@@ -524,6 +524,29 @@ pub fn expand_snippets_detailed(text: &str, snippets: &[Snippet]) -> SnippetResu
     }
 }
 
+/// Returns `true` when `text` could match at least one enabled snippet whose body uses `{{clipboard}}`.
+pub fn text_may_trigger_clipboard_snippet(text: &str, snippets: &[Snippet]) -> bool {
+    if text.is_empty() || snippets.is_empty() {
+        return false;
+    }
+    let lower_text = text.to_lowercase();
+    snippets.iter().any(|s| {
+        if !s.enabled {
+            return false;
+        }
+        let has_clip = s.expansion.to_ascii_lowercase().contains("{{clipboard}}");
+        if !has_clip {
+            return false;
+        }
+        let trigger = s.trigger.trim();
+        if trigger.is_empty() {
+            return false;
+        }
+        let tokens: Vec<String> = trigger.split_whitespace().map(|p| p.to_lowercase()).collect();
+        tokens.iter().all(|tok| lower_text.contains(tok.as_str()))
+    })
+}
+
 /// Expands enabled spoken snippet triggers inside `text`, optionally resolving dynamic template
 /// variables (`{{date}}`, `{{clipboard}}`, etc.) using `ctx`, returning match counts, matched
 /// snippet indices, and safe HTML when any matched snippet uses [`SnippetFormat::RichHtml`].
@@ -1117,5 +1140,19 @@ mod tests {
         let round_trip: Snippet =
             serde_json::from_str(&serde_json::to_string(&stamped).unwrap()).unwrap();
         assert_eq!(round_trip.created_unix, 1_796_050_800);
+    }
+
+    #[test]
+    fn text_may_trigger_clipboard_snippet_matches_only_active_clipboard_templates() {
+        let mut active_clip = validate_snippet("paste review link", "Link: {{clipboard}}").unwrap();
+        active_clip.enabled = true;
+        let mut disabled_clip = validate_snippet("disabled note", "{{clipboard}}").unwrap();
+        disabled_clip.enabled = false;
+        let plain = validate_snippet("my sig", "Best, Cam").unwrap();
+
+        let snippets = vec![active_clip, disabled_clip, plain];
+        assert!(text_may_trigger_clipboard_snippet("Here is the paste review link please.", &snippets));
+        assert!(!text_may_trigger_clipboard_snippet("Run my sig and disabled note.", &snippets));
+        assert!(!text_may_trigger_clipboard_snippet("Just normal dictation with no match.", &snippets));
     }
 }

@@ -109,6 +109,7 @@ fn build_menu(
             None,
         ));
     }
+    let _ = menu.append(&PredefinedMenuItem::separator());
     let quiet_label = if quiet_mode {
         "Quiet mode: On"
     } else {
@@ -127,8 +128,9 @@ fn build_menu(
         "Hide from screen share: Off"
     };
     let _ = menu.append(&MenuItem::with_id("toggle_capture_exclude", hide_label, true, None));
+    let _ = menu.append(&PredefinedMenuItem::separator());
     if !dictation_only {
-        let sub = Submenu::new("Copy favourite", true);
+        let sub = Submenu::new("Copy favorite", true);
         if favs.is_empty() {
             let _ = sub.append(&MenuItem::new("(none saved yet)", false, None));
         } else {

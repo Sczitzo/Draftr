@@ -1655,7 +1655,7 @@ fn render_general_behavior_card(
             ui,
             p,
             "Floating card",
-            Some("Display the Lantern status card near the cursor."),
+            Some("Display the Lantern status card near the bottom center (dodges the cursor while recording)."),
             &mut floating_card,
         ) {
             actions.push(UiAction::SetFloatingCard(floating_card));
@@ -4300,8 +4300,8 @@ fn render_appearance(
         if setting_toggle_row(
             ui,
             p,
-            "Hide Draftr & Lantern in screen shares (WDA_EXCLUDEFROMCAPTURE)",
-            Some("Excludes the main window and floating Lantern pill from OBS, Zoom, Teams, and Meet screen captures."),
+            "Hide Draftr & Lantern in screen shares",
+            Some("Excludes the main window and floating Lantern card from OBS, Zoom, Teams, and Meet screen captures."),
             &mut exclude,
         ) {
             actions.push(UiAction::SetExcludeFromCapture(exclude));

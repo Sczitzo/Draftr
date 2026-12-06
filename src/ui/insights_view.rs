@@ -267,37 +267,27 @@ fn render_overview_tab(
     // 2. 2x2 Lower Bento Grid:
     //    Row 1: Half-Width Vocabulary Triage (left) + 16-Week Streak Heatmap (right)
     //    Row 2: Desktop Usage (left) + Across Your Meetings (right)
-    if !compact {
-        let gap = 12.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(220.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_vocabulary_triage_card(ui, p, view, rep, insights_ui, actions);
+        if !compact {
+            let gap = 12.0_f32;
+            let col_w = ((avail_w - gap) * 0.5).max(220.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    render_vocabulary_triage_card(ui, p, view, rep, insights_ui, actions);
+                    ui.add_space(12.0);
+                    render_desktop_usage_card(ui, p, rep, insights_ui, actions);
+                });
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    render_streak_heatmap_card(ui, p, rep, insights_ui, actions);
+                    ui.add_space(12.0);
+                    render_meetings_summary_card(ui, p, rep, actions);
+                });
             });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_streak_heatmap_card(ui, p, rep, insights_ui, actions);
-            });
-        });
-        ui.add_space(12.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_desktop_usage_card(ui, p, rep, insights_ui, actions);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_meetings_summary_card(ui, p, rep, actions);
-            });
-        });
-    } else {
+        } else {
         render_vocabulary_triage_card(ui, p, view, rep, insights_ui, actions);
         ui.add_space(10.0);
         render_streak_heatmap_card(ui, p, rep, insights_ui, actions);
@@ -695,7 +685,42 @@ fn render_system_activity_strip(
             }
         };
 
-        if !compact && ui.available_width() >= 820.0 {
+        let (toggle_text, toggle_size) = if insights_ui.show_all_kpis {
+            ("Hide 4 charts", 13.5_f32)
+        } else {
+            ("All 8 charts", 13.0_f32)
+        };
+        let (left_w, right_w) = ui.fonts(|f| {
+            let measure = |text: &str, font: FontId| {
+                f.layout_no_wrap(text.to_owned(), font, p.fg).size().x
+            };
+            let title_f = FontId::new(10.4, FontFamily::Name("semibold".into()));
+            let bold_f = FontId::new(12.2, FontFamily::Name("semibold".into()));
+            let unit_f = FontId::proportional(11.6);
+            let badge_f = FontId::new(11.5, FontFamily::Name("semibold".into()));
+            let btn_f = FontId::proportional(toggle_size);
+
+            // 8 left children separated by 7 gaps (7.0 px) + internal metric dot/gaps + 3 seps (5.0 px).
+            let left = measure("SYSTEM", title_f)
+                + (8.0 + 5.0 + measure(&storage_val, bold_f.clone()))
+                + 5.0
+                + (8.0 + 5.0 + measure(&proc_val, bold_f.clone()) + 5.0 + measure("avg", unit_f.clone()))
+                + 5.0
+                + (8.0 + 5.0 + measure(&runs_val, bold_f.clone()) + 5.0 + measure("runs", unit_f.clone()))
+                + 5.0
+                + (8.0 + 5.0 + measure(&active_val, bold_f) + 5.0 + measure(&streak_unit, unit_f))
+                + 7.0 * 7.0;
+
+            let btn_pad_x = ui.spacing().button_padding.x * 2.0 + 2.0;
+            // 3 right controls separated by 2 gaps (6.0 px) + badges padding (18.0 px each).
+            let right = (measure(&snippets_txt, badge_f.clone()) + 18.0)
+                + (measure("Models", badge_f) + 18.0)
+                + (measure(toggle_text, btn_f) + btn_pad_x)
+                + 2.0 * 6.0;
+            (left, right)
+        });
+
+        if !compact && system_strip_fits_single_row(ui.available_width(), left_w, right_w) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 render_ribbon_items(ui);
@@ -720,6 +745,10 @@ fn render_system_activity_strip(
             });
         }
     });
+}
+
+fn system_strip_fits_single_row(avail_w: f32, left_w: f32, right_w: f32) -> bool {
+    avail_w >= left_w + right_w + 16.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4088,5 +4117,128 @@ mod tests {
                 cur_x += *w + gap;
             }
         }
+    }
+
+    #[test]
+    fn system_strip_dynamic_width_and_two_column_overview_render_cleanly() {
+        // Width gate scales dynamically with content instead of a fixed 820px cutoff.
+        assert!(!system_strip_fits_single_row(820.0, 560.0, 260.0));
+        assert!(system_strip_fits_single_row(840.0, 560.0, 260.0));
+        assert!(system_strip_fits_single_row(700.0, 440.0, 240.0));
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let stores = crate::ui::test_stores();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let vp_empty = compute_voice_profile(&[], &[]);
+        let vp_cache = crate::voice_profile::VoiceProfileCache::default();
+        let rep = InsightsSnapshot::default();
+
+        let view = UiView {
+            page: crate::app::Page::Insights,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &rep,
+            voice_profile: &vp_empty,
+            voice_profile_cache: &vp_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        let mut insights_ui = InsightsUiState::default();
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(880.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_overview_tab(ui, &p, &view, &mut insights_ui, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "SYSTEM"));
+        assert!(texts.iter().any(|t| t == "Vocabulary"));
+        assert!(texts.iter().any(|t| t == "Desktop usage"));
+        assert!(texts.iter().any(|t| t == "Across your meetings"));
     }
 }

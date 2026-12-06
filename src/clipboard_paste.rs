@@ -582,11 +582,117 @@ impl Drop for OpenClip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotError {
+    Protected,
+    Unsupported(&'static str),
+}
+
 fn is_safe_standard_format(fmt: u32) -> bool {
     matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5)
 }
 
-fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
+fn classify_privacy_format(format_name: &str, data: Option<&[u8]>) -> bool {
+    match format_name {
+        // Presence alone signals privacy exclusion (even when handle is NULL or 0-byte).
+        "ExcludeClipboardContentFromMonitorProcessing" | "Clipboard Viewer Ignore" => true,
+        // Per Windows Clipboard spec, DWORD == 0 disables history/cloud; DWORD == 1 explicitly allows.
+        // Missing/unreadable/0-byte data fails closed.
+        "CanIncludeInClipboardHistory" | "CanUploadToCloudClipboard" => match data {
+            Some(bytes) if bytes.len() >= 4 => {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 1
+            }
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn is_foreign_private_clipboard_open(owner: HWND) -> bool {
+    if !owner.is_null() && unsafe { GetClipboardOwner() } == owner {
+        return false;
+    }
+    let mut fmt = 0u32;
+    loop {
+        unsafe { SetLastError(0) };
+        fmt = unsafe { EnumClipboardFormats(fmt) };
+        if fmt == 0 {
+            break;
+        }
+        if fmt < 0xC000 {
+            continue;
+        }
+        let mut name = [0u16; 256];
+        let len = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
+        if len <= 0 {
+            continue;
+        }
+        let format_name = String::from_utf16_lossy(&name[..len as usize]);
+        let is_privacy_name = matches!(
+            format_name.as_str(),
+            "ExcludeClipboardContentFromMonitorProcessing"
+                | "Clipboard Viewer Ignore"
+                | "CanIncludeInClipboardHistory"
+                | "CanUploadToCloudClipboard"
+        );
+        if !is_privacy_name {
+            continue;
+        }
+        let handle = unsafe { GetClipboardData(fmt) };
+        let private = if handle.is_null() {
+            classify_privacy_format(&format_name, None)
+        } else {
+            let size = unsafe { GlobalSize(handle) };
+            if size == 0 || size > MAX_SNAPSHOT_BYTES {
+                classify_privacy_format(&format_name, None)
+            } else {
+                let ptr = unsafe { GlobalLock(handle) };
+                if ptr.is_null() {
+                    classify_privacy_format(&format_name, None)
+                } else {
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size.min(16)) };
+                    let res = classify_privacy_format(&format_name, Some(bytes));
+                    unsafe { GlobalUnlock(handle) };
+                    res
+                }
+            }
+        };
+        if private {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_utf16_text_from_snapshot(snap: &[(u32, Vec<u8>)]) -> Option<String> {
+    let (_, bytes) = snap.iter().find(|(fmt, _)| *fmt == CF_UNICODETEXT)?;
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for &pair in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(pair);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let mut text = String::from_utf16_lossy(&units);
+    if text.len() > 16 * 1024 {
+        let mut end = 16 * 1024;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Some(text)
+}
+
+fn snapshot_open_clipboard(owner: HWND) -> Result<Snapshot, SnapshotError> {
+    if is_foreign_private_clipboard_open(owner) {
+        return Err(SnapshotError::Protected);
+    }
     let mut formats = Vec::new();
     let mut fmt = 0u32;
     loop {
@@ -594,7 +700,7 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
         fmt = unsafe { EnumClipboardFormats(fmt) };
         if fmt == 0 {
             if unsafe { GetLastError() } != 0 {
-                return Err("Cannot enumerate clipboard formats.");
+                return Err(SnapshotError::Unsupported("Cannot enumerate clipboard formats."));
             }
             break;
         }
@@ -611,12 +717,12 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
         let is_registered = !is_safe_standard_format(fmt);
         if is_registered {
             if fmt < 0xC000 {
-                return Err("Unsupported non-memory clipboard format.");
+                return Err(SnapshotError::Unsupported("Unsupported non-memory clipboard format."));
             }
             let mut name = [0u16; 256];
             let len = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
             if len == 0 {
-                return Err("Unknown clipboard format.");
+                return Err(SnapshotError::Unsupported("Unknown clipboard format."));
             }
             let format_name = String::from_utf16_lossy(&name[..len as usize]);
             if should_skip_registered_format(&format_name) {
@@ -628,24 +734,24 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
             if is_registered {
                 continue;
             }
-            return Err("Clipboard data unavailable.");
+            return Err(SnapshotError::Unsupported("Clipboard data unavailable."));
         }
         let size = unsafe { GlobalSize(handle) };
         if size == 0 {
             if is_registered {
                 continue;
             }
-            return Err("Clipboard data unavailable.");
+            return Err(SnapshotError::Unsupported("Clipboard data unavailable."));
         }
         if size > MAX_SNAPSHOT_BYTES || total.saturating_add(size) > MAX_SNAPSHOT_BYTES {
-            return Err("Clipboard data exceeds restore limit.");
+            return Err(SnapshotError::Unsupported("Clipboard data exceeds restore limit."));
         }
         let ptr = unsafe { GlobalLock(handle) };
         if ptr.is_null() {
             if is_registered {
                 continue;
             }
-            return Err("Cannot lock clipboard data.");
+            return Err(SnapshotError::Unsupported("Cannot lock clipboard data."));
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
         unsafe { GlobalUnlock(handle) };
@@ -1002,7 +1108,7 @@ where
     A: FnOnce() -> Option<G>,
     K: FnOnce(),
     O: FnOnce(u32) -> bool,
-    S: FnOnce() -> Result<Snapshot, &'static str>,
+    S: FnOnce() -> Result<Snapshot, SnapshotError>,
     Q: FnOnce() -> u32,
     P: FnOnce(ActiveDelivery, &Option<Snapshot>) -> Result<u32, ()>,
 {
@@ -1190,7 +1296,7 @@ pub(super) fn stage_manual_paste(
         |seq| unsafe {
             GetClipboardOwner() == owner && GetClipboardSequenceNumber() == seq
         },
-        snapshot_open_clipboard,
+        || snapshot_open_clipboard(owner),
         || unsafe { GetClipboardSequenceNumber() },
         |active, saved_opt| publish_delayed_clipboard_open(owner, privacy, active, saved_opt),
     )
@@ -1271,11 +1377,11 @@ fn deliver_with_html(
             Some(prev) => Some(prev),
             None => {
                 *ACTIVE.lock().unwrap() = None;
-                match snapshot_open_clipboard() {
+                match snapshot_open_clipboard(owner) {
                     Ok(snap) => Some(snap),
-                    Err(_) if !restore_clipboard => None,
-                    Err(_) => {
-                        // Keep the user's exotic/large clipboard untouched; do not let copy_fallback overwrite it.
+                    Err(SnapshotError::Unsupported(_)) if !restore_clipboard => None,
+                    Err(SnapshotError::Protected | SnapshotError::Unsupported(_)) => {
+                        // Keep the user's protected/exotic/large clipboard untouched; do not let copy_fallback overwrite it.
                         return Err(DeliveryError::NotSentKeepClipboard(
                             "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
                         ));
@@ -1560,13 +1666,14 @@ pub(crate) fn has_pending() -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn snapshot_for_command_with<G, A, T, W, S, R, Q>(
+fn snapshot_for_command_with<G, A, T, W, S, P, R, Q>(
     restore_clipboard: bool,
     manual_pending: bool,
     acquire: A,
     take_manual: T,
     write_snapshot: W,
     snapshot_clip: S,
+    is_protected: P,
     record_pending_fn: R,
     current_seq: Q,
 ) -> Result<Option<CommandClipboardSnapshot>, String>
@@ -1574,43 +1681,53 @@ where
     A: FnOnce() -> Result<G, String>,
     T: FnOnce() -> Option<Snapshot>,
     W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), WriteSnapshotError>,
-    S: FnOnce() -> Result<Snapshot, &'static str>,
+    S: FnOnce() -> Result<Snapshot, SnapshotError>,
+    P: FnOnce() -> bool,
     R: FnOnce(Option<Snapshot>, u32),
     Q: Fn() -> u32,
 {
-    if !restore_clipboard && !manual_pending {
-        return Ok(None);
-    }
     let clip = acquire()?;
-    if let Some(prev) = take_manual() {
-        if let Err(err) = write_snapshot(&prev) {
-            let seq_before_close = current_seq();
-            drop(clip);
-            if prev.is_empty() {
-                return Err("Could not restore staged clipboard.".into());
+    if manual_pending {
+        if let Some(prev) = take_manual() {
+            if let Err(err) = write_snapshot(&prev) {
+                let seq_before_close = current_seq();
+                drop(clip);
+                if prev.is_empty() {
+                    return Err("Could not restore staged clipboard.".into());
+                }
+                let seq = if err.emptied {
+                    current_seq()
+                } else {
+                    seq_before_close
+                };
+                record_pending_fn(Some(prev), seq);
+                return Err(
+                    "Could not restore staged clipboard. Resolve clipboard recovery in Draftr.".into(),
+                );
             }
-            let seq = if err.emptied {
-                current_seq()
+            return if restore_clipboard {
+                Ok(Some(CommandClipboardSnapshot { saved: prev }))
             } else {
-                seq_before_close
+                Ok(None)
             };
-            record_pending_fn(Some(prev), seq);
-            return Err(
-                "Could not restore staged clipboard. Resolve clipboard recovery in Draftr.".into(),
-            );
         }
-        return if restore_clipboard {
-            Ok(Some(CommandClipboardSnapshot { saved: prev }))
-        } else {
-            Ok(None)
-        };
     }
     if !restore_clipboard {
+        if is_protected() {
+            return Err(
+                "Draftr kept your current clipboard untouched because it contains protected content."
+                    .into(),
+            );
+        }
         return Ok(None);
     }
     match snapshot_clip() {
         Ok(saved) => Ok(Some(CommandClipboardSnapshot { saved })),
-        Err(_) => Err(
+        Err(SnapshotError::Protected) => Err(
+            "Draftr kept your current clipboard untouched because it contains protected content."
+                .into(),
+        ),
+        Err(SnapshotError::Unsupported(_)) => Err(
             "Draftr kept your current clipboard untouched because it cannot be restored safely."
                 .into(),
         ),
@@ -1618,8 +1735,9 @@ where
 }
 
 /// Snapshot the current Windows clipboard before Command Mode invokes `Ctrl+C`.
-/// Refuses to proceed if a prior paste recovery is pending, or if `restore_clipboard`
-/// is enabled and the clipboard contains an unsnapshottable/oversized format.
+/// Refuses to proceed if a prior paste recovery is pending, if the clipboard carries a
+/// foreign privacy marker, or if `restore_clipboard` is enabled and the clipboard contains
+/// an unsnapshottable/oversized format.
 pub(crate) fn snapshot_for_command(
     restore_clipboard: bool,
 ) -> Result<Option<CommandClipboardSnapshot>, String> {
@@ -1647,10 +1765,79 @@ pub(crate) fn snapshot_for_command(
         },
         || take_manual_restore_open(owner_cell.get().unwrap()),
         write_snapshot_open_clipboard,
-        snapshot_open_clipboard,
+        || snapshot_open_clipboard(owner_cell.get().unwrap()),
+        || is_foreign_private_clipboard_open(owner_cell.get().unwrap()),
         record_pending,
         || unsafe { GetClipboardSequenceNumber() },
     )
+}
+
+pub(super) fn write_plain_if_unchanged(text: &str, expected_start: Option<u32>) -> Option<u32> {
+    if expected_start.is_none() || text.is_empty() || text.contains('\0') {
+        return None;
+    }
+    let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
+    let owner = ensure_owner()?;
+    let _clip = OpenClip::acquire(owner)?;
+    let self_restore_seq = LAST_SELF_RESTORE_SEQ.lock().unwrap().take();
+    let cur_seq = unsafe { GetClipboardSequenceNumber() };
+    let unchanged = Some(cur_seq) == expected_start
+        || self_restore_seq.is_some_and(|s| cur_seq == s);
+    if !unchanged || is_foreign_private_clipboard_open(owner) {
+        return None;
+    }
+    if unsafe { EmptyClipboard() } == 0 {
+        return None;
+    }
+    let mut wide_bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for u in text.encode_utf16().chain(std::iter::once(0)) {
+        wide_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mem = alloc_global(&wide_bytes)?;
+    if unsafe { SetClipboardData(CF_UNICODETEXT, mem) }.is_null() {
+        unsafe { GlobalFree(mem) };
+        return None;
+    }
+    Some(unsafe { GetClipboardSequenceNumber() })
+}
+
+/// Reads plain `CF_UNICODETEXT` from the clipboard safely under `TRANSACTION_LOCK`
+/// using Draftr's own owner HWND so delayed renders and `MANUAL_RESTORE` never misfire,
+/// returning `None` when a foreign privacy marker protects the clipboard.
+pub(super) fn read_clipboard_text_safely() -> Option<String> {
+    let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
+    let owner = ensure_owner()?;
+    let cur_owner = unsafe { GetClipboardOwner() };
+    if cur_owner == owner {
+        if let Some(mr) = MANUAL_RESTORE.lock().unwrap().as_ref() {
+            return extract_utf16_text_from_snapshot(&mr.saved);
+        }
+        if let Some(pending) = PENDING.lock().unwrap().as_ref() {
+            return extract_utf16_text_from_snapshot(&pending.saved);
+        }
+        if ACTIVE.lock().unwrap().is_some() {
+            return None;
+        }
+    }
+    let _clip = OpenClip::acquire(owner)?;
+    if is_foreign_private_clipboard_open(owner) {
+        return None;
+    }
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return None;
+    }
+    let size = unsafe { GlobalSize(handle) };
+    if !(2..=MAX_SNAPSHOT_BYTES).contains(&size) {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(handle) };
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+    unsafe { GlobalUnlock(handle) };
+    extract_utf16_text_from_snapshot(&[(CF_UNICODETEXT, bytes)])
 }
 
 fn restore_after_command_with<A, G, W, S, O>(
@@ -2576,7 +2763,7 @@ mod tests {
             || Some(()),
             || {},
             |_| false,
-            || Err("Clipboard data exceeds restore limit."),
+            || Err(SnapshotError::Unsupported("Clipboard data exceeds restore limit.")),
             || 10,
             |_, _| panic!("must not publish when snapshot fails"),
         ));
@@ -2763,6 +2950,7 @@ mod tests {
                 Ok(())
             },
             || panic!("must not re-snapshot delayed formats"),
+            || false,
             |_, _| panic!("must not record pending on success"),
             || 41,
         )
@@ -2791,6 +2979,7 @@ mod tests {
                 Ok(())
             },
             || panic!("must not snapshot when restore_clipboard == false"),
+            || false,
             |_, _| panic!("must not record pending on success"),
             || 43,
         )
@@ -2825,6 +3014,7 @@ mod tests {
             || take_manual_restore_if_owned(|| {}, |s| s == 50),
             |_| Err(WriteSnapshotError::after_empty("write failed")),
             || panic!("must not re-snapshot"),
+            || false,
             record_pending,
             move || seq_read.load(AtomicOrdering::SeqCst),
         )
@@ -2856,6 +3046,7 @@ mod tests {
             || take_manual_restore_if_owned(|| {}, |s| s == 50),
             |_| Err(WriteSnapshotError::before_empty("Cannot clear clipboard.")),
             || panic!("must not re-snapshot"),
+            || false,
             record_pending,
             move || seq_pre_read.load(AtomicOrdering::SeqCst),
         )
@@ -3190,5 +3381,28 @@ mod tests {
             require_owner: true,
         };
         assert!(is_pending_still_live(&item_pre, Some(owner), owner, 100, 100));
+    }
+
+    #[test]
+    fn foreign_privacy_markers_fail_closed_and_allow_explicit_opt_in() {
+        // Unconditional exclusion markers fail closed even on NULL/0-byte data handles.
+        assert!(classify_privacy_format("ExcludeClipboardContentFromMonitorProcessing", None));
+        assert!(classify_privacy_format("ExcludeClipboardContentFromMonitorProcessing", Some(&[])));
+        assert!(classify_privacy_format("Clipboard Viewer Ignore", None));
+
+        // History / cloud flags only opt in when DWORD == 1; 0 or short/missing data fails closed.
+        let zero = 0u32.to_le_bytes();
+        let one = 1u32.to_le_bytes();
+        assert!(classify_privacy_format("CanIncludeInClipboardHistory", None));
+        assert!(classify_privacy_format("CanIncludeInClipboardHistory", Some(&[1, 0])));
+        assert!(classify_privacy_format("CanIncludeInClipboardHistory", Some(&zero)));
+        assert!(!classify_privacy_format("CanIncludeInClipboardHistory", Some(&one)));
+
+        assert!(classify_privacy_format("CanUploadToCloudClipboard", None));
+        assert!(classify_privacy_format("CanUploadToCloudClipboard", Some(&zero)));
+        assert!(!classify_privacy_format("CanUploadToCloudClipboard", Some(&one)));
+
+        // Non-privacy formats never block reads.
+        assert!(!classify_privacy_format("CF_UNICODETEXT", None));
     }
 }

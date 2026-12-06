@@ -42,16 +42,7 @@ pub(crate) fn copy_for_manual_paste(
 
 #[cfg(windows)]
 fn write_clipboard_if_unchanged(text: &str, start: Option<u32>) -> Option<u32> {
-    if start.is_none() || text.is_empty() || text.contains('\0') {
-        return None;
-    }
-    let _clipboard = clipboard_win::Clipboard::new_attempts(4).ok()?;
-    // Check under the same clipboard lock as the write so a newer copy is preserved.
-    if clipboard_sequence() != start {
-        return None;
-    }
-    clipboard_win::raw::set_string(text).ok()?;
-    clipboard_sequence()
+    clipboard_paste::write_plain_if_unchanged(text, start)
 }
 
 #[cfg(not(windows))]
@@ -91,7 +82,6 @@ pub fn mouse_button_binding(name: &str) -> Option<i32> {
 
 /// Formats any supported hotkey identifier (legacy key, mouse button, controller button,
 /// or registered chord) into a human-readable UI label.
-#[allow(dead_code)]
 pub fn hotkey_label(value: &str) -> String {
     if let Some(hk) = crate::settings_bridge::parse_hotkey(value) {
         return hk.label().to_owned();
@@ -923,7 +913,7 @@ mod imp {
                         OBSERVED_PRESS.set(None);
                         OBSERVED_DOWN.set(false);
                     }
-                    let (hot, registered, required_modifiers, pad_button, mouse_button, cmd_hot, asst_hot) = {
+                    let (hot, registered, required_modifiers, pad_button, mouse_button, cmd_hot, asst_hot, stacked_messages) = {
                         let settings = core.settings.lock().unwrap();
                         let cmd_hot = resolve_command_hotkey(
                             settings.effective_command_hotkey(),
@@ -942,7 +932,7 @@ mod imp {
                         .unwrap_or(0);
                         match active {
                             Some(Binding::Registered { modifiers, key }) => {
-                                (key as i32, true, modifiers, None, None, cmd_hot, asst_hot)
+                                (key as i32, true, modifiers, None, None, cmd_hot, asst_hot, settings.stacked_messages)
                             }
                             _ => {
                                 let hot = (settings.registered_hotkey.is_none())
@@ -956,7 +946,7 @@ mod imp {
                                     .registered_hotkey
                                     .as_deref()
                                     .and_then(super::mouse_button_binding);
-                                (hot, false, 0, button, mouse, cmd_hot, asst_hot)
+                                (hot, false, 0, button, mouse, cmd_hot, asst_hot, settings.stacked_messages)
                             }
                         }
                     };
@@ -1042,7 +1032,32 @@ mod imp {
                                         before: if pad_button.is_some() || mouse_button.is_some() { [false; 256] } else { other_keys(hot) },
                                     },
                                     Phase::Recording => St::Finishing,
-                                    Phase::Working => St::WaitRelease,
+                                    Phase::Working => {
+                                        if stacked_messages && core.can_accept_stacked_start() {
+                                            let target = if registered {
+                                                message_edge.flatten()
+                                            } else {
+                                                capture_target()
+                                            };
+                                            if !target.is_some_and(Target::is_ours) {
+                                                St::Pressed {
+                                                    at: Instant::now(),
+                                                    trigger_up: (!trigger_down).then(Instant::now),
+                                                    announced: false,
+                                                    target,
+                                                    before: if pad_button.is_some() || mouse_button.is_some() {
+                                                        [false; 256]
+                                                    } else {
+                                                        other_keys(hot)
+                                                    },
+                                                }
+                                            } else {
+                                                St::WaitRelease
+                                            }
+                                        } else {
+                                            St::WaitRelease
+                                        }
+                                    }
                                 }
                             } else {
                                 if !secondary_busy && phase == Phase::Recording && down(VK_ESCAPE) {
@@ -1088,7 +1103,7 @@ mod imp {
                             }
                         }
                         St::Locked { since } => {
-                            if phase == Phase::Idle && since.elapsed().as_secs_f32() > 0.6 {
+                            if phase != Phase::Recording && since.elapsed().as_secs_f32() > 0.6 {
                                 St::Idle // recording was refused, finished or cancelled elsewhere
                             } else if down(VK_ESCAPE) {
                                 core.send(Cmd::Cancel);
@@ -1607,6 +1622,14 @@ mod imp {
         super::clipboard_paste::shutdown();
     }
 
+    pub(crate) fn read_clipboard_text_safely() -> Option<String> {
+        super::clipboard_paste::read_clipboard_text_safely()
+    }
+
+    pub(crate) fn is_escape_down() -> bool {
+        down(0x1B)
+    }
+
     #[test]
     fn modern_window_receives_single_line_dictation_without_classic_edit_control() {
         use windows_sys::w;
@@ -2030,6 +2053,12 @@ mod imp {
     }
     pub(crate) fn prewarm_clipboard() {}
     pub(crate) fn shutdown_clipboard() {}
+    pub(crate) fn read_clipboard_text_safely() -> Option<String> {
+        None
+    }
+    pub(crate) fn is_escape_down() -> bool {
+        false
+    }
     pub fn single_instance() -> bool {
         true
     }
