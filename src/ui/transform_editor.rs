@@ -182,9 +182,14 @@ fn recipe_bounds(anchor: Pos2, available: Rect, selection: Option<Rect>, height:
     Rect::from_min_size(pos2(x, y), vec2(width, height))
 }
 
-fn recipe_order(recipes: &[TransformRecipe]) -> (Vec<usize>, Option<usize>) {
+fn recipe_order(recipes: &[TransformRecipe]) -> (Vec<usize>, Option<usize>, Vec<usize>) {
     let mut ordered: Vec<_> = (0..recipes.len()).collect();
     ordered.sort_by_cached_key(|&i| (recipes[i].name.to_lowercase(), &recipes[i].id));
+    let pinned: Vec<_> = ordered
+        .iter()
+        .copied()
+        .filter(|&i| recipes[i].favorite)
+        .collect();
     let most_used = ordered
         .iter()
         .copied()
@@ -196,7 +201,7 @@ fn recipe_order(recipes: &[TransformRecipe]) -> (Vec<usize>, Option<usize>) {
                 best
             }
         });
-    (ordered, most_used)
+    (pinned, most_used, ordered)
 }
 
 fn compact_use_count(count: u32) -> String {
@@ -331,17 +336,18 @@ fn draw_selection_toolbar(
     menu: &mut SelectionToolbar,
     recipes: &[TransformRecipe],
 ) -> (Option<Edit>, bool) {
-    let (ordered, most_used) = if menu.recipes {
+    let (pinned, most_used, ordered) = if menu.recipes {
         recipe_order(recipes)
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, Vec::new())
     };
+    let total_rows = pinned.len() + usize::from(most_used.is_some()) + ordered.len();
     let bounds = if menu.recipes {
         recipe_bounds(
             menu.anchor,
             available,
             selection_rect,
-            126.0 + 30.0 * ordered.len().min(9) as f32,
+            126.0 + 30.0 * total_rows.min(9) as f32,
         )
     } else {
         toolbar_bounds(menu.anchor, available)
@@ -363,7 +369,7 @@ fn draw_selection_toolbar(
                 egui::StrokeKind::Inside,
             );
             if menu.recipes {
-                let rows = ordered.len() + usize::from(most_used.is_some());
+                let rows = total_rows;
                 let movement = ctx.input_mut(|input| {
                     if input.consume_key(Modifiers::NONE, Key::ArrowDown)
                         || input.consume_key(Modifiers::NONE, Key::Tab)
@@ -429,14 +435,18 @@ fn draw_selection_toolbar(
                             .max_height(body.height())
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                recipe_heading(ui, p, "Most used");
                                 let mut row =
                                     |ui: &mut Ui,
+                                     group_tag: &str,
                                      index: usize,
                                      position: usize,
                                      show_count: bool| {
                                         let recipe = &recipes[index];
-                                        let button = recipe_row(ui, p, recipe, show_count);
+                                        let button = ui
+                                            .push_id((group_tag, position), |ui| {
+                                                recipe_row(ui, p, recipe, show_count)
+                                            })
+                                            .inner;
                                         if button.hovered() {
                                             let usage = if show_count {
                                                 format!("\nUsed {} times", recipe.use_count)
@@ -456,23 +466,23 @@ fn draw_selection_toolbar(
                                             requested = Some(Edit::Recipe(index));
                                         }
                                     };
+                                let mut pos = 0usize;
+                                if !pinned.is_empty() {
+                                    recipe_heading(ui, p, "Pinned");
+                                    for index in pinned.iter().copied() {
+                                        row(ui, "pinned", index, pos, false);
+                                        pos += 1;
+                                    }
+                                }
                                 if let Some(index) = most_used {
-                                    row(ui, index, 0, true);
-                                } else {
-                                    ui.label(
-                                        RichText::new("No recipes used yet")
-                                            .size(12.0)
-                                            .color(p.muted),
-                                    );
+                                    recipe_heading(ui, p, "Most used");
+                                    row(ui, "most-used", index, pos, true);
+                                    pos += 1;
                                 }
                                 recipe_heading(ui, p, "All recipes");
-                                for (position, index) in ordered.iter().copied().enumerate() {
-                                    row(
-                                        ui,
-                                        index,
-                                        position + usize::from(most_used.is_some()),
-                                        false,
-                                    );
+                                for index in ordered.iter().copied() {
+                                    row(ui, "all", index, pos, false);
+                                    pos += 1;
                                 }
                             });
                     });
@@ -609,9 +619,19 @@ impl TransformEditor {
         self.instruction.as_ref().map(|_| self.instruction_version)
     }
 
-    pub fn start(&mut self, target: EditTarget, completion: u64) {
+    pub fn start(&mut self, target: EditTarget, completion: u64, label: impl Into<String>) {
+        let label = label.into();
+        self.status = if label.trim().is_empty() {
+            "Editing selection…".into()
+        } else {
+            format!("Running {label}…")
+        };
         self.pending = Some(Pending { target, completion });
-        self.status = "Editing selection…".into();
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.status = "Edit canceled.".into();
     }
 
     pub fn reject(&mut self, message: &str) {
@@ -702,8 +722,31 @@ impl TransformEditor {
             ctx.memory_mut(|m| m.request_focus(Id::new(EDITOR)));
             return;
         }
-        let end = draft.find("\n\n").unwrap_or(draft.len());
-        select(ctx, draft, 0..end);
+        let caret_char = TextEdit::load_state(ctx, Id::new(EDITOR))
+            .and_then(|s| s.cursor.char_range())
+            .map_or(0, |cr| cr.primary.index);
+        let caret_byte = draft
+            .char_indices()
+            .nth(caret_char)
+            .map_or(draft.len(), |(at, _)| at);
+        let mut selected_range = None;
+        let mut first_non_empty = None;
+        let mut offset = 0usize;
+        for seg in draft.split("\n\n") {
+            let seg_end = offset + seg.len();
+            if !seg.trim().is_empty() {
+                if first_non_empty.is_none() {
+                    first_non_empty = Some(offset..seg_end);
+                }
+                if caret_byte >= offset && caret_byte <= seg_end {
+                    selected_range = Some(offset..seg_end);
+                    break;
+                }
+            }
+            offset = seg_end + 2;
+        }
+        let range = selected_range.or(first_non_empty).unwrap_or(0..draft.len());
+        select(ctx, draft, range);
         self.status = "Right-click the highlight or press Shift+F10.".into();
     }
 
@@ -758,13 +801,25 @@ impl TransformEditor {
         }
     }
 
-    pub fn render_controls(&mut self, ui: &mut Ui, p: &Palette, view: &UiView<'_>, draft: &str) {
+    pub fn render_controls(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        view: &UiView<'_>,
+        draft: &mut String,
+        actions: &mut Vec<UiAction>,
+    ) {
         let ctx = ui.ctx().clone();
         let current_selection = selection(&ctx, draft);
+        let not_pending = self.pending.is_none();
+        let has_draft = !draft.trim().is_empty();
+        let disabled_tip = if !not_pending {
+            "Wait for the current edit to finish or click Cancel."
+        } else {
+            "Highlight text first or click Select passage."
+        };
         let controls = ui.horizontal_wrapped(|ui| {
-            if !draft.trim().is_empty()
-                && widgets::secondary_btn(ui, p, "Select passage", true).clicked()
-            {
+            if has_draft && widgets::secondary_btn(ui, p, "Select passage", true).clicked() {
                 self.toolbar_menu = None;
                 self.select_passage(&ctx, draft);
             }
@@ -772,17 +827,59 @@ impl TransformEditor {
                 ui,
                 p,
                 "Edit selection",
-                current_selection.is_some() && self.pending.is_none(),
-            );
-            if let Some(range) = current_selection.filter(|_| edit.clicked()) {
-                let target = EditTarget { draft: draft.to_owned(), range };
+                current_selection.is_some() && not_pending,
+            )
+            .on_disabled_hover_text(disabled_tip);
+            if let Some(range) = current_selection.clone().filter(|_| edit.clicked()) {
+                let target = EditTarget {
+                    draft: draft.clone(),
+                    range,
+                };
                 self.toolbar_menu =
                     Some(SelectionToolbar::new(edit.rect.left_bottom(), target, true));
             }
-            let label = if self.manage_recipes { "Done managing" } else { "Manage recipes" };
+            let dictate = widgets::secondary_btn(
+                ui,
+                p,
+                "Dictate edit",
+                current_selection.is_some() && not_pending,
+            )
+            .on_disabled_hover_text(disabled_tip);
+            if let Some(range) = current_selection.filter(|_| dictate.clicked()) {
+                self.toolbar_menu = None;
+                let target = EditTarget {
+                    draft: draft.clone(),
+                    range,
+                };
+                self.command(
+                    &ctx,
+                    draft,
+                    Edit::Voice,
+                    Some(target),
+                    &view.transforms.recipes,
+                    actions,
+                );
+            }
+            let label = if self.manage_recipes {
+                "Done managing"
+            } else {
+                "Manage recipes"
+            };
             if widgets::ghost_btn(ui, p, label, true).clicked() {
                 self.manage_recipes = !self.manage_recipes;
                 self.toolbar_menu = None;
+            }
+            if has_draft && not_pending {
+                if widgets::ghost_btn(ui, p, "Copy full draft", true).clicked() {
+                    actions.push(UiAction::CopyText(
+                        draft.clone(),
+                        "Copied full draft",
+                    ));
+                }
+                if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                    draft.clear();
+                    self.replace_draft();
+                }
             }
         });
         view.tour_registry.track("transforms.grid", &controls.response);
@@ -798,16 +895,22 @@ impl TransformEditor {
     ) {
         let ctx = ui.ctx().clone();
         let id = Id::new(EDITOR);
-        let draft = &mut state.input_text;
-        if self.toolbar_menu.is_some()
-            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
-        {
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             if let Some(menu) = self.toolbar_menu.take() {
-                if menu.target.matches(&ctx, draft) {
-                    select(&ctx, draft, menu.target.range);
+                if menu.target.matches(&ctx, &state.input_text) {
+                    select(&ctx, &state.input_text, menu.target.range);
                 }
+            } else if let Some(target) = self.instruction.take() {
+                if target.draft == state.input_text {
+                    select(&ctx, &state.input_text, target.range);
+                }
+            } else if self.pending.is_some() {
+                actions.push(UiAction::TransformCancel);
+            } else if self.manage_recipes && state.recipe_form_open() {
+                state.close_recipe_form();
             }
         }
+        let draft = &mut state.input_text;
         let has_undo = self.pending.is_none()
             && self
                 .applied
@@ -825,9 +928,15 @@ impl TransformEditor {
                 .color(p.muted),
         );
         ui.add_space(8.0);
-        if !self.status.is_empty() || has_undo {
+        if !self.status.is_empty() || has_undo || self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
+                if self.pending.is_some() {
+                    ui.spinner();
+                }
                 ui.label(RichText::new(&self.status).size(12.0).color(p.muted));
+                if self.pending.is_some() && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                    actions.push(UiAction::TransformCancel);
+                }
                 if has_undo && widgets::ghost_btn(ui, p, "Undo edit", true).clicked() {
                     self.restore(&ctx, draft);
                 }
@@ -865,7 +974,7 @@ impl TransformEditor {
                 ))
                 .color(p.muted),
             );
-            ui.add(
+            let instr_resp = ui.add(
                 TextEdit::singleline(&mut self.instruction_text)
                     .id(Id::new(INSTRUCTION))
                     .desired_width(f32::INFINITY)
@@ -873,16 +982,26 @@ impl TransformEditor {
             );
             ui.horizontal_wrapped(|ui| {
                 let valid = !self.instruction_text.trim().is_empty() && self.pending.is_none();
-                if widgets::primary_btn(ui, p, "Apply instruction", valid).clicked() {
+                let submitted_enter =
+                    instr_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (widgets::primary_btn(ui, p, "Apply instruction", valid).clicked()
+                    || submitted_enter)
+                    && valid
+                {
                     if target.matches(&ctx, draft) {
-                        actions.push(UiAction::TransformRewrite { target: target.clone(), rewrite: Rewrite::Instruction(self.instruction_text.trim().to_owned()) });
+                        actions.push(UiAction::TransformRewrite {
+                            target: target.clone(),
+                            rewrite: Rewrite::Instruction(self.instruction_text.trim().to_owned()),
+                        });
                         self.instruction = None;
                     } else {
                         self.status = "The selection changed. Highlight the original passage or cancel this instruction.".into();
                     }
                 }
                 if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                    if target.draft == *draft { select(&ctx, draft, target.range); }
+                    if target.draft == *draft {
+                        select(&ctx, draft, target.range);
+                    }
                     self.instruction = None;
                 }
             });
@@ -921,12 +1040,13 @@ impl TransformEditor {
         if highlight.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+        let draft_empty = draft.is_empty();
         let mut layouter = |ui: &Ui, text: &str, width| {
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = width;
             let format = egui::TextFormat {
                 font_id: FontId::proportional(15.0),
-                color: p.fg,
+                color: if draft_empty { p.muted } else { p.fg },
                 ..Default::default()
             };
             let active = held_selection
@@ -967,7 +1087,11 @@ impl TransformEditor {
                 .desired_width(f32::INFINITY)
                 .desired_rows(9)
                 .margin(Margin::same(10))
-                .hint_text("Paste text here or try the sample.")
+                .hint_text(
+                    RichText::new("Paste text here or try the sample.")
+                        .size(15.0)
+                        .color(p.muted),
+                )
                 .layouter(&mut layouter)
                 .show(ui);
             if editor.response.changed() {
@@ -1015,7 +1139,9 @@ impl TransformEditor {
                 // TextEdit moves the caret on a secondary press. Keep the user's target instead.
                 select(&ctx, draft, range);
             }
-            if let Some(range) = selection(&ctx, draft) {
+            if self.pending.is_some() {
+                self.toolbar_menu = None;
+            } else if let Some(range) = selection(&ctx, draft) {
                 if editor.response.secondary_clicked() {
                     open_toolbar = editor
                         .response
@@ -1113,6 +1239,7 @@ mod tests {
                 range: range.clone(),
             },
             4,
+            "Polish",
         );
         editor.complete(
             &ctx,
@@ -1157,6 +1284,7 @@ mod tests {
                     range: 0..5,
                 },
                 completion,
+                "Polish",
             );
             editor.complete(&ctx, &mut draft, &result, false);
             assert_eq!(draft, current);
@@ -1171,5 +1299,96 @@ mod tests {
         let popup = recipe_bounds(pos2(440.0, 675.0), canvas, Some(sample), 332.0);
         assert!(canvas.contains_rect(popup));
         assert!(!popup.intersects(sample));
+    }
+
+    #[test]
+    fn pinned_menu_appears_and_most_used_hides_when_unused() {
+        let mut store = crate::transforms::TransformStore::default();
+        for recipe in &mut store.recipes {
+            recipe.favorite = false;
+        }
+        store.toggle_favorite("professional-email");
+        let (pinned, most_used, ordered) = recipe_order(&store.recipes);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(store.recipes[pinned[0]].id, "professional-email");
+        assert!(most_used.is_none());
+        assert_eq!(ordered.len(), store.recipes.len());
+
+        let ctx = egui::Context::default();
+        let mut menu = SelectionToolbar::new(
+            pos2(40.0, 40.0),
+            EditTarget {
+                draft: "Hello world".into(),
+                range: 0..5,
+            },
+            true,
+        );
+        let p = crate::theme::ThemeId::ClassicBlueprint.palette();
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0));
+        let run_menu = |menu: &mut SelectionToolbar, recipes: &[TransformRecipe]| {
+            let input = || egui::RawInput {
+                screen_rect: Some(canvas),
+                ..Default::default()
+            };
+            let _ = ctx.run(input(), |ctx| {
+                let _ = draw_selection_toolbar(ctx, &p, canvas, None, menu, recipes);
+            });
+            ctx.run(input(), |ctx| {
+                let _ = draw_selection_toolbar(ctx, &p, canvas, None, menu, recipes);
+            })
+        };
+        fn gather_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| gather_texts(s, out)),
+                _ => {}
+            }
+        }
+        let collect = |out: &egui::FullOutput| {
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                gather_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let out_unused = run_menu(&mut menu, &store.recipes);
+        let texts_unused = collect(&out_unused);
+        assert!(texts_unused.iter().any(|t| t == "Pinned"));
+        assert!(texts_unused.iter().any(|t| t == "All recipes"));
+        assert!(!texts_unused.iter().any(|t| t == "Most used"));
+        assert!(!texts_unused.iter().any(|t| t == "No recipes used yet"));
+
+        store.record_use("make-concise");
+        let (_, some_used, _) = recipe_order(&store.recipes);
+        assert_eq!(
+            some_used.map(|i| store.recipes[i].id.as_str()),
+            Some("make-concise")
+        );
+        let out_used = run_menu(&mut menu, &store.recipes);
+        assert!(collect(&out_used).iter().any(|t| t == "Most used"));
+    }
+
+    #[test]
+    fn cursor_aware_select_passage_and_pending_cancel_work() {
+        let ctx = egui::Context::default();
+        let draft = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.";
+        let p2_start = draft.find("Second").unwrap();
+        let p2_end = draft.find("\n\nThird").unwrap();
+        select(&ctx, draft, (p2_start + 3)..(p2_start + 3));
+
+        let mut editor = TransformEditor::default();
+        editor.select_passage(&ctx, draft);
+        assert_eq!(selection(&ctx, draft), Some(p2_start..p2_end));
+
+        let target = EditTarget {
+            draft: draft.to_owned(),
+            range: p2_start..p2_end,
+        };
+        editor.start(target, 9, "Polish");
+        assert!(editor.pending.is_some());
+        assert_eq!(editor.status, "Running Polish…");
+        editor.cancel_pending();
+        assert!(editor.pending.is_none());
+        assert_eq!(editor.status, "Edit canceled.");
     }
 }

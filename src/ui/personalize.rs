@@ -362,6 +362,49 @@ pub fn render_transforms(
     state.editor = editor;
 }
 
+fn render_inline_error(ui: &mut Ui, p: &Palette, err: &str) {
+    Frame::default()
+        .fill(blend(p.surface, p.rec, if p.dark { 0.16 } else { 0.09 }))
+        .stroke(Stroke::new(1.0_f32, blend(p.line, p.rec, 0.50)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.add(Label::new(RichText::new(err).size(12.0).color(p.fg)).wrap());
+        });
+}
+
+fn render_transforms_undo_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &TransformsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(ref recipe) = state.last_deleted_recipe else {
+        return;
+    };
+    let msg = format!("Deleted custom recipe “{}”", recipe.name);
+    render_tinted_action_banner(
+        ui,
+        p,
+        p.amber,
+        CornerRadius::same(8),
+        Margin::symmetric(12, 8),
+        &msg,
+        false,
+        true,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                actions.push(UiAction::TransformUndoDelete);
+            }
+            if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                actions.push(UiAction::TransformDismissUndo);
+            }
+        },
+    );
+    ui.add_space(10.0);
+}
+
 fn render_recipe_form(
     ui: &mut Ui,
     p: &Palette,
@@ -394,7 +437,7 @@ fn render_recipe_form(
         );
         if let Some(err) = &state.error {
             ui.add_space(6.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            render_inline_error(ui, p, err);
         }
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -424,6 +467,7 @@ pub(super) fn render_recipe_management(
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    render_transforms_undo_banner(ui, p, state, actions);
     if state.recipe_form_open() {
         render_recipe_form(ui, p, state, actions);
         return;
@@ -460,10 +504,35 @@ pub(super) fn render_recipe_management(
         }
     });
     if let Some(recipe) = view.transforms.get(&state.selected_recipe_id) {
-        render_recipe_settings(ui, p, recipe, state, actions);
+        let mut meta = vec![if recipe.builtin {
+            if recipe.is_definition_edited() {
+                "Built-in (edited)".to_owned()
+            } else {
+                "Built-in".to_owned()
+            }
+        } else {
+            "Custom".to_owned()
+        }];
+        if recipe.favorite {
+            meta.push("Pinned".to_owned());
+        }
+        if recipe.use_count == 1 {
+            meta.push("Used 1 time".to_owned());
+        } else if recipe.use_count > 1 {
+            meta.push(format!("Used {} times", recipe.use_count));
+        }
+        let summary = if recipe.description.trim().is_empty() {
+            meta.join(" · ")
+        } else {
+            format!("{} — {}", meta.join(" · "), recipe.description.trim())
+        };
+        ui.add_space(4.0);
+        ui.add(Label::new(RichText::new(summary).size(12.0).color(p.muted)).wrap());
+        render_recipe_settings(ui, p, view, recipe, state, actions);
     }
     if let Some(err) = &state.error {
-        ui.label(RichText::new(err).size(12.0).color(p.rec));
+        ui.add_space(4.0);
+        render_inline_error(ui, p, err);
     }
     widgets::hline_soft(ui, p);
 }
@@ -471,16 +540,48 @@ pub(super) fn render_recipe_management(
 fn render_recipe_settings(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     recipe: &TransformRecipe,
     state: &mut TransformsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if recipe.builtin && recipe.is_definition_edited() {
+        if widgets::ghost_btn(ui, p, "Reset to default", true).clicked() {
+            actions.push(UiAction::TransformResetBuiltin(recipe.id.clone()));
+        }
+    }
     if !recipe.builtin && widgets::danger_btn(ui, p, "Delete custom", true).clicked() {
         actions.push(UiAction::TransformDeleteCustom(recipe.id.clone()));
     }
 
     // Auto-Apply apps strip
     ui.add_space(8.0);
+    if !view.settings.cleanup {
+        ui.add(
+            Label::new(
+                RichText::new("Paused while AI cleanup is off")
+                    .size(12.0)
+                    .color(p.amber),
+            )
+            .wrap(),
+        );
+    } else if !recipe.auto_apply_apps.is_empty()
+        && recipe.auto_apply_apps.iter().any(|app| {
+            view.settings
+                .app_tone_rules
+                .iter()
+                .any(|rule| crate::app_tone::same_app_rule(&rule.app, app))
+        })
+    {
+        ui.add(
+            Label::new(
+                RichText::new("Overrides matching App exceptions rules when AI cleanup is on.")
+                    .size(12.0)
+                    .color(p.amber),
+            )
+            .wrap(),
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
         ui.label(RichText::new("Auto-Apply apps:").size(12.0).color(p.muted));
@@ -3000,7 +3101,22 @@ pub(super) fn render_app_exceptions_card(
                     let default_level = CategoryStyleConfig::default_for(ctx_cat).level;
                     let overrides_custom_default =
                         rule.tone == TonePreset::Default && ctx_level != default_level;
-                    let (sub, sub_col) = if is_browser_app(&rule.app) {
+                    let auto_apply_recipe = view.transforms.recipes.iter().find(|r| {
+                        r.auto_apply_apps
+                            .iter()
+                            .any(|app| crate::app_tone::same_app_rule(app, &rule.app))
+                    });
+                    let (sub, sub_col) = if let Some(recipe) =
+                        auto_apply_recipe.filter(|_| view.settings.cleanup)
+                    {
+                        (
+                            format!(
+                                "Overridden by Auto-Apply recipe “{}” when AI cleanup is on.",
+                                recipe.name
+                            ),
+                            p.amber,
+                        )
+                    } else if is_browser_app(&rule.app) {
                         (
                             "Browser-wide rule (overrides web apps across contexts)".to_owned(),
                             p.muted,
@@ -3591,7 +3707,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
+                        tf_ui.editor.render_controls(ui, &p, &view, &mut tf_ui.input_text, &mut actions);
                         render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                         render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
                         render_style_tone_and_preferences(ui, &p, &view, &mut style_ui, &mut actions);
@@ -3641,7 +3757,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    tf_ui.editor.render_controls(ui, &p, &view, &tf_ui.input_text);
+                    tf_ui.editor.render_controls(ui, &p, &view, &mut tf_ui.input_text, &mut actions);
                     render_transforms(ui, &p, &view, &mut tf_ui, &mut actions);
                     render_dictionary_and_snippets(ui, &p, &view, &mut dict_ui, &mut actions);
                 });
@@ -4753,5 +4869,91 @@ mod tests {
         append_rich_inline_spans("[label](日本語foo) and [label](éééé)", &mut job, &fmt, &fmt, &fmt, &fmt, &fmt);
         assert!(job.text.contains("[label](日本語foo)"));
         assert!(job.text.contains("[label](éééé)"));
+    }
+
+    #[test]
+    fn transforms_manage_shows_undo_reset_paused_and_app_override_notices() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        let mut transforms = crate::transforms::TransformStore::default();
+        transforms.edit_recipe("make-concise", "Make Concise", "Desc", "Custom concise prompt").unwrap();
+        transforms.add_auto_apply_app("make-concise", "Slack").unwrap();
+        let deleted = transforms.add_custom("Temp", "Desc", "Prompt").unwrap().clone();
+        transforms.delete_custom(&deleted.id);
+
+        let mut settings = Settings {
+            cleanup: false,
+            ..Settings::default()
+        };
+        settings.app_tone_rules.push(crate::app_tone::AppToneRule {
+            app: "Slack".into(),
+            tone: TonePreset::Casual,
+        });
+
+        fn gather_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| gather_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        let render_texts = |ctx: &egui::Context, settings: &Settings, tf_ui: &mut TransformsUiState| {
+            let mut style_ui = StyleUiState::default();
+            let view = UiView {
+                time_secs: 1.0,
+                transforms: &transforms,
+                tour_registry: &tour_registry,
+                ..make_test_view(Page::Transforms, settings)
+            };
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_recipe_management(ui, &p, &view, tf_ui, &mut actions);
+                        render_app_exceptions_card(ui, &p, &view, &mut style_ui, &mut actions);
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| gather_texts(&c.shape, &mut texts));
+            texts
+        };
+
+        let mut tf_ui = TransformsUiState {
+            selected_recipe_id: "make-concise".into(),
+            last_deleted_recipe: Some(deleted),
+            error: Some("Sample validation error".into()),
+            ..Default::default()
+        };
+        let texts_off = render_texts(&ctx, &settings, &mut tf_ui);
+        let joined_off = texts_off.join("\n");
+        assert!(joined_off.contains("Deleted custom recipe"));
+        assert!(joined_off.contains("Reset to default"));
+        assert!(joined_off.contains("Built-in (edited)"));
+        assert!(joined_off.contains("Paused while AI cleanup is off"));
+        assert!(joined_off.contains("Sample validation error"));
+        assert!(!joined_off.contains("Overridden by Auto-Apply recipe"));
+
+        settings.cleanup = true;
+        let texts_on = render_texts(&ctx, &settings, &mut tf_ui);
+        let joined_on = texts_on.join("\n");
+        assert!(joined_on.contains("Overrides matching App exceptions rules when AI cleanup is on."));
+        assert!(joined_on.contains("Overridden by Auto-Apply recipe “Make Concise” when AI cleanup is on."));
     }
 }

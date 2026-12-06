@@ -369,6 +369,7 @@ enum FocusedDraftrField {
     ScratchpadEditor,
     TransformDraft(u64),
     TransformInstruction(u64),
+    TransformRecipePrompt,
     HistorySearch,
     MeetingsSearch,
 }
@@ -3166,17 +3167,21 @@ impl DraftrApp {
             self.transforms_ui.editor.reject("Highlight some text to edit.");
             return;
         };
-        let completion = match rewrite {
+        let (completion, label) = match rewrite {
             Rewrite::Recipe(id) => {
                 let Some(recipe) = self.transforms.get(&id).cloned() else {
                     self.transforms_ui.editor.reject("Recipe not found. Choose another recipe.");
                     return;
                 };
-                self.core.run_transform(recipe, text.to_owned())
+                let label = recipe.name.clone();
+                (self.core.run_transform(recipe, text.to_owned()), label)
             }
-            Rewrite::Instruction(instruction) => self.core.run_transform_instruction(instruction, text.to_owned()),
+            Rewrite::Instruction(instruction) => (
+                self.core.run_transform_instruction(instruction, text.to_owned()),
+                "custom edit".to_owned(),
+            ),
         };
-        self.transforms_ui.editor.start(target, completion);
+        self.transforms_ui.editor.start(target, completion, label);
         self.transform_run = self.core.transform_snapshot();
         ctx.request_repaint();
     }
@@ -5719,6 +5724,11 @@ impl DraftrApp {
 
                 // Transforms / Polish
                 UiAction::TransformRewrite { target, rewrite } => self.start_transform(ctx, target, rewrite),
+                UiAction::TransformCancel => {
+                    self.core.cancel_transform();
+                    self.transforms_ui.editor.cancel_pending();
+                    self.transform_run = self.core.transform_snapshot();
+                }
                 UiAction::TransformAddCustom { name, description, prompt } => {
                     match self.update_recipes(|store| store.add_custom(&name, &description, &prompt).map(|recipe| recipe.id.clone())) {
                         Ok(id) => {
@@ -5738,17 +5748,53 @@ impl DraftrApp {
                         Err(e) => self.transforms_ui.error = Some(e),
                     }
                 }
+                UiAction::TransformResetBuiltin(id) => {
+                    match self.update_recipes(|store| store.reset_builtin(&id)) {
+                        Ok(()) => {
+                            self.transforms_ui.error = None;
+                            self.toast("Reset recipe to default");
+                        }
+                        Err(e) => self.transforms_ui.error = Some(e),
+                    }
+                }
                 UiAction::TransformDeleteCustom(id) => {
+                    let deleted = self
+                        .transforms
+                        .recipes
+                        .iter()
+                        .find(|r| r.id == id && !r.builtin)
+                        .cloned();
                     match self.update_recipes(|store| {
                         store.delete_custom(&id).then_some(()).ok_or_else(|| "Custom recipe not found.".into())
                     }) {
                         Ok(()) => {
+                            self.transforms_ui.last_deleted_recipe = deleted;
+                            self.transforms_ui.error = None;
                             if self.transforms_ui.selected_recipe_id == id {
                                 self.transforms_ui.selected_recipe_id.clear();
                             }
                         }
                         Err(e) => self.transforms_ui.error = Some(e),
                     }
+                }
+                UiAction::TransformUndoDelete => {
+                    if let Some(recipe) = self.transforms_ui.last_deleted_recipe.take() {
+                        let restore_id = recipe.id.clone();
+                        match self.update_recipes(|store| store.restore_custom(recipe.clone())) {
+                            Ok(()) => {
+                                self.transforms_ui.selected_recipe_id = restore_id;
+                                self.transforms_ui.error = None;
+                                self.toast("Restored custom Transform recipe");
+                            }
+                            Err(e) => {
+                                self.transforms_ui.last_deleted_recipe = Some(recipe);
+                                self.transforms_ui.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                UiAction::TransformDismissUndo => {
+                    self.transforms_ui.last_deleted_recipe = None;
                 }
                 UiAction::TransformToggleFavorite(id) => {
                     self.transforms_ui.error = self.update_recipes(|store| {
@@ -6883,6 +6929,7 @@ impl DraftrApp {
             || self.compact_more_open
             || self.palette_open
             || self.snap.phase == Phase::Recording
+            || self.core.command_active()
             || (self.file_import.active && !popup_open)
             || self.core.tts_speaking()
             || confirm_clear_open
@@ -7107,7 +7154,7 @@ impl DraftrApp {
                 self.compact_more_open = false;
             } else if self.palette_open {
                 self.palette_open = false;
-            } else if self.snap.phase == Phase::Recording {
+            } else if self.snap.phase == Phase::Recording || self.core.command_active() {
                 self.core.send(Cmd::Cancel);
             } else if self.core.tts_speaking() {
                 self.core.stop_tts();
@@ -9635,14 +9682,62 @@ impl DraftrApp {
                             });
                             self.tour_registry.track("writing.tabs", &tabs.response);
                             if self.page == Page::Transforms {
-                                let label = ui::personalize::rewrite_model_label(
+                                let ai_label = ui::personalize::rewrite_model_label(
                                     view.settings,
                                     view.local_llm_status,
                                     view.installed_local_llm_ids,
                                     view.ollama_available.then_some(view.models),
                                 );
-                                ui.label(RichText::new(label).size(12.0).color(p.muted));
-                                self.transforms_ui.editor.render_controls(ui, p, &view, &self.transforms_ui.input_text);
+                                let (cmd_label, cmd_tint) = view
+                                    .settings
+                                    .command_hotkey
+                                    .map_or_else(
+                                        || ("Command Mode: Off · Set key".to_owned(), Some(p.amber)),
+                                        |hk| (format!("Command Mode · {}", hk.label()), Some(p.accent)),
+                                    );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                    let ai_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&ai_label).size(12.0).color(p.muted),
+                                            )
+                                            .frame(false)
+                                            .wrap(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Open Voice & AI settings");
+                                    if ai_btn.clicked() {
+                                        actions.push(UiAction::GoSettingsSection(
+                                            SettingsSection::VoiceAi,
+                                        ));
+                                    }
+                                    let cmd_chip = ui::widgets::clickable_badge(
+                                        ui, p, &cmd_label, cmd_tint,
+                                    )
+                                    .on_hover_text(
+                                        "Edit highlighted text in any app with your voice. Click to set or change the hotkey.",
+                                    );
+                                    cmd_chip.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            &cmd_label,
+                                        )
+                                    });
+                                    if cmd_chip.clicked() {
+                                        actions.push(UiAction::GoSettingsSection(
+                                            SettingsSection::General,
+                                        ));
+                                    }
+                                });
+                                self.transforms_ui.editor.render_controls(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.transforms_ui.input_text,
+                                    actions,
+                                );
                             }
                         });
                     });
@@ -9845,6 +9940,12 @@ impl DraftrApp {
         } else if self.page == Page::Transforms && fid == egui::Id::new(ui::transform_editor::INSTRUCTION) {
             self.transforms_ui.editor.instruction_id()
                 .map_or(FocusedDraftrField::None, FocusedDraftrField::TransformInstruction)
+        } else if self.page == Page::Transforms
+            && self.transforms_ui.editor.manage_recipes
+            && self.transforms_ui.recipe_form_open()
+            && fid == egui::Id::new(ui::transform_editor::RECIPE_PROMPT)
+        {
+            FocusedDraftrField::TransformRecipePrompt
         } else if fid == egui::Id::new(ui::meetings_history::HISTORY_SEARCH_ID) {
             FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
@@ -9887,6 +9988,17 @@ impl DraftrApp {
                     append_inline_text(&mut self.transforms_ui.editor.instruction_text, trimmed);
                 } else {
                     self.retained.push((trimmed.to_owned(), "The edit instruction closed before dictation finished.".into()));
+                }
+                return true;
+            }
+            FocusedDraftrField::TransformRecipePrompt => {
+                if self.page == Page::Transforms
+                    && self.transforms_ui.editor.manage_recipes
+                    && self.transforms_ui.recipe_form_open()
+                {
+                    append_block_text(&mut self.transforms_ui.custom_prompt, trimmed);
+                } else {
+                    self.retained.push((trimmed.to_owned(), "The recipe prompt closed before dictation finished.".into()));
                 }
                 return true;
             }
@@ -17121,6 +17233,162 @@ mod close_policy_tests {
         let _ = frame(&mut app, vec![]);
         click(&mut app, dock);
         assert_eq!(app.page, Page::Lab);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn rewrite_text_discovery_chips_undo_reset_dictation_and_cancel_work() {
+        use super::{FocusedDraftrField, Page, SettingsSection, UiAction};
+        use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+        let path = test_profile("rewrite-discovery-undo-reset");
+        let mut app = make_test_app_on_page(&path, Page::Transforms);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.settings.command_hotkey = None;
+        let palette = app.settings.theme.palette();
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+
+        let frame = |app: &mut super::DraftrApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.tour_registry.begin_frame();
+                    app.update_focused_draftr_field(ctx);
+                    let actions = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, actions);
+                },
+            )
+        };
+        let label_at = |out: &egui::FullOutput, needle: &str| {
+            out.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                (text.galley.text().contains(needle) && clipped.clip_rect.contains_rect(rect))
+                    .then(|| rect.center())
+            })
+        };
+        let click = |app: &mut super::DraftrApp, pos| {
+            for pressed in [true, false] {
+                let _ = frame(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        let out = frame(&mut app, vec![]);
+        fn has_muted_placeholder(shape: &egui::Shape, needle: &str, muted: egui::Color32) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains(needle)
+                        && (t.override_text_color == Some(muted)
+                            || t.galley
+                                .job
+                                .sections
+                                .first()
+                                .is_some_and(|s| s.format.color == muted))
+                }
+                egui::Shape::Vec(v) => v.iter().any(|s| has_muted_placeholder(s, needle, muted)),
+                _ => false,
+            }
+        }
+        let placeholder_muted = out.shapes.iter().any(|clipped| {
+            has_muted_placeholder(
+                &clipped.shape,
+                "Paste text here or try the sample.",
+                palette.muted,
+            )
+        });
+        assert!(placeholder_muted, "empty Rewrite text placeholder should use muted color");
+        let cmd_pos = label_at(&out, "Command Mode: Off · Set key")
+            .expect("Command Mode chip should be visible in compact Rewrite text header");
+        assert!(label_at(&out, "Dictate edit").is_some());
+        click(&mut app, cmd_pos);
+        assert_eq!(app.page, Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::General);
+
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+        let _ = frame(&mut app, vec![]);
+        app.handle_actions(&ctx, vec![UiAction::GoSettingsSection(SettingsSection::VoiceAi)]);
+        assert_eq!(app.page, Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::VoiceAi);
+
+        app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::TransformAddCustom {
+                name: "Undoable".into(),
+                description: "Custom".into(),
+                prompt: "Original custom prompt".into(),
+            }],
+        );
+        let custom_id = app.transforms_ui.selected_recipe_id.clone();
+        assert!(!custom_id.is_empty());
+        app.handle_actions(&ctx, vec![UiAction::TransformDeleteCustom(custom_id.clone())]);
+        assert!(app.transforms.get(&custom_id).is_none());
+        assert!(app.transforms_ui.last_deleted_recipe.is_some());
+        app.handle_actions(&ctx, vec![UiAction::TransformUndoDelete]);
+        assert!(app.transforms.get(&custom_id).is_some());
+        assert!(app.transforms_ui.last_deleted_recipe.is_none());
+
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::TransformUpdateRecipe {
+                id: "make-concise".into(),
+                name: "Make Concise".into(),
+                description: "Edited".into(),
+                prompt: "Temporary edit".into(),
+            }],
+        );
+        assert!(app.transforms.get("make-concise").unwrap().is_definition_edited());
+        app.handle_actions(&ctx, vec![UiAction::TransformResetBuiltin("make-concise".into())]);
+        assert!(!app.transforms.get("make-concise").unwrap().is_definition_edited());
+
+        app.transforms_ui.editor.manage_recipes = true;
+        app.transforms_ui.creating_custom = true;
+        let _ = frame(&mut app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::ui::transform_editor::RECIPE_PROMPT)));
+        let _ = frame(&mut app, vec![]);
+        assert_eq!(app.focused_draftr_field, FocusedDraftrField::TransformRecipePrompt);
+        assert!(app.route_focused_in_app_dictation("Make bullets concise."));
+        assert!(app.transforms_ui.custom_prompt.contains("Make bullets concise."));
+
+        app.transforms_ui.input_text = "Short sample paragraph.".into();
+        let target = crate::ui::transform_editor::EditTarget {
+            draft: app.transforms_ui.input_text.clone(),
+            range: 0..5,
+        };
+        app.transforms_ui.editor.start(target, 1, "Polish");
+        let running_out = frame(&mut app, vec![]);
+        assert!(label_at(&running_out, "Running Polish…").is_some());
+        app.handle_actions(&ctx, vec![UiAction::TransformCancel]);
+        let canceled_out = frame(&mut app, vec![]);
+        assert!(label_at(&canceled_out, "Edit canceled.").is_some());
+        let _ = frame(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.transforms_ui.creating_custom);
 
         remove_test_profile(&path);
     }

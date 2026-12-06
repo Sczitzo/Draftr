@@ -245,6 +245,7 @@ pub struct TransformsUiState {
     pub custom_prompt: String,
     pub auto_apply_app_input: String,
     pub error: Option<String>,
+    pub last_deleted_recipe: Option<crate::transforms::TransformRecipe>,
 }
 
 impl TransformsUiState {
@@ -1123,6 +1124,7 @@ pub enum UiAction {
         target: transform_editor::EditTarget,
         rewrite: transform_editor::Rewrite,
     },
+    TransformCancel,
     TransformAddCustom {
         name: String,
         description: String,
@@ -1134,7 +1136,10 @@ pub enum UiAction {
         description: String,
         prompt: String,
     },
+    TransformResetBuiltin(String),
     TransformDeleteCustom(String),
+    TransformUndoDelete,
+    TransformDismissUndo,
     TransformToggleFavorite(String),
     TransformAddAutoApplyApp {
         recipe_id: String,
