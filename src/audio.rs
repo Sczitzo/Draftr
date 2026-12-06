@@ -1257,12 +1257,6 @@ impl MeetingRecorder {
         }
     }
 
-    /// Start capturing the selected microphone and optionally default system output loopback.
-    #[allow(dead_code)]
-    pub fn start_meeting(&self, device: &str, include_system_audio: bool) -> Result<MeetingStartInfo, String> {
-        self.start_meeting_for_gen(device, include_system_audio, 0)
-    }
-
     /// Drain synchronized 16 kHz mono tracks (`mic` and `system`) accumulated since the last call,
     /// atomically gated on `gen` so a detached drain thread from an earlier meeting gets nothing.
     pub fn take_tracks_16k_for_gen(&self, gen: u64) -> MeetingTracksChunk {
@@ -1275,7 +1269,7 @@ impl MeetingRecorder {
 
     /// Drain all ready mixed 16 kHz mono samples accumulated since the last call without stopping,
     /// atomically gated on `gen` so a detached drain thread from an earlier meeting gets nothing.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn take_chunk_16k_for_gen(&self, gen: u64) -> Vec<f32> {
         let mut mix = self.mix.lock().unwrap();
         if mix.gen != gen {
@@ -1302,36 +1296,11 @@ impl MeetingRecorder {
         Some(mix.total_duration_secs())
     }
 
-    /// Drain all ready mixed 16 kHz mono samples accumulated since the last call without stopping.
-    #[allow(dead_code)]
-    pub fn take_chunk_16k(&self) -> Vec<f32> {
-        self.mix.lock().unwrap().take_chunk()
-    }
-
-    /// Number of mixed 16 kHz samples currently ready to drain via `take_chunk_16k`.
-    #[allow(dead_code)]
-    pub fn buffered_len_16k(&self) -> usize {
-        self.mix.lock().unwrap().buffered_len()
-    }
-
-    /// Total elapsed meeting audio duration in whole seconds (including already-drained chunks).
-    #[allow(dead_code)]
-    pub fn total_duration_secs(&self) -> u64 {
-        self.mix.lock().unwrap().total_duration_secs()
-    }
-
     /// Stop both capture streams and return any remaining undrained synchronized tracks.
     pub fn stop_tracks(&self) -> MeetingTracksChunk {
         let (t, r) = mpsc::channel();
         let _ = self.tx.send(MeetingCmd::Stop(t));
         r.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
-    }
-
-    /// Stop both capture streams and return any remaining undrained mixed 16 kHz mono samples.
-    #[allow(dead_code)]
-    pub fn stop(&self) -> Vec<f32> {
-        let tracks = self.stop_tracks();
-        mix_streams(&tracks.mic, &tracks.system)
     }
 
     /// Stop both capture streams and discard any buffered audio.

@@ -220,11 +220,6 @@ impl State {
         self.exclude_from_capture && !self.demo_mode
     }
 
-    #[cfg(windows)]
-    pub fn native_check(&self) -> bool {
-        self.shadow.visible_and_inactive()
-    }
-
     pub fn window_title(&self) -> String {
         format!("Draftr - Lantern ({}-{})", std::process::id(), self.window_seq)
     }
@@ -1274,34 +1269,7 @@ fn pick_escape_slot(
 /// Analytical damped harmonic oscillator (Ryan Juckett's formulation).
 /// Unconditionally stable for any frame delta.
 fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, omega: f32, zeta: f32, dt: f32) {
-    let dt = dt.clamp(0.0, 0.05);
-    if dt <= 0.0 {
-        return;
-    }
-    let zeta = zeta.clamp(0.2, 1.0);
-    let x0 = *pos - target;
-    let v0 = *vel;
-    let decay = (-zeta * omega * dt).exp();
-    if zeta < 1.0 {
-        let wd = omega * (1.0 - zeta * zeta).sqrt();
-        let sin = (wd * dt).sin();
-        let cos = (wd * dt).cos();
-        let c2 = (v0 + zeta * omega * x0) / wd;
-        let x = decay * (x0 * cos + c2 * sin);
-        let v = decay * ((c2 * wd - zeta * omega * x0) * cos - (x0 * wd + zeta * omega * c2) * sin);
-        *pos = target + x;
-        *vel = v;
-    } else {
-        let c2 = v0 + omega * x0;
-        let x = decay * (x0 + c2 * dt);
-        let v = decay * (v0 - omega * c2 * dt);
-        *pos = target + x;
-        *vel = v;
-    }
-    if (*pos - target).abs() < 0.05 && vel.abs() < 0.5 {
-        *pos = target;
-        *vel = 0.0;
-    }
+    crate::lantern_anim::step_spring_with_snap(pos, vel, target, omega, zeta, dt, 0.05, 0.5);
 }
 
 /// Signed distance, closest boundary point, and outward unit normal for a rounded rectangle.
@@ -1808,16 +1776,6 @@ mod native_shadow {
     }
 
     impl Shadow {
-        pub(super) fn visible_and_inactive(&self) -> bool {
-            let Some((card, _, _, _, _)) = self.layout else { return false };
-            unsafe {
-                IsWindowVisible(card) != 0 && IsWindowVisible(self.hwnd) != 0
-                    && GetWindowLongPtrW(card, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0
-                    && GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0
-                    && GetForegroundWindow() != card && GetForegroundWindow() != self.hwnd
-            }
-        }
-
         pub(super) fn update(&mut self, card: HWND) {
             let mut rect: RECT = unsafe { mem::zeroed() };
             if unsafe { GetWindowRect(card, &mut rect) } == 0 {

@@ -136,7 +136,7 @@ pub fn hotkey_label(value: &str) -> String {
 }
 
 /// Returns `true` when `value` parses as any supported dictation hotkey binding.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn is_valid_hotkey_binding(value: &str) -> bool {
     binding(value).is_some()
 }
@@ -1573,11 +1573,7 @@ mod imp {
     }
 
     #[allow(unused_imports)]
-    pub use super::clipboard_paste::{format_cf_html, spawn_post_paste_edit_observer};
-
-    pub(crate) fn delivery_status() -> serde_json::Value {
-        super::clipboard_paste::pending_status()
-    }
+    pub use super::clipboard_paste::spawn_post_paste_edit_observer;
 
     pub(crate) fn clipboard_recovery_pending() -> bool {
         super::clipboard_paste::has_pending()
@@ -1589,13 +1585,6 @@ mod imp {
         restore_clipboard: bool,
     ) -> Result<Option<CommandClipboardSnapshot>, String> {
         super::clipboard_paste::snapshot_for_command(restore_clipboard)
-    }
-
-    pub(crate) fn restore_clipboard_after_command(
-        snapshot: Option<CommandClipboardSnapshot>,
-        post_copy_seq: Option<u32>,
-    ) {
-        let _ = super::clipboard_paste::restore_after_command(snapshot, post_copy_seq);
     }
 
     #[allow(dead_code)]
@@ -1990,14 +1979,6 @@ mod imp {
         let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
         unsafe { SetWindowDisplayAffinity(hwnd as HWND, affinity) != 0 }
     }
-
-    pub(crate) fn show_quit_error(hwnd: isize) {
-        use windows_sys::w;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        unsafe { MessageBoxW(hwnd as HWND,
-            w!("Draftr could not save and close. Copy any unsaved text, then try closing again."),
-            w!("Draftr"), MB_OK | MB_ICONERROR) };
-    }
 }
 
 #[cfg(windows)]
@@ -2021,9 +2002,6 @@ mod imp {
     pub(crate) fn deliver_dictation(text: &str, target: Option<Target>, allow_ctrl_v: bool, restore_clipboard: bool) -> Result<Delivery, DeliveryError> {
         deliver_draft(text, target, allow_ctrl_v, restore_clipboard)
     }
-    pub(crate) fn delivery_status() -> serde_json::Value {
-        serde_json::json!({ "pending": false, "message": "" })
-    }
     pub(crate) fn clipboard_recovery_pending() -> bool {
         false
     }
@@ -2032,11 +2010,6 @@ mod imp {
         _restore_clipboard: bool,
     ) -> Result<Option<CommandClipboardSnapshot>, String> {
         Ok(None)
-    }
-    pub(crate) fn restore_clipboard_after_command(
-        _snapshot: Option<CommandClipboardSnapshot>,
-        _post_copy_seq: Option<u32>,
-    ) {
     }
     #[allow(dead_code)]
     pub(crate) fn restore_clipboard_after_command_checked(

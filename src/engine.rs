@@ -1427,14 +1427,6 @@ impl Core {
         self.vibe_index.lock().unwrap().stats()
     }
 
-    #[allow(dead_code)]
-    pub fn add_auto_learn_candidates(&self, candidates: Vec<(String, String)>) {
-        if !candidates.is_empty() {
-            self.send(Cmd::AddAutoLearnCandidates(candidates));
-        }
-    }
-
-    #[allow(dead_code)]
     pub fn stacked_in_flight(&self) -> usize {
         self.stacked_queue.in_flight()
     }

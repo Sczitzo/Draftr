@@ -1647,17 +1647,6 @@ fn deliver_with_html(
     Err(DeliveryError::Uncertain(reason.into()))
 }
 
-pub(crate) fn pending_status() -> serde_json::Value {
-    if has_pending() {
-        serde_json::json!({
-            "pending": true,
-            "message": "Your previous clipboard item is held safely in memory until you restore or discard it."
-        })
-    } else {
-        serde_json::json!({ "pending": false, "message": "" })
-    }
-}
-
 pub(crate) fn has_pending() -> bool {
     let Ok(_tx_guard) = TRANSACTION_LOCK.try_lock() else {
         return PENDING.lock().unwrap().is_some();

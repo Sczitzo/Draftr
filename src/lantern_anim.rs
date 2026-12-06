@@ -748,8 +748,18 @@ fn draw_classic_ring(
     }
 }
 
-/// Analytical damped harmonic oscillator matching `src/lantern.rs`.
-fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, omega: f32, zeta: f32, dt: f32) {
+/// Analytical damped harmonic oscillator (Ryan Juckett's formulation).
+/// Unconditionally stable for any frame delta.
+pub(crate) fn step_spring_with_snap(
+    pos: &mut f32,
+    vel: &mut f32,
+    target: f32,
+    omega: f32,
+    zeta: f32,
+    dt: f32,
+    pos_eps: f32,
+    vel_eps: f32,
+) {
     let dt = dt.clamp(0.0, 0.05);
     if dt <= 0.0 {
         return;
@@ -774,10 +784,14 @@ fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, omega: f32, zeta: f32,
         *pos = target + x;
         *vel = v;
     }
-    if (*pos - target).abs() < 0.0005 && vel.abs() < 0.005 {
+    if (*pos - target).abs() < pos_eps && vel.abs() < vel_eps {
         *pos = target;
         *vel = 0.0;
     }
+}
+
+fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, omega: f32, zeta: f32, dt: f32) {
+    step_spring_with_snap(pos, vel, target, omega, zeta, dt, 0.0005, 0.005);
 }
 
 #[cfg(test)]
