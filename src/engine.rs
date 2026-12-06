@@ -146,6 +146,7 @@ pub enum UiEvent {
     AssistantReply(AssistantReply),
     ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
     DictionaryUpdated,
+    TransformsUpdated,
     SnippetsUsed(Vec<String>),
     LabProjectScanned {
         path: String,
@@ -3892,17 +3893,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 impl Drop for ControllerWorkingGuard<'_> {
                     fn drop(&mut self) {
                         self.0.controller_working.store(false, Ordering::SeqCst);
-                        let mut sh = self.0.shared.lock().unwrap();
-                        if sh.phase == Phase::Working
-                            && !sh.captured_in_app
-                            && self.0.stacked_queue.in_flight() == 0
-                        {
-                            sh.live_text.clear();
-                            sh.phase = Phase::Idle;
-                            sh.started = None;
-                            drop(sh);
-                            self.0.repaint();
-                        }
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        try_clear_working_phase(self.0);
                     }
                 }
                 core.controller_working.store(true, Ordering::SeqCst);
@@ -3955,18 +3947,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         .command_cancel
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner()) = None;
-                                    {
-                                        let mut sh = self.core.shared.lock().unwrap();
-                                        sh.live_text.clear();
-                                        if sh.phase == Phase::Working
-                                            && self.core.stacked_queue.in_flight() == 0
-                                            && !self.core.controller_working.load(Ordering::SeqCst)
-                                        {
-                                            sh.phase = Phase::Idle;
-                                            sh.started = None;
-                                        }
-                                    }
-                                    self.core.repaint();
+                                    std::sync::atomic::fence(Ordering::SeqCst);
+                                    try_clear_working_phase(&self.core);
                                 }
                             }
                             let _guard = CommandWorkerGuard {
@@ -4012,18 +3994,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         |_delivered_seq, job| deliver_queued_dictation(c, job),
                                     );
                                     std::sync::atomic::fence(Ordering::SeqCst);
-                                    if remaining == 0 && !c.controller_working.load(Ordering::SeqCst) {
-                                        let mut sh = c.shared.lock().unwrap();
-                                        if sh.phase == Phase::Working
-                                            && !sh.captured_in_app
-                                            && c.stacked_queue.in_flight() == 0
-                                        {
-                                            sh.live_text.clear();
-                                            sh.phase = Phase::Idle;
-                                            sh.started = None;
-                                            drop(sh);
-                                            c.repaint();
-                                        }
+                                    if remaining == 0 {
+                                        try_clear_working_phase(c);
                                     }
                                 }
 
@@ -4740,9 +4712,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     } else {
                                         if !one_off && !c.preview {
                                             let _io = c.transforms_io.lock().unwrap();
-                                            let mut fresh = crate::transforms::load_transforms();
-                                            if fresh.record_use(&recipe.id) {
-                                                let _ = crate::transforms::save_transforms(&fresh);
+                                            if let Ok((_, true)) = crate::transforms::mutate_transforms(|fresh| {
+                                                Ok(fresh.record_use(&recipe.id))
+                                            }) {
+                                                c.emit(UiEvent::TransformsUpdated);
                                             }
                                         }
                                         Ok(output)
@@ -5322,6 +5295,67 @@ fn run_transform_resolved(
     }
 }
 
+fn try_clear_working_phase(core: &Core) {
+    if core.controller_working.load(Ordering::SeqCst)
+        || core.command_active()
+        || core.stacked_queue.in_flight() != 0
+    {
+        return;
+    }
+    let mut sh = core.shared.lock().unwrap();
+    if sh.phase == Phase::Working && !sh.captured_in_app {
+        sh.live_text.clear();
+        sh.phase = Phase::Idle;
+        sh.started = None;
+        drop(sh);
+        core.repaint();
+    }
+}
+
+fn auto_apply_transform_with_runner(
+    recipe: &crate::transforms::TransformRecipe,
+    text: &str,
+    eff_vocab: &str,
+    run: impl FnOnce() -> Result<crate::transforms::TransformResult, String>,
+) -> crate::transforms::TransformResult {
+    match run() {
+        Ok(tr) => {
+            if tr.tier == crate::transforms::TransformTier::Tier0Fallback && tr.output == text {
+                let (cleaned, _) = crate::formatting::strip_vocal_fillers(text, eff_vocab);
+                crate::transforms::TransformResult {
+                    output: cleaned,
+                    tier: crate::transforms::TransformTier::Tier0Fallback,
+                    note: tr.note,
+                }
+            } else {
+                tr
+            }
+        }
+        Err(reason) => {
+            let (cleaned, _) = crate::formatting::strip_vocal_fillers(text, eff_vocab);
+            crate::transforms::TransformResult {
+                output: cleaned,
+                tier: crate::transforms::TransformTier::Tier0Fallback,
+                note: Some(format!(
+                    "Auto-Apply {} failed ({reason}) — used basic cleanup.",
+                    recipe.name
+                )),
+            }
+        }
+    }
+}
+
+fn auto_apply_transform_with(
+    s: &Settings,
+    recipe: &crate::transforms::TransformRecipe,
+    text: &str,
+    eff_vocab: &str,
+) -> crate::transforms::TransformResult {
+    auto_apply_transform_with_runner(recipe, text, eff_vocab, || {
+        run_transform_resolved(s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT, None)
+    })
+}
+
 fn expand_with_lazy_clipboard(
     text: &str,
     snippets: &[crate::snippets::Snippet],
@@ -5680,8 +5714,8 @@ fn run_dictation_pipeline_with(
         .then_some(transform_store)
         .flatten();
 
-    // 4. Auto-Apply Transform rule matching target app (when delivering to an external app).
-    let auto_recipe = (!to_workspace)
+    // 4. Auto-Apply Transform rule matching target app (when AI cleanup is on and delivering externally).
+    let auto_recipe = (settings.cleanup && !to_workspace)
         .then_some(app_name)
         .flatten()
         .and_then(|app| transform_store.and_then(|store| store.match_auto_apply(app)));
@@ -6987,9 +7021,8 @@ fn record_pipeline_side_effects_in(
 
     if let Some(recipe_id) = matched_transform_id.as_deref() {
         let _io = core.transforms_io.lock().unwrap();
-        let mut store = crate::transforms::load_transforms();
-        if store.record_use(recipe_id) {
-            let _ = crate::transforms::save_transforms(&store);
+        if let Ok((_, true)) = crate::transforms::mutate_transforms(|store| Ok(store.record_use(recipe_id))) {
+            core.emit(UiEvent::TransformsUpdated);
         }
     }
 }
@@ -7239,7 +7272,8 @@ fn process_dictation_into_delivery(
         now_local: None,
     };
 
-    let auto_recipe_active = !to_workspace
+    let auto_recipe_active = s.cleanup
+        && !to_workspace
         && !s.dictation_only
         && app_name.as_deref().is_some_and(|app| {
             transform_store
@@ -7364,8 +7398,7 @@ fn process_dictation_into_delivery(
             core.set_status(format!("Applying {}…", recipe.name));
             set_live_note_for_gen(core, gen, &recipe.name);
             core.repaint();
-            run_transform_resolved(&s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT, None)
-                .unwrap_or_else(|_| crate::transforms::run_tier0_fallback(recipe, text, eff_vocab))
+            auto_apply_transform_with(&s, recipe, text, eff_vocab)
         },
     );
 
@@ -10808,6 +10841,81 @@ mod tests {
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
         }
+
+        // 4. Cleanup OFF pauses Auto-Apply Transform (keeps normal deterministic styling only)
+        let paused_auto = run_dictation_pipeline(
+            &s_off,
+            "Um, sounds good to me.",
+            crate::app_tone::TonePreset::Default,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&style_store),
+            Some(&transform_store),
+            None,
+            None,
+            None,
+            |_, _, _| panic!("cleanup is off"),
+            |_, _, _| panic!("auto-apply must pause when cleanup is off"),
+        );
+        match paused_auto {
+            PipelineOutcome::Deliver {
+                cleaned,
+                matched_transform_id,
+                ..
+            } => {
+                assert_eq!(cleaned, "Sounds good to me.");
+                assert_eq!(matched_transform_id, None);
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // 5. Auto-Apply fallback strips vocal fillers even when the recipe needs AI or AI fails
+        let email_recipe = transform_store.get("professional-email").unwrap();
+        let mut s_fail = Settings::default();
+        s_fail.local_ai_backend = LocalAiBackend::Ollama;
+        s_fail.ollama_url = "http://127.0.0.1:1".into();
+        s_fail.local_model = "qwen2.5:7b".into();
+        let fallback_res = auto_apply_transform_with(
+            &s_fail,
+            email_recipe,
+            "Um, can you send the report?",
+            "",
+        );
+        assert_eq!(fallback_res.output, "Can you send the report?");
+        assert!(fallback_res
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("Local AI")));
+
+        let err_res = auto_apply_transform_with_runner(
+            email_recipe,
+            "Um, can you send the report?",
+            "",
+            || Err("timed out".into()),
+        );
+        assert_eq!(err_res.output, "Can you send the report?");
+        assert!(err_res
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("Auto-Apply Professional Email failed (timed out)")));
+    }
+
+    #[test]
+    fn command_worker_guard_and_controller_guard_preserve_working_phase_until_both_finish() {
+        let (core, _) = Core::new(Settings::default(), true);
+        core.set_phase(Phase::Working);
+        *core.command_cancel.lock().unwrap() = Some(Arc::new(AtomicBool::new(false)));
+
+        // Controller finishing while command worker is active must preserve Phase::Working.
+        try_clear_working_phase(&core);
+        assert_eq!(core.phase(), Phase::Working);
+
+        // Once command worker finishes and clears command_cancel, Phase returns to Idle.
+        *core.command_cancel.lock().unwrap() = None;
+        try_clear_working_phase(&core);
+        assert_eq!(core.phase(), Phase::Idle);
     }
 
     #[test]

@@ -38,6 +38,8 @@ const DEFAULT_LIST_LIMIT: usize = 20;
 const MAX_LIST_LIMIT: usize = 100;
 const LOCAL_AI_AUTOMATION_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCAL_AI_MAX_TOKENS: u32 = 600;
+const LOCAL_AI_TRANSFORM_MAX_TOKENS: u32 = 2048;
+const MAX_TRANSFORM_INPUT_BYTES: usize = 64_000;
 
 static PENDING_DEEPLINK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -302,25 +304,54 @@ fn effective_ollama_url(settings: &Settings) -> &str {
     }
 }
 
-fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<String> {
+fn try_local_ai_chat_with_limit(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<Option<String>, String> {
     let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
     match resolved {
-        cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. } => None,
-        _ => cleanup::run_resolved_local_chat(
-            &resolved,
-            system,
-            user,
-            LOCAL_AI_AUTOMATION_TIMEOUT,
-            LOCAL_AI_MAX_TOKENS,
-            None,
-            false,
-            None,
-            None,
-        )
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty()),
+        cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => Err(reason),
+        _ => {
+            let raw = cleanup::run_resolved_local_chat(
+                &resolved,
+                system,
+                user,
+                LOCAL_AI_AUTOMATION_TIMEOUT,
+                max_tokens,
+                None,
+                true,
+                None,
+                None,
+            )?;
+            let cleaned = raw.trim().to_owned();
+            if cleaned.is_empty() {
+                Err("the model returned an empty response".into())
+            } else {
+                Ok(Some(cleaned))
+            }
+        }
     }
+}
+
+fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<String> {
+    try_local_ai_chat_with_limit(settings, system, user, LOCAL_AI_MAX_TOKENS)
+        .ok()
+        .flatten()
+}
+
+fn merge_automation_vocab(base_vocab: &str, entries: &[dictionary::DictionaryEntry]) -> String {
+    let mut words = storage::vocab_words(base_vocab);
+    let mut seen: std::collections::HashSet<String> =
+        words.iter().map(|w| w.to_lowercase()).collect();
+    for e in entries {
+        let right = e.right.trim();
+        if !right.is_empty() && seen.insert(right.to_lowercase()) {
+            words.push(right.to_owned());
+        }
+    }
+    words.join(", ")
 }
 
 // ---------------------------------------------------------------------------
@@ -1570,6 +1601,11 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     )
                 })?;
             let text = req_str(args, "text")?;
+            if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+                return Err(ToolError::InvalidParams(format!(
+                    "Parameter 'text' exceeds the {MAX_TRANSFORM_INPUT_BYTES}-byte limit."
+                )));
+            }
 
             let store = load_transforms_in(&ctx.data_dir);
             let recipe = store
@@ -1583,19 +1619,33 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                 })?;
 
             let settings = load_settings_in(&ctx.data_dir);
+            let dict = load_dictionary_in(&ctx.data_dir);
+            let effective_vocab = merge_automation_vocab(&settings.vocab, &dict.entries);
             let result = if ctx.allow_local_llm {
                 let (sys, usr) = transforms::build_transform_prompt(recipe, text);
-                if let Some(output) = try_local_ai_chat(&settings, &sys, &usr) {
-                    transforms::TransformResult {
+                match try_local_ai_chat_with_limit(
+                    &settings,
+                    &sys,
+                    &usr,
+                    LOCAL_AI_TRANSFORM_MAX_TOKENS,
+                ) {
+                    Ok(Some(output)) => transforms::TransformResult {
                         output,
                         tier: TransformTier::Tier1Llm,
                         note: None,
+                    },
+                    Ok(None) => transforms::run_tier0_fallback(recipe, text, &effective_vocab),
+                    Err(reason) => {
+                        let mut fallback =
+                            transforms::run_tier0_fallback(recipe, text, &effective_vocab);
+                        fallback.note = Some(format!(
+                            "Local AI failed ({reason}) — fell back to basic formatting."
+                        ));
+                        fallback
                     }
-                } else {
-                    transforms::run_tier0_fallback(recipe, text, &settings.vocab)
                 }
             } else {
-                transforms::run_tier0_fallback(recipe, text, &settings.vocab)
+                transforms::run_tier0_fallback(recipe, text, &effective_vocab)
             };
 
             Ok(json!({
@@ -1990,6 +2040,45 @@ mod tests {
         .unwrap();
         assert_eq!(t_run["output"], "We might ship this today if QA signs off.");
         assert_eq!(t_run["tier"], "tier0_fallback");
+
+        // Oversized input must be rejected cleanly.
+        let huge = "a".repeat(MAX_TRANSFORM_INPUT_BYTES + 1);
+        let too_big = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "make-concise",
+                "text": huge
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(too_big, ToolError::InvalidParams(_)));
+
+        // When allow_local_llm is enabled and the local model fails, surface an honest error note.
+        let mut llm_settings = Settings::default();
+        llm_settings.local_ai_backend = crate::storage::LocalAiBackend::Ollama;
+        llm_settings.ollama_url = "http://127.0.0.1:1".into();
+        llm_settings.local_model = "qwen2.5:7b".into();
+        save_settings_in(&dir, &llm_settings).unwrap();
+        let llm_ctx = AutomationContext {
+            allow_local_llm: true,
+            ..ctx.clone()
+        };
+        let failed_llm = execute_tool(
+            &llm_ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "make-concise",
+                "text": "Um, ship it today."
+            }),
+        )
+        .unwrap();
+        assert_eq!(failed_llm["tier"], "tier0_fallback");
+        assert!(failed_llm["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Local AI failed")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

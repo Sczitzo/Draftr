@@ -877,11 +877,14 @@ impl DraftrApp {
         } else {
             tasks::load_tasks()
         };
-        let transforms_store = if preview {
-            TransformStore::default()
+        let (transforms_store, transforms_warn) = if preview {
+            (TransformStore::default(), None)
         } else {
-            transforms::load_transforms()
+            transforms::load_transforms_with_warning()
         };
+        if let Some(w) = transforms_warn {
+            storage_warnings.push(w);
+        }
         let style_profile = if preview {
             StyleProfileStore::default()
         } else {
@@ -3143,9 +3146,7 @@ impl DraftrApp {
             return edit(&mut self.transforms);
         }
         let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fresh = transforms::load_transforms();
-        let result = edit(&mut fresh)?;
-        transforms::save_transforms(&fresh).map_err(|e| format!("Could not save recipes: {e}"))?;
+        let (fresh, result) = transforms::mutate_transforms(edit)?;
         self.transforms = fresh;
         Ok(result)
     }
@@ -5755,21 +5756,12 @@ impl DraftrApp {
                     }).err();
                 }
                 UiAction::TransformAddAutoApplyApp { recipe_id, app } => {
-                    let clean = app.trim().to_owned();
-                    if !clean.is_empty() {
-                        match self.update_recipes(|store| {
-                            let recipe = store.get_mut(&recipe_id).ok_or("Recipe not found.")?;
-                            if !recipe.auto_apply_apps.iter().any(|a| a.eq_ignore_ascii_case(&clean)) {
-                                recipe.auto_apply_apps.push(clean);
-                            }
-                            Ok(())
-                        }) {
-                            Ok(()) => {
-                                self.transforms_ui.auto_apply_app_input.clear();
-                                self.transforms_ui.error = None;
-                            }
-                            Err(e) => self.transforms_ui.error = Some(e),
+                    match self.update_recipes(|store| store.add_auto_apply_app(&recipe_id, &app)) {
+                        Ok(()) => {
+                            self.transforms_ui.auto_apply_app_input.clear();
+                            self.transforms_ui.error = None;
                         }
+                        Err(e) => self.transforms_ui.error = Some(e),
                     }
                 }
                 UiAction::TransformRemoveAutoApplyApp { recipe_id, app } => {
@@ -6665,6 +6657,12 @@ impl DraftrApp {
                     } else {
                         self.insights_dirty = true;
                         self.voice_profile_dirty = true;
+                    }
+                }
+                UiEvent::TransformsUpdated => {
+                    if !self.preview() {
+                        let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
+                        self.transforms = transforms::load_transforms();
                     }
                 }
                 UiEvent::SnippetsUsed(triggers) => {

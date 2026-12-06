@@ -12,6 +12,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const TRANSFORMS_FILENAME: &str = "transforms.json";
+pub const MAX_CUSTOM_RECIPES: usize = 100;
+pub const MAX_RECIPE_NAME_CHARS: usize = 80;
+pub const MAX_RECIPE_DESC_CHARS: usize = 240;
+pub const MAX_RECIPE_PROMPT_CHARS: usize = 8_000;
+pub const MAX_AUTO_APPLY_APPS_PER_RECIPE: usize = 50;
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -34,6 +39,12 @@ pub struct TransformRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey_slot: Option<u8>,
     pub use_count: u32,
+}
+
+impl TransformRecipe {
+    pub fn is_definition_edited(&self) -> bool {
+        self.definition_edited
+    }
 }
 
 /// Execution tier used to produce a [`TransformResult`].
@@ -216,12 +227,24 @@ fn normalize_app_pattern(name: &str) -> String {
         .to_owned()
 }
 
-fn validate_definition(name: &str, prompt: &str) -> Result<(), String> {
-    if name.trim().is_empty() {
+fn validate_definition(name: &str, description: &str, prompt: &str) -> Result<(), String> {
+    let name = name.trim();
+    let description = description.trim();
+    let prompt = prompt.trim();
+    if name.is_empty() {
         return Err("Transform name cannot be empty.".into());
     }
-    if prompt.trim().is_empty() {
+    if name.chars().count() > MAX_RECIPE_NAME_CHARS {
+        return Err(format!("Transform name must be {MAX_RECIPE_NAME_CHARS} characters or fewer."));
+    }
+    if description.chars().count() > MAX_RECIPE_DESC_CHARS {
+        return Err(format!("Description must be {MAX_RECIPE_DESC_CHARS} characters or fewer."));
+    }
+    if prompt.is_empty() {
         return Err("Transform prompt cannot be empty.".into());
+    }
+    if prompt.chars().count() > MAX_RECIPE_PROMPT_CHARS {
+        return Err(format!("Transform prompt must be {MAX_RECIPE_PROMPT_CHARS} characters or fewer."));
     }
     Ok(())
 }
@@ -294,8 +317,16 @@ impl TransformStore {
         prompt: &str,
     ) -> Result<&TransformRecipe, String> {
         let name = name.trim();
+        let description = description.trim();
         let prompt = prompt.trim();
-        validate_definition(name, prompt)?;
+        validate_definition(name, description, prompt)?;
+        let custom_count = self.recipes.iter().filter(|r| !r.builtin).count();
+        if custom_count >= MAX_CUSTOM_RECIPES {
+            return Err(format!("You can save up to {MAX_CUSTOM_RECIPES} custom recipes."));
+        }
+        if self.recipes.iter().any(|r| r.name.trim().eq_ignore_ascii_case(name)) {
+            return Err(format!("A recipe named '{name}' already exists."));
+        }
         let base_id = slugify_recipe_id(name);
         let mut id = base_id.clone();
         let mut suffix = 2u32;
@@ -306,7 +337,7 @@ impl TransformStore {
         self.recipes.push(TransformRecipe {
             id,
             name: name.to_owned(),
-            description: description.trim().to_owned(),
+            description: description.to_owned(),
             prompt: prompt.to_owned(),
             builtin: false,
             definition_edited: false,
@@ -325,12 +356,73 @@ impl TransformStore {
         description: &str,
         prompt: &str,
     ) -> Result<(), String> {
-        validate_definition(name, prompt)?;
+        let name = name.trim();
+        let description = description.trim();
+        let prompt = prompt.trim();
+        validate_definition(name, description, prompt)?;
+        if self
+            .recipes
+            .iter()
+            .any(|r| r.id != id && r.name.trim().eq_ignore_ascii_case(name))
+        {
+            return Err(format!("A recipe named '{name}' already exists."));
+        }
         let recipe = self.get_mut(id).ok_or("Transform recipe not found.")?;
-        recipe.name = name.trim().to_owned();
-        recipe.description = description.trim().to_owned();
-        recipe.prompt = prompt.trim().to_owned();
+        recipe.name = name.to_owned();
+        recipe.description = description.to_owned();
+        recipe.prompt = prompt.to_owned();
         recipe.definition_edited = recipe.builtin;
+        Ok(())
+    }
+
+    /// Reset a built-in recipe's name, description, and prompt back to defaults while
+    /// preserving favorite, auto-apply apps, hotkey slot, and usage count.
+    pub fn reset_builtin(&mut self, id: &str) -> Result<(), String> {
+        let default = builtin_recipes()
+            .into_iter()
+            .find(|b| b.id == id)
+            .ok_or("Built-in recipe not found.")?;
+        let recipe = self.get_mut(id).ok_or("Transform recipe not found.")?;
+        if !recipe.builtin {
+            return Err("Only built-in recipes can be reset to defaults.".into());
+        }
+        recipe.name = default.name;
+        recipe.description = default.description;
+        recipe.prompt = default.prompt;
+        recipe.definition_edited = false;
+        Ok(())
+    }
+
+    /// Restore a previously deleted custom recipe (for 1-step Undo).
+    pub fn restore_custom(&mut self, mut recipe: TransformRecipe) -> Result<(), String> {
+        if recipe.builtin {
+            return Err("Built-in recipes cannot be restored as custom recipes.".into());
+        }
+        let name = recipe.name.trim().to_owned();
+        let description = recipe.description.trim().to_owned();
+        let prompt = recipe.prompt.trim().to_owned();
+        validate_definition(&name, &description, &prompt)?;
+        if self.recipes.iter().filter(|r| !r.builtin).count() >= MAX_CUSTOM_RECIPES {
+            return Err(format!("You can save up to {MAX_CUSTOM_RECIPES} custom recipes."));
+        }
+        if self.recipes.iter().any(|r| r.name.trim().eq_ignore_ascii_case(&name)) {
+            return Err(format!("A recipe named '{name}' already exists."));
+        }
+        if recipe.id.trim().is_empty() || self.recipes.iter().any(|r| r.id == recipe.id) {
+            let base_id = slugify_recipe_id(&name);
+            let mut id = base_id.clone();
+            let mut suffix = 2u32;
+            while self.recipes.iter().any(|r| r.id == id) {
+                id = format!("{base_id}-{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
+            recipe.id = id;
+        }
+        recipe.name = name;
+        recipe.description = description;
+        recipe.prompt = prompt;
+        recipe.definition_edited = false;
+        self.recipes.push(recipe);
         Ok(())
     }
 
@@ -355,26 +447,40 @@ impl TransformStore {
         true
     }
 
-    /// Assign a unique hotkey slot (`1..=9`) to `id`, clearing that slot from any other recipe.
-    pub fn set_hotkey_slot(&mut self, id: &str, slot: Option<u8>) -> Result<(), String> {
-        if let Some(s) = slot {
-            if !(1..=9).contains(&s) {
-                return Err("Hotkey slot must be between 1 and 9.".into());
-            }
+    /// Assign an auto-apply app rule to `recipe_id`, rejecting duplicates across recipes.
+    pub fn add_auto_apply_app(&mut self, recipe_id: &str, app: &str) -> Result<(), String> {
+        let clean = app.trim();
+        if clean.is_empty() {
+            return Err("Enter an app name to auto-apply.".into());
         }
-        if !self.recipes.iter().any(|r| r.id == id) {
-            return Err("Transform recipe not found.".into());
+        if clean.chars().count() > MAX_RECIPE_NAME_CHARS {
+            return Err(format!("App name must be {MAX_RECIPE_NAME_CHARS} characters or fewer."));
         }
-        if let Some(s) = slot {
-            for r in &mut self.recipes {
-                if r.hotkey_slot == Some(s) {
-                    r.hotkey_slot = None;
+        if !self.recipes.iter().any(|r| r.id == recipe_id) {
+            return Err("Recipe not found.".into());
+        }
+        for other in &self.recipes {
+            if other
+                .auto_apply_apps
+                .iter()
+                .any(|existing| app_tone::same_app_rule(existing, clean))
+            {
+                if other.id == recipe_id {
+                    return Ok(());
                 }
+                return Err(format!(
+                    "'{clean}' is already auto-applied by '{}'.",
+                    other.name
+                ));
             }
         }
-        if let Some(target) = self.get_mut(id) {
-            target.hotkey_slot = slot;
+        let target = self.get_mut(recipe_id).ok_or("Recipe not found.")?;
+        if target.auto_apply_apps.len() >= MAX_AUTO_APPLY_APPS_PER_RECIPE {
+            return Err(format!(
+                "You can add up to {MAX_AUTO_APPLY_APPS_PER_RECIPE} auto-apply apps per recipe."
+            ));
         }
+        target.auto_apply_apps.push(clean.to_owned());
         Ok(())
     }
 
@@ -568,30 +674,71 @@ fn split_into_markdown_bullets(text: &str) -> String {
     items.join("\n")
 }
 
-pub fn load_transforms() -> TransformStore {
-    load_transforms_from(&storage::data_dir().join(TRANSFORMS_FILENAME))
-}
-
-pub fn save_transforms(store: &TransformStore) -> std::io::Result<()> {
-    save_transforms_to(&storage::data_dir().join(TRANSFORMS_FILENAME), store)
-}
-
-pub fn load_transforms_from(path: &Path) -> TransformStore {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s,
-        _ => return TransformStore::default(),
-    };
+fn parse_transforms_json(raw: &str) -> Result<TransformStore, serde_json::Error> {
     let mut store: TransformStore = if raw.trim_start().starts_with('[') {
-        let recipes = serde_json::from_str::<Vec<TransformRecipe>>(&raw).unwrap_or_default();
+        let recipes = serde_json::from_str::<Vec<TransformRecipe>>(raw)?;
         TransformStore {
             schema_version: CURRENT_SCHEMA_VERSION,
             recipes,
         }
     } else {
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_str(raw)?
     };
     store.merge_with_builtins();
-    store
+    Ok(store)
+}
+
+pub fn load_transforms_with_warning() -> (TransformStore, Option<String>) {
+    load_transforms_with_warning_from(&storage::data_dir().join(TRANSFORMS_FILENAME))
+}
+
+pub fn load_transforms_with_warning_from(path: &Path) -> (TransformStore, Option<String>) {
+    storage::load_json_with_quarantine(
+        path,
+        "transforms",
+        parse_transforms_json,
+        TransformStore::default,
+    )
+}
+
+pub fn load_transforms_from_strict(path: &Path) -> Result<TransformStore, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TransformStore::default());
+        }
+        Err(e) => return Err(format!("Could not read transforms: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(TransformStore::default());
+    }
+    parse_transforms_json(&raw).map_err(|e| format!("Could not parse transforms.json: {e}"))
+}
+
+pub fn mutate_transforms_at<T>(
+    path: &Path,
+    edit: impl FnOnce(&mut TransformStore) -> Result<T, String>,
+) -> Result<(TransformStore, T), String> {
+    let _write_lock = storage::DataWriteLock::acquire()?;
+    let mut store = load_transforms_from_strict(path)?;
+    let out = edit(&mut store)?;
+    save_transforms_to(path, &store).map_err(|e| format!("Could not save recipes: {e}"))?;
+    Ok((store, out))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn mutate_transforms<T>(
+    edit: impl FnOnce(&mut TransformStore) -> Result<T, String>,
+) -> Result<(TransformStore, T), String> {
+    mutate_transforms_at(&storage::data_dir().join(TRANSFORMS_FILENAME), edit)
+}
+
+pub fn load_transforms() -> TransformStore {
+    load_transforms_with_warning().0
+}
+
+pub fn load_transforms_from(path: &Path) -> TransformStore {
+    load_transforms_with_warning_from(path).0
 }
 
 pub fn save_transforms_to(path: &Path, store: &TransformStore) -> std::io::Result<()> {
@@ -631,22 +778,15 @@ mod tests {
         // Cannot delete built-in recipe
         assert!(!store.delete_custom("polish-clarify"));
 
-        // Add custom recipe & bind auto-apply + hotkey slot
+        // Add custom recipe & bind auto-apply
         let custom_id = store
             .add_custom("PR Description", "Format PR notes", "Write a concise PR summary.")
             .unwrap()
             .id
             .clone();
-        store
-            .get_mut(&custom_id)
-            .unwrap()
-            .auto_apply_apps
-            .push("GitHub".into());
-        store.set_hotkey_slot(&custom_id, Some(1)).unwrap();
-        // Previous holder of slot 1 was cleared cleanly
-        assert_eq!(store.get("polish-clarify").unwrap().hotkey_slot, None);
-        assert_eq!(store.get(&custom_id).unwrap().hotkey_slot, Some(1));
-        assert!(store.set_hotkey_slot(&custom_id, Some(10)).is_err());
+        store.add_auto_apply_app(&custom_id, "GitHub").unwrap();
+        assert!(store.add_auto_apply_app("make-concise", "github.exe").is_err());
+        assert!(store.add_custom("pr description", "", "Duplicate name").is_err());
 
         // Auto-apply matches app name
         assert_eq!(store.match_auto_apply("GitHub Desktop").unwrap().id, custom_id);
@@ -655,15 +795,31 @@ mod tests {
         store.record_use(&custom_id);
         assert_eq!(store.get(&custom_id).unwrap().use_count, 1);
 
-        // Save and reload preserves built-ins + custom recipes
+        // Save and reload preserves built-ins + custom recipes + legacy hotkey_slot
+        store.get_mut(&custom_id).unwrap().hotkey_slot = Some(4);
         save_transforms_to(&path, &store).unwrap();
         let loaded = load_transforms_from(&path);
         assert_eq!(loaded.recipes.len(), 9);
         assert_eq!(loaded.get(&custom_id).unwrap().use_count, 1);
-        assert_eq!(loaded.get(&custom_id).unwrap().hotkey_slot, Some(1));
+        assert_eq!(loaded.get(&custom_id).unwrap().hotkey_slot, Some(4));
 
+        let deleted_copy = store.get(&custom_id).unwrap().clone();
         assert!(store.delete_custom(&custom_id));
         assert_eq!(store.recipes.len(), 8);
+        store.restore_custom(deleted_copy).unwrap();
+        assert_eq!(store.recipes.len(), 9);
+        assert!(store.delete_custom(&custom_id));
+
+        // Corrupt JSON fails closed in strict mode and quarantines in warning mode.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert!(load_transforms_from_strict(&path).is_err());
+        assert!(mutate_transforms_at(&path, |s| {
+            s.record_use("polish-clarify");
+            Ok(())
+        }).is_err());
+        let (quarantined_store, warn) = load_transforms_with_warning_from(&path);
+        assert_eq!(quarantined_store.recipes.len(), 8);
+        assert!(warn.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -688,7 +844,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        store.set_hotkey_slot(&custom_id, Some(9)).unwrap();
+        store.get_mut(&custom_id).unwrap().hotkey_slot = Some(9);
         store
             .edit_recipe(id, "  My polish  ", " ", " Write in UK English. ")
             .unwrap();
@@ -711,10 +867,18 @@ mod tests {
         assert!(preset.description.is_empty());
         assert_eq!(preset.prompt, "Write in UK English.");
         assert!(preset.builtin);
+        assert!(preset.is_definition_edited());
         assert!(preset.favorite);
         assert_eq!(preset.hotkey_slot, Some(7));
         assert_eq!(preset.auto_apply_apps, ["Notepad"]);
         assert_eq!(preset.use_count, 42);
+        reloaded.reset_builtin(id).unwrap();
+        let reset = reloaded.get(id).unwrap();
+        assert_eq!(reset.name, "Polish & Clarify");
+        assert!(!reset.is_definition_edited());
+        assert!(reset.favorite);
+        assert_eq!(reset.auto_apply_apps, ["Notepad"]);
+        assert_eq!(reset.use_count, 42);
         let custom = reloaded.get(&custom_id).unwrap();
         assert_eq!(custom.name, "Staff update");
         assert_eq!(custom.description, "For chat");
