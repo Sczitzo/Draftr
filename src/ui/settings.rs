@@ -3314,6 +3314,154 @@ fn is_ai_install_kind(kind: &str) -> bool {
     matches!(kind, "cleanup" | "local_llm")
 }
 
+fn install_target_display_name(ms: &crate::ui::ModelStatusSnapshot) -> &str {
+    if ms.install_kind == "local_llm" {
+        local_llm::find_catalog_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else if ms.install_kind == "cleanup" {
+        models::find_cleanup_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else {
+        models::find_speech_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    }
+}
+
+fn compact_cancel_colors(p: &Palette) -> (Color32, Color32, Stroke) {
+    let fill = blend(p.surface, p.rec, if p.dark { 0.16 } else { 0.08 });
+    let fg = Palette::ensure_text_aa(p.rec, fill, p.fg);
+    let stroke = Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6));
+    (fg, fill, stroke)
+}
+
+fn compact_cancel_btn(ui: &mut Ui, p: &Palette, enabled: bool) -> egui::Response {
+    let (fg, fill, stroke) = compact_cancel_colors(p);
+    let btn = egui::Button::new(RichText::new("Cancel").size(11.5).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(0.0, 24.0));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_inline_progress_bar(ui: &mut Ui, p: &Palette, progress: f32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), p.surface2);
+    let ratio = progress.clamp(0.0, 1.0);
+    let fill_w = (rect.width() * ratio).max(if ratio > 0.0 { 4.0 } else { 2.0 });
+    let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+    painter.rect_filled(fill_rect, CornerRadius::same(3), p.accent);
+}
+
+fn render_inline_progress(ui: &mut Ui, p: &Palette, progress: f32, stage: &str) {
+    let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+        let bar_w = (ui.available_width() - 40.0).clamp(64.0, 220.0);
+        paint_inline_progress_bar(ui, p, progress, bar_w);
+        ui.label(
+            RichText::new(format!("{pct}%"))
+                .font(FontId::monospace(11.5))
+                .color(p.fg),
+        );
+    });
+    if !stage.is_empty() {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(stage).size(11.5).color(p.muted)).wrap());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_fallback_progress(
+    ui: &mut Ui,
+    p: &Palette,
+    active: bool,
+    title: &str,
+    progress: f32,
+    stage: &str,
+    error: Option<&str>,
+    cancel_action: UiAction,
+    actions: &mut Vec<UiAction>,
+    track_focus: &dyn Fn(egui::Response) -> egui::Response,
+) {
+    if active {
+        ui.add_space(4.0);
+        Frame::default()
+            .fill(blend(p.surface, p.accent, if p.dark { 0.12 } else { 0.05 }))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let left_w = (ui.available_width() - 68.0).max(100.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title).size(12.0).strong().color(p.fg),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if track_focus(compact_cancel_btn(ui, p, true)).clicked() {
+                            actions.push(cancel_action);
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                render_inline_progress(ui, p, progress, stage);
+            });
+        ui.add_space(4.0);
+    }
+    if let Some(err) = error.filter(|s| !s.is_empty()) {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(err).size(11.5).color(p.rec)).wrap());
+        ui.add_space(4.0);
+    }
+}
+
+fn modal2_install_target_visible(
+    view: &UiView<'_>,
+    ms: &crate::ui::ModelStatusSnapshot,
+    voice_ai_tab: u8,
+) -> bool {
+    if voice_ai_tab != 1 {
+        return false;
+    }
+    match ms.install_kind.as_str() {
+        "local_llm" => LOCAL_LLM_CATALOG.iter().any(|e| {
+            e.id == ms.install_target_id && !view.installed_local_llm_ids.contains(e.id)
+        }),
+        "cleanup" => CLEANUP_CATALOG.iter().any(|e| {
+            e.id == ms.install_target_id && find_installed_ollama_model(view.models, e.id).is_none()
+        }),
+        _ => false,
+    }
+}
+
+fn modal2_benchmark_target_visible(
+    view: &UiView<'_>,
+    ms: &crate::ui::ModelStatusSnapshot,
+    voice_ai_tab: u8,
+) -> bool {
+    if voice_ai_tab != 0 {
+        return false;
+    }
+    match ms.benchmark_target_kind.as_str() {
+        "builtin" => LOCAL_LLM_CATALOG.iter().any(|e| {
+            e.id == ms.benchmark_target_id && view.installed_local_llm_ids.contains(e.id)
+        }),
+        "ollama" => view.models.iter().any(|m| m == &ms.benchmark_target_id),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_progress_banner(
     ui: &mut Ui,
@@ -3370,16 +3518,7 @@ fn render_install_progress_banner(
     ai_scope: bool,
 ) {
     let in_scope = is_ai_install_kind(&ms.install_kind) == ai_scope;
-    let target_name = if ms.install_kind == "local_llm" {
-        local_llm::find_catalog_entry(&ms.install_target_id)
-            .map_or(ms.install_target_id.as_str(), |e| e.name)
-    } else if ms.install_kind == "cleanup" {
-        models::find_cleanup_entry(&ms.install_target_id)
-            .map_or(ms.install_target_id.as_str(), |e| e.name)
-    } else {
-        models::find_speech_entry(&ms.install_target_id)
-            .map_or(ms.install_target_id.as_str(), |e| e.name)
-    };
+    let target_name = install_target_display_name(ms);
     render_progress_banner(
         ui,
         p,
@@ -3887,6 +4026,7 @@ fn render_download_model_row(
     name: &str,
     rec_tag: Option<&str>,
     meta: &str,
+    extra_left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) {
     let render_left = |ui: &mut Ui| {
@@ -3900,6 +4040,7 @@ fn render_download_model_row(
             }
         });
         ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p.muted)).wrap());
+        extra_left(ui);
     };
     if ui.available_width() < 320.0 {
         ui.vertical(|ui| {
@@ -4406,20 +4547,56 @@ fn render_voice_modals(
                                 ui.add_space(8.0);
                                 render_ollama_offline_callout(ui, p, view, actions);
                             }
-                            render_install_progress_banner(ui, p, ms, actions, true);
+                            let install_in_ai = is_ai_install_kind(&ms.install_kind);
+                            let install_target_visible =
+                                modal2_install_target_visible(view, ms, state.voice_ai_tab);
+                            let install_fallback_active =
+                                ms.install_active && install_in_ai && !install_target_visible;
+                            let install_fallback_err = ms
+                                .install_error
+                                .as_deref()
+                                .filter(|s| !s.is_empty() && install_in_ai && !install_target_visible);
+                            if install_fallback_active || install_fallback_err.is_some() {
+                                let inst_title =
+                                    format!("Installing {}", install_target_display_name(ms));
+                                render_compact_fallback_progress(
+                                    ui,
+                                    p,
+                                    install_fallback_active,
+                                    &inst_title,
+                                    ms.install_progress,
+                                    &ms.install_stage,
+                                    install_fallback_err,
+                                    UiAction::CancelModelInstall,
+                                    actions,
+                                    &track_focus,
+                                );
+                            }
+
                             let ai_bench_scope = ms.benchmark_target_kind != "speech";
-                            let ai_bench_title = benchmark_banner_title(ms);
-                            render_progress_banner(
-                                ui,
-                                p,
-                                ms.benchmark_active && ai_bench_scope,
-                                &ai_bench_title,
-                                ms.benchmark_progress,
-                                &ms.benchmark_stage,
-                                ms.benchmark_error.as_deref().filter(|_| ai_bench_scope),
-                                UiAction::CancelBenchmark,
-                                actions,
-                            );
+                            let bench_target_visible =
+                                modal2_benchmark_target_visible(view, ms, state.voice_ai_tab);
+                            let bench_fallback_active =
+                                ms.benchmark_active && ai_bench_scope && !bench_target_visible;
+                            let bench_fallback_err = ms
+                                .benchmark_error
+                                .as_deref()
+                                .filter(|s| !s.is_empty() && ai_bench_scope && !bench_target_visible);
+                            if bench_fallback_active || bench_fallback_err.is_some() {
+                                let ai_bench_title = benchmark_banner_title(ms);
+                                render_compact_fallback_progress(
+                                    ui,
+                                    p,
+                                    bench_fallback_active,
+                                    &ai_bench_title,
+                                    ms.benchmark_progress,
+                                    &ms.benchmark_stage,
+                                    bench_fallback_err,
+                                    UiAction::CancelBenchmark,
+                                    actions,
+                                    &track_focus,
+                                );
+                            }
                             ui.add_space(8.0);
 
                             let action_busy = ms.install_active || ms.benchmark_active;
@@ -4503,12 +4680,41 @@ fn render_voice_modals(
                                                     .wrap(),
                                                 );
                                                 ui.add_space(4.0);
-                                                render_benchmark_score_strip(
-                                                    ui,
-                                                    p,
-                                                    saved_rec,
-                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup",
-                                                );
+                                                if benching_this {
+                                                    render_inline_progress(
+                                                        ui,
+                                                        p,
+                                                        ms.benchmark_progress,
+                                                        &ms.benchmark_stage,
+                                                    );
+                                                } else {
+                                                    render_benchmark_score_strip(
+                                                        ui,
+                                                        p,
+                                                        saved_rec,
+                                                        "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                                    );
+                                                    if !ms.benchmark_active
+                                                        && ms.benchmark_target_kind == "builtin"
+                                                        && ms.benchmark_target_id == entry.id
+                                                    {
+                                                        if let Some(err) = ms
+                                                            .benchmark_error
+                                                            .as_deref()
+                                                            .filter(|s| !s.is_empty())
+                                                        {
+                                                            ui.add_space(3.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(err)
+                                                                        .size(11.5)
+                                                                        .color(p.rec),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
                                             },
                                             |ui| {
                                                 if active {
@@ -4529,12 +4735,11 @@ fn render_voice_modals(
                                                     });
                                                 }
                                                 if benching_this {
-                                                    widgets::badge(
-                                                        ui,
-                                                        p,
-                                                        "Testing...",
-                                                        Some(p.accent),
-                                                    );
+                                                    if track_focus(compact_cancel_btn(ui, p, true))
+                                                        .clicked()
+                                                    {
+                                                        actions.push(UiAction::CancelBenchmark);
+                                                    }
                                                 } else {
                                                     let bench_lbl = if saved_rec.is_some() {
                                                         "Re-test"
@@ -4646,12 +4851,41 @@ fn render_voice_modals(
                                                 }
                                             });
                                             ui.add_space(4.0);
-                                            render_benchmark_score_strip(
-                                                ui,
-                                                p,
-                                                saved_rec,
-                                                "Not benchmarked yet — click Benchmark to test dictation cleanup",
-                                            );
+                                            if benching_this {
+                                                render_inline_progress(
+                                                    ui,
+                                                    p,
+                                                    ms.benchmark_progress,
+                                                    &ms.benchmark_stage,
+                                                );
+                                            } else {
+                                                render_benchmark_score_strip(
+                                                    ui,
+                                                    p,
+                                                    saved_rec,
+                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                                );
+                                                if !ms.benchmark_active
+                                                    && ms.benchmark_target_kind == "ollama"
+                                                    && ms.benchmark_target_id == *m
+                                                {
+                                                    if let Some(err) = ms
+                                                        .benchmark_error
+                                                        .as_deref()
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        ui.add_space(3.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(err)
+                                                                    .size(11.5)
+                                                                    .color(p.rec),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         },
                                         |ui| {
                                             if active {
@@ -4672,12 +4906,11 @@ fn render_voice_modals(
                                                 });
                                             }
                                             if benching_this {
-                                                widgets::badge(
-                                                    ui,
-                                                    p,
-                                                    "Testing...",
-                                                    Some(p.accent),
-                                                );
+                                                if track_focus(compact_cancel_btn(ui, p, true))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelBenchmark);
+                                                }
                                             } else {
                                                 let bench_lbl = if saved_rec.is_some() {
                                                     "Re-test"
@@ -4775,12 +5008,41 @@ fn render_voice_modals(
                                         &meta,
                                         |ui| {
                                             if installing_this {
-                                                widgets::badge(
+                                                ui.add_space(4.0);
+                                                render_inline_progress(
                                                     ui,
                                                     p,
-                                                    "Installing...",
-                                                    Some(p.amber),
+                                                    ms.install_progress,
+                                                    &ms.install_stage,
                                                 );
+                                            } else if !ms.install_active
+                                                && ms.install_kind == "local_llm"
+                                                && ms.install_target_id == entry.id
+                                            {
+                                                if let Some(err) = ms
+                                                    .install_error
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    ui.add_space(3.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .size(11.5)
+                                                                .color(p.rec),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                        |ui| {
+                                            if installing_this {
+                                                if track_focus(compact_cancel_btn(ui, p, true))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelModelInstall);
+                                                }
                                             } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
@@ -4818,12 +5080,41 @@ fn render_voice_modals(
                                         &meta,
                                         |ui| {
                                             if downloading_this {
-                                                widgets::badge(
+                                                ui.add_space(4.0);
+                                                render_inline_progress(
                                                     ui,
                                                     p,
-                                                    "Downloading...",
-                                                    Some(p.amber),
+                                                    ms.install_progress,
+                                                    &ms.install_stage,
                                                 );
+                                            } else if !ms.install_active
+                                                && ms.install_kind == "cleanup"
+                                                && ms.install_target_id == entry.id
+                                            {
+                                                if let Some(err) = ms
+                                                    .install_error
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    ui.add_space(3.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .size(11.5)
+                                                                .color(p.rec),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                        |ui| {
+                                            if downloading_this {
+                                                if track_focus(compact_cancel_btn(ui, p, true))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelModelInstall);
+                                                }
                                             } else {
                                                 let can_dl = view.ollama_available && !action_busy;
                                                 let mut btn = track_focus(widgets::secondary_btn(
@@ -10730,5 +11021,532 @@ mod tests {
                 .any(|a| matches!(a, UiAction::RefreshGeminiLiveVoices)),
             "expected RefreshGeminiLiveVoices action on click"
         );
+    }
+
+    fn init_modal_test_ctx() -> (egui::Context, Palette) {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        (ctx, p)
+    }
+
+    fn collect_modal_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                out.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                ));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_modal_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_modal2_pass(
+        ctx: &egui::Context,
+        p: &Palette,
+        view: &UiView<'_>,
+        ui_state: &mut SettingsUiState,
+        size: egui::Vec2,
+        events: Vec<Event>,
+    ) -> (Vec<(String, egui::Rect)>, Vec<UiAction>) {
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_voice_ai(ui, p, view, ui_state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let modal_texts = texts
+            .iter()
+            .position(|(t, _)| t == "AI writing model & benchmarks")
+            .map(|i| texts.split_off(i))
+            .unwrap_or_default();
+        (modal_texts, actions)
+    }
+
+    fn click_text_target(
+        ctx: &egui::Context,
+        p: &Palette,
+        view: &UiView<'_>,
+        ui_state: &mut SettingsUiState,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> Vec<UiAction> {
+        let mut all = Vec::new();
+        for pressed in [true, false] {
+            let (_, mut actions) = run_modal2_pass(
+                ctx,
+                p,
+                view,
+                ui_state,
+                size,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            all.append(&mut actions);
+        }
+        all
+    }
+
+    #[test]
+    fn modal2_benchmark_progress_renders_compact_and_inline_with_target_model() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        let stores = crate::ui::test_stores();
+        let mut builtin_ids = HashSet::new();
+        builtin_ids.insert("qwen2.5-1.5b".to_owned());
+        let builtin_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let ollama_models = vec![
+            "qwen3.5:4b".to_owned(),
+            "mimo-v2.6:9b-q4_K_M".to_owned(),
+        ];
+        let stage = "Testing mimo-v2.6:9b-q4_K_M (1/1) · sample 3/12…";
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            benchmark_active: true,
+            benchmark_target_kind: "ollama".into(),
+            benchmark_target_id: "mimo-v2.6:9b-q4_K_M".into(),
+            benchmark_progress: 0.25,
+            benchmark_stage: stage.into(),
+            ..Default::default()
+        };
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            ..Settings::default()
+        };
+        let view = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &model_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+
+        for screen_w in [900.0_f32, 480.0_f32] {
+            let size = vec2(screen_w, if screen_w < 500.0 { 760.0 } else { 800.0 });
+            let mut ui_state = SettingsUiState {
+                section: SettingsSection::VoiceAi,
+                voice_modal: 2,
+                voice_ai_tab: 0,
+                ..Default::default()
+            };
+            let _ = run_modal2_pass(&ctx, &p, &view, &mut ui_state, size, vec![]);
+            let (mut texts, _) = run_modal2_pass(&ctx, &p, &view, &mut ui_state, size, vec![]);
+            if !texts.iter().any(|(t, _)| t.contains("sample 3/12")) {
+                let scroll_pos = pos2(size.x * 0.5, size.y * 0.5);
+                let _ = run_modal2_pass(
+                    &ctx,
+                    &p,
+                    &view,
+                    &mut ui_state,
+                    size,
+                    vec![
+                        Event::PointerMoved(scroll_pos),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -320.0),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                texts = run_modal2_pass(&ctx, &p, &view, &mut ui_state, size, vec![]).0;
+            }
+            assert!(!texts.is_empty(), "Modal 2 must render on frame 2 (w={screen_w})");
+            assert!(
+                texts.iter().all(|(_, r)| r.max.x <= screen_w + 1.0),
+                "Overflow on screen_w={screen_w}: {:?}",
+                texts.iter().filter(|(_, r)| r.max.x > screen_w + 1.0).collect::<Vec<_>>()
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains("Benchmarking mimo-v2.6:9b-q4_K_M")),
+                "Top-locked benchmark banner should not appear when target card is visible (w={screen_w})"
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Testing..."),
+                "Old Testing... badge should be replaced by Cancel (w={screen_w})"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t == "25%"),
+                "Inline percentage 25% must appear (w={screen_w})"
+            );
+            let qwen_y = texts
+                .iter()
+                .find(|(t, _)| t == "qwen3.5:4b")
+                .map(|(_, r)| r.min.y);
+            let mimo_y = texts
+                .iter()
+                .find(|(t, _)| t == "mimo-v2.6:9b-q4_K_M")
+                .map(|(_, r)| r.min.y)
+                .expect("mimo-v2.6:9b-q4_K_M must be rendered");
+            let stage_r = texts
+                .iter()
+                .find(|(t, _)| t.contains("sample 3/12"))
+                .map(|(_, r)| *r)
+                .expect("Inline benchmark stage text must appear");
+            let cancel_r = texts
+                .iter()
+                .find(|(t, _)| t == "Cancel")
+                .map(|(_, r)| *r)
+                .expect("Inline Cancel button must appear");
+            assert!(
+                stage_r.min.y > mimo_y && qwen_y.map_or(true, |qy| stage_r.min.y > qy),
+                "Stage text y={} must be inline below mimo-v2.6 ({mimo_y}) and qwen3.5 ({qwen_y:?})",
+                stage_r.min.y
+            );
+            assert!(
+                (cancel_r.min.y - mimo_y).abs() < 80.0 && qwen_y.map_or(true, |qy| cancel_r.min.y > qy),
+                "Cancel y={} must align with mimo-v2.6 ({mimo_y}) below qwen3.5 ({qwen_y:?})",
+                cancel_r.min.y
+            );
+            let actions = click_text_target(&ctx, &p, &view, &mut ui_state, size, cancel_r.center());
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::CancelBenchmark)),
+                "Clicking inline Cancel must emit CancelBenchmark, got {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal2_download_progress_renders_compact_and_inline_with_target_row() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        let stores = crate::ui::test_stores();
+        let builtin_ids = HashSet::new();
+        let builtin_status = stores.local_llm_status.clone();
+        let ollama_models: Vec<String> = Vec::new();
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            ..Settings::default()
+        };
+
+        // Case A: Ollama cleanup download (`qwen3.5:4b`)
+        let cleanup_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "cleanup".into(),
+            install_target_id: "qwen3.5:4b".into(),
+            install_progress: 0.42,
+            install_stage: "Downloading 1.1 / 2.6 GB…".into(),
+            ..Default::default()
+        };
+        let cleanup_view = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &cleanup_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        for screen_w in [900.0_f32, 480.0_f32] {
+            let size = vec2(screen_w, if screen_w < 500.0 { 760.0 } else { 800.0 });
+            let mut ui_state = SettingsUiState {
+                section: SettingsSection::VoiceAi,
+                voice_modal: 2,
+                voice_ai_tab: 1,
+                ..Default::default()
+            };
+            let _ = run_modal2_pass(&ctx, &p, &cleanup_view, &mut ui_state, size, vec![]);
+            let (mut texts, _) =
+                run_modal2_pass(&ctx, &p, &cleanup_view, &mut ui_state, size, vec![]);
+            if !texts.iter().any(|(t, _)| t == "42%") {
+                let scroll_pos = pos2(size.x * 0.5, size.y * 0.5);
+                let _ = run_modal2_pass(
+                    &ctx,
+                    &p,
+                    &cleanup_view,
+                    &mut ui_state,
+                    size,
+                    vec![
+                        Event::PointerMoved(scroll_pos),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -320.0),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                texts = run_modal2_pass(&ctx, &p, &cleanup_view, &mut ui_state, size, vec![]).0;
+            }
+            assert!(!texts.is_empty(), "Modal 2 must render on frame 2 (w={screen_w})");
+            assert!(
+                texts.iter().all(|(_, r)| r.max.x <= screen_w + 1.0),
+                "Overflow on screen_w={screen_w}: {:?}",
+                texts.iter().filter(|(_, r)| r.max.x > screen_w + 1.0).collect::<Vec<_>>()
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains("Installing Qwen 3.5 4B")),
+                "Top-locked install banner must not appear when target row is visible (w={screen_w})"
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Downloading..." || t == "Installing..."),
+                "Old static status badge should be replaced by Cancel (w={screen_w})"
+            );
+            assert!(texts.iter().any(|(t, _)| t == "42%"));
+            let earlier_y = texts
+                .iter()
+                .find(|(t, _)| t.contains("Qwen 2.5 1.5B") || t.contains("Qwen 3.5 2B"))
+                .map(|(_, r)| r.min.y)
+                .expect("Earlier catalog row before Qwen 3.5 4B must exist");
+            let target_y = texts
+                .iter()
+                .find(|(t, _)| t == "Qwen 3.5 4B")
+                .map(|(_, r)| r.min.y)
+                .expect("Target row Qwen 3.5 4B must exist");
+            let stage_r = texts
+                .iter()
+                .find(|(t, _)| t.contains("Downloading 1.1 / 2.6 GB"))
+                .map(|(_, r)| *r)
+                .expect("Inline download stage text must appear");
+            let cancel_r = texts
+                .iter()
+                .find(|(t, _)| t == "Cancel")
+                .map(|(_, r)| *r)
+                .expect("Inline Cancel button must appear");
+            assert!(
+                stage_r.min.y > earlier_y && stage_r.min.y > target_y,
+                "Stage text y={} must sit inline below Qwen 3.5 4B ({target_y}) and Qwen 2.5 1.5B ({earlier_y})",
+                stage_r.min.y
+            );
+            assert!(
+                cancel_r.min.y > earlier_y && (cancel_r.min.y - target_y).abs() < 60.0,
+                "Cancel y={} must align with Qwen 3.5 4B ({target_y}) below Qwen 2.5 1.5B ({earlier_y})",
+                cancel_r.min.y
+            );
+            let actions =
+                click_text_target(&ctx, &p, &cleanup_view, &mut ui_state, size, cancel_r.center());
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::CancelModelInstall)),
+                "Clicking inline Cancel must emit CancelModelInstall, got {actions:?}"
+            );
+        }
+
+        // Case B: Built-in local_llm download (`qwen3-4b`)
+        let local_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen3-4b".into(),
+            install_progress: 0.65,
+            install_stage: "Downloading 1.6 / 2.5 GB…".into(),
+            ..Default::default()
+        };
+        let local_view = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &local_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let size = vec2(900.0, 800.0);
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 2,
+            voice_ai_tab: 1,
+            ..Default::default()
+        };
+        let _ = run_modal2_pass(&ctx, &p, &local_view, &mut ui_state, size, vec![]);
+        let (texts, _) = run_modal2_pass(&ctx, &p, &local_view, &mut ui_state, size, vec![]);
+        assert!(!texts.iter().any(|(t, _)| t.contains("Installing Qwen 3 4B")));
+        assert!(!texts.iter().any(|(t, _)| t == "Installing..."));
+        assert!(texts.iter().any(|(t, _)| t == "65%"));
+        let earlier_y = texts
+            .iter()
+            .find(|(t, _)| t.contains("Qwen 2.5 1.5B"))
+            .map(|(_, r)| r.min.y)
+            .unwrap();
+        let target_y = texts
+            .iter()
+            .find(|(t, _)| t.contains("Qwen 3 4B"))
+            .map(|(_, r)| r.min.y)
+            .unwrap();
+        let stage_r = texts
+            .iter()
+            .find(|(t, _)| t.contains("Downloading 1.6 / 2.5 GB"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        assert!(stage_r.min.y > earlier_y && stage_r.min.y > target_y);
+    }
+
+    #[test]
+    fn modal2_off_tab_and_batch_progress_and_errors_use_compact_fallback() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        let stores = crate::ui::test_stores();
+        let mut builtin_ids = HashSet::new();
+        builtin_ids.insert("qwen2.5-1.5b".to_owned());
+        let builtin_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let ollama_models = vec!["qwen3.5:4b".to_owned()];
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            ..Settings::default()
+        };
+
+        // Subcase A: Install active for qwen3-4b while viewing Installed tab (tab 0) -> compact fallback strip.
+        let off_tab_inst = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen3-4b".into(),
+            install_progress: 0.30,
+            install_stage: "Downloading 0.8 / 2.5 GB…".into(),
+            ..Default::default()
+        };
+        let view_a = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &off_tab_inst,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 2,
+            voice_ai_tab: 0,
+            ..Default::default()
+        };
+        let size = vec2(480.0, 760.0);
+        let _ = run_modal2_pass(&ctx, &p, &view_a, &mut ui_state, size, vec![]);
+        let (texts, _) = run_modal2_pass(&ctx, &p, &view_a, &mut ui_state, size, vec![]);
+        assert!(!texts.is_empty(), "Modal 2 must render on frame 2 (subcase A)");
+        assert!(texts.iter().all(|(_, r)| r.max.x <= 481.0));
+        assert!(texts.iter().any(|(t, _)| t.contains("Installing Qwen 3 4B")));
+        assert!(texts.iter().any(|(t, _)| t == "30%"));
+        let cancel_r = texts.iter().find(|(t, _)| t == "Cancel").map(|(_, r)| *r).unwrap();
+        let actions = click_text_target(&ctx, &p, &view_a, &mut ui_state, size, cancel_r.center());
+        assert!(actions.iter().any(|a| matches!(a, UiAction::CancelModelInstall)));
+
+        // Subcase B: Batch benchmark (all_writing) on Installed tab -> compact fallback strip.
+        let batch_bench = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            benchmark_active: true,
+            benchmark_target_kind: "all_writing".into(),
+            benchmark_target_id: String::new(),
+            benchmark_progress: 0.50,
+            benchmark_stage: "Testing Qwen 2.5 1.5B (1/2) · sample 6/12…".into(),
+            ..Default::default()
+        };
+        let view_b = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &batch_bench,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let _ = run_modal2_pass(&ctx, &p, &view_b, &mut ui_state, size, vec![]);
+        let (texts, _) = run_modal2_pass(&ctx, &p, &view_b, &mut ui_state, size, vec![]);
+        assert!(texts.iter().all(|(_, r)| r.max.x <= 481.0));
+        assert!(texts.iter().any(|(t, _)| t == "Benchmarking local AI writing models"));
+        assert!(texts.iter().any(|(t, _)| t == "50%"));
+        let cancel_r = texts.iter().find(|(t, _)| t == "Cancel").map(|(_, r)| *r).unwrap();
+        let actions = click_text_target(&ctx, &p, &view_b, &mut ui_state, size, cancel_r.center());
+        assert!(actions.iter().any(|a| matches!(a, UiAction::CancelBenchmark)));
+
+        // Subcase C: Install error for visible qwen3-4b appears inline on tab 1 and in fallback on tab 0.
+        let err_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: false,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen3-4b".into(),
+            install_error: Some("Network interrupted".into()),
+            ..Default::default()
+        };
+        let view_c = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &err_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        ui_state.voice_ai_tab = 1;
+        let _ = run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        let (texts_tab1, _) =
+            run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        let qwen3_y = texts_tab1
+            .iter()
+            .find(|(t, _)| t.contains("Qwen 3 4B"))
+            .map(|(_, r)| r.min.y)
+            .unwrap();
+        let err_y = texts_tab1
+            .iter()
+            .find(|(t, _)| t.contains("Network interrupted"))
+            .map(|(_, r)| r.min.y)
+            .expect("Install error must render on Download more tab");
+        assert!(err_y > qwen3_y, "Error ({err_y}) must render inline below Qwen 3 4B ({qwen3_y})");
+
+        ui_state.voice_ai_tab = 0;
+        let _ = run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        let (texts_tab0, _) =
+            run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        assert!(
+            texts_tab0.iter().any(|(t, _)| t.contains("Network interrupted")),
+            "Off-tab install error must still be visible via fallback"
+        );
+    }
+
+    #[test]
+    fn compact_cancel_btn_meets_wcag_aa_across_all_18_themes() {
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let (fg, fill, _) = compact_cancel_colors(&p);
+            let ratio = crate::theme::contrast_ratio(fg, fill);
+            assert!(
+                ratio >= 4.5,
+                "{}: compact_cancel_btn contrast = {ratio:.2} (< 4.5)",
+                theme.label()
+            );
+        }
     }
 }
