@@ -1079,15 +1079,25 @@ pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respon
     themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
 }
 
-fn badge_colors(p: &Palette, tint: Option<Color32>, hovered: bool) -> (Color32, Color32, Stroke) {
-    let base_fg = tint.unwrap_or(p.muted);
-    let fill_alpha = if p.dark { 0.16 } else { 0.08 };
+pub(crate) fn badge_colors(
+    p: &Palette,
+    tint: Option<Color32>,
+    hovered: bool,
+) -> (Color32, Color32, Stroke) {
+    let fill_alpha = if p.dark { 0.14 } else { 0.07 };
     let base_fill = tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
+    let base_fg = Palette::ensure_text_aa(tint.unwrap_or(p.muted), base_fill, p.fg);
     let base_stroke = tint.map_or(p.line, |c| blend(p.line, c, 0.45));
     if hovered {
-        let fg = if tint.is_none() { p.fg } else { base_fg };
-        let fill = blend(base_fill, p.accent, if p.dark { 0.14 } else { 0.10 });
-        let stroke = blend(base_stroke, p.accent, 0.85);
+        let target = tint.unwrap_or(p.accent);
+        let fill = blend(base_fill, target, if p.dark { 0.08 } else { 0.06 });
+        let fg_cand = if tint.is_none() {
+            p.fg
+        } else {
+            blend(base_fg, p.fg, 0.20)
+        };
+        let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
+        let stroke = blend(base_stroke, target, 0.85);
         (fg, fill, Stroke::new(1.25_f32, stroke))
     } else {
         (base_fg, base_fill, Stroke::new(1.0_f32, base_stroke))

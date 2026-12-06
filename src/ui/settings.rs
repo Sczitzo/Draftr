@@ -527,6 +527,9 @@ fn resolve_draftr_exe_path() -> std::path::PathBuf {
 
 fn resolve_cli_exe_path() -> String {
     let cli_name = if cfg!(windows) { "draftr-cli.exe" } else { "draftr-cli" };
+    if std::env::args_os().any(|a| a == "--screenshot" || a == "--ui-check") {
+        return format!(r"%LOCALAPPDATA%\Draftr\{cli_name}");
+    }
     if let Some(dir) = crate::storage::exe_dir() {
         return dir.join(cli_name).to_string_lossy().into_owned();
     }

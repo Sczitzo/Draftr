@@ -12,7 +12,7 @@ use std::sync::Arc;
 const PARAKEET: &str = models::PARAKEET_ID;
 const PARAKEET_LABEL: &str = "Parakeet Unified English 0.6B (default)";
 const WINDOWS_MIC: &str = "Use Windows default microphone";
-const MAX_VOCAB: usize = 16_000;
+pub(crate) const MAX_VOCAB: usize = crate::storage::MAX_VOCAB_BYTES;
 const MAX_SNIPPETS: usize = crate::snippets::MAX_SNIPPETS;
 const MAX_APP_TONE_RULES: usize = 100;
 
@@ -531,7 +531,7 @@ pub(crate) fn sanitize_vocab(vocab: &str) -> Result<String, String> {
     Ok(vocab.to_owned())
 }
 
-fn validate_vocab_word(word: &str) -> Result<&str, String> {
+pub(crate) fn validate_vocab_word(word: &str) -> Result<&str, String> {
     let trimmed = word.trim();
     if trimmed.is_empty() {
         return Err("Vocabulary term cannot be empty.".into());

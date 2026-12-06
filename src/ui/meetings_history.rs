@@ -1878,6 +1878,9 @@ pub fn render_history(
         if state.fixes_only {
             parts.push("Auto-fixes only".to_owned());
         }
+        if state.drill_query && !state.filter.trim().is_empty() {
+            parts.push(format!("Query: \"{}\"", state.filter.trim()));
+        }
         let summary = format!("Filtered from Insights ({})", parts.join(" · "));
         Frame::default()
             .fill(p.info_banner_fill())
@@ -1886,8 +1889,29 @@ pub fn render_history(
             .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.add(Label::new(RichText::new(summary).size(12.2).color(p.fg)).wrap());
+                if ui.available_width() >= 540.0 {
+                    ui.horizontal(|ui| {
+                        let text_w = (ui.available_width() - 104.0).max(160.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.add(Label::new(RichText::new(&summary).size(12.2).color(p.fg)).wrap());
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::secondary_btn(ui, p, "Clear filter", true)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.clear_drill();
+                                actions.push(UiAction::HistoryClearDrill);
+                            }
+                        });
+                    });
+                } else {
+                    ui.add(Label::new(RichText::new(&summary).size(12.2).color(p.fg)).wrap());
+                    ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::secondary_btn(ui, p, "Clear filter", true)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1897,7 +1921,7 @@ pub fn render_history(
                             actions.push(UiAction::HistoryClearDrill);
                         }
                     });
-                });
+                }
             });
     }
 
@@ -1921,11 +1945,14 @@ pub fn render_history(
         .iter()
         .rev()
         .filter(|entry| {
-            entry_matches_query(entry, &query)
-                && state
-                    .day_filter
-                    .as_deref()
-                    .is_none_or(|d| entry.when.starts_with(d))
+            let exclude_cmd = state.day_filter.is_some() || state.category_filter.is_some();
+            (!exclude_cmd || entry.kind != "command")
+                && entry_matches_query(entry, &query)
+                && state.day_filter.as_deref().is_none_or(|d| {
+                    crate::insights::entry_local_date(entry)
+                        .as_deref()
+                        .map_or_else(|| entry.when.starts_with(d), |ld| ld == d)
+                })
                 && state
                     .category_filter
                     .is_none_or(|cat| crate::insights::classify_app(&entry.app_name) == cat)
@@ -2276,11 +2303,19 @@ fn render_history_groups_column(
         }
         rendered_count += entries.len();
     }
+    let total_stored = view.history.len();
+    let is_filtered = state.has_drill() || !state.filter.trim().is_empty() || total_matches != total_stored;
     let summary = if rendered_count < total_matches {
         format!(
             "Showing {} of {} dictations",
             format_count(rendered_count),
             format_count(total_matches)
+        )
+    } else if is_filtered {
+        format!(
+            "{} of {} dictations",
+            format_count(total_matches),
+            format_count(total_stored)
         )
     } else if total_matches == 1 {
         "1 dictation".to_owned()

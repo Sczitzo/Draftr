@@ -401,6 +401,18 @@ impl MeetingStats {
             meeting_minutes: total_secs as f64 / 60.0,
         }
     }
+
+    pub fn from_notes_now_in_window(
+        notes: &[MeetingNote],
+        now_when: &str,
+        now_unix: u64,
+        window_days: Option<u32>,
+    ) -> Self {
+        let today_days = parse_local_stamp(now_when, now_unix)
+            .map(|s| s.days_since_epoch)
+            .unwrap_or_else(|| (now_unix / 86_400) as i64);
+        Self::from_notes_in_window(notes, today_days, window_days)
+    }
 }
 
 /// Single calendar day point inside the 30-day KPI mini histograms.
@@ -571,8 +583,11 @@ pub struct InsightsComputeOptions<'a> {
     pub dictionary: &'a [DictionaryEntry],
     pub snippets: &'a [Snippet],
     pub dismissed_vocab: &'a [String],
+    pub known_vocab: &'a str,
     pub suggestions: &'a [AutoLearnSuggestion],
     pub model_storage: ModelStorageSummary,
+    /// When `true`, populate [`InsightsSnapshot::vocabulary`] (used by MCP/CLI; skipped by the UI).
+    pub include_vocabulary: bool,
 }
 
 /// Complete single-pass Insights analytics snapshot.
@@ -679,6 +694,11 @@ pub(crate) fn weekday_from_days(days_since_epoch: i64) -> u8 {
 pub(crate) fn format_civil_date(days_since_epoch: i64) -> String {
     let (y, m, d) = civil_from_days(days_since_epoch);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Returns the local calendar `"YYYY-MM-DD"` date for a history entry (matching Overview buckets).
+pub fn entry_local_date(entry: &HistoryEntry) -> Option<String> {
+    parse_local_stamp(&entry.when, entry.unix).map(|st| format_civil_date(st.days_since_epoch))
 }
 
 /// Parse `"YYYY-MM-DD HH:MM"` (or fall back to UTC date from `unix` when `when` is missing/malformed).
@@ -1065,18 +1085,6 @@ fn vocab_row_from_acc(acc: VocabAcc) -> VocabTermRow {
     }
 }
 
-fn is_subsumed_by_trigram(bigram: &str, trigram: &str) -> bool {
-    let mut b = bigram.split_whitespace();
-    let (Some(b0), Some(b1), None) = (b.next(), b.next(), b.next()) else {
-        return false;
-    };
-    let mut t = trigram.split_whitespace();
-    let (Some(t0), Some(t1), Some(t2), None) = (t.next(), t.next(), t.next(), t.next()) else {
-        return false;
-    };
-    (b0 == t0 && b1 == t1) || (b0 == t1 && b1 == t2)
-}
-
 fn build_unified_vocabulary(
     word_acc: HashMap<String, VocabAcc>,
     bigram_acc: HashMap<String, VocabAcc>,
@@ -1086,32 +1094,41 @@ fn build_unified_vocabulary(
 ) -> Vec<VocabTermRow> {
     let mut combined: HashMap<String, VocabTermRow> = HashMap::new();
 
-    // 1. Recurring 3-gram phrases (min count >= 2)
+    // 1. Recurring 3-gram phrases (min count >= 2) + index constituent bigrams in O(T)
     let mut top_trigrams: Vec<(String, VocabAcc)> = trigram_acc
         .into_iter()
         .filter(|(_, acc)| acc.count >= 2)
         .collect();
     top_trigrams.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
 
-    for (key, acc) in top_trigrams.iter().map(|(k, a)| {
-        (
-            k.clone(),
-            VocabAcc {
-                display: a.display.clone(),
-                count: a.count,
-                earliest_day: a.earliest_day,
-                per_cat: a.per_cat.clone(),
-            },
-        )
-    }) {
+    let mut trigram_bigram_max: HashMap<(String, String), u32> = HashMap::new();
+    for (tg_key, tg_acc) in &top_trigrams {
+        let mut t = tg_key.split_whitespace();
+        if let (Some(t0), Some(t1), Some(t2), None) = (t.next(), t.next(), t.next(), t.next()) {
+            trigram_bigram_max
+                .entry((t0.to_owned(), t1.to_owned()))
+                .and_modify(|c| *c = (*c).max(tg_acc.count))
+                .or_insert(tg_acc.count);
+            trigram_bigram_max
+                .entry((t1.to_owned(), t2.to_owned()))
+                .and_modify(|c| *c = (*c).max(tg_acc.count))
+                .or_insert(tg_acc.count);
+        }
+    }
+
+    for (key, acc) in top_trigrams.into_iter() {
         combined.insert(key, vocab_row_from_acc(acc));
     }
 
     // 2. Recurring 2-gram phrases (min count >= 2, suppress subsumed on token boundaries by >= count 3-gram)
     for (key, acc) in bigram_acc.into_iter().filter(|(_, acc)| acc.count >= 2) {
-        let subsumed = top_trigrams
-            .iter()
-            .any(|(tg_key, tg_acc)| tg_acc.count >= acc.count && is_subsumed_by_trigram(&key, tg_key));
+        let mut b = key.split_whitespace();
+        let subsumed = match (b.next(), b.next(), b.next()) {
+            (Some(b0), Some(b1), None) => trigram_bigram_max
+                .get(&(b0.to_owned(), b1.to_owned()))
+                .is_some_and(|&tg_cnt| tg_cnt >= acc.count),
+            _ => false,
+        };
         if subsumed {
             continue;
         }
@@ -1129,7 +1146,7 @@ fn build_unified_vocabulary(
         if trimmed.is_empty() {
             continue;
         }
-        let key = trimmed.to_ascii_lowercase();
+        let key = trimmed.to_lowercase();
         let origin = match entry.source {
             DictSource::Manual => VocabOrigin::Dictionary,
             DictSource::AutoLearned => VocabOrigin::AutoLearned,
@@ -1186,60 +1203,136 @@ fn build_unified_vocabulary(
 }
 
 fn is_triage_noise_word(lower: &str) -> bool {
-    if !is_content_token(lower) {
+    if !is_content_token(lower) || crate::storage::is_suggest_stop(lower) {
         return true;
     }
     matches!(
         lower,
         "ok" | "okay" | "am" | "pm" | "hi" | "hey" | "hello" | "thanks" | "thank" | "please"
-            | "actually" | "already" | "also" | "always" | "another" | "anything" | "around"
-            | "away" | "back" | "because" | "before" | "being" | "better" | "button" | "check"
-            | "come" | "could" | "different" | "does" | "done" | "even" | "everything" | "find"
-            | "first" | "going" | "good" | "great" | "guess" | "have" | "here" | "just"
-            | "keep" | "know" | "last" | "like" | "little" | "look" | "make" | "maybe"
-            | "mean" | "more" | "morning" | "most" | "much" | "need" | "never" | "next"
-            | "nice" | "nothing" | "only" | "other" | "people" | "pretty" | "probably"
-            | "project" | "quick" | "quite" | "really" | "right" | "said" | "same"
-            | "screen" | "send" | "should" | "some" | "something" | "still" | "stuff"
+            | "actually" | "additionally" | "already" | "also" | "always" | "another"
+            | "anything" | "anyway" | "around" | "away" | "back" | "basically" | "because"
+            | "before" | "being" | "better" | "button" | "check" | "come" | "could"
+            | "definitely" | "different" | "does" | "done" | "even" | "everybody"
+            | "everyone" | "everything" | "find" | "first" | "furthermore" | "going"
+            | "good" | "great" | "guess" | "have" | "here" | "honestly" | "hopefully"
+            | "however" | "instead" | "just" | "keep" | "know" | "last" | "like"
+            | "little" | "look" | "make" | "maybe" | "mean" | "meanwhile" | "more"
+            | "morning" | "most" | "much" | "need" | "never" | "next" | "nice"
+            | "nothing" | "obviously" | "only" | "other" | "otherwise" | "people"
+            | "pretty" | "probably" | "project" | "quick" | "quite" | "really"
+            | "right" | "said" | "same" | "screen" | "send" | "should" | "some"
+            | "somebody" | "someone" | "something" | "sorry" | "still" | "stuff"
             | "sure" | "take" | "that" | "there" | "these" | "they" | "thing" | "things"
-            | "think" | "this" | "those" | "time" | "today" | "tomorrow" | "update"
-            | "very" | "want" | "well" | "what" | "when" | "where" | "which" | "while"
-            | "will" | "with" | "work" | "would" | "yeah" | "yesterday"
+            | "think" | "this" | "those" | "time" | "today" | "tomorrow"
+            | "unfortunately" | "update" | "very" | "want" | "well" | "what" | "when"
+            | "where" | "which" | "while" | "will" | "with" | "work" | "would"
+            | "yeah" | "yesterday"
             | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
             | "january" | "february" | "march" | "april" | "may" | "june" | "july"
             | "august" | "september" | "october" | "november" | "december"
     )
 }
 
+fn has_url_or_domain_tld(lower: &str) -> bool {
+    if lower.contains("://")
+        || lower.contains('@')
+        || lower.starts_with("www.")
+        || lower.contains('/')
+        || lower.contains('\\')
+    {
+        return true;
+    }
+    if let Some((_, tld)) = lower.rsplit_once('.') {
+        return matches!(
+            tld,
+            "com" | "org" | "net" | "io" | "gov" | "edu" | "dev" | "app" | "ai" | "co" | "uk"
+                | "us" | "ca" | "de" | "fr"
+        );
+    }
+    false
+}
+
+fn is_version_or_latin_abbr(lower: &str) -> bool {
+    if matches!(lower, "e.g" | "i.e" | "etc" | "vs") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix('v') {
+        if rest.starts_with(|c: char| c.is_ascii_digit())
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_triage_candidate(raw: &str) -> Option<String> {
+    let norm = raw.replace('’', "'");
+    let trimmed = norm.trim_matches(|c: char| matches!(c, '\'' | '-' | '.' | '/' | '\\' | ','));
+    let stripped = trimmed
+        .strip_suffix("'s")
+        .or_else(|| trimmed.strip_suffix("'S"))
+        .filter(|stem| stem.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+        .unwrap_or(trimmed);
+    if stripped.is_empty()
+        || stripped.len() > 100
+        || stripped
+            .chars()
+            .any(|c| matches!(c, ',' | ';' | '\n' | '\r' | '\0' | '/' | '\\'))
+    {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
 fn is_high_signal_triage_token(tok: &str, start_of_sentence: bool) -> bool {
     let char_len = tok.chars().count();
-    if !(2..=48).contains(&char_len) {
+    if !(2..=48).contains(&char_len) || tok.len() > 100 {
+        return false;
+    }
+    let mut chars = tok.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
         return false;
     }
     let alpha_count = tok.chars().filter(|c| c.is_alphabetic()).count();
     if alpha_count == 0 {
         return false;
     }
-    let lower = tok.to_ascii_lowercase();
-    if is_triage_noise_word(&lower) {
+    let lower = tok.to_lowercase();
+    if has_url_or_domain_tld(&lower) || is_version_or_latin_abbr(&lower) || is_triage_noise_word(&lower) {
         return false;
     }
-    let first_upper = tok.chars().next().is_some_and(char::is_uppercase);
+    let first_upper = first.is_uppercase();
     let all_alpha_upper = tok.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
     let has_upper_inner = tok.chars().skip(1).any(char::is_uppercase);
-    let has_tech_sym = tok
-        .chars()
-        .any(|c| c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '/'));
+
+    let is_snake_case = tok.split('_').filter(|seg| !seg.is_empty()).count() >= 2
+        && tok.contains('_')
+        && tok.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let is_dotted_ident = if let Some((left, right)) = tok.split_once('.') {
+        !right.contains('.')
+            && left.chars().filter(|c| c.is_alphabetic()).count() >= 2
+            && right.chars().filter(|c| c.is_alphabetic()).count() >= 2
+            && tok.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-')
+    } else {
+        false
+    };
 
     let is_mid_proper = !start_of_sentence && first_upper && (!all_alpha_upper || alpha_count >= 3);
     let is_acronym = all_alpha_upper && alpha_count >= 3;
     let is_camel_or_pascal = has_upper_inner && tok.chars().any(char::is_lowercase);
-    let is_tech_ident = has_tech_sym && alpha_count >= 2;
+    let is_tech_ident = is_snake_case || is_dotted_ident;
 
     is_mid_proper || is_acronym || is_camel_or_pascal || is_tech_ident
 }
 
 fn collect_triage_tokens(text: &str, out: &mut Vec<String>) {
+    if crate::storage::is_shouting_entry(text) {
+        return;
+    }
     let alpha_count = text.chars().filter(|c| c.is_alphabetic()).count();
     if alpha_count >= 4 && text.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) {
         return;
@@ -1247,11 +1340,12 @@ fn collect_triage_tokens(text: &str, out: &mut Vec<String>) {
     let mut start_of_sentence = true;
     let mut tok = String::new();
     let mut flush = |tok: &mut String, sos: &mut bool| {
-        let trimmed = tok.trim_matches(|c: char| matches!(c, '\'' | '’' | '-' | '.' | '/'));
-        if !trimmed.is_empty() {
-            if is_high_signal_triage_token(trimmed, *sos) {
-                out.push(trimmed.to_owned());
+        if let Some(cand) = normalize_triage_candidate(tok) {
+            if is_high_signal_triage_token(&cand, *sos) {
+                out.push(cand);
             }
+            *sos = false;
+        } else if !tok.is_empty() {
             *sos = false;
         }
         tok.clear();
@@ -1261,13 +1355,19 @@ fn collect_triage_tokens(text: &str, out: &mut Vec<String>) {
         let ok = if tok.is_empty() {
             c.is_alphanumeric()
         } else {
-            c.is_alphanumeric() || matches!(c, '\'' | '’' | '-' | '_' | '.' | '/')
+            c.is_alphanumeric() || matches!(c, '\'' | '’' | '-' | '_' | '.' | '/' | '\\' | ':' | '@')
         };
         if ok {
-            // Stop trailing sentence period from sticking to a token.
-            if c == '.' && !chars.peek().is_some_and(|n| n.is_alphanumeric()) {
+            // Stop trailing sentence period/colon from sticking to a token.
+            if matches!(c, '.' | ':')
+                && !chars
+                    .peek()
+                    .is_some_and(|n| n.is_alphanumeric() || *n == '/' || *n == '\\')
+            {
                 flush(&mut tok, &mut start_of_sentence);
-                start_of_sentence = true;
+                if c == '.' {
+                    start_of_sentence = true;
+                }
             } else {
                 tok.push(c);
             }
@@ -1275,9 +1375,9 @@ fn collect_triage_tokens(text: &str, out: &mut Vec<String>) {
             flush(&mut tok, &mut start_of_sentence);
             if c.is_numeric() {
                 start_of_sentence = false;
-            } else if matches!(c, '!' | '?' | '\n') {
-                start_of_sentence = true;
-            } else if c == '.' && !chars.peek().is_some_and(|n| n.is_alphanumeric()) {
+            } else if matches!(c, '!' | '?' | '\n')
+                || (c == '.' && !chars.peek().is_some_and(|n| n.is_alphanumeric()))
+            {
                 start_of_sentence = true;
             }
         }
@@ -1289,24 +1389,34 @@ fn build_triage_candidates(
     spoken_acc: HashMap<String, (HashMap<String, u32>, HashMap<AppCategory, u32>, Option<i64>)>,
     dictionary: &[DictionaryEntry],
     dismissed_vocab: &[String],
+    known_vocab: &str,
     suggestions: &[AutoLearnSuggestion],
     category_filter: Option<AppCategory>,
 ) -> Vec<VocabTriageCandidate> {
     let mut known: HashSet<String> = HashSet::new();
+    let mut known_wrong: HashSet<String> = HashSet::new();
     for entry in dictionary {
         let r = entry.right.trim();
         if !r.is_empty() {
-            known.insert(r.to_ascii_lowercase());
+            known.insert(r.to_lowercase());
         }
         let w = entry.wrong.trim();
         if !w.is_empty() {
-            known.insert(w.to_ascii_lowercase());
+            let wl = w.to_lowercase();
+            known.insert(wl.clone());
+            known_wrong.insert(wl);
         }
     }
     for d in dismissed_vocab {
         let t = d.trim();
         if !t.is_empty() {
-            known.insert(t.to_ascii_lowercase());
+            known.insert(t.to_lowercase());
+        }
+    }
+    for w in crate::storage::vocab_words(known_vocab) {
+        let t = w.trim();
+        if !t.is_empty() {
+            known.insert(t.to_lowercase());
         }
     }
 
@@ -1337,13 +1447,9 @@ fn build_triage_candidates(
                 continue;
             }
         }
-        let r_lower = right.to_ascii_lowercase();
-        let already_rule = dictionary.iter().any(|e| {
-            !e.wrong.trim().is_empty()
-                && e.wrong.trim().eq_ignore_ascii_case(wrong)
-                && e.right.trim().eq_ignore_ascii_case(right)
-        });
-        if already_rule {
+        let r_lower = right.to_lowercase();
+        let w_lower = wrong.to_lowercase();
+        if known_wrong.contains(&w_lower) {
             continue;
         }
         seen_terms.insert(r_lower);
@@ -1400,7 +1506,7 @@ fn build_triage_candidates(
     spoken_candidates.sort_by(|a, b| {
         b.frequency
             .cmp(&a.frequency)
-            .then_with(|| a.term.to_ascii_lowercase().cmp(&b.term.to_ascii_lowercase()))
+            .then_with(|| a.term.to_lowercase().cmp(&b.term.to_lowercase()))
             .then_with(|| a.term.cmp(&b.term))
     });
 
@@ -1529,26 +1635,28 @@ pub fn compute_insights_with_options(
 
         let day_opt = stamp.map(|s| s.days_since_epoch);
         if in_window {
-            let tokens = normalized_words(text);
-            for tok in &tokens {
-                if tok.chars().count() >= 3 && is_content_token(tok) {
-                    record_vocab_term(&mut word_vocab, tok.clone(), tok.clone(), cat, day_opt);
+            if opts.include_vocabulary {
+                let tokens = normalized_words(text);
+                for tok in &tokens {
+                    if tok.chars().count() >= 3 && is_content_token(tok) {
+                        record_vocab_term(&mut word_vocab, tok.clone(), tok.clone(), cat, day_opt);
+                    }
                 }
-            }
-            for win in tokens.windows(2) {
-                if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
-                    let phrase = format!("{} {}", win[0], win[1]);
-                    record_vocab_term(&mut bigram_vocab, phrase.clone(), phrase, cat, day_opt);
+                for win in tokens.windows(2) {
+                    if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
+                        let phrase = format!("{} {}", win[0], win[1]);
+                        record_vocab_term(&mut bigram_vocab, phrase.clone(), phrase, cat, day_opt);
+                    }
                 }
-            }
-            for win in tokens.windows(3) {
-                if is_content_token(&win[0])
-                    && is_content_token(&win[2])
-                    && win[1].chars().any(char::is_alphabetic)
-                    && !(win[0] == win[1] && win[1] == win[2])
-                {
-                    let phrase = format!("{} {} {}", win[0], win[1], win[2]);
-                    record_vocab_term(&mut trigram_vocab, phrase.clone(), phrase, cat, day_opt);
+                for win in tokens.windows(3) {
+                    if is_content_token(&win[0])
+                        && is_content_token(&win[2])
+                        && win[1].chars().any(char::is_alphabetic)
+                        && !(win[0] == win[1] && win[1] == win[2])
+                    {
+                        let phrase = format!("{} {} {}", win[0], win[1], win[2]);
+                        record_vocab_term(&mut trigram_vocab, phrase.clone(), phrase, cat, day_opt);
+                    }
                 }
             }
 
@@ -1556,7 +1664,7 @@ pub fn compute_insights_with_options(
                 let mut triage_toks = Vec::new();
                 collect_triage_tokens(text, &mut triage_toks);
                 for tok in triage_toks {
-                    let lower = tok.to_ascii_lowercase();
+                    let lower = tok.to_lowercase();
                     let slot = triage_spoken_acc.entry(lower).or_default();
                     *slot.0.entry(tok).or_insert(0) += 1;
                     *slot.1.entry(cat).or_insert(0) += 1;
@@ -1811,17 +1919,22 @@ pub fn compute_insights_with_options(
     let app_categories = build_category_usage(cat_acc, total_words, total_dictations);
     let all_app_categories =
         build_category_usage(all_cat_acc, all_total_words, all_total_dictations);
-    let vocabulary = build_unified_vocabulary(
-        word_vocab,
-        bigram_vocab,
-        trigram_vocab,
-        opts.dictionary,
-        opts.category_filter,
-    );
+    let vocabulary = if opts.include_vocabulary {
+        build_unified_vocabulary(
+            word_vocab,
+            bigram_vocab,
+            trigram_vocab,
+            opts.dictionary,
+            opts.category_filter,
+        )
+    } else {
+        Vec::new()
+    };
     let triage_candidates = build_triage_candidates(
         triage_spoken_acc,
         opts.dictionary,
         opts.dismissed_vocab,
+        opts.known_vocab,
         opts.suggestions,
         opts.category_filter,
     );
@@ -2037,13 +2150,25 @@ pub fn render_insights_card_png(
     fill_rect(&mut img, W - 32, H - 18, 16, 2, accent);
     fill_rect(&mut img, W - 18, H - 32, 2, 16, accent);
 
-    // 4. Header: Brand + Archetype pill
+    // 4. Header: Brand + active Insights scope + Archetype pill
     draw_text(&mut img, 40, 38, "DRAFTR", 3, fg);
-    draw_text(&mut img, 160, 45, "// VOICE INSIGHTS", 2, accent);
 
     let arch_text = profile.archetype.label().to_ascii_uppercase();
     let pill_w = ((arch_text.len() as u32) * 12 + 28).min(340);
     let pill_x = W - 40 - pill_w;
+    let win_tag = match snapshot.active_window_days {
+        Some(7) => "7D",
+        Some(30) => "30D",
+        Some(_) | None => "ALL",
+    };
+    let scope_sub = match snapshot.active_filter {
+        Some(cat) => format!(
+            "// INSIGHTS | {win_tag} | {}",
+            cat.short_label().to_ascii_uppercase()
+        ),
+        None => format!("// VOICE INSIGHTS | {win_tag}"),
+    };
+    draw_text_clipped(&mut img, 160, 45, &scope_sub, 2, accent, pill_x.saturating_sub(12));
     fill_rect(&mut img, pill_x, 36, pill_w, 28, Rgba([24, 58, 104, 255]));
     draw_rect_outline(&mut img, pill_x, 36, pill_w, 28, accent);
     draw_text(&mut img, pill_x + 14, 43, &arch_text, 2, fg);
@@ -2077,10 +2202,16 @@ pub fn render_insights_card_png(
     fill_rect(&mut img, heat_x, heat_y, heat_w, heat_h, card_bg);
     draw_rect_outline(&mut img, heat_x, heat_y, heat_w, heat_h, card_border);
     draw_text(&mut img, heat_x + 14, heat_y + 14, "16-WEEK ACTIVITY", 2, fg);
+    let active_label = match snapshot.active_window_days {
+        Some(7) => "ACTIVE 7D",
+        Some(30) => "ACTIVE 30D",
+        Some(_) | None => "ACTIVE DAYS",
+    };
     let pace_line = format!(
-        "TIER: {}  |  ACTIVE 30D: {}",
+        "TIER: {}  |  {}: {}",
         snapshot.wpm_tier.label().to_ascii_uppercase(),
-        snapshot.active_days_last_30
+        active_label,
+        snapshot.active_days_in_window
     );
     draw_text(&mut img, heat_x + 14, heat_y + 36, &pace_line, 1, muted);
 
@@ -2794,6 +2925,7 @@ mod tests {
             0,
             InsightsComputeOptions {
                 dictionary: &dict,
+                include_vocabulary: true,
                 ..Default::default()
             },
         );
@@ -2826,6 +2958,7 @@ mod tests {
             InsightsComputeOptions {
                 category_filter: Some(AppCategory::CodeAndTerminal),
                 dictionary: &dict,
+                include_vocabulary: true,
                 ..Default::default()
             },
         );
@@ -2992,5 +3125,103 @@ mod tests {
         for excluded in ["make", "know", "update", "Draftr", "Parakeet"] {
             assert!(!terms.contains(&excluded), "unexpected noise/known term {excluded}");
         }
+    }
+
+    #[test]
+    fn triage_token_extractor_rejects_noise_urls_paths_versions_and_merges_possessives() {
+        let entries = vec![
+            make_entry(
+                "2026-12-05 10:00",
+                "Cursor",
+                "check follow-up real-time and/or 1st 10pm 100ms v1.11.0 e.g. https://github.com/org/repo C:\\Users\\camer\\file.rs",
+                "Check follow-up real-time and/or 1st 10pm 100ms v1.11.0 e.g. https://github.com/org/repo C:\\Users\\camer\\file.rs. I’m on Monday's GraphQL snake_case GitHub's KnownCsv.",
+                5.0,
+            ),
+            make_entry(
+                "2026-12-06 10:00",
+                "Cursor",
+                "repeat",
+                &format!(
+                    "Check follow-up real-time and/or 1st 10pm 100ms v1.11.0 e.g. https://github.com/org/repo C:\\Users\\camer\\file.rs. I’m on Monday's GraphQL snake_case GitHub KnownCsv {}.",
+                    "é".repeat(60)
+                ),
+                5.0,
+            ),
+        ];
+        // Include duplicate-wrong suggestion (wisper -> Whisper when wisper already exists in dictionary).
+        let dict = vec![DictionaryEntry {
+            id: 1,
+            wrong: "wisper".into(),
+            right: "Wisper".into(),
+            source: DictSource::Manual,
+            ..Default::default()
+        }];
+        let suggestions = vec![AutoLearnSuggestion {
+            id: 7,
+            wrong: "wisper".into(),
+            right: "Whisper".into(),
+            app_name: "Cursor".into(),
+            count: 2,
+            last_unix: 1_796_551_200,
+        }];
+        let snap = compute_insights_with_options(
+            &entries,
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(30),
+                dictionary: &dict,
+                known_vocab: "KnownCsv",
+                suggestions: &suggestions,
+                ..Default::default()
+            },
+        );
+        let terms: Vec<&str> = snap.triage_candidates.iter().map(|c| c.term.as_str()).collect();
+        for accepted in ["GraphQL", "snake_case", "GitHub"] {
+            assert!(terms.contains(&accepted), "expected {accepted} in {terms:?}");
+        }
+        let gh = snap
+            .triage_candidates
+            .iter()
+            .find(|c| c.term == "GitHub")
+            .unwrap();
+        assert_eq!(gh.frequency, 2, "GitHub's and GitHub should merge");
+        for rejected in [
+            "follow-up",
+            "real-time",
+            "and/or",
+            "1st",
+            "10pm",
+            "100ms",
+            "v1.11.0",
+            "e.g",
+            "e.g.",
+            "https://github.com/org/repo",
+            "github.com/org/repo",
+            "Users",
+            "file.rs",
+            "I'm",
+            "I’m",
+            "Monday",
+            "Monday's",
+            "KnownCsv",
+            "Whisper",
+        ] {
+            assert!(
+                !terms.contains(&rejected),
+                "unexpected junk/known token {rejected} in {terms:?}"
+            );
+        }
+        assert!(snap.triage_candidates.iter().all(|c| c.term.len() <= 100));
+
+        // Export PNG share card succeeds for scoped 7D Code view.
+        let mut scoped_snap = snap.clone();
+        scoped_snap.active_window_days = Some(7);
+        scoped_snap.active_filter = Some(AppCategory::CodeAndTerminal);
+        let vp = compute_voice_profile(&entries, &[]);
+        let png = render_insights_card_png(&scoped_snap, &vp).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 }

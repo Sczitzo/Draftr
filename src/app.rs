@@ -556,6 +556,7 @@ pub struct DraftrApp {
     style_profile_path: Option<PathBuf>,
     insights_report: InsightsSnapshot,
     insights_dirty: bool,
+    voice_profile_dirty: bool,
     insights_computed_date: Option<String>,
     voice_profile: VoiceProfile,
     voice_profile_cache: VoiceProfileCache,
@@ -807,10 +808,17 @@ impl DraftrApp {
         if let Some(w) = dict_warn {
             storage_warnings.push(w);
         }
-        if !preview && !dictionary.migrated_vocab && !settings.vocab.trim().is_empty() {
+        if !preview && (!dictionary.migrated_vocab || !settings.vocab.trim().is_empty()) {
             let added = crate::dictionary::migrate_from_vocab_csv(&mut dictionary, &settings.vocab);
-            if added > 0 || dictionary.migrated_vocab {
+            if added > 0 || !dictionary.migrated_vocab {
+                let _io = core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = crate::dictionary::save(&dictionary);
+            }
+            let synced_vocab = dictionary.to_vocab_csv_clamped(crate::settings_bridge::MAX_VOCAB);
+            if settings.vocab != synced_vocab {
+                settings.vocab = synced_vocab;
+                let _ = storage::save_settings_checked(&settings);
+                *core.settings.lock().unwrap() = settings.clone();
             }
         }
         let folders = if preview {
@@ -1030,6 +1038,7 @@ impl DraftrApp {
             style_profile_path: (!preview).then(|| profile.join(style_profile::STYLE_FILENAME)),
             insights_report: InsightsSnapshot::default(),
             insights_dirty: true,
+            voice_profile_dirty: true,
             insights_computed_date: Some(current_date_key()),
             voice_profile: VoiceProfile::default(),
             voice_profile_cache,
@@ -1920,6 +1929,7 @@ impl DraftrApp {
     fn invalidate_history_cache(&mut self) {
         self.cached_history_stats = None;
         self.insights_dirty = true;
+        self.voice_profile_dirty = true;
     }
 
     fn invalidate_model_cache(&mut self) {
@@ -2548,9 +2558,58 @@ impl DraftrApp {
         }
     }
 
+    fn mutate_dictionary_at<R>(
+        &mut self,
+        disk_path: Option<&std::path::Path>,
+        f: impl FnOnce(&mut DictionaryStore) -> Result<R, String>,
+    ) -> Result<R, String> {
+        if self.preview() && disk_path.is_none() {
+            return f(&mut self.dictionary);
+        }
+        let (store, res, save_res) = {
+            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut store, _) = match disk_path {
+                Some(path) => crate::dictionary::load_from(path),
+                None => crate::dictionary::load(),
+            };
+            let res = f(&mut store)?;
+            let save_res = match disk_path {
+                Some(path) => crate::dictionary::save_to(path, &store),
+                None => crate::dictionary::save(&store),
+            };
+            (store, res, save_res)
+        };
+        if let Err(e) = save_res {
+            self.push_storage_warning(format!("Could not save dictionary: {e}"));
+            return Err(format!("Could not save dictionary: {e}"));
+        }
+        self.dictionary = store;
+        Ok(res)
+    }
+
+    fn try_mutate_dictionary<R>(
+        &mut self,
+        f: impl FnOnce(&mut DictionaryStore) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.mutate_dictionary_at(None, f)
+    }
+
+    fn sync_vocab_from_dictionary(&mut self, mark_voice_profile_dirty: bool) {
+        self.settings.vocab = self
+            .dictionary
+            .to_vocab_csv_clamped(crate::settings_bridge::MAX_VOCAB);
+        self.invalidate_vocab_cache();
+        self.insights_dirty = true;
+        if mark_voice_profile_dirty {
+            self.voice_profile_dirty = true;
+        }
+        self.persist();
+    }
+
     fn refresh_insights_cache(&mut self) {
         let today = current_date_key();
-        if !self.insights_dirty && self.insights_computed_date.as_deref() == Some(today.as_str()) {
+        let date_changed = self.insights_computed_date.as_deref() != Some(today.as_str());
+        if !self.insights_dirty && !date_changed {
             return;
         }
         let dict_hits: u64 = self.dictionary.entries.iter().map(|e| u64::from(e.hits)).sum();
@@ -2574,18 +2633,23 @@ impl DraftrApp {
                 dictionary: &self.dictionary.entries,
                 snippets: &self.settings.snippets,
                 dismissed_vocab: &self.settings.vocab_dismissed,
+                known_vocab: &self.settings.vocab,
                 suggestions: &self.dictionary.suggestions,
                 model_storage,
+                include_vocabulary: false,
             },
         );
-        let dict_pairs: Vec<(String, String, u32)> = self
-            .dictionary
-            .entries
-            .iter()
-            .filter(|e| !e.wrong.trim().is_empty() && e.hits > 0)
-            .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
-            .collect();
-        self.voice_profile = voice_profile::compute_voice_profile(&self.history, &dict_pairs);
+        if self.voice_profile_dirty || date_changed {
+            let dict_pairs: Vec<(String, String, u32)> = self
+                .dictionary
+                .entries
+                .iter()
+                .filter(|e| !e.wrong.trim().is_empty() && e.hits > 0)
+                .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
+                .collect();
+            self.voice_profile = voice_profile::compute_voice_profile(&self.history, &dict_pairs);
+            self.voice_profile_dirty = false;
+        }
         self.insights_dirty = false;
         self.insights_computed_date = Some(today);
     }
@@ -2751,8 +2815,25 @@ impl DraftrApp {
         if self.preview() {
             return;
         }
-        let (dict, _) = crate::dictionary::load();
-        self.dictionary = dict;
+        let mut dict = {
+            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut d, _) = crate::dictionary::load();
+            if !self.settings.vocab.trim().is_empty()
+                && crate::dictionary::migrate_from_vocab_csv(&mut d, &self.settings.vocab) > 0
+            {
+                let _ = crate::dictionary::save(&d);
+            }
+            d
+        };
+        std::mem::swap(&mut self.dictionary, &mut dict);
+        self.insights_ui.vocab_undo = None;
+        let synced_vocab = self
+            .dictionary
+            .to_vocab_csv_clamped(crate::settings_bridge::MAX_VOCAB);
+        if self.settings.vocab != synced_vocab {
+            self.settings.vocab = synced_vocab;
+            self.persist();
+        }
         self.folders = scratchpad::load_folders();
         self.scratchpad = scratchpad::load_scratchpad();
         if !self.scratchpad_ui.dirty {
@@ -3371,13 +3452,24 @@ impl DraftrApp {
                     }
                 }
                 UiAction::AcceptVocabSuggestion(word) => {
-                    match crate::settings_bridge::add_vocab_word(&mut self.settings, &word) {
-                        Ok(true) => {
-                            self.invalidate_vocab_cache();
-                            self.insights_dirty = true;
-                            self.toast(format!("Added “{}” to vocabulary", word.trim()));
+                    match crate::settings_bridge::validate_vocab_word(&word).map(str::to_owned) {
+                        Ok(clean) => {
+                            let lower = clean.to_lowercase();
+                            match self.try_mutate_dictionary(|store| {
+                                store.add_entry("", &clean, false, DictSource::Manual)
+                            }) {
+                                Ok(_) => {
+                                    self.settings
+                                        .vocab_dismissed
+                                        .retain(|w| w.to_lowercase() != lower);
+                                    self.checklist.mark_done("dict_or_snippet");
+                                    self.checklist.sync_to_settings(&mut self.settings);
+                                    self.sync_vocab_from_dictionary(true);
+                                    self.toast(format!("Added “{clean}” to Dictionary"));
+                                }
+                                Err(msg) => self.toast(msg),
+                            }
                         }
-                        Ok(false) => {}
                         Err(msg) => self.toast(msg),
                     }
                 }
@@ -3387,12 +3479,15 @@ impl DraftrApp {
                     } else {
                         self.invalidate_vocab_cache();
                         self.insights_dirty = true;
+                        self.persist();
                     }
                 }
                 UiAction::ClearDismissedVocab => {
                     self.settings.vocab_dismissed.clear();
+                    self.insights_ui.vocab_undo = None;
                     self.invalidate_vocab_cache();
                     self.insights_dirty = true;
+                    self.persist();
                     self.toast("Cleared dismissed vocabulary suggestions");
                 }
 
@@ -3880,10 +3975,11 @@ impl DraftrApp {
                         }
                         self.history.clear();
                         self.history_ui.confirm_clear = false;
+                        self.history_ui.filter.clear();
+                        self.history_ui.drill_query = false;
                         self.history_ui.clear_drill();
                         self.invalidate_history_cache();
                         self.invalidate_vocab_cache();
-                        self.insights_dirty = true;
                         self.toast("History cleared");
                     }
                 }
@@ -4523,6 +4619,7 @@ impl DraftrApp {
                 // Wave 3/4 Navigation
                 UiAction::GoInsightsTab(tab) => {
                     if tab != InsightsTab::History {
+                        self.history_ui.confirm_clear = false;
                         self.history_ui.clear_drill();
                     }
                     self.insights_ui.tab = tab;
@@ -5169,12 +5266,19 @@ impl DraftrApp {
                     fixes_only,
                     query,
                 } => {
+                    if let Some(d) = day.as_deref() {
+                        self.history_ui.collapsed_groups.remove(d);
+                    } else {
+                        self.history_ui.collapsed_groups.clear();
+                    }
                     self.history_ui.day_filter = day;
                     self.history_ui.category_filter = category;
                     self.history_ui.fixes_only = fixes_only;
-                    if let Some(q) = query {
-                        self.history_ui.filter = q;
-                    }
+                    self.history_ui.filter = query.unwrap_or_default();
+                    self.history_ui.drill_query = !self.history_ui.filter.trim().is_empty();
+                    self.history_ui.display_limit = 0;
+                    self.history_ui.selected_group = None;
+                    self.history_ui.jump_target = None;
                     self.insights_ui.tab = InsightsTab::History;
                     self.switch_page(Page::Insights);
                 }
@@ -5183,53 +5287,48 @@ impl DraftrApp {
                 }
                 UiAction::VocabTriageAccept(cand) => {
                     if let Some(sugg_id) = cand.suggestion_id {
-                        let cloned = self
-                            .dictionary
-                            .suggestions
-                            .iter()
-                            .find(|s| s.id == sugg_id)
-                            .cloned();
-                        if let Some(entry_id) = self.dictionary.accept_suggestion(sugg_id) {
-                            if !self.preview() {
-                                let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = crate::dictionary::save(&self.dictionary);
+                        match self.try_mutate_dictionary(|store| {
+                            let cloned = store
+                                .suggestions
+                                .iter()
+                                .find(|s| s.id == sugg_id)
+                                .cloned();
+                            let entry_id = store
+                                .accept_suggestion(sugg_id)
+                                .ok_or_else(|| "Could not add learned suggestion to Dictionary.".to_owned())?;
+                            Ok((entry_id, cloned))
+                        }) {
+                            Ok((entry_id, cloned)) => {
+                                let term_lower = cand.term.to_lowercase();
+                                self.settings
+                                    .vocab_dismissed
+                                    .retain(|w| w.to_lowercase() != term_lower);
+                                self.insights_ui.vocab_undo = cloned.map(|suggestion| {
+                                    crate::ui::VocabTriageUndoRecord::AcceptedSuggestion {
+                                        entry_id,
+                                        suggestion,
+                                    }
+                                });
+                                self.checklist.mark_done("dict_or_snippet");
+                                self.checklist.sync_to_settings(&mut self.settings);
+                                self.sync_vocab_from_dictionary(true);
+                                self.toast(format!("Added “{}” to Dictionary", cand.term));
                             }
-                            let csv = self.dictionary.to_vocab_csv();
-                            if !csv.is_empty() {
-                                self.settings.vocab = csv;
+                            Err(msg) => {
+                                self.insights_dirty = true;
+                                self.toast(msg);
                             }
-                            self.settings
-                                .vocab_dismissed
-                                .retain(|w| !w.eq_ignore_ascii_case(&cand.term));
-                            self.insights_ui.vocab_undo = cloned.map(|suggestion| {
-                                crate::ui::VocabTriageUndoRecord::AcceptedSuggestion {
-                                    entry_id,
-                                    suggestion,
-                                }
-                            });
-                            self.checklist.mark_done("dict_or_snippet");
-                            self.checklist.sync_to_settings(&mut self.settings);
-                            self.invalidate_vocab_cache();
-                            self.insights_dirty = true;
-                            self.toast(format!("Added “{}” to Dictionary", cand.term));
-                        } else {
-                            self.toast("Could not add learned suggestion to Dictionary.");
                         }
                     } else {
-                        match self.dictionary.add_entry("", &cand.term, false, DictSource::Manual) {
+                        match self.try_mutate_dictionary(|store| {
+                            store.add_entry("", &cand.term, false, DictSource::Manual)
+                        }) {
                             Ok(entry_id) => {
-                                if !self.preview() {
-                                    let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = crate::dictionary::save(&self.dictionary);
-                                }
-                                let csv = self.dictionary.to_vocab_csv();
-                                if !csv.is_empty() {
-                                    self.settings.vocab = csv;
-                                }
+                                let term_lower = cand.term.to_lowercase();
                                 let before_len = self.settings.vocab_dismissed.len();
                                 self.settings
                                     .vocab_dismissed
-                                    .retain(|w| !w.eq_ignore_ascii_case(&cand.term));
+                                    .retain(|w| w.to_lowercase() != term_lower);
                                 let was_dismissed = self.settings.vocab_dismissed.len() < before_len;
                                 self.insights_ui.vocab_undo = Some(
                                     crate::ui::VocabTriageUndoRecord::AddedTerm {
@@ -5240,8 +5339,7 @@ impl DraftrApp {
                                 );
                                 self.checklist.mark_done("dict_or_snippet");
                                 self.checklist.sync_to_settings(&mut self.settings);
-                                self.invalidate_vocab_cache();
-                                self.insights_dirty = true;
+                                self.sync_vocab_from_dictionary(true);
                                 self.toast(format!("Added “{}” to Dictionary", cand.term));
                             }
                             Err(msg) => self.toast(msg),
@@ -5250,20 +5348,27 @@ impl DraftrApp {
                 }
                 UiAction::VocabTriageDismiss(cand) => {
                     if let Some(sugg_id) = cand.suggestion_id {
-                        let cloned = self
-                            .dictionary
-                            .suggestions
-                            .iter()
-                            .find(|s| s.id == sugg_id)
-                            .cloned();
-                        if self.dictionary.dismiss_suggestion(sugg_id) {
-                            if !self.preview() {
-                                let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = crate::dictionary::save(&self.dictionary);
+                        match self.try_mutate_dictionary(|store| {
+                            let cloned = store
+                                .suggestions
+                                .iter()
+                                .find(|s| s.id == sugg_id)
+                                .cloned();
+                            if store.dismiss_suggestion(sugg_id) {
+                                Ok(cloned)
+                            } else {
+                                Err("Learned suggestion is no longer pending.".into())
                             }
-                            self.insights_ui.vocab_undo =
-                                cloned.map(crate::ui::VocabTriageUndoRecord::DismissedSuggestion);
-                            self.insights_dirty = true;
+                        }) {
+                            Ok(cloned) => {
+                                self.insights_ui.vocab_undo =
+                                    cloned.map(crate::ui::VocabTriageUndoRecord::DismissedSuggestion);
+                                self.insights_dirty = true;
+                            }
+                            Err(msg) => {
+                                self.insights_dirty = true;
+                                self.toast(msg);
+                            }
                         }
                     } else {
                         match crate::settings_bridge::dismiss_vocab_word(&mut self.settings, &cand.term) {
@@ -5272,6 +5377,7 @@ impl DraftrApp {
                                     Some(crate::ui::VocabTriageUndoRecord::DismissedTerm(cand.term));
                                 self.invalidate_vocab_cache();
                                 self.insights_dirty = true;
+                                self.persist();
                             }
                             Err(msg) => self.toast(msg),
                         }
@@ -5285,67 +5391,55 @@ impl DraftrApp {
                                 term,
                                 was_dismissed,
                             } => {
-                                self.dictionary.remove_entry(entry_id);
-                                if !self.preview() {
-                                    let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = crate::dictionary::save(&self.dictionary);
+                                if self.try_mutate_dictionary(|store| {
+                                    store.remove_entry(entry_id);
+                                    Ok(())
+                                }).is_ok() {
+                                    if was_dismissed {
+                                        let _ = crate::settings_bridge::dismiss_vocab_word(
+                                            &mut self.settings,
+                                            &term,
+                                        );
+                                    }
+                                    self.sync_vocab_from_dictionary(true);
+                                    self.toast(format!("Undid adding “{term}”"));
                                 }
-                                self.settings.vocab = self.dictionary.to_vocab_csv();
-                                if was_dismissed {
-                                    let _ = crate::settings_bridge::dismiss_vocab_word(
-                                        &mut self.settings,
-                                        &term,
-                                    );
-                                }
-                                self.invalidate_vocab_cache();
-                                self.insights_dirty = true;
-                                self.toast(format!("Undid adding “{term}”"));
                             }
                             crate::ui::VocabTriageUndoRecord::AcceptedSuggestion {
                                 entry_id,
                                 suggestion,
                             } => {
-                                self.dictionary.remove_entry(entry_id);
-                                if !self
-                                    .dictionary
-                                    .suggestions
-                                    .iter()
-                                    .any(|s| s.id == suggestion.id)
-                                {
-                                    self.dictionary.suggestions.push(suggestion);
+                                if self.try_mutate_dictionary(|store| {
+                                    store.remove_entry(entry_id);
+                                    if !store.suggestions.iter().any(|s| s.id == suggestion.id) {
+                                        store.suggestions.push(suggestion);
+                                    }
+                                    Ok(())
+                                }).is_ok() {
+                                    self.sync_vocab_from_dictionary(true);
+                                    self.toast("Restored learned suggestion");
                                 }
-                                if !self.preview() {
-                                    let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = crate::dictionary::save(&self.dictionary);
-                                }
-                                self.settings.vocab = self.dictionary.to_vocab_csv();
-                                self.invalidate_vocab_cache();
-                                self.insights_dirty = true;
-                                self.toast("Restored learned suggestion");
                             }
                             crate::ui::VocabTriageUndoRecord::DismissedTerm(term) => {
+                                let term_lower = term.to_lowercase();
                                 self.settings
                                     .vocab_dismissed
-                                    .retain(|w| !w.eq_ignore_ascii_case(&term));
+                                    .retain(|w| w.to_lowercase() != term_lower);
                                 self.invalidate_vocab_cache();
                                 self.insights_dirty = true;
+                                self.persist();
                                 self.toast(format!("Restored “{term}”"));
                             }
                             crate::ui::VocabTriageUndoRecord::DismissedSuggestion(suggestion) => {
-                                if !self
-                                    .dictionary
-                                    .suggestions
-                                    .iter()
-                                    .any(|s| s.id == suggestion.id)
-                                {
-                                    self.dictionary.suggestions.push(suggestion);
-                                    if !self.preview() {
-                                        let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                                        let _ = crate::dictionary::save(&self.dictionary);
+                                if self.try_mutate_dictionary(|store| {
+                                    if !store.suggestions.iter().any(|s| s.id == suggestion.id) {
+                                        store.suggestions.push(suggestion);
                                     }
+                                    Ok(())
+                                }).is_ok() {
+                                    self.insights_dirty = true;
+                                    self.toast("Restored learned suggestion");
                                 }
-                                self.insights_dirty = true;
-                                self.toast("Restored learned suggestion");
                             }
                         }
                     }
@@ -5448,62 +5542,63 @@ impl DraftrApp {
                     wrong,
                     right,
                     case_sensitive,
-                } => match self
-                    .dictionary
-                    .add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
-                {
+                } => match self.try_mutate_dictionary(|store| {
+                    store.add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
+                }) {
                     Ok(_) => {
-                        if !self.preview() {
-                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = crate::dictionary::save(&self.dictionary);
-                        }
-                        let csv = self.dictionary.to_vocab_csv();
-                        if !csv.is_empty() {
-                            self.settings.vocab = csv;
-                        }
                         self.dictionary_ui.wrong_input.clear();
                         self.dictionary_ui.right_input.clear();
                         self.dictionary_ui.error = None;
                         self.checklist.mark_done("dict_or_snippet");
                         self.checklist.sync_to_settings(&mut self.settings);
-                        self.insights_dirty = true;
+                        self.sync_vocab_from_dictionary(true);
                         self.toast("Added to Dictionary");
                     }
                     Err(e) => self.dictionary_ui.error = Some(e),
                 },
                 UiAction::DictRemoveEntry(id) => {
-                    if self.dictionary.remove_entry(id) {
-                        if !self.preview() {
-                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = crate::dictionary::save(&self.dictionary);
+                    if self.try_mutate_dictionary(|store| {
+                        if store.remove_entry(id) {
+                            Ok(())
+                        } else {
+                            Err(String::new())
                         }
-                        self.insights_dirty = true;
+                    }).is_ok() {
+                        self.insights_ui.vocab_undo = None;
+                        self.sync_vocab_from_dictionary(true);
                     }
                 }
                 UiAction::DictToggleStar(id) => {
-                    if self.dictionary.toggle_star(id).is_some() && !self.preview() {
-                        let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = crate::dictionary::save(&self.dictionary);
-                    }
+                    let _ = self.try_mutate_dictionary(|store| {
+                        if store.toggle_star(id).is_some() {
+                            Ok(())
+                        } else {
+                            Err(String::new())
+                        }
+                    });
                 }
                 UiAction::DictAcceptSuggestion(id) => {
-                    if self.dictionary.accept_suggestion(id).is_some() {
-                        if !self.preview() {
-                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = crate::dictionary::save(&self.dictionary);
-                        }
+                    if self.try_mutate_dictionary(|store| {
+                        store
+                            .accept_suggestion(id)
+                            .ok_or_else(|| "Could not add learned correction to Dictionary.".to_owned())
+                    }).is_ok() {
+                        self.insights_ui.vocab_undo = None;
                         self.checklist.mark_done("dict_or_snippet");
                         self.checklist.sync_to_settings(&mut self.settings);
-                        self.insights_dirty = true;
+                        self.sync_vocab_from_dictionary(true);
                         self.toast("Added learned correction to Dictionary");
                     }
                 }
                 UiAction::DictDismissSuggestion(id) => {
-                    if self.dictionary.dismiss_suggestion(id) {
-                        if !self.preview() {
-                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = crate::dictionary::save(&self.dictionary);
+                    if self.try_mutate_dictionary(|store| {
+                        if store.dismiss_suggestion(id) {
+                            Ok(())
+                        } else {
+                            Err(String::new())
                         }
+                    }).is_ok() {
+                        self.insights_ui.vocab_undo = None;
                         self.insights_dirty = true;
                     }
                 }
@@ -6104,6 +6199,19 @@ impl DraftrApp {
                         }
                     }
                 }
+                UiEvent::DictionaryUpdated => {
+                    if !self.preview() {
+                        let dict = {
+                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::dictionary::load().0
+                        };
+                        self.dictionary = dict;
+                        self.sync_vocab_from_dictionary(true);
+                    } else {
+                        self.insights_dirty = true;
+                        self.voice_profile_dirty = true;
+                    }
+                }
                 UiEvent::LabProjectScanned {
                     path,
                     generation,
@@ -6290,8 +6398,15 @@ impl DraftrApp {
             && matches!(self.page, Page::Insights | Page::Meetings);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let overlay_open = self.tour_state.active
+            || self.mic_quiz.open
+            || voice_modal_open
+            || self.desk_more_open
+            || self.compact_more_open
+            || self.palette_open
+            || ctx.memory(|m| m.any_popup_open());
         let can_insights_tabs =
-            full_ws && self.page == Page::Insights && !self.palette_open && !voice_modal_open && !any_multiline_focused;
+            full_ws && self.page == Page::Insights && !overlay_open && !any_multiline_focused;
         let can_vocab_triage = can_insights_tabs
             && self.insights_ui.tab == InsightsTab::Overview
             && !ctx.wants_keyboard_input();
@@ -6335,9 +6450,11 @@ impl DraftrApp {
                 can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num2),
                 can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num3),
                 can_vocab_triage
+                    && !self.insights_dirty
                     && !self.insights_report.triage_candidates.is_empty()
                     && i.consume_key(Modifiers::NONE, Key::Y),
                 can_vocab_triage
+                    && !self.insights_dirty
                     && !self.insights_report.triage_candidates.is_empty()
                     && i.consume_key(Modifiers::NONE, Key::N),
                 can_vocab_triage
@@ -11301,6 +11418,7 @@ mod close_policy_tests {
             style_profile_path: None,
             insights_report: crate::insights::InsightsSnapshot::default(),
             insights_dirty: true,
+            voice_profile_dirty: true,
             insights_computed_date: Some(super::current_date_key()),
             voice_profile: crate::voice_profile::VoiceProfile::default(),
             voice_profile_cache: crate::voice_profile::VoiceProfileCache::default(),
@@ -16454,6 +16572,151 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::GoInsightsTab(InsightsTab::Overview)]);
         assert_eq!(app.insights_ui.tab, InsightsTab::Overview);
         assert!(!app.history_ui.has_drill());
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn insights_red_team_persistence_ssot_shortcuts_and_drill_round_trip() {
+        use crate::insights::{AppCategory, VocabTriageCandidate};
+        use crate::ui::{InsightsTab, UiAction};
+        use eframe::egui::{Event, Key, Modifiers, RawInput};
+
+        let path = test_profile("insights-red-team");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Background dictionary write (hit + auto-learn suggestion) survives App dictionary mutation.
+        let disk_dict_path = path.join("dictionary.json");
+        let mut disk_store = crate::dictionary::DictionaryStore::default();
+        let bg_id = disk_store
+            .add_entry("teh", "the", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+        disk_store.record_hits(&[bg_id, bg_id]);
+        disk_store.record_suggestion("githb", "GitHub", "Cursor", 1_796_551_200);
+        crate::dictionary::save_to(&disk_dict_path, &disk_store).unwrap();
+        app.mutate_dictionary_at(Some(&disk_dict_path), |store| {
+            store.add_entry("", "GraphQL", false, crate::dictionary::DictSource::Manual)
+        })
+        .unwrap();
+        assert_eq!(app.dictionary.entries.iter().find(|e| e.id == bg_id).unwrap().hits, 2);
+        assert!(app.dictionary.entries.iter().any(|e| e.right == "GraphQL"));
+        assert_eq!(app.dictionary.suggestions.len(), 1);
+        let reloaded = crate::dictionary::load_from(&disk_dict_path).0;
+        assert_eq!(reloaded.suggestions.len(), 1);
+
+        // 2. AcceptVocabSuggestion routes into dictionary + settings.vocab and survives VocabTriageAccept/Undo.
+        app.handle_actions(&ctx, vec![UiAction::AcceptVocabSuggestion("DictateWord".into())]);
+        assert!(app.dictionary.entries.iter().any(|e| e.right == "DictateWord"));
+        assert!(app.settings.vocab.contains("DictateWord"));
+
+        let triage_cand = VocabTriageCandidate {
+            term: "CUDA".into(),
+            wrong: None,
+            suggestion_id: None,
+            category: Some(AppCategory::CodeAndTerminal),
+            frequency: 3,
+            first_used: "Dec 6, 2026".into(),
+            is_correction: false,
+        };
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageAccept(triage_cand)]);
+        assert!(app.settings.vocab.contains("DictateWord"));
+        assert!(app.settings.vocab.contains("CUDA"));
+        app.handle_actions(&ctx, vec![UiAction::VocabTriageUndo]);
+        assert!(app.settings.vocab.contains("DictateWord"));
+        assert!(!app.settings.vocab.contains("CUDA"));
+
+        // 3. InsightsSetWindowDays recomputes insights_report without touching voice_profile_dirty,
+        // and Tour / insights_dirty guards block Y/N shortcuts.
+        let (now_when, now_unix) = crate::storage::now_stamp();
+        let old_unix = now_unix.saturating_sub(15 * 86_400);
+        app.history = vec![
+            crate::storage::HistoryEntry {
+                when: now_when.clone(),
+                unix: now_unix,
+                raw: "today alpha beta gamma".into(),
+                cleaned: "Today alpha beta gamma.".into(),
+                seconds: 2.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            },
+            crate::storage::HistoryEntry {
+                when: "2000-01-01 12:00".into(),
+                unix: old_unix,
+                raw: "older delta epsilon zeta eta".into(),
+                cleaned: "Older delta epsilon zeta eta.".into(),
+                seconds: 2.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            },
+        ];
+        app.insights_ui.range_days = 30;
+        app.insights_dirty = true;
+        app.refresh_insights_cache();
+        assert_eq!(app.insights_report.active_window_days, Some(30));
+        assert_eq!(app.insights_report.total_words, 4);
+        assert!(!app.voice_profile_dirty);
+
+        app.handle_actions(&ctx, vec![UiAction::InsightsSetWindowDays(7)]);
+        assert!(app.insights_dirty);
+        assert!(!app.voice_profile_dirty, "window switch must not mark voice_profile_dirty");
+        app.refresh_insights_cache();
+        assert_eq!(app.insights_report.active_window_days, Some(7));
+
+        // Guard Y while Tour is active.
+        app.page = super::Page::Insights;
+        app.insights_ui.tab = InsightsTab::Overview;
+        app.insights_report.triage_candidates = vec![VocabTriageCandidate {
+            term: "ShouldNotAdd".into(),
+            ..Default::default()
+        }];
+        let _ = app.tour_state.start_guided();
+        let _ = ctx.run(
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::Y,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        app.shortcuts(&ctx);
+        assert!(!app.dictionary.entries.iter().any(|e| e.right == "ShouldNotAdd"));
+        app.tour_state.skip();
+
+        // 4. "See uses" query drill shows in has_drill() & clears cleanly; day drill clears stale filter & expands group.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::InsightsDrillHistory {
+                day: None,
+                category: None,
+                fixes_only: false,
+                query: Some("DictateWord".into()),
+            }],
+        );
+        assert!(app.history_ui.has_drill());
+        assert_eq!(app.history_ui.filter, "DictateWord");
+        app.history_ui.clear_drill();
+        assert!(!app.history_ui.has_drill());
+        assert!(app.history_ui.filter.is_empty());
+
+        app.history_ui.filter = "stale".into();
+        app.history_ui.collapsed_groups.insert("2026-12-05".into());
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::InsightsDrillHistory {
+                day: Some("2026-12-05".into()),
+                category: None,
+                fixes_only: false,
+                query: None,
+            }],
+        );
+        assert!(app.history_ui.filter.is_empty());
+        assert!(!app.history_ui.collapsed_groups.contains("2026-12-05"));
 
         remove_test_profile(&path);
     }

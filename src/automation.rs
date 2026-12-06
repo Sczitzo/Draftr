@@ -1343,17 +1343,9 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
 
     let (now_when, now_unix) = storage::now_stamp();
     let all_history = load_history_in(&ctx.data_dir);
-    let cutoff_unix = days
+    let window_days = days
         .filter(|&d| d > 0)
-        .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
-
-    let scoped_history: Vec<HistoryEntry> = match cutoff_unix {
-        Some(cutoff) => all_history
-            .into_iter()
-            .filter(|e| e.unix == 0 || e.unix >= cutoff)
-            .collect(),
-        None => all_history,
-    };
+        .map(|d| d.min(u64::from(u32::MAX)) as u32);
 
     let settings = load_settings_in(&ctx.data_dir);
     let meetings = load_meetings_in(&ctx.data_dir);
@@ -1417,19 +1409,21 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
     );
 
     let snap = insights::compute_insights_with_options(
-        &scoped_history,
-        MeetingStats::from_notes(&meetings),
+        &all_history,
+        MeetingStats::from_notes_now_in_window(&meetings, &now_when, now_unix, window_days),
         Some(&fixes_override),
         &now_when,
         now_unix,
         InsightsComputeOptions {
             category_filter: None,
-            window_days: None,
+            window_days,
             dictionary: &dict.entries,
             snippets: &settings.snippets,
             dismissed_vocab: &settings.vocab_dismissed,
+            known_vocab: &settings.vocab,
             suggestions: &dict.suggestions,
             model_storage,
+            include_vocabulary: true,
         },
     );
 
@@ -1459,6 +1453,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         "current_streak_days": snap.current_streak_days,
         "longest_streak_days": snap.longest_streak_days,
         "active_days_last_30": snap.active_days_last_30,
+        "active_days_in_window": snap.active_days_in_window,
         "total_apps_used": snap.total_apps_used,
         "words_corrected": snap.words_corrected,
         "dictionary_fixes": snap.dictionary_fixes,
@@ -1481,7 +1476,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             .iter()
             .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
             .collect();
-        let profile = voice_profile::compute_voice_profile(&scoped_history, &dict_pairs);
+        let profile = voice_profile::compute_voice_profile(&all_history, &dict_pairs);
         let cache =
             voice_profile::load_cache_from(&ctx.data_dir.join("voice-profile-cache.json"));
         let cached_narrative = if cache.narrative.trim().is_empty() {
@@ -1548,11 +1543,17 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
             let mut store = load_dictionary_in(&ctx.data_dir);
+            let mut settings = load_settings_in(&ctx.data_dir);
+            if !settings.vocab.trim().is_empty() {
+                dictionary::migrate_from_vocab_csv(&mut store, &settings.vocab);
+            }
             let id = store
                 .add_entry(wrong, right, case_sensitive, DictSource::Manual)
                 .map_err(ToolError::InvalidParams)?;
             let entry = store.entries.iter().find(|e| e.id == id).cloned();
             save_dictionary_in(&ctx.data_dir, &store)?;
+            settings.vocab = store.to_vocab_csv_clamped(crate::storage::MAX_VOCAB_BYTES);
+            save_settings_in(&ctx.data_dir, &settings)?;
             maybe_notify_gui(ctx);
 
             Ok(json!({
@@ -2123,6 +2124,76 @@ mod tests {
             "expected MAX_SNIPPETS cap error, got {err:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_insights_days_window_uses_windowed_meetings_deltas_and_intact_streak() {
+        let dir = temp_data_dir("insights-window-parity");
+        let (now_when, now_unix) = storage::now_stamp();
+        let today_days = now_unix / 86_400;
+        let fmt_day = |offset_days: u64| -> (String, u64) {
+            let ux = now_unix.saturating_sub(offset_days * 86_400);
+            let st_date = insights::entry_local_date(&HistoryEntry {
+                when: String::new(),
+                unix: ux,
+                ..Default::default()
+            })
+            .unwrap_or_else(|| now_when.split(' ').next().unwrap().to_owned());
+            (format!("{st_date} 10:00"), ux)
+        };
+
+        let mut entries = Vec::new();
+        // 10 consecutive days so streak == 10, spanning 7d and prior 7d for valid delta
+        for d in 0..10u64 {
+            let (when, ux) = fmt_day(d);
+            entries.push(HistoryEntry {
+                when,
+                unix: ux,
+                raw: "one two three".into(),
+                cleaned: "One two three.".into(),
+                seconds: 2.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            });
+        }
+        let history_path = dir.join("history.1.jsonl");
+        let mut raw_hist = String::new();
+        for e in &entries {
+            raw_hist.push_str(&serde_json::to_string(e).unwrap());
+            raw_hist.push('\n');
+        }
+        std::fs::write(&history_path, raw_hist).unwrap();
+
+        let (m_recent_when, _) = fmt_day(1);
+        let (m_old_when, _) = fmt_day(12);
+        let meetings = vec![
+            MeetingNote {
+                id: 1,
+                ts: m_recent_when,
+                duration_secs: 600,
+                ..Default::default()
+            },
+            MeetingNote {
+                id: 2,
+                ts: m_old_when,
+                duration_secs: 1800,
+                ..Default::default()
+            },
+        ];
+        std::fs::write(dir.join("meetings.json"), serde_json::to_vec(&meetings).unwrap()).unwrap();
+
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(false));
+        let ins = execute_tool(&ctx, "get_insights", &json!({"days": 7})).unwrap();
+        assert_eq!(ins["meeting_count"], 1, "expected only 7d meeting count");
+        assert_eq!(ins["deltas"]["window_days"], 7);
+        assert!(ins["deltas"]["words_pct"].is_number(), "expected prior-7d delta");
+        assert!(
+            ins["current_streak_days"].as_u64().unwrap_or(0) >= 9,
+            "expected full streak preserved across 7d window, got {}",
+            ins["current_streak_days"]
+        );
+        let _ = today_days;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

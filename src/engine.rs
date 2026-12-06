@@ -139,6 +139,7 @@ pub enum UiEvent {
     Models { models: Vec<String>, available: bool },
     AssistantReply(AssistantReply),
     ElevenLabsVoicesLoaded(Result<Vec<crate::tts::ElevenLabsVoiceInfo>, String>),
+    DictionaryUpdated,
     LabProjectScanned {
         path: String,
         generation: u64,
@@ -4300,7 +4301,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         store.record_suggestion(&wrong, &right, &app_name, now_unix);
                     }
                     let _ = crate::dictionary::save(&store);
-                    core.repaint();
+                    core.emit(UiEvent::DictionaryUpdated);
                 }
             }
         }
@@ -5976,6 +5977,7 @@ fn record_pipeline_side_effects(core: &Core, outcome: &PipelineOutcome) {
         let (mut store, _) = crate::dictionary::load();
         store.record_hits(matched_dict_ids);
         let _ = crate::dictionary::save(&store);
+        core.emit(UiEvent::DictionaryUpdated);
     }
 
     if let Some(recipe_id) = matched_transform_id.as_deref() {

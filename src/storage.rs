@@ -954,6 +954,9 @@ pub fn vocab_words(vocab: &str) -> Vec<String> {
         .collect()
 }
 
+/// Maximum serialized CSV length persisted in `settings.vocab`.
+pub const MAX_VOCAB_BYTES: usize = 16_000;
+
 /// Lowercase stop-words excluded from automatic vocabulary suggestions (matched case-insensitively).
 const SUGGEST_STOP: &[&str] = &[
     "i", "i'm", "i'll", "i've", "i'd", "ok", "okay", "claude", "ai", "api",
@@ -973,7 +976,11 @@ const SUGGEST_STOP: &[&str] = &[
     "october", "november", "december",
 ];
 
-fn is_shouting_entry(text: &str) -> bool {
+pub(crate) fn is_suggest_stop(lower: &str) -> bool {
+    SUGGEST_STOP.contains(&lower)
+}
+
+pub(crate) fn is_shouting_entry(text: &str) -> bool {
     let mut alpha = 0usize;
     let mut upper = 0usize;
     let mut words = 0usize;

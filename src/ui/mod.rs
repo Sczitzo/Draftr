@@ -510,17 +510,25 @@ pub struct HistoryUiState {
     pub day_filter: Option<String>,
     pub category_filter: Option<crate::insights::AppCategory>,
     pub fixes_only: bool,
+    pub drill_query: bool,
 }
 
 impl HistoryUiState {
     pub fn has_drill(&self) -> bool {
-        self.day_filter.is_some() || self.category_filter.is_some() || self.fixes_only
+        self.day_filter.is_some()
+            || self.category_filter.is_some()
+            || self.fixes_only
+            || (self.drill_query && !self.filter.trim().is_empty())
     }
 
     pub fn clear_drill(&mut self) {
         self.day_filter = None;
         self.category_filter = None;
         self.fixes_only = false;
+        if self.drill_query {
+            self.filter.clear();
+            self.drill_query = false;
+        }
     }
 }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub const WIDTH: f32 = 380.0;
 pub const MAX_RECOVERY_STACK: usize = 3;
-pub const SAMPLE_TEXT: &str = "A short synthetic thought. Synthetic thought 0: keep every earlier word.\nSynthetic thought 1: keep every earlier word.\nSynthetic thought 2: keep every earlier word.";
+pub const SAMPLE_TEXT: &str = "Let's ship the release notes right after lunch, and remind Alex to verify the Windows installer before we tag v1.12.";
 const HEADER: f32 = 96.0;
 const FOOTER: f32 = 48.0;
 const STACK_HEADER: f32 = 32.0;

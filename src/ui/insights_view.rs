@@ -316,7 +316,16 @@ fn render_filter_bar(
     actions: &mut Vec<UiAction>,
     compact: bool,
 ) {
-    if !compact {
+    let source_cats = if !rep.all_app_categories.is_empty() {
+        &rep.all_app_categories
+    } else {
+        &rep.app_categories
+    };
+    let active_cat_count = source_cats
+        .iter()
+        .filter(|c| c.words > 0 || c.dictations > 0)
+        .count();
+    if !compact && ui.available_width() >= 680.0 && active_cat_count <= 4 {
         ui.horizontal(|ui| {
             render_category_filter_pills(ui, p, rep, insights_ui, actions);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -360,7 +369,6 @@ fn render_window_segmented(
     if let Some(idx) = resp.clicked {
         if let Some(&(days, _)) = options.get(idx) {
             if insights_ui.range_days != days {
-                insights_ui.range_days = days;
                 actions.push(UiAction::InsightsSetWindowDays(days));
             }
         }
@@ -620,7 +628,7 @@ fn render_system_activity_strip(
             }
         };
 
-        if !compact {
+        if !compact && ui.available_width() >= 820.0 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.label(
@@ -774,7 +782,10 @@ fn render_total_words_kpi(
         };
         render_kpi_delta_line(ui, p, &badge_txt, tint, &ctx_txt);
         ui.add_space(6.0);
-        let vals: Vec<f32> = series.iter().map(|d| d.words as f32).collect();
+        let vals: Vec<Option<f32>> = series
+            .iter()
+            .map(|d| (d.dictations > 0 || d.words > 0).then_some(d.words as f32))
+            .collect();
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{} words", format_u64_commas(v.round() as u64))
         }) {
@@ -841,7 +852,10 @@ fn render_speed_kpi(
             render_kpi_delta_line(ui, p, rep.wpm_tier.label(), Some(p.accent), "pace");
         }
         ui.add_space(6.0);
-        let vals: Vec<f32> = series.iter().map(|d| d.avg_wpm).collect();
+        let vals: Vec<Option<f32>> = series
+            .iter()
+            .map(|d| (d.dictations > 0 && d.avg_wpm > 0.0).then_some(d.avg_wpm))
+            .collect();
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{} WPM", v.round() as u32)
         }) {
@@ -932,7 +946,10 @@ fn render_snippets_kpi(
             ui.add(Label::new(RichText::new(&ctx_txt).size(11.3).color(p.muted)).truncate());
         });
         ui.add_space(6.0);
-        let vals: Vec<f32> = series.iter().map(|d| d.snippet_uses as f32).collect();
+        let vals: Vec<Option<f32>> = series
+            .iter()
+            .map(|d| (d.snippet_uses > 0).then_some(d.snippet_uses as f32))
+            .collect();
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             let n = v.round() as u32;
             if n == 1 {
@@ -1018,29 +1035,31 @@ fn render_time_saved_kpi(
         ui.add_space(2.0);
         render_kpi_value(ui, p, &format_time_saved_headline(rep.time_saved_minutes));
         ui.add_space(4.0);
-        let (badge_txt, tint) = match rep.deltas.time_saved_hours_delta {
+        let (badge_txt, tint, ctx_lbl) = match rep.deltas.time_saved_hours_delta {
             Some(dh) if dh.is_finite() => {
                 let sign = if dh >= 0.0 { "+" } else { "" };
                 let col = if dh >= 0.0 { p.green } else { p.rec };
-                (format!("{sign}{dh:.1} hrs"), Some(col))
+                (format!("{sign}{dh:.1} hrs"), Some(col), window_cmp_label(rep))
             }
-            _ => (
-                format!("{:.1} hrs", rep.deltas.window_time_saved_hours),
-                if rep.deltas.window_time_saved_hours > 0.05 {
-                    Some(p.green)
+            _ => {
+                let (hrs, lbl) = if rep.active_window_days.is_none() {
+                    (rep.time_saved_minutes / 60.0, "all time vs typing")
                 } else {
-                    None
-                },
-            ),
-        };
-        let ctx_lbl = if rep.deltas.time_saved_hours_delta.is_some() {
-            window_cmp_label(rep)
-        } else {
-            "vs typing"
+                    (rep.deltas.window_time_saved_hours, "vs typing")
+                };
+                (
+                    format!("{hrs:.1} hrs"),
+                    if hrs > 0.05 { Some(p.green) } else { None },
+                    lbl,
+                )
+            }
         };
         render_kpi_delta_line(ui, p, &badge_txt, tint, ctx_lbl);
         ui.add_space(6.0);
-        let vals: Vec<f32> = series.iter().map(|d| d.time_saved_minutes as f32).collect();
+        let vals: Vec<Option<f32>> = series
+            .iter()
+            .map(|d| (d.dictations > 0).then_some(d.time_saved_minutes as f32))
+            .collect();
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{} saved", format_minutes_human(f64::from(v)))
         }) {
@@ -1096,7 +1115,10 @@ fn render_processing_speed_kpi(
         };
         render_kpi_delta_line(ui, p, &badge_txt, tint, "turnaround");
         ui.add_space(6.0);
-        let vals: Vec<f32> = series.iter().map(|d| d.avg_processing_secs).collect();
+        let vals: Vec<Option<f32>> = series
+            .iter()
+            .map(|d| (d.dictations > 0 && d.avg_processing_secs > 0.0).then_some(d.avg_processing_secs))
+            .collect();
         let bar_col = if slower { p.rec } else { p.accent };
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, bar_col, 34.0, |v| {
             format!("{v:.2}s avg")
@@ -1183,9 +1205,9 @@ fn render_clean_rate_kpi(
             });
         }
         ui.add_space(6.0);
-        let vals: Vec<f32> = series
+        let vals: Vec<Option<f32>> = series
             .iter()
-            .map(|d| d.clean_rate_pct.unwrap_or(0.0))
+            .map(|d| (d.dictations > 0).then(|| d.clean_rate_pct.unwrap_or(100.0)))
             .collect();
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             format!("{v:.1}% clean")
@@ -1249,7 +1271,10 @@ fn render_active_days_kpi(
         };
         render_kpi_delta_line(ui, p, &streak_txt, streak_tint, win_desc);
         ui.add_space(6.0);
-        let vals: Vec<f32> = series.iter().map(|d| d.dictations as f32).collect();
+        let vals: Vec<Option<f32>> = series
+            .iter()
+            .map(|d| (d.dictations > 0).then_some(d.dictations as f32))
+            .collect();
         if let Some(idx) = paint_mini_histogram(ui, p, &vals, dates, p.accent, 34.0, |v| {
             let n = v.round() as u32;
             if n == 1 {
@@ -1273,7 +1298,7 @@ fn render_active_days_kpi(
 fn paint_mini_histogram(
     ui: &mut Ui,
     p: &Palette,
-    values: &[f32],
+    values: &[Option<f32>],
     dates: &[&str],
     bar_col: Color32,
     height: f32,
@@ -1298,6 +1323,7 @@ fn paint_mini_histogram(
     let bar_w = ((rect.width() - gap * (n.saturating_sub(1)) as f32) / n as f32).max(1.5);
     let max_v = values
         .iter()
+        .flatten()
         .copied()
         .filter(|v| v.is_finite() && *v > 0.0)
         .fold(0.0_f32, f32::max);
@@ -1316,15 +1342,19 @@ fn paint_mini_histogram(
 
     let hovered_idx = resp.hover_pos().and_then(bar_at_pos);
 
-    for (i, &val) in values.iter().enumerate() {
+    for (i, &val_opt) in values.iter().enumerate() {
         let x0 = rect.left() + i as f32 * (bar_w + gap);
         let x1 = (x0 + bar_w).min(rect.right());
         if x1 <= x0 {
             continue;
         }
         let is_hovered = hovered_idx == Some(i);
-        if val.is_finite() && val > 0.0 && max_v > 0.0 {
-            let bh = ((val / max_v) * max_h).clamp(4.0, max_h);
+        if let Some(val) = val_opt.filter(|v| v.is_finite()) {
+            let bh = if val > 0.0 && max_v > 0.0 {
+                ((val / max_v) * max_h).clamp(4.0, max_h)
+            } else {
+                4.0
+            };
             let br = Rect::from_min_max(pos2(x0, baseline_y - bh), pos2(x1, baseline_y));
             painter.rect_filled(
                 br,
@@ -1343,19 +1373,21 @@ fn paint_mini_histogram(
 
     if let Some(idx) = hovered_idx {
         let date = dates.get(idx).copied().unwrap_or("");
-        let v = values[idx];
-        let label = if v.is_finite() && v > 0.0 {
-            format!("{date} - {} (click to view in History)", fmt_val(v))
-        } else {
-            format!("{date} - No activity")
-        };
-        resp = resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(label);
+        match values.get(idx).copied().flatten().filter(|v| v.is_finite()) {
+            Some(v) => {
+                resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{date} - {} (click to view in History)", fmt_val(v)));
+            }
+            None => {
+                resp = resp.on_hover_text(format!("{date} - No activity"));
+            }
+        }
     }
 
     if resp.clicked() {
-        resp.interact_pointer_pos().and_then(bar_at_pos).or(hovered_idx)
+        let idx = resp.interact_pointer_pos().and_then(bar_at_pos).or(hovered_idx);
+        idx.filter(|&i| values.get(i).and_then(|v| *v).is_some())
     } else {
         None
     }
@@ -1460,34 +1492,49 @@ fn render_vocabulary_triage_card(
                 // Row 1: Hero term (or wrong -> right) + category badge + right-aligned 1/N
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if let Some(wrong) = cand.wrong.as_deref() {
-                        ui.add(
-                            Label::new(
-                                RichText::new(format!("{wrong} -> {}", cand.term))
-                                    .font(FontId::new(16.5, FontFamily::Name("semibold".into())))
-                                    .color(p.fg),
-                            )
-                            .truncate(),
-                        );
-                    } else {
-                        ui.add(
-                            Label::new(
-                                RichText::new(&cand.term)
-                                    .font(FontId::new(17.0, FontFamily::Name("semibold".into())))
-                                    .color(p.fg),
-                            )
-                            .truncate(),
-                        );
-                    }
                     let tag = if cand.is_correction {
                         "Correction"
                     } else {
                         cand.category.map_or("Spoken", |c| c.short_label())
                     };
+                    let counter_txt = format!("1/{total_rem}");
+                    let tag_font = FontId::new(11.5, FontFamily::Name("semibold".into()));
+                    let tag_w = ui
+                        .fonts(|f| f.layout_no_wrap(tag.to_owned(), tag_font, p.muted).size().x)
+                        + 20.0;
+                    let counter_w = ui
+                        .fonts(|f| {
+                            f.layout_no_wrap(counter_txt.clone(), FontId::monospace(11.5), p.faint)
+                                .size()
+                                .x
+                        })
+                        + 10.0;
+                    let (hero_txt, hero_size) = match cand.wrong.as_deref() {
+                        Some(wrong) => (format!("{wrong} -> {}", cand.term), 16.5_f32),
+                        None => (cand.term.clone(), 17.0_f32),
+                    };
+                    let hero_font = FontId::new(hero_size, FontFamily::Name("semibold".into()));
+                    let natural_hero_w = ui
+                        .fonts(|f| f.layout_no_wrap(hero_txt.clone(), hero_font.clone(), p.fg).size().x)
+                        .ceil();
+                    let avail = ui.available_width();
+                    let max_hero_w = (avail - tag_w - counter_w - 16.0).max(60.0);
+                    let hero_w = natural_hero_w.min(max_hero_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(hero_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(hero_w);
+                            ui.add(
+                                Label::new(RichText::new(hero_txt).font(hero_font).color(p.fg))
+                                    .truncate(),
+                            );
+                        },
+                    );
                     widgets::badge(ui, p, tag, if cand.is_correction { Some(p.accent) } else { None });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("1/{total_rem}"))
+                            RichText::new(counter_txt)
                                 .font(FontId::monospace(11.5))
                                 .color(p.faint),
                         );
@@ -3707,5 +3754,60 @@ mod tests {
         assert!(click_label(&mut ui_state, "Undo")
             .iter()
             .any(|a| matches!(a, UiAction::VocabTriageUndo)));
+
+        // 3. Clicking 7d/All in render_window_segmented must NOT pre-mutate insights_ui.range_days
+        // before UiAction::InsightsSetWindowDays is processed.
+        let mut win_state = InsightsUiState::default();
+        let (out_seg, _) = {
+            let mut a = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 200.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_filter_bar(ui, &p, &rep, &mut win_state, &mut a, false);
+                    });
+                },
+            );
+            (out, a)
+        };
+        let seven_d_center = out_seg
+            .shapes
+            .iter()
+            .find_map(|c| find_text_center(&c.shape, "7d"))
+            .expect("missing 7d segment");
+        let mut win_actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(seven_d_center),
+                    egui::Event::PointerButton {
+                        pos: seven_d_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: seven_d_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_filter_bar(ui, &p, &rep, &mut win_state, &mut win_actions, false);
+                });
+            },
+        );
+        assert_eq!(win_state.range_days, 30, "render_window_segmented must not pre-mutate range_days");
+        assert!(win_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::InsightsSetWindowDays(7))));
     }
 }

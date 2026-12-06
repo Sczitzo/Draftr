@@ -605,6 +605,20 @@ impl Palette {
         self.fg
     }
 
+    /// Nudge `cand` toward `fg` until WCAG AA (`>= 4.6:1`) holds against `bg`.
+    pub(crate) fn ensure_text_aa(cand: Color32, bg: Color32, fg: Color32) -> Color32 {
+        if contrast_ratio(cand, bg) >= 4.6 {
+            return cand;
+        }
+        for step in 1..=20 {
+            let c = blend(cand, fg, step as f32 * 0.05);
+            if contrast_ratio(c, bg) >= 4.6 {
+                return c;
+            }
+        }
+        fg
+    }
+
     /// Subtle stroke for upcoming days in the final Sunday–Saturday week of the heatmap.
     #[allow(dead_code)]
     pub fn heatmap_future_stroke(&self) -> Color32 {
@@ -1067,6 +1081,31 @@ mod tests {
             assert!(dis_fill_cr >= 4.5, "{name}: disabled_btn_fg vs disabled_btn_fill = {dis_fill_cr:.2} (< 4.5)");
             assert!(dis_sf_cr >= 4.5, "{name}: disabled_btn_fg vs surface = {dis_sf_cr:.2} (< 4.5)");
             assert!(dis_comp_cr >= 4.5, "{name}: disabled_btn_fg vs card_composite_bg = {dis_comp_cr:.2} (< 4.5)");
+
+            // Pill badges (resting + hovered across default, semantic, and folder_dot tints): >= 4.5:1 text contrast.
+            let tints = [
+                ("none", None),
+                ("accent", Some(p.accent)),
+                ("green", Some(p.green)),
+                ("rec", Some(p.rec)),
+                ("amber", Some(p.amber)),
+                ("blue", Some(p.blue)),
+                ("dot0", Some(p.folder_dot(0))),
+                ("dot1", Some(p.folder_dot(1))),
+                ("dot2", Some(p.folder_dot(2))),
+                ("dot3", Some(p.folder_dot(3))),
+                ("dot4", Some(p.folder_dot(4))),
+            ];
+            for (t_lbl, tint) in tints {
+                for hovered in [false, true] {
+                    let (b_fg, b_fill, _) = crate::ui::widgets::badge_colors(&p, tint, hovered);
+                    let cr = contrast_ratio(b_fg, b_fill);
+                    assert!(
+                        cr >= 4.5,
+                        "{name}: badge_colors({t_lbl}, hovered={hovered}) = {cr:.2} (< 4.5)"
+                    );
+                }
+            }
 
             // Style Proof sheet, segmented controls, and amber status/conflict subtitles across all 18 themes.
             assert_eq!(ThemeId::ALL.len(), 18, "expected 18 themes in ThemeId::ALL");

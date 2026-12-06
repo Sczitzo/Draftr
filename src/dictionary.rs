@@ -229,14 +229,15 @@ impl DictionaryStore {
     /// Promotes a pending suggestion into an active `AutoLearned` dictionary rule.
     pub fn accept_suggestion(&mut self, id: u64) -> Option<u64> {
         let pos = self.suggestions.iter().position(|s| s.id == id)?;
-        let suggestion = self.suggestions.remove(pos);
-        self.add_entry(
-            &suggestion.wrong,
-            &suggestion.right,
-            false,
-            DictSource::AutoLearned,
-        )
-        .ok()
+        let (wrong, right) = {
+            let s = &self.suggestions[pos];
+            (s.wrong.clone(), s.right.clone())
+        };
+        let entry_id = self
+            .add_entry(&wrong, &right, false, DictSource::AutoLearned)
+            .ok()?;
+        self.suggestions.remove(pos);
+        Some(entry_id)
     }
 
     /// Dismisses a pending suggestion by ID.
@@ -246,17 +247,28 @@ impl DictionaryStore {
         self.suggestions.len() < before
     }
 
-    /// Exports canonical replacement terms as comma-separated vocabulary hints for backward compatibility.
-    pub fn to_vocab_csv(&self) -> String {
+    /// Exports canonical replacement terms as comma-separated vocabulary hints, bounded to `max_bytes`.
+    pub fn to_vocab_csv_clamped(&self, max_bytes: usize) -> String {
         let mut seen = HashSet::new();
-        let mut terms = Vec::new();
+        let mut out = String::new();
         for entry in &self.entries {
             let term = entry.right.trim();
             if !term.is_empty() && seen.insert(term.to_lowercase()) {
-                terms.push(term);
+                let sep = if out.is_empty() { "" } else { ", " };
+                if out.len() + sep.len() + term.len() > max_bytes {
+                    break;
+                }
+                out.push_str(sep);
+                out.push_str(term);
             }
         }
-        terms.join(", ")
+        out
+    }
+
+    /// Exports canonical replacement terms as comma-separated vocabulary hints for backward compatibility.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn to_vocab_csv(&self) -> String {
+        self.to_vocab_csv_clamped(usize::MAX)
     }
 }
 
@@ -299,8 +311,8 @@ pub fn migrate_from_vocab_csv(store: &mut DictionaryStore, vocab: &str) -> usize
     let mut existing_keys: HashSet<String> = store
         .entries
         .iter()
-        .filter(|e| e.wrong.trim().is_empty())
         .map(|e| e.right.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
         .collect();
     let (_, unix) = now_stamp();
     let mut added = 0usize;
