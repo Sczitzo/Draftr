@@ -51,6 +51,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.13.1",
+        date: "December 2026",
+        summary: "More reliable clipboard paste & recovery, sharper dictation cleanup (apostrophes, pauses, stray capitals), and accent-preserving Gemini Live voices",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Reliable clipboard paste & recovery",
+                detail: "Prevented slow or pre-rendered targets from leaving clipboard recovery stuck, and ensured failed pastes always preserve your original clipboard.",
+            },
+            ReleaseHighlight {
+                title: "Sharper dictation cleanup",
+                detail: "Clean and Tighten modes now keep possessive apostrophes, fix missed pauses before 'and'/'or'/'but', and catch stray mid-sentence capitals.",
+            },
+            ReleaseHighlight {
+                title: "Accent-preserving Gemini Live voices",
+                detail: "Live Screen Assistant now keeps your chosen online voice's natural accent during real sessions and previews locale voices cleanly.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.13.0",
         date: "December 2026",
         summary: "Local Zonos voice, Gemini 4 Live & 30 voices, 3-tier Home, Dictionary & Snippets overhaul, Rewrite/Command Mode, Tighten stumbles, and inline progress",
@@ -393,17 +412,17 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.13.0", 0) => HighlightSpotlight {
+        ("1.13.1" | "1.13.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::Generic,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsGeneral,
         },
-        ("1.13.0", 1) => HighlightSpotlight {
+        ("1.13.1" | "1.13.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.13.0", 2) => HighlightSpotlight {
+        ("1.13.1" | "1.13.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Voice & AI",
             target: HighlightTarget::SettingsVoiceAi,
