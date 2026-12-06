@@ -49,6 +49,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.12.1",
+        date: "December 2026",
+        summary: "Animated What's New carousel, color-coded System ribbon, live Mic Quiz calibration, accurate Vocabulary Triage counts, and Dictation Only hardening",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Color-coded System ribbon & interactive charts",
+                detail: "Scan model storage, turnaround, and active streaks at a glance in the compact System strip, and click any chart bar or day square to jump straight into History.",
+            },
+            ReleaseHighlight {
+                title: "Accurate Vocabulary Triage counts & live review",
+                detail: "The review badge and 1/N counter now reflect every pending suggestion and update immediately as you press Y to save, N to skip, or Z to undo.",
+            },
+            ReleaseHighlight {
+                title: "Live Mic Quiz, animated What's New & sharper storage bar",
+                detail: "Calibrate your mic with live audio levels, preview features right inside What's New, and inspect crisp 3-segment storage bars across all 18 themes.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.12.0",
         date: "December 2026",
         summary: "2-tier Insights cockpit with 7d/30d/All drill-downs, one-at-a-time Vocabulary Triage card, unified dictionary sync, and 18-theme AA badge contrast",
@@ -353,17 +372,17 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.12.0", 0) => HighlightSpotlight {
+        ("1.12.1" | "1.12.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::InsightsDrillDown,
             cta_label: "Try it in Insights",
             target: HighlightTarget::InsightsOverview,
         },
-        ("1.12.0", 1) => HighlightSpotlight {
+        ("1.12.1" | "1.12.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.12.0", 2) => HighlightSpotlight {
+        ("1.12.1" | "1.12.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsAppearance,
