@@ -56,8 +56,9 @@ pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
 #[allow(dead_code)]
 pub const MEETING_TEMPLATE_INSTR_ID: &str = "draftr-meeting-template-instr";
-#[allow(dead_code)]
 pub const DICT_SNIPPET_EXPANSION_ID: &str = "draftr-dict-snippet-expansion";
+pub const DICT_SEARCH_ID: &str = "draftr-dict-search";
+pub const SNIPPET_SEARCH_ID: &str = "draftr-snippet-search";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SettingsSection {
@@ -120,8 +121,8 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray",
-            Self::VoiceAi => "voice ai speech recognition engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama benchmark auto learn edits snippets voice triggers expansion templates cleanup gpu memory ai rewording keep words tighten",
+            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray auto learn edits",
+            Self::VoiceAi => "voice ai speech recognition engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama benchmark snippets voice triggers expansion templates cleanup gpu memory ai rewording keep words tighten",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
@@ -280,22 +281,86 @@ impl DictionaryTab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DictionarySort {
+    #[default]
+    StarredFirst,
+    Newest,
+    Alpha,
+}
+
+impl DictionarySort {
+    pub const ALL: [Self; 3] = [Self::StarredFirst, Self::Newest, Self::Alpha];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StarredFirst => "Starred first",
+            Self::Newest => "Newest",
+            Self::Alpha => "A–Z",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictionaryUndoRecord {
+    RemovedEntry(crate::dictionary::DictionaryEntry),
+    RemovedSnippet {
+        index: usize,
+        snippet: crate::snippets::Snippet,
+    },
+    DismissedSuggestion(crate::dictionary::AutoLearnSuggestion),
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct DictionaryUiState {
     pub tab: DictionaryTab,
-    pub search: String,
+    pub dict_search: String,
+    pub snippet_search: String,
+    pub sort: DictionarySort,
     pub wrong_input: String,
     pub right_input: String,
     pub case_sensitive: bool,
     pub only_starred: bool,
     pub error: Option<String>,
+    pub editing_entry_id: Option<u64>,
+    pub edit_wrong_input: String,
+    pub edit_right_input: String,
+    pub edit_case_sensitive: bool,
+    pub snippet_composer_open: bool,
     pub snippet_trigger: String,
     pub snippet_expansion: String,
     pub snippet_category: String,
     pub snippet_format: SnippetFormat,
     pub editing_snippet_idx: Option<usize>,
     pub snippet_error: Option<String>,
+    pub focus_dict_wrong: bool,
+    pub focus_snippet_trigger: bool,
+    pub scroll_to_snippet_form: bool,
+    pub last_removed: Option<DictionaryUndoRecord>,
+}
+
+impl DictionaryUiState {
+    pub fn clear_dict_form(&mut self) {
+        self.wrong_input.clear();
+        self.right_input.clear();
+        self.case_sensitive = false;
+        self.error = None;
+        self.editing_entry_id = None;
+        self.edit_wrong_input.clear();
+        self.edit_right_input.clear();
+        self.edit_case_sensitive = false;
+    }
+
+    pub fn clear_snippet_form(&mut self) {
+        self.snippet_trigger.clear();
+        self.snippet_expansion.clear();
+        self.snippet_category.clear();
+        self.snippet_format = SnippetFormat::Plain;
+        self.editing_snippet_idx = None;
+        self.snippet_error = None;
+        self.scroll_to_snippet_form = false;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -986,10 +1051,18 @@ pub enum UiAction {
         right: String,
         case_sensitive: bool,
     },
+    DictUpdateEntry {
+        id: u64,
+        wrong: String,
+        right: String,
+        case_sensitive: bool,
+    },
     DictRemoveEntry(u64),
     DictToggleStar(u64),
     DictAcceptSuggestion(u64),
     DictDismissSuggestion(u64),
+    DictionaryUndoDelete,
+    DictionaryDismissUndo,
     AddRichSnippet {
         trigger: String,
         expansion: String,
@@ -1002,6 +1075,10 @@ pub enum UiAction {
         expansion: String,
         category: String,
         format: SnippetFormat,
+        enabled: bool,
+    },
+    SetSnippetEnabled {
+        index: usize,
         enabled: bool,
     },
 

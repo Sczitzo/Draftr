@@ -75,8 +75,9 @@ fn apply_cold_start_deeplink(uri: &str, opts: &mut LaunchOptions) {
     automation::set_pending_deeplink(Some(uri.to_owned()));
     match target {
         deeplink::DeepLinkTarget::Page(name) => {
-            if let Some(page) = Page::from_key(&name) {
+            if let Some((page, _, dict_tab)) = Page::from_key_with_tabs(&name) {
                 opts.page = Some(page);
+                opts.dictionary_tab = dict_tab;
             }
         }
         deeplink::DeepLinkTarget::Settings(section) => {
@@ -166,7 +167,14 @@ fn main() -> eframe::Result<()> {
             }
             "--theme" => opts.theme = args.next().and_then(|v| ThemeId::from_key(&v)),
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
-            "--page" => opts.page = args.next().and_then(|v| Page::from_key(&v)),
+            "--page" => {
+                if let Some(v) = args.next() {
+                    if let Some((page, _, dict_tab)) = Page::from_key_with_tabs(&v) {
+                        opts.page = Some(page);
+                        opts.dictionary_tab = dict_tab;
+                    }
+                }
+            }
             "--settings-section" => opts.settings_section = args.next(),
             "--dictation-only" => opts.dictation_only = Some(true),
             "--demo-recording" => opts.demo_recording = true,

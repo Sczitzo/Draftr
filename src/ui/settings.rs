@@ -5584,8 +5584,10 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
                 (cmd_key, "Command Mode (edit highlighted text)"),
                 ("Esc", "Cancel active recording"),
                 ("Ctrl+1 to Ctrl+5", "Switch between pages"),
+                ("Ctrl+8", "Dictionary & Snippets"),
                 ("Ctrl+K", "Open command palette"),
-                ("Ctrl+Enter", "Paste active Prompt Lab draft"),
+                ("Ctrl+Enter", "Check or refine active Prompt Lab draft"),
+                ("Ctrl+Shift+Enter", "Paste active Prompt Lab draft"),
             ]
         };
 
@@ -10375,5 +10377,124 @@ mod tests {
                 compact.x
             );
         }
+    }
+
+    #[test]
+    fn system_shortcuts_card_includes_ctrl_8_and_ctrl_shift_enter_in_full_workspace() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::ClassicBlueprint.palette();
+        let settings = crate::storage::Settings {
+            dictation_only: false,
+            ..Default::default()
+        };
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let stores = crate::ui::test_stores();
+        let view = UiView {
+            page: crate::app::Page::Settings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &stores.tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_system_shortcuts_card(ui, &p, &view);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
+        let joined = texts.join("\n");
+        assert!(joined.contains("Dictionary & Snippets"), "missing Ctrl+8 description: {joined}");
+        assert!(texts.iter().any(|t| t == "8"), "missing Ctrl+8 keycap: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Shift"), "missing Shift keycap for Ctrl+Shift+Enter: {texts:?}");
+        assert!(joined.contains("Paste active Prompt Lab draft"), "missing paste description: {joined}");
     }
 }

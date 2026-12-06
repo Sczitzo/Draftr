@@ -1298,6 +1298,10 @@ pub(crate) fn filter_chip(
     let total_w = pad_x * 2.0 + dot_w + galley.size().x;
     let total_h = (galley.size().y + 10.0).max(26.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, label)
+    });
     let fill = if active {
         blend(p.surface, p.accent, if p.dark { 0.20 } else { 0.12 })
     } else if resp.hovered() {
@@ -1373,8 +1377,14 @@ pub(crate) fn icon_toggle_btn(
             StrokeKind::Outside,
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+    let enabled = ui.is_enabled();
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, tooltip)
+    });
+    resp
 }
 
 pub(crate) fn close_icon_btn(
@@ -1696,5 +1706,223 @@ mod tests {
                 "tasks.list tour anchor missing at width={width}"
             );
         }
+    }
+
+    #[test]
+    fn filter_chip_icon_toggle_pill_toggle_labeled_and_search_clear_expose_widget_info_and_focus_ring() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut query = "rust".to_owned();
+        let mut toggle_on = true;
+        let mut toggle_disabled = false;
+        let mut chip_id = Id::NULL;
+        let mut toggle_btn_id = Id::NULL;
+        let mut pill_on_id = Id::NULL;
+
+        let render_all = |ctx: &egui::Context,
+                          query: &mut String,
+                          toggle_on: &mut bool,
+                          toggle_disabled: &mut bool,
+                          chip_id: &mut Id,
+                          toggle_btn_id: &mut Id,
+                          pill_on_id: &mut Id,
+                          events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 260.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        *chip_id =
+                            filter_chip(ui, &p, "Starred", Some(3), Some(p.amber), true).id;
+                        *toggle_btn_id =
+                            icon_toggle_btn(ui, &p, Icon::Pin, true, p.accent, "Unpin note").id;
+                        *pill_on_id =
+                            widgets::pill_toggle_labeled(ui, &p, toggle_on, "Auto-learn edits").id;
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = widgets::pill_toggle_labeled(
+                                ui,
+                                &p,
+                                toggle_disabled,
+                                "Disabled option",
+                            );
+                        });
+                        widgets::search_box(
+                            ui,
+                            &p,
+                            query,
+                            "Search…",
+                            Some("a11y_test_search"),
+                            "Clear search",
+                            Some(240.0),
+                        );
+                    });
+                },
+            )
+        };
+
+        let has_2px_accent_ring = |out: &egui::FullOutput| {
+            fn walk(s: &egui::Shape, accent: Color32) -> bool {
+                match s {
+                    egui::Shape::Rect(r) => {
+                        r.stroke.color == accent && (r.stroke.width - 2.0).abs() < 0.01
+                    }
+                    egui::Shape::Vec(v) => v.iter().any(|c| walk(c, accent)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|c| walk(&c.shape, p.accent))
+        };
+
+        // Initial frame to obtain widget IDs.
+        let _ = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+
+        // 1. Focus filter_chip -> AccessKit SelectableLabel/selected + 2px accent ring.
+        ctx.memory_mut(|m| m.request_focus(chip_id));
+        let out_chip = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        let update = out_chip
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.label().is_some_and(|l| l.contains("Starred"))
+                    && n.toggled() == Some(egui::accesskit::Toggled::True)
+            }),
+            "filter_chip must expose selected WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button
+                    && n.label() == Some("Unpin note")
+                    && n.toggled() == Some(egui::accesskit::Toggled::True)
+            }),
+            "icon_toggle_btn must expose selected Button WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::CheckBox
+                    && n.label() == Some("Auto-learn edits")
+                    && !n.is_disabled()
+                    && n.toggled() == Some(egui::accesskit::Toggled::True)
+            }),
+            "pill_toggle_labeled must expose enabled checked Checkbox WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::CheckBox
+                    && n.label() == Some("Disabled option")
+                    && n.is_disabled()
+                    && n.toggled() == Some(egui::accesskit::Toggled::False)
+            }),
+            "pill_toggle_labeled must preserve disabled and unchecked state in WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button && n.label() == Some("Clear search")
+            }),
+            "search_box clear button must expose Button WidgetInfo 'Clear search'"
+        );
+        assert!(
+            has_2px_accent_ring(&out_chip),
+            "focused filter_chip must paint 2px accent ring"
+        );
+
+        // 2. Focus icon_toggle_btn -> 2px accent focus ring.
+        ctx.memory_mut(|m| m.request_focus(toggle_btn_id));
+        let out_btn = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        assert!(
+            has_2px_accent_ring(&out_btn),
+            "focused icon_toggle_btn must paint 2px accent ring"
+        );
+
+        // 3. Focus pill_toggle_labeled -> 2px accent focus ring.
+        ctx.memory_mut(|m| m.request_focus(pill_on_id));
+        let out_pill = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        assert!(
+            has_2px_accent_ring(&out_pill),
+            "focused pill_toggle_labeled must paint 2px accent ring"
+        );
+
+        // 4. Focus search input then Tab to Clear search button -> 2px accent focus ring.
+        ctx.memory_mut(|m| m.request_focus(Id::new("a11y_test_search")));
+        let _ = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        let out_clear = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: Some(egui::Key::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            has_2px_accent_ring(&out_clear),
+            "focused search_box clear button must paint 2px accent ring"
+        );
     }
 }

@@ -35,6 +35,8 @@ const ALLOWED_PAGES: &[&str] = &[
     "history",
     "transforms",
     "dictionary",
+    "dict",
+    "snippets",
     "style",
     "settings",
     "help",
@@ -605,6 +607,18 @@ mod tests {
         assert_eq!(
             parse_deeplink("draftr://page/scratchpad"),
             Ok(DeepLinkTarget::Page("scratchpad".into()))
+        );
+        assert_eq!(
+            parse_deeplink("draftr://page/snippets"),
+            Ok(DeepLinkTarget::Page("snippets".into()))
+        );
+        assert_eq!(
+            parse_deeplink("draftr://page/dict"),
+            Ok(DeepLinkTarget::Page("dict".into()))
+        );
+        assert_eq!(
+            parse_deeplink("draftr://settings/snippets"),
+            Ok(DeepLinkTarget::Settings("snippets".into()))
         );
         assert_eq!(
             parse_deeplink("draftr://settings/voice-ai"),

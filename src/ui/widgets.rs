@@ -556,11 +556,34 @@ pub fn search_box(
                     ui.add(edit);
                     if has_text {
                         let (x_r, x_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        let enabled = ui.is_enabled();
+                        if x_resp.hovered() {
+                            ui.painter().rect_filled(
+                                x_r,
+                                CornerRadius::same(6),
+                                blend(p.card_fill(), p.surface2, 0.7),
+                            );
+                        }
+                        if x_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                x_r,
+                                CornerRadius::same(6),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
                         draw_close_x(
                             ui.painter(),
                             x_r.shrink(3.0),
                             if x_resp.hovered() { p.fg } else { p.muted },
                         );
+                        x_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                enabled,
+                                "Clear search",
+                            )
+                        });
                         if x_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(clear_tip)
@@ -1217,6 +1240,12 @@ fn ui_animations_enabled(ctx: &egui::Context) -> bool {
 
 /// Tactile Studio LED Keycap switch (`42 × 20 px` housing inside a `42 × 24 px` hit target).
 pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
+    pill_toggle_labeled(ui, p, value, "")
+}
+
+/// Tactile Studio LED Keycap switch (`42 × 20 px` housing inside a `42 × 24 px` hit target)
+/// with an explicit accessibility label exposed via `WidgetInfo`.
+pub fn pill_toggle_labeled(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Response {
     let desired = vec2(TOGGLE_WIDTH, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
     let enabled = ui.is_enabled();
@@ -1224,7 +1253,7 @@ pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
         *value = !*value;
         resp.mark_changed();
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, ""));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label));
 
     let dur = if ui_animations_enabled(ui.ctx()) { 0.15 } else { 0.0 };
     let t_raw = ui.ctx().animate_bool_with_time(resp.id, *value, dur);

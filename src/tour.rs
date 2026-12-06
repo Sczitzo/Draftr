@@ -18,6 +18,7 @@ use std::sync::Mutex;
 struct TourRegistryInner {
     rects: HashMap<&'static str, egui::Rect>,
     requested_reveal: Option<&'static str>,
+    just_revealed: bool,
 }
 
 /// Lightweight per-frame registry mapping semantic widget IDs (e.g. `"dictate.puck"`) to screen
@@ -75,6 +76,7 @@ impl TourRegistry {
         g.rects.insert(target_id, rect);
         if g.requested_reveal == Some(target_id) {
             g.requested_reveal = None;
+            g.just_revealed = true;
             return true;
         }
         false
@@ -84,11 +86,20 @@ impl TourRegistry {
     pub fn request_reveal(&self, target_id: &'static str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.requested_reveal = Some(target_id);
+        g.just_revealed = false;
     }
 
     pub fn clear_reveal(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.requested_reveal = None;
+        g.just_revealed = false;
+    }
+
+    /// Returns `true` if a requested reveal scrolled a target into view since the last check,
+    /// clearing the flag so reduced-motion callers can schedule one extra repaint.
+    pub fn take_just_revealed(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.just_revealed)
     }
 
     pub fn requested_reveal(&self) -> Option<&'static str> {
@@ -832,6 +843,66 @@ mod tests {
         reg.begin_frame();
         assert!(reg.is_empty());
         assert_eq!(reg.requested_reveal(), Some("dictate.puck"));
+    }
+
+    #[test]
+    fn tour_registry_tracks_just_revealed_for_reduced_motion_repaint() {
+        let reg = TourRegistry::new();
+        assert!(!reg.take_just_revealed());
+
+        reg.request_reveal("dictate.puck");
+        assert!(!reg.take_just_revealed());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let other = ui.button("Other");
+                    reg.track("other.target", &other);
+                });
+            },
+        );
+        assert!(
+            !reg.take_just_revealed(),
+            "unrelated widget must not trigger just_revealed"
+        );
+        assert_eq!(reg.requested_reveal(), Some("dictate.puck"));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let puck = ui.button("Puck");
+                    reg.track("dictate.puck", &puck);
+                });
+            },
+        );
+        assert!(reg.requested_reveal().is_none());
+        assert!(
+            reg.take_just_revealed(),
+            "matching track() must set just_revealed = true"
+        );
+        assert!(
+            !reg.take_just_revealed(),
+            "take_just_revealed() must clear flag after returning true"
+        );
+
+        reg.request_reveal("dictate.puck");
+        reg.clear_reveal();
+        assert!(!reg.take_just_revealed());
     }
 
     #[test]

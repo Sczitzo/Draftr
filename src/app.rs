@@ -96,13 +96,14 @@ impl Page {
     ];
 
     // Shell lists use Lab for the Writing entry. The editors keep their own Page routes.
-    pub const WORKSPACE_GROUP: [Page; 6] = [
+    pub const WORKSPACE_GROUP: [Page; 7] = [
         Page::Dictate,
         Page::Lab,
         Page::Meetings,
         Page::Scratchpad,
         Page::Tasks,
         Page::Insights,
+        Page::Dictionary,
     ];
 
     pub const DESK_PRIMARY: [Page; 5] = [
@@ -113,9 +114,10 @@ impl Page {
         Page::Settings,
     ];
 
-    pub const DESK_MORE: [Page; 3] = [
+    pub const DESK_MORE: [Page; 4] = [
         Page::Scratchpad,
         Page::Tasks,
+        Page::Dictionary,
         Page::Help,
     ];
 
@@ -126,9 +128,10 @@ impl Page {
         Page::Insights,
     ];
 
-    pub const COMPACT_MORE: [Page; 4] = [
+    pub const COMPACT_MORE: [Page; 5] = [
         Page::Scratchpad,
         Page::Tasks,
+        Page::Dictionary,
         Page::Settings,
         Page::Help,
     ];
@@ -237,6 +240,16 @@ impl Page {
             _ => None,
         }
     }
+
+    pub fn from_key_with_tabs(
+        k: &str,
+    ) -> Option<(Page, Option<InsightsTab>, Option<ui::DictionaryTab>)> {
+        match k.trim().to_ascii_lowercase().as_str() {
+            "dictionary" | "dict" => Some((Page::Dictionary, None, Some(ui::DictionaryTab::Dictionary))),
+            "snippets" => Some((Page::Dictionary, None, Some(ui::DictionaryTab::Snippets))),
+            _ => Self::from_key_with_tab(k).map(|(p, it)| (p, it, None)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -247,6 +260,7 @@ pub struct LaunchOptions {
     pub theme: Option<ThemeId>,
     pub layout: Option<LayoutId>,
     pub page: Option<Page>,
+    pub dictionary_tab: Option<ui::DictionaryTab>,
     pub settings_section: Option<String>,
     pub demo_recording: bool,
     pub demo_lantern: bool,
@@ -372,6 +386,7 @@ struct ScratchpadTransform {
 enum PCmd {
     Go(Page),
     GoInsightsTab(InsightsTab),
+    GoDictionaryTab(ui::DictionaryTab),
     SettingsSection(SettingsSection),
     Theme(ThemeId),
     Layout(LayoutId),
@@ -650,6 +665,28 @@ impl DraftrApp {
         }
         if preview {
             settings.zoom = 1.0;
+            if settings.snippets.is_empty() {
+                settings.snippets = vec![
+                    crate::snippets::Snippet {
+                        trigger: "my email".into(),
+                        expansion: "alex@draftr.app".into(),
+                        category: "Contact".into(),
+                        format: crate::snippets::SnippetFormat::Plain,
+                        enabled: true,
+                        use_count: 5,
+                        created_unix: 1_732_500_000,
+                    },
+                    crate::snippets::Snippet {
+                        trigger: "standup".into(),
+                        expansion: "**Today:** {{date_long}}\n- Shipped Dictionary & Snippets".into(),
+                        category: "Work".into(),
+                        format: crate::snippets::SnippetFormat::RichHtml,
+                        enabled: true,
+                        use_count: 2,
+                        created_unix: 1_732_600_000,
+                    },
+                ];
+            }
         }
 
         let profile = opts
@@ -811,7 +848,14 @@ impl DraftrApp {
         }
 
         let (mut dictionary, dict_warn) = if preview {
-            (DictionaryStore::default(), None)
+            let mut store = DictionaryStore::default();
+            if let Ok(id) = store.add_entry("k8s", "Kubernetes", false, DictSource::Manual) {
+                let _ = store.toggle_star(id);
+            }
+            let _ = store.add_entry("draftr", "Draftr", true, DictSource::AutoLearned);
+            store.record_suggestion("parakeet", "Parakeet", "Slack", 1_732_700_000);
+            store.record_suggestion("parakeet", "Parakeet", "Slack", 1_732_700_100);
+            (store, None)
         } else {
             crate::dictionary::load()
         };
@@ -1136,7 +1180,11 @@ impl DraftrApp {
             whats_new_slide: 0,
             pending_start_hidden,
         };
-        app.apply_launch_navigation(opts.page, opts.settings_section.as_deref());
+        app.apply_launch_navigation(
+            opts.page,
+            opts.dictionary_tab,
+            opts.settings_section.as_deref(),
+        );
         if app.page.is_writing_tool() {
             app.last_writing_page = app.page;
         }
@@ -1154,7 +1202,15 @@ impl DraftrApp {
         app
     }
 
-    fn apply_launch_navigation(&mut self, page: Option<Page>, settings_section: Option<&str>) {
+    fn apply_launch_navigation(
+        &mut self,
+        page: Option<Page>,
+        dictionary_tab: Option<ui::DictionaryTab>,
+        settings_section: Option<&str>,
+    ) {
+        if let Some(tab) = dictionary_tab {
+            self.dictionary_ui.tab = tab;
+        }
         if settings_section.is_some_and(|s| s.trim().eq_ignore_ascii_case("snippets"))
             && (page.is_none() || page == Some(Page::Settings))
         {
@@ -2056,12 +2112,30 @@ impl DraftrApp {
 
     fn vocab_suggestions_cached(&mut self) -> &[String] {
         if self.cached_vocab_suggestions.is_none() {
-            self.cached_vocab_suggestions = Some(storage::suggest_vocab(
+            let fetch_limit = 8usize.saturating_add(self.dictionary.entries.len().min(32));
+            let mut suggestions = storage::suggest_vocab(
                 &self.history,
                 &self.settings.vocab,
                 &self.settings.vocab_dismissed,
-                8,
-            ));
+                fetch_limit,
+            );
+            if !self.dictionary.entries.is_empty() {
+                suggestions.retain(|term| {
+                    let needle = term.trim().to_lowercase();
+                    !self.dictionary.entries.iter().any(|e| {
+                        let right = e.right.trim();
+                        right.to_lowercase() == needle
+                            || (right.contains([',', ';'])
+                                && right
+                                    .split([',', ';'])
+                                    .any(|seg| seg.trim().to_lowercase() == needle))
+                            || (!e.wrong.trim().is_empty()
+                                && e.wrong.trim().to_lowercase() == needle)
+                    })
+                });
+            }
+            suggestions.truncate(8);
+            self.cached_vocab_suggestions = Some(suggestions);
         }
         self.cached_vocab_suggestions.as_deref().unwrap_or(&[])
     }
@@ -2760,8 +2834,11 @@ impl DraftrApp {
         };
         match target {
             DeepLinkTarget::Page(name) => {
-                if name.trim().eq_ignore_ascii_case("snippets") {
+                let page_key = name.trim().to_ascii_lowercase();
+                if page_key == "snippets" {
                     self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+                } else if matches!(page_key.as_str(), "dictionary" | "dict") {
+                    self.dictionary_ui.tab = ui::DictionaryTab::Dictionary;
                 }
                 if let Some((page, tab)) = Page::from_key_with_tab(&name) {
                     if self.settings.dictation_only && !page.is_allowed_in_dictation_only() {
@@ -2908,7 +2985,7 @@ impl DraftrApp {
 
         self.checklist = SetupChecklist::from_settings(&self.settings);
         self.invalidate_vocab_cache();
-        // NOTE(Slice 4): also clear self.dictionary_ui.last_removed = None once added to DictionaryUiState.
+        self.dictionary_ui.last_removed = None;
         self.insights_ui.vocab_undo = None;
         self.insights_ui.vocab_session_reviewed = 0;
         self.insights_dirty = true;
@@ -3609,6 +3686,7 @@ impl DraftrApp {
                                         .retain(|w| w.to_lowercase() != lower);
                                     self.checklist.mark_done("dict_or_snippet");
                                     self.checklist.sync_to_settings(&mut self.settings);
+                                    self.insights_ui.vocab_undo = None;
                                     self.insights_ui.vocab_session_reviewed = 0;
                                     self.sync_vocab_from_dictionary(true);
                                     self.toast(format!("Added “{clean}” to Dictionary"));
@@ -4478,14 +4556,18 @@ impl DraftrApp {
                 }
                 UiAction::DeleteSnippet(idx) => {
                     if idx < self.settings.snippets.len() {
-                        self.settings.snippets.remove(idx);
+                        let removed = self.settings.snippets.remove(idx);
+                        self.dictionary_ui.last_removed = Some(
+                            ui::DictionaryUndoRecord::RemovedSnippet {
+                                index: idx,
+                                snippet: removed,
+                            },
+                        );
                         self.insights_dirty = true;
                         if let Some(editing) = self.dictionary_ui.editing_snippet_idx {
                             if editing == idx {
-                                self.dictionary_ui.editing_snippet_idx = None;
-                                self.dictionary_ui.snippet_trigger.clear();
-                                self.dictionary_ui.snippet_expansion.clear();
-                                self.dictionary_ui.snippet_error = None;
+                                self.dictionary_ui.clear_snippet_form();
+                                self.dictionary_ui.snippet_composer_open = false;
                             } else if editing > idx {
                                 self.dictionary_ui.editing_snippet_idx = Some(editing - 1);
                             }
@@ -5735,25 +5817,60 @@ impl DraftrApp {
                     store.add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
                 }) {
                     Ok(_) => {
-                        self.dictionary_ui.wrong_input.clear();
-                        self.dictionary_ui.right_input.clear();
-                        self.dictionary_ui.error = None;
+                        self.dictionary_ui.clear_dict_form();
+                        let right_lower = right.trim().to_lowercase();
+                        self.settings
+                            .vocab_dismissed
+                            .retain(|w| w.trim().to_lowercase() != right_lower);
                         self.checklist.mark_done("dict_or_snippet");
                         self.checklist.sync_to_settings(&mut self.settings);
+                        self.insights_ui.vocab_undo = None;
                         self.insights_ui.vocab_session_reviewed = 0;
                         self.sync_vocab_from_dictionary(true);
                         self.toast("Added to Dictionary");
                     }
                     Err(e) => self.dictionary_ui.error = Some(e),
                 },
+                UiAction::DictUpdateEntry {
+                    id,
+                    wrong,
+                    right,
+                    case_sensitive,
+                } => match self.try_mutate_dictionary(|store| {
+                    store.update_entry(id, &wrong, &right, case_sensitive)
+                }) {
+                    Ok(()) => {
+                        self.dictionary_ui.clear_dict_form();
+                        let right_lower = right.trim().to_lowercase();
+                        self.settings
+                            .vocab_dismissed
+                            .retain(|w| w.trim().to_lowercase() != right_lower);
+                        self.insights_ui.vocab_undo = None;
+                        self.insights_ui.vocab_session_reviewed = 0;
+                        self.invalidate_vocab_cache();
+                        self.sync_vocab_from_dictionary(true);
+                        self.toast("Rule updated");
+                    }
+                    Err(e) => self.dictionary_ui.error = Some(e),
+                },
                 UiAction::DictRemoveEntry(id) => {
-                    if self.try_mutate_dictionary(|store| {
+                    if let Ok(Some(removed)) = self.try_mutate_dictionary(|store| {
+                        let cloned = store.entries.iter().find(|e| e.id == id).cloned();
                         if store.remove_entry(id) {
-                            Ok(())
+                            Ok(cloned)
                         } else {
                             Err(String::new())
                         }
-                    }).is_ok() {
+                    }) {
+                        self.dictionary_ui.last_removed =
+                            Some(ui::DictionaryUndoRecord::RemovedEntry(removed));
+                        if self.dictionary_ui.editing_entry_id == Some(id) {
+                            self.dictionary_ui.editing_entry_id = None;
+                            self.dictionary_ui.edit_wrong_input.clear();
+                            self.dictionary_ui.edit_right_input.clear();
+                            self.dictionary_ui.edit_case_sensitive = false;
+                            self.dictionary_ui.error = None;
+                        }
                         self.insights_ui.vocab_undo = None;
                         self.insights_ui.vocab_session_reviewed = 0;
                         self.sync_vocab_from_dictionary(true);
@@ -5769,8 +5886,22 @@ impl DraftrApp {
                     });
                 }
                 UiAction::DictAcceptSuggestion(id) => {
-                    match self.try_mutate_dictionary(|store| store.accept_suggestion(id)) {
-                        Ok(_) => {
+                    match self.try_mutate_dictionary(|store| {
+                        let right = store
+                            .suggestions
+                            .iter()
+                            .find(|s| s.id == id)
+                            .map(|s| s.right.clone())
+                            .unwrap_or_default();
+                        store.accept_suggestion(id).map(|_| right)
+                    }) {
+                        Ok(right) => {
+                            let right_lower = right.trim().to_lowercase();
+                            if !right_lower.is_empty() {
+                                self.settings
+                                    .vocab_dismissed
+                                    .retain(|w| w.trim().to_lowercase() != right_lower);
+                            }
                             self.dictionary_ui.error = None;
                             self.insights_ui.vocab_undo = None;
                             self.insights_ui.vocab_session_reviewed = 0;
@@ -5786,17 +5917,123 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DictDismissSuggestion(id) => {
-                    if self.try_mutate_dictionary(|store| {
+                    if let Ok(Some(suggestion)) = self.try_mutate_dictionary(|store| {
+                        let cloned = store.suggestions.iter().find(|s| s.id == id).cloned();
                         if store.dismiss_suggestion(id) {
-                            Ok(())
+                            Ok(cloned)
                         } else {
                             Err(String::new())
                         }
-                    }).is_ok() {
+                    }) {
+                        self.dictionary_ui.last_removed =
+                            Some(ui::DictionaryUndoRecord::DismissedSuggestion(suggestion));
                         self.insights_ui.vocab_undo = None;
                         self.insights_ui.vocab_session_reviewed = 0;
                         self.insights_dirty = true;
                     }
+                }
+                UiAction::DictionaryUndoDelete => {
+                    if let Some(rec) = self.dictionary_ui.last_removed.take() {
+                        match rec {
+                            ui::DictionaryUndoRecord::RemovedEntry(entry) => {
+                                let right_lower = entry.right.trim().to_lowercase();
+                                match self.try_mutate_dictionary(|store| {
+                                    let new_id = store.add_entry(
+                                        &entry.wrong,
+                                        &entry.right,
+                                        entry.case_sensitive,
+                                        entry.source,
+                                    )?;
+                                    if let Some((idx, slot)) =
+                                        store.entries.iter().enumerate().find(|(_, e)| e.id == new_id).map(|(i, _)| (i, i))
+                                    {
+                                        let id_conflict = store.entries[..idx]
+                                            .iter()
+                                            .chain(store.entries[idx + 1..].iter())
+                                            .any(|e| e.id == entry.id);
+                                        let mut restored = entry;
+                                        if id_conflict {
+                                            restored.id = new_id;
+                                        } else {
+                                            store.next_id =
+                                                store.next_id.max(restored.id.saturating_add(1)).max(1);
+                                        }
+                                        store.entries[slot] = restored;
+                                    }
+                                    Ok(())
+                                }) {
+                                    Ok(()) => {
+                                        if !right_lower.is_empty() {
+                                            self.settings
+                                                .vocab_dismissed
+                                                .retain(|w| w.trim().to_lowercase() != right_lower);
+                                        }
+                                        self.dictionary_ui.error = None;
+                                        self.insights_ui.vocab_undo = None;
+                                        self.insights_ui.vocab_session_reviewed = 0;
+                                        self.invalidate_vocab_cache();
+                                        self.sync_vocab_from_dictionary(true);
+                                        self.toast("Rule restored");
+                                    }
+                                    Err(msg) => {
+                                        self.dictionary_ui.error = Some(msg.clone());
+                                        self.toast(msg);
+                                    }
+                                }
+                            }
+                            ui::DictionaryUndoRecord::RemovedSnippet { index, snippet } => {
+                                if self
+                                    .settings
+                                    .snippets
+                                    .iter()
+                                    .any(|s| crate::snippets::triggers_equal(&s.trigger, &snippet.trigger))
+                                {
+                                    let msg = format!(
+                                        "A snippet for “{}” already exists.",
+                                        snippet.trigger
+                                    );
+                                    self.dictionary_ui.snippet_error = Some(msg.clone());
+                                    self.toast(msg);
+                                } else if self.settings.snippets.len() >= crate::snippets::MAX_SNIPPETS {
+                                    let msg = format!(
+                                        "You can save up to {} snippets.",
+                                        crate::snippets::MAX_SNIPPETS
+                                    );
+                                    self.dictionary_ui.snippet_error = Some(msg.clone());
+                                    self.toast(msg);
+                                } else {
+                                    let insert_idx = index.min(self.settings.snippets.len());
+                                    self.settings.snippets.insert(insert_idx, snippet);
+                                    if let Some(editing) = self.dictionary_ui.editing_snippet_idx {
+                                        if editing >= insert_idx {
+                                            self.dictionary_ui.editing_snippet_idx =
+                                                Some(editing + 1);
+                                        }
+                                    }
+                                    self.dictionary_ui.snippet_error = None;
+                                    self.insights_dirty = true;
+                                    self.toast("Snippet restored");
+                                }
+                            }
+                            ui::DictionaryUndoRecord::DismissedSuggestion(suggestion) => {
+                                match self.try_mutate_dictionary(|store| {
+                                    store.restore_dismissed_suggestion(suggestion);
+                                    Ok(())
+                                }) {
+                                    Ok(()) => {
+                                        self.insights_ui.vocab_undo = None;
+                                        self.insights_ui.vocab_session_reviewed = 0;
+                                        self.insights_dirty = true;
+                                        self.toast("Learned suggestion restored");
+                                    }
+                                    Err(msg) => self.toast(msg),
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::DictionaryDismissUndo => {
+                    self.dictionary_ui.last_removed = None;
                 }
                 UiAction::AddRichSnippet {
                     trigger,
@@ -5812,9 +6049,8 @@ impl DraftrApp {
                 ) {
                     Ok(()) => {
                         self.insights_dirty = true;
-                        self.dictionary_ui.snippet_trigger.clear();
-                        self.dictionary_ui.snippet_expansion.clear();
-                        self.dictionary_ui.snippet_error = None;
+                        self.dictionary_ui.clear_snippet_form();
+                        self.dictionary_ui.snippet_composer_open = false;
                         self.checklist.mark_done("dict_or_snippet");
                         self.checklist.sync_to_settings(&mut self.settings);
                         self.toast("Snippet added");
@@ -5839,12 +6075,18 @@ impl DraftrApp {
                             snip.enabled = enabled;
                         }
                         self.insights_dirty = true;
-                        self.dictionary_ui.editing_snippet_idx = None;
-                        self.dictionary_ui.snippet_error = None;
+                        self.dictionary_ui.clear_snippet_form();
+                        self.dictionary_ui.snippet_composer_open = false;
                         self.toast("Snippet updated");
                     }
                     Err(e) => self.dictionary_ui.snippet_error = Some(e),
                 },
+                UiAction::SetSnippetEnabled { index, enabled } => {
+                    if let Some(snip) = self.settings.snippets.get_mut(index) {
+                        snip.enabled = enabled;
+                        self.insights_dirty = true;
+                    }
+                }
 
                 // Style & Writing Samples
                 UiAction::OpenStyleCategory(category) => self.open_style_category(category),
@@ -6627,6 +6869,11 @@ impl DraftrApp {
             && self.settings_ui.voice_modal != 0;
         let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
         let popup_open = ctx.memory(|m| m.any_popup_open());
+        let dict_overlay_open = self.page == Page::Dictionary
+            && !popup_open
+            && (self.dictionary_ui.editing_entry_id.is_some()
+                || self.dictionary_ui.editing_snippet_idx.is_some()
+                || self.dictionary_ui.snippet_composer_open);
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
@@ -6637,15 +6884,16 @@ impl DraftrApp {
             || (self.file_import.active && !popup_open)
             || self.core.tts_speaking()
             || confirm_clear_open
-            || has_lab_overlay;
+            || has_lab_overlay
+            || dict_overlay_open;
         let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
         let any_multiline_focused = Self::is_any_multiline_focused(ctx);
-        let can_find = full_ws
-            && !self.tour_state.active
+        let can_find = !self.tour_state.active
             && !self.mic_quiz.open
             && !self.palette_open
             && !voice_modal_open
-            && matches!(self.page, Page::Insights | Page::Meetings);
+            && (self.page == Page::Dictionary
+                || (full_ws && matches!(self.page, Page::Insights | Page::Meetings)));
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let overlay_open = self.tour_state.active
@@ -6807,6 +7055,10 @@ impl DraftrApp {
                     Some(egui::Id::new(crate::ui::meetings_history::HISTORY_SEARCH_ID))
                 }
                 Page::Meetings => Some(egui::Id::new(crate::ui::meetings_history::MEETINGS_SEARCH_ID)),
+                Page::Dictionary => Some(egui::Id::new(match self.dictionary_ui.tab {
+                    ui::DictionaryTab::Dictionary => crate::ui::DICT_SEARCH_ID,
+                    ui::DictionaryTab::Snippets => crate::ui::SNIPPET_SEARCH_ID,
+                })),
                 _ => None,
             };
             if let Some(id) = target_id {
@@ -6879,6 +7131,17 @@ impl DraftrApp {
                 self.core.cancel_file_import();
                 if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
                     self.file_import = fi;
+                }
+            } else if dict_overlay_open {
+                if self.dictionary_ui.editing_entry_id.is_some() {
+                    self.dictionary_ui.editing_entry_id = None;
+                    self.dictionary_ui.edit_wrong_input.clear();
+                    self.dictionary_ui.edit_right_input.clear();
+                    self.dictionary_ui.edit_case_sensitive = false;
+                    self.dictionary_ui.error = None;
+                } else {
+                    self.dictionary_ui.clear_snippet_form();
+                    self.dictionary_ui.snippet_composer_open = false;
                 }
             }
         }
@@ -7329,6 +7592,12 @@ impl DraftrApp {
                     3.5,
                     p.accent,
                 );
+            } else if page == Page::Dictionary && !self.dictionary.suggestions.is_empty() {
+                ui.painter().circle_filled(
+                    pos2(tile_rect.right() - 6.0, tile_rect.top() + 6.0),
+                    3.5,
+                    p.amber,
+                );
             }
             if resp.has_focus() {
                 ui.painter().rect_stroke(
@@ -7401,6 +7670,12 @@ impl DraftrApp {
                     count_str,
                     FontId::proportional(10.5),
                     p.accent_fg,
+                );
+            } else if page == Page::Dictionary && !self.dictionary.suggestions.is_empty() {
+                ui.painter().circle_filled(
+                    pos2(row_rect.right() - 11.0, row_rect.center().y),
+                    4.0,
+                    p.amber,
                 );
             }
             if resp.has_focus() {
@@ -8568,6 +8843,7 @@ impl DraftrApp {
                                                                 ui,
                                                                 p,
                                                                 more_active,
+                                                                !self.dictionary.suggestions.is_empty(),
                                                                 nav.font_size,
                                                                 nav.btn_pad_x,
                                                             );
@@ -8646,6 +8922,14 @@ impl DraftrApp {
                                                 open_tasks.to_string(),
                                                 FontId::proportional(11.5),
                                                 p.accent,
+                                            );
+                                        } else if pg == Page::Dictionary
+                                            && !self.dictionary.suggestions.is_empty()
+                                        {
+                                            ui.painter().circle_filled(
+                                                pos2(r.right() - 12.0, r.center().y),
+                                                3.5,
+                                                p.amber,
                                             );
                                         }
                                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -8989,6 +9273,7 @@ impl DraftrApp {
                                     short,
                                     ui::widgets::page_icon(pg),
                                     active,
+                                    false,
                                 );
                                 self.tour_registry.track(pg.tour_target_id(), &resp);
                                 if resp.clicked() {
@@ -9005,6 +9290,7 @@ impl DraftrApp {
                                 "More",
                                 ui::widgets::Icon::More,
                                 more_active,
+                                !self.dictionary.suggestions.is_empty(),
                             );
                             if more_resp.clicked() {
                                 self.compact_more_open = !self.compact_more_open;
@@ -9100,6 +9386,14 @@ impl DraftrApp {
                                                 FontId::proportional(11.5),
                                                 p.accent,
                                             );
+                                        } else if pg == Page::Dictionary
+                                            && !self.dictionary.suggestions.is_empty()
+                                        {
+                                            ui.painter().circle_filled(
+                                                pos2(r.right() - 12.0, r.center().y),
+                                                3.5,
+                                                p.amber,
+                                            );
                                         }
                                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                             self.compact_more_open = false;
@@ -9112,6 +9406,12 @@ impl DraftrApp {
 
                 self.render_central(ctx, p, 480.0, Margin::symmetric(14, 14), &mut actions);
             }
+        }
+        if self.tour_registry.take_just_revealed()
+            && !self.lantern_animation
+            && self.tour_state.active
+        {
+            ctx.request_repaint();
         }
         actions
     }
@@ -9688,6 +9988,7 @@ impl DraftrApp {
             cmds.push(("Go", "Rewrite text (Transforms)".into(), PCmd::Go(Page::Transforms)));
         }
         cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
+        cmds.push(("Go", "Voice Snippets (Dictionary)".into(), PCmd::GoDictionaryTab(ui::DictionaryTab::Snippets)));
         if !dict_only {
             cmds.push(("Go", "Writing preferences (samples, formatting, cleanup)".into(), PCmd::Go(Page::Style)));
         }
@@ -9953,6 +10254,9 @@ impl DraftrApp {
                 PCmd::Go(pg) => self.switch_page(pg),
                 PCmd::GoInsightsTab(tab) => {
                     self.handle_actions(ctx, vec![UiAction::GoInsightsTab(tab)]);
+                }
+                PCmd::GoDictionaryTab(tab) => {
+                    self.handle_actions(ctx, vec![UiAction::GoDictionaryTab(tab)]);
                 }
                 PCmd::SettingsSection(sec) => {
                     self.handle_actions(ctx, vec![UiAction::OpenSettingsSection(sec)]);
@@ -10633,46 +10937,50 @@ impl DraftrApp {
         let Some(dir) = self.ui_check.clone() else { return };
         // Covers every page, Sidebar expanded & collapsed, Desk, Compact 480x760,
         // SettingsSection::Integrations, Spotlight tour overlay, and Dictation Only mode.
-        let steps: &[(Page, SettingsSection, ThemeId, LayoutId, bool, bool, bool)] = &[
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false, false),
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true, false),
-            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false, false),
-            (Page::Lab, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Compact, false, false, false),
-            (Page::Meetings, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk, false, false, false),
-            (Page::Scratchpad, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Sidebar, false, false, false),
-            (Page::Tasks, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Sidebar, false, false, false),
-            (Page::Insights, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk, false, false, false),
-            (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Sidebar, false, false, false),
-            (Page::Transforms, SettingsSection::General, ThemeId::Nordic, LayoutId::Compact, false, false, false),
-            (Page::Dictionary, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false, false),
-            (Page::Style, SettingsSection::VoiceAi, ThemeId::Blossom, LayoutId::Compact, false, false, false),
-            (Page::Help, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false, false),
-            (Page::Settings, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, false),
-            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false, false),
-            (Page::Dictionary, SettingsSection::General, ThemeId::Plum, LayoutId::Desk, false, false, false),
-            (Page::Settings, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, false),
-            (Page::Settings, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false, false),
-            (Page::Settings, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false, false),
-            (Page::Settings, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false, false),
+        let steps: &[(Page, ui::DictionaryTab, SettingsSection, ThemeId, LayoutId, bool, bool, bool)] = &[
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false, false),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true, false),
+            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false, false),
+            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Compact, false, false, false),
+            (Page::Meetings, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::CadSlate, LayoutId::Desk, false, false, false),
+            (Page::Scratchpad, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Sidebar, false, false, false),
+            (Page::Tasks, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::VellumGraph, LayoutId::Sidebar, false, false, false),
+            (Page::Insights, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Desk, false, false, false),
+            (Page::Transforms, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::Nordic, LayoutId::Sidebar, false, false, false),
+            (Page::Transforms, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::Nordic, LayoutId::Compact, false, false, false),
+            (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false, false),
+            (Page::Dictionary, ui::DictionaryTab::Snippets, SettingsSection::General, ThemeId::Ocean, LayoutId::Sidebar, false, false, false),
+            (Page::Style, ui::DictionaryTab::Dictionary, SettingsSection::VoiceAi, ThemeId::Blossom, LayoutId::Compact, false, false, false),
+            (Page::Help, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::Mist, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false, false),
+            (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::Plum, LayoutId::Desk, false, false, false),
+            (Page::Dictionary, ui::DictionaryTab::Snippets, SettingsSection::General, ThemeId::Plum, LayoutId::Compact, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false, false),
             // Dictation Only at standard width (Desk 920x720)
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
-            (Page::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
-            (Page::Settings, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Desk, false, false, true),
-            (Page::Settings, SettingsSection::VoiceAi, ThemeId::CadSlate, LayoutId::Desk, false, false, true),
-            (Page::Settings, SettingsSection::Appearance, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, true),
-            (Page::Settings, SettingsSection::System, ThemeId::VellumGraph, LayoutId::Desk, false, false, true),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
+            (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Desk, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::VoiceAi, ThemeId::CadSlate, LayoutId::Desk, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::GraphiteDesk, LayoutId::Desk, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::VellumGraph, LayoutId::Desk, false, false, true),
             // Dictation Only at Compact 480x760 width
-            (Page::Dictate, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Compact, false, false, true),
-            (Page::Dictionary, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Compact, false, false, true),
-            (Page::Settings, SettingsSection::General, ThemeId::HighContrast, LayoutId::Compact, false, false, true),
-            (Page::Settings, SettingsSection::VoiceAi, ThemeId::Paper, LayoutId::Compact, false, false, true),
-            (Page::Settings, SettingsSection::Appearance, ThemeId::Midnight, LayoutId::Compact, false, false, true),
-            (Page::Settings, SettingsSection::System, ThemeId::Sage, LayoutId::Compact, false, false, true),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Compact, false, false, true),
+            (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Compact, false, false, true),
+            (Page::Dictionary, ui::DictionaryTab::Snippets, SettingsSection::General, ThemeId::WarmCharcoal, LayoutId::Compact, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::HighContrast, LayoutId::Compact, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::VoiceAi, ThemeId::Paper, LayoutId::Compact, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::Midnight, LayoutId::Compact, false, false, true),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::Sage, LayoutId::Compact, false, false, true),
         ];
         ctx.request_repaint();
         if self.ui_check_step_idx < steps.len() {
-            let (pg, sec, th, lay, collapsed, tour_on, dict_only) = steps[self.ui_check_step_idx];
+            let (pg, dict_tab, sec, th, lay, collapsed, tour_on, dict_only) = steps[self.ui_check_step_idx];
             self.page = if pg == Page::Style { Page::Settings } else { pg };
+            self.dictionary_ui.tab = dict_tab;
             self.settings_ui.section = sec;
             self.settings_ui.style_ui.fine_tune_open = pg == Page::Style;
             self.settings.theme = th;
@@ -10690,8 +10998,9 @@ impl DraftrApp {
         let report = json!({
             "passed": true,
             "mode": "pure-rust-egui",
-            "checks": steps.iter().map(|(pg, sec, th, lay, collapsed, tour_on, dict_only)| json!({
+            "checks": steps.iter().map(|(pg, dict_tab, sec, th, lay, collapsed, tour_on, dict_only)| json!({
                 "page": pg.label(),
+                "dictionary_tab": dict_tab.label(),
                 "section": sec.label(),
                 "theme": th.label(),
                 "layout": lay.label(),
@@ -11271,6 +11580,7 @@ fn desk_more_pill(
     ui: &mut Ui,
     p: &Palette,
     active: bool,
+    pending_dot: bool,
     font_size: f32,
     pad_x: f32,
 ) -> egui::Response {
@@ -11312,6 +11622,13 @@ fn desk_more_pill(
         vec2(12.0, 12.0),
     );
     ui::widgets::draw_icon(ui.painter(), chev_r, ui::widgets::Icon::ChevronDown, col);
+    if pending_dot {
+        ui.painter().circle_filled(
+            pos2(rect.right() - 5.5, rect.top() + 5.5),
+            3.5,
+            p.amber,
+        );
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -11322,6 +11639,7 @@ fn compact_dock_tile(
     short: &str,
     icon: ui::widgets::Icon,
     active: bool,
+    pending_dot: bool,
 ) -> egui::Response {
     let (btn_rect, resp) = ui.allocate_exact_size(vec2(col_w, 46.0), Sense::click());
     let tile_rect = btn_rect.shrink2(vec2(2.0, 2.0));
@@ -11359,6 +11677,13 @@ fn compact_dock_tile(
         vec2(16.0, 16.0),
     );
     ui::widgets::draw_icon(painter, icon_rect, icon, col);
+    if pending_dot {
+        painter.circle_filled(
+            pos2(icon_rect.right() + 4.0, icon_rect.top() + 2.0),
+            3.5,
+            p.amber,
+        );
+    }
     painter.text(
         pos2(btn_rect.center().x, btn_rect.bottom() - 10.0),
         Align2::CENTER_CENTER,
@@ -15235,7 +15560,7 @@ mod close_policy_tests {
                     "--page style" | "pending link" => {
                         let page = Page::from_key("style").unwrap();
                         app.page = page;
-                        app.apply_launch_navigation(Some(page), None);
+                        app.apply_launch_navigation(Some(page), None, None);
                         if entry == "pending link" {
                             app.handle_deeplink_target(parse_deeplink(style_link).unwrap());
                         }
@@ -18507,6 +18832,614 @@ mod close_policy_tests {
         assert_eq!(app.settings.snippets[0].use_count, 1);
         assert_eq!(app.saved.snippets[0].use_count, 1);
         assert!(app.insights_dirty);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn nav_places_dictionary_in_sidebar_desk_more_compact_more_and_ctrl_k_with_pending_dot() {
+        use eframe::egui::{self, vec2, Pos2, Rect};
+
+        fn count_amber_dots(shape: &egui::Shape, amber: egui::Color32) -> usize {
+            match shape {
+                egui::Shape::Circle(c) if c.fill == amber && c.radius >= 3.0 => 1,
+                egui::Shape::Vec(v) => v.iter().map(|s| count_amber_dots(s, amber)).sum(),
+                _ => 0,
+            }
+        }
+
+        assert_eq!(
+            super::Page::WORKSPACE_GROUP,
+            [
+                super::Page::Dictate,
+                super::Page::Lab,
+                super::Page::Meetings,
+                super::Page::Scratchpad,
+                super::Page::Tasks,
+                super::Page::Insights,
+                super::Page::Dictionary,
+            ]
+        );
+        assert_eq!(
+            super::Page::DESK_MORE,
+            [
+                super::Page::Scratchpad,
+                super::Page::Tasks,
+                super::Page::Dictionary,
+                super::Page::Help,
+            ]
+        );
+        assert_eq!(
+            super::Page::COMPACT_MORE,
+            [
+                super::Page::Scratchpad,
+                super::Page::Tasks,
+                super::Page::Dictionary,
+                super::Page::Settings,
+                super::Page::Help,
+            ]
+        );
+
+        let path = test_profile("nav-dict-pending-dot");
+        let mut app = make_test_app(&path);
+        for dict_only in [false, true] {
+            app.settings.dictation_only = dict_only;
+            let cmds = app.build_palette_commands();
+            assert!(
+                cmds.iter().any(|(_, label, c)| {
+                    label == "Dictionary & Snippets"
+                        && matches!(c, super::PCmd::Go(super::Page::Dictionary))
+                }),
+                "Missing Dictionary & Snippets command (dict_only={dict_only})"
+            );
+            assert!(
+                cmds.iter().any(|(_, label, c)| {
+                    label == "Voice Snippets (Dictionary)"
+                        && matches!(
+                            c,
+                            super::PCmd::GoDictionaryTab(crate::ui::DictionaryTab::Snippets)
+                        )
+                }),
+                "Missing Voice Snippets (Dictionary) command (dict_only={dict_only})"
+            );
+        }
+        app.settings.dictation_only = false;
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        app.run_palette_cmd(&ctx, super::PCmd::GoDictionaryTab(crate::ui::DictionaryTab::Snippets));
+        assert_eq!(app.page, super::Page::Dictionary);
+        assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+
+        let p = app.settings.theme.palette();
+        app.page = super::Page::Dictate;
+
+        let mut sim_time = 1.0_f64;
+        let mut render_dots = |app: &mut super::DraftrApp, layout: crate::theme::LayoutId, size: egui::Vec2, collapsed: bool, desk_more: bool, compact_more: bool| -> usize {
+            app.settings.layout = layout;
+            app.settings.sidebar_collapsed = collapsed;
+            app.desk_more_open = desk_more;
+            app.compact_more_open = compact_more;
+            let mut last_count = 0;
+            for _ in 0..2 {
+                sim_time += 1.0;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(sim_time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.render_shell(ctx, &p);
+                    },
+                );
+                last_count = out
+                    .shapes
+                    .iter()
+                    .map(|c| count_amber_dots(&c.shape, p.amber))
+                    .sum();
+            }
+            last_count
+        };
+
+        // Without suggestions: baseline amber dot counts
+        let base_sidebar = render_dots(&mut app, crate::theme::LayoutId::Sidebar, vec2(920.0, 720.0), false, false, false);
+        let base_sidebar_col = render_dots(&mut app, crate::theme::LayoutId::Sidebar, vec2(920.0, 720.0), true, false, false);
+        let base_desk = render_dots(&mut app, crate::theme::LayoutId::Desk, vec2(920.0, 720.0), false, true, false);
+        let base_compact = render_dots(&mut app, crate::theme::LayoutId::Compact, vec2(480.0, 760.0), false, false, true);
+
+        // Add one pending Auto-Learn suggestion
+        app.dictionary.record_suggestion("k8s", "Kubernetes", "Slack", 1_700_000_000);
+        let with_sidebar = render_dots(&mut app, crate::theme::LayoutId::Sidebar, vec2(920.0, 720.0), false, false, false);
+        let with_sidebar_col = render_dots(&mut app, crate::theme::LayoutId::Sidebar, vec2(920.0, 720.0), true, false, false);
+        let with_desk = render_dots(&mut app, crate::theme::LayoutId::Desk, vec2(920.0, 720.0), false, true, false);
+        let with_compact = render_dots(&mut app, crate::theme::LayoutId::Compact, vec2(480.0, 760.0), false, false, true);
+
+        assert_eq!(with_sidebar, base_sidebar + 1, "Expanded Sidebar must show +1 pending dot");
+        assert_eq!(with_sidebar_col, base_sidebar_col + 1, "Collapsed Sidebar must show +1 pending dot");
+        assert_eq!(with_desk, base_desk + 2, "Desk More pill + Desk More Dictionary row must show +2 pending dots");
+        assert_eq!(with_compact, base_compact + 2, "Compact More tile + Compact More Dictionary row must show +2 pending dots");
+
+        // Verify amber dot meets WCAG >= 3.0 UI contrast on nav and surface across all 18 themes.
+        for th in crate::theme::ThemeId::ALL {
+            let tp = th.palette();
+            assert!(
+                crate::theme::contrast_ratio(tp.amber, tp.nav) >= 3.0,
+                "{}: amber dot vs nav contrast < 3.0",
+                th.label()
+            );
+            assert!(
+                crate::theme::contrast_ratio(tp.amber, tp.surface) >= 3.0,
+                "{}: amber dot vs surface contrast < 3.0",
+                th.label()
+            );
+        }
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn ctrl_f_and_esc_work_on_dictionary_page() {
+        use eframe::egui::{self, vec2, Event, Key, Modifiers, Pos2, Rect};
+
+        let path = test_profile("dict-ctrl-f-esc");
+        let mut app = make_test_app(&path);
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = app.settings.theme.palette();
+
+        // Ensure search boxes render so egui registers their IDs.
+        app.dictionary.add_entry("teh", "the", false, crate::dictionary::DictSource::Manual).unwrap();
+        crate::snippets::add_snippet(
+            &mut app.settings.snippets,
+            "my sig",
+            "Best, Alex",
+            "",
+            crate::snippets::SnippetFormat::Plain,
+        )
+        .unwrap();
+
+        for dict_only in [false, true] {
+            app.settings.dictation_only = dict_only;
+            app.page = super::Page::Dictionary;
+
+            // Dictionary tab -> Ctrl+F focuses DICT_SEARCH_ID
+            app.dictionary_ui.tab = crate::ui::DictionaryTab::Dictionary;
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(crate::ui::DICT_SEARCH_ID)));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                    events: vec![Event::Key {
+                        key: Key::F,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            assert!(
+                ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::DICT_SEARCH_ID))),
+                "Ctrl+F must focus DICT_SEARCH_ID (dict_only={dict_only})"
+            );
+
+            // Snippets tab -> Ctrl+F focuses SNIPPET_SEARCH_ID
+            app.dictionary_ui.tab = crate::ui::DictionaryTab::Snippets;
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(crate::ui::SNIPPET_SEARCH_ID)));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                    events: vec![Event::Key {
+                        key: Key::F,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            assert!(
+                ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::SNIPPET_SEARCH_ID))),
+                "Ctrl+F must focus SNIPPET_SEARCH_ID (dict_only={dict_only})"
+            );
+
+            // Esc cancels inline dictionary edit
+            app.dictionary_ui.editing_entry_id = Some(1);
+            app.dictionary_ui.edit_wrong_input = "w".into();
+            app.dictionary_ui.edit_right_input = "r".into();
+            app.dictionary_ui.error = Some("err".into());
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.shortcuts(ctx),
+            );
+            assert_eq!(app.dictionary_ui.editing_entry_id, None);
+            assert!(app.dictionary_ui.edit_wrong_input.is_empty());
+            assert!(app.dictionary_ui.edit_right_input.is_empty());
+            assert!(app.dictionary_ui.error.is_none());
+
+            // Esc closes snippet composer & clears edit form
+            app.dictionary_ui.snippet_composer_open = true;
+            app.dictionary_ui.editing_snippet_idx = Some(0);
+            app.dictionary_ui.snippet_trigger = "t".into();
+            app.dictionary_ui.snippet_expansion = "exp".into();
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.shortcuts(ctx),
+            );
+            assert!(!app.dictionary_ui.snippet_composer_open);
+            assert_eq!(app.dictionary_ui.editing_snippet_idx, None);
+            assert!(app.dictionary_ui.snippet_trigger.is_empty());
+            assert!(app.dictionary_ui.snippet_expansion.is_empty());
+        }
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn deeplink_snippets_and_dict_routes_open_dictionary_tabs() {
+        let path = test_profile("deeplink-dict-snippets");
+        let mut app = make_test_app(&path);
+
+        for dict_only in [false, true] {
+            app.settings.dictation_only = dict_only;
+            app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page("snippets".into()));
+            assert_eq!(app.page, super::Page::Dictionary);
+            assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+
+            app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Page("dict".into()));
+            assert_eq!(app.page, super::Page::Dictionary);
+            assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Dictionary);
+
+            app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Settings("snippets".into()));
+            assert_eq!(app.page, super::Page::Dictionary);
+            assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+
+            // Launch CLI `--page snippets` & `--page dict` routing via Page::from_key_with_tabs + apply_launch_navigation.
+            let (pg_s, _, tab_s) = super::Page::from_key_with_tabs("snippets").unwrap();
+            app.page = pg_s;
+            app.apply_launch_navigation(Some(pg_s), tab_s, None);
+            assert_eq!(app.page, super::Page::Dictionary);
+            assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
+
+            let (pg_d, _, tab_d) = super::Page::from_key_with_tabs("dict").unwrap();
+            app.page = pg_d;
+            app.apply_launch_navigation(Some(pg_d), tab_d, None);
+            assert_eq!(app.page, super::Page::Dictionary);
+            assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Dictionary);
+        }
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn home_vocab_suggestions_exclude_comma_dictionary_entries() {
+        let path = test_profile("home-vocab-comma-exclude");
+        let mut app = make_test_app(&path);
+        app.history = vec![
+            crate::storage::HistoryEntry {
+                when: "2026-12-01 10:00".into(),
+                unix: 1_733_047_200,
+                raw: "We met Acme twice and checked Zephyr.".into(),
+                cleaned: "We met Acme twice and checked Zephyr.".into(),
+                kind: "dictation".into(),
+                ..Default::default()
+            },
+            crate::storage::HistoryEntry {
+                when: "2026-12-01 10:05".into(),
+                unix: 1_733_047_500,
+                raw: "Send updates to Acme and Zephyr.".into(),
+                cleaned: "Send updates to Acme and Zephyr.".into(),
+                kind: "dictation".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Multi-clause dictionary entry omitted from settings.vocab by to_vocab_csv_clamped.
+        app.dictionary
+            .add_entry("", "Acme, Inc", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+        app.sync_vocab_from_dictionary(false);
+        assert!(!app.settings.vocab.contains("Acme"));
+
+        let suggestions = app.vocab_suggestions_cached().to_vec();
+        assert!(
+            !suggestions.iter().any(|s| s.eq_ignore_ascii_case("Acme")),
+            "Comma dictionary entry clause 'Acme' must be excluded from suggestions: {suggestions:?}"
+        );
+        assert!(
+            suggestions.iter().any(|s| s.eq_ignore_ascii_case("Zephyr")),
+            "Unlisted proper noun 'Zephyr' should still be suggested: {suggestions:?}"
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn reduced_motion_tour_reveal_requests_one_extra_repaint() {
+        use eframe::egui::{self, vec2, Pos2, Rect, ViewportId};
+
+        let path = test_profile("reduced-motion-reveal-repaint");
+        let mut app = make_test_app(&path);
+        app.lantern_animation = false;
+        let _ = app.tour_state.start_guided();
+        app.page = super::Page::Dictionary;
+        app.tour_registry.request_reveal("dictionary.add");
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = app.settings.theme.palette();
+
+        // Warm up initial egui layout frames with advancing simulation time before requesting reveal.
+        let mut sim_time = 1.0_f64;
+        let mut last_warmup_delay = std::time::Duration::ZERO;
+        for _ in 0..4 {
+            sim_time += 1.0;
+            app.tour_registry.begin_frame();
+            let out_w = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                    time: Some(sim_time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            last_warmup_delay = out_w
+                .viewport_output
+                .get(&ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::ZERO);
+        }
+        assert_ne!(
+            last_warmup_delay,
+            std::time::Duration::ZERO,
+            "Warmup frames must settle before testing reduced-motion reveal"
+        );
+
+        // Request reveal now that layout has settled.
+        app.tour_registry.request_reveal("dictionary.add");
+
+        // Frame 1: track_rect reveals target -> take_just_revealed schedules 1 immediate repaint.
+        sim_time += 1.0;
+        app.tour_registry.begin_frame();
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                time: Some(sim_time),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        let delay1 = out1
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert_eq!(
+            delay1,
+            std::time::Duration::ZERO,
+            "Frame after reduced-motion reveal must request 1 immediate repaint"
+        );
+        assert!(!app.tour_registry.take_just_revealed());
+
+        // Frame 2 & 3: just_revealed was consumed -> tour settles without a continuous zero-delay repaint loop.
+        let mut settled_delay = std::time::Duration::ZERO;
+        for _ in 0..2 {
+            sim_time += 1.0;
+            app.tour_registry.begin_frame();
+            let out_next = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
+                    time: Some(sim_time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            settled_delay = out_next
+                .viewport_output
+                .get(&ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX);
+        }
+        assert_ne!(
+            settled_delay,
+            std::time::Duration::ZERO,
+            "Reduced-motion tour reveal must settle without a continuous zero-delay repaint loop"
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn dictionary_actions_edit_undo_toggle_enabled_and_accept_error_sync_cleanly() {
+        let path = test_profile("dict-actions-undo-sync");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        // Add entry -> updates vocab_dismissed & insights_ui.vocab_undo/reviewed
+        app.settings.vocab_dismissed = vec!["Kubernetes".into(), "OtherTerm".into()];
+        app.insights_ui.vocab_session_reviewed = 3;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::DictAddEntry {
+                wrong: "k8s".into(),
+                right: "Kubernetes".into(),
+                case_sensitive: false,
+            }],
+        );
+        assert_eq!(app.dictionary.entries.len(), 1);
+        let entry_id = app.dictionary.entries[0].id;
+        assert!(!app.settings.vocab_dismissed.iter().any(|w| w.eq_ignore_ascii_case("Kubernetes")));
+        assert!(app.settings.vocab_dismissed.iter().any(|w| w == "OtherTerm"));
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+
+        // Update entry inline -> clears dict form & updates entry
+        app.dictionary_ui.editing_entry_id = Some(entry_id);
+        app.dictionary_ui.edit_wrong_input = "k8s".into();
+        app.dictionary_ui.edit_right_input = "K8sCluster".into();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::DictUpdateEntry {
+                id: entry_id,
+                wrong: "k8s".into(),
+                right: "K8sCluster".into(),
+                case_sensitive: true,
+            }],
+        );
+        assert_eq!(app.dictionary.entries[0].right, "K8sCluster");
+        assert!(app.dictionary.entries[0].case_sensitive);
+        assert_eq!(app.dictionary_ui.editing_entry_id, None);
+        assert!(app.dictionary_ui.edit_wrong_input.is_empty());
+
+        // Remove entry + Undo restores full metadata
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DictRemoveEntry(entry_id)]);
+        assert!(app.dictionary.entries.is_empty());
+        assert!(matches!(
+            app.dictionary_ui.last_removed,
+            Some(crate::ui::DictionaryUndoRecord::RemovedEntry(_))
+        ));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.dictionary.entries.len(), 1);
+        assert_eq!(app.dictionary.entries[0].id, entry_id);
+        assert_eq!(app.dictionary.entries[0].right, "K8sCluster");
+        assert!(app.dictionary.entries[0].case_sensitive);
+        assert!(app.dictionary_ui.last_removed.is_none());
+
+        // Pending suggestion dismiss + undo + accept error surfacing
+        app.dictionary.record_suggestion("wisper", "Whisper", "Slack", 1_700_000_000);
+        let sugg_id = app.dictionary.suggestions[0].id;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DictDismissSuggestion(sugg_id)]);
+        assert!(app.dictionary.suggestions.is_empty());
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.dictionary.suggestions.len(), 1);
+
+        // Accepting a missing suggestion surfaces error on dictionary_ui.error & toast
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DictAcceptSuggestion(999_999)]);
+        assert!(app.dictionary_ui.error.is_some());
+        assert!(app.toast.is_some());
+
+        // SetSnippetEnabled toggles enabled ONLY without altering editing_snippet_idx or form fields
+        crate::snippets::add_snippet(
+            &mut app.settings.snippets,
+            "s1",
+            "First",
+            "",
+            crate::snippets::SnippetFormat::Plain,
+        )
+        .unwrap();
+        crate::snippets::add_snippet(
+            &mut app.settings.snippets,
+            "s2",
+            "Second",
+            "",
+            crate::snippets::SnippetFormat::Plain,
+        )
+        .unwrap();
+        app.dictionary_ui.editing_snippet_idx = Some(1);
+        app.dictionary_ui.snippet_trigger = "edited".into();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetSnippetEnabled {
+                index: 0,
+                enabled: false,
+            }],
+        );
+        assert!(!app.settings.snippets[0].enabled);
+        assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(1));
+        assert_eq!(app.dictionary_ui.snippet_trigger, "edited");
+
+        // Deleting snippet 0 shifts editing_snippet_idx 1 -> 0 and stores RemovedSnippet; Undo shifts 0 -> 1
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DeleteSnippet(0)]);
+        assert_eq!(app.settings.snippets.len(), 1);
+        assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(0));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.settings.snippets.len(), 2);
+        assert_eq!(app.settings.snippets[0].trigger, "s1");
+        assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(1));
 
         remove_test_profile(&path);
     }
