@@ -8091,6 +8091,44 @@ mod offline_flow {
         assert_eq!(crate::formatting::keep_repaired_question_marks(input, input.into()).unwrap(), input);
     }
 
+    #[test]
+    fn tighten_pipeline_bypasses_stale_preclean_on_dangling_pause_and_accepts_false_start_cleanup() {
+        let raw = "Great job. Was there anything else on? My brain in any out of anything we brainstormed or settled on features that we just haven't worked on yet ??";
+        let expected = "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?";
+        let settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Tighten,
+            ..Settings::default()
+        };
+        let mut clean_called = false;
+        let outcome = run_dictation_pipeline(
+            &settings,
+            raw,
+            crate::app_tone::TonePreset::Technical,
+            None,
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some((raw.to_owned(), String::new())),
+            |input, _, _| {
+                clean_called = true;
+                assert_eq!(input, raw);
+                Ok(expected.into())
+            },
+            |_, _, _| panic!("no transform"),
+        );
+        assert!(clean_called, "dangling pause split must bypass precleaned cache and pass full transcript");
+        let PipelineOutcome::Deliver { cleaned, note, .. } = outcome else {
+            panic!("expected dictation delivery");
+        };
+        assert_eq!(cleaned, expected);
+        assert!(note.is_empty(), "unexpected note: {note}");
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires local Parakeet and generated WAV samples for both pause cases"]

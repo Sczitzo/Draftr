@@ -52,6 +52,9 @@ static DANGLING_PAUSE_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
 static POSSIBLE_PERIOD_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\.[ \t]+(?:a|an|the|about|at|for|from|in|of|on|to|with|without|what|that|whether|if|because|before|after|until|unless|while)[ \t]+\S").unwrap()
 });
+static POSSIBLE_DANGLING_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(on|in|to|for|of|with|from|about|into|at|the|an|my|our|your|their|and|or|but)([.?])[ \t]+\S").unwrap()
+});
 static SCRATCH_CMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?P<sep>(?:\s*[,;—]\s*|\s+--?\s+|\s*[.!?]+\s+|\s+))(?P<cmd>scratch\s+that|delete\s+that)\b(?P<after>[ \t]*(?:[.!?]+|[,;])?[ \t]*)",
@@ -74,10 +77,80 @@ pub(crate) fn join_dangling_pause_phrase(text: &str) -> Option<String> {
     Some(format!("{left} {}{mark}", phrase.to_ascii_lowercase()))
 }
 
-pub(crate) fn has_possible_period_pause(text: &str) -> bool {
-    !text.contains(['\r', '\n']) && POSSIBLE_PERIOD_PAUSE.find_iter(text).any(|split| {
-        pause_period_body(text, split.start(), split.end()).is_some()
+fn is_dangling_pause_match(text: &str, word: &str, punct_start: usize, full_end: usize) -> bool {
+    let Some(left) = pause_period_body(text, punct_start, full_end) else {
+        return false;
+    };
+    let w = word.to_ascii_lowercase();
+    if matches!(
+        w.as_str(),
+        "of" | "with" | "into" | "the" | "an" | "my" | "our" | "your" | "their" | "and" | "or"
+            | "but"
+    ) {
+        return true;
+    }
+    if matches!(w.as_str(), "on" | "in") && !text[punct_start..].starts_with('?') {
+        return false;
+    }
+    let left_sentence = &left[find_sentence_start(left, left.len())..];
+    let left_words: Vec<&str> = WORD.find_iter(left_sentence).map(|m| m.as_str()).collect();
+    if left_words.len() < 3 {
+        return false;
+    }
+    if left_words.iter().take(2).any(|tok| {
+        matches!(
+            tok.to_ascii_lowercase().replace('’', "'").as_str(),
+            "what"
+                | "what's"
+                | "who"
+                | "who's"
+                | "whom"
+                | "whose"
+                | "where"
+                | "where's"
+                | "which"
+                | "how"
+                | "how's"
+        )
+    }) {
+        return false;
+    }
+    if w == "in"
+        && left_words[left_words.len() - 2]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
+fn has_dangling_pause_before(text: &str, pos: usize) -> bool {
+    POSSIBLE_DANGLING_PAUSE.captures_iter(text).any(|caps| {
+        let (Some(full), Some(word), Some(punct)) = (caps.get(0), caps.get(1), caps.get(2)) else {
+            return false;
+        };
+        punct.end() <= pos
+            && pos < full.end()
+            && is_dangling_pause_match(text, word.as_str(), punct.start(), full.end())
     })
+}
+
+pub(crate) fn has_possible_period_pause(text: &str) -> bool {
+    if text.contains(['\r', '\n']) {
+        return false;
+    }
+    POSSIBLE_PERIOD_PAUSE
+        .find_iter(text)
+        .any(|split| pause_period_body(text, split.start(), split.end()).is_some())
+        || POSSIBLE_DANGLING_PAUSE.captures_iter(text).any(|caps| {
+            let (Some(full), Some(word), Some(punct)) = (caps.get(0), caps.get(1), caps.get(2))
+            else {
+                return false;
+            };
+            is_dangling_pause_match(text, word.as_str(), punct.start(), full.end())
+        })
 }
 
 pub(crate) fn keeps_short_followup(input: &str, output: &str) -> bool {
@@ -2248,6 +2321,372 @@ fn tighten_preserves_negations(
     })
 }
 
+fn is_tighten_grammar_glue(w: &str, allow_repositioned_any: bool) -> bool {
+    match w {
+        "a" | "an" | "the" | "of" | "which" => true,
+        "any" => allow_repositioned_any,
+        _ => false,
+    }
+}
+
+fn align_tighten_with_glue(
+    before_exp: &[String],
+    after_exp: &[String],
+    max_glue: usize,
+) -> Option<Vec<bool>> {
+    #[derive(Clone, Copy)]
+    enum Step {
+        Unset,
+        Match {
+            prev_ai: usize,
+            prev_g: usize,
+            b_start: usize,
+            b_len: usize,
+        },
+        Glue {
+            prev_ai: usize,
+            prev_g: usize,
+        },
+    }
+
+    let n = after_exp.len();
+    let m = before_exp.len();
+    if n == 0 || m == 0 {
+        return None;
+    }
+
+    let allow_repositioned_any = before_exp.iter().filter(|b| b.as_str() == "any").count()
+        >= after_exp.iter().filter(|a| a.as_str() == "any").count();
+
+    let cols = max_glue + 1;
+    let mut dp = vec![usize::MAX; (n + 1) * cols];
+    let mut prev = vec![Step::Unset; (n + 1) * cols];
+    dp[0] = 0;
+
+    for ai in 0..n {
+        for g in 0..=max_glue {
+            let bi = dp[ai * cols + g];
+            if bi == usize::MAX {
+                continue;
+            }
+            if let Some(rel) = before_exp[bi..].iter().position(|b| *b == after_exp[ai]) {
+                let j = bi + rel;
+                let idx = (ai + 1) * cols + g;
+                if j + 1 < dp[idx] {
+                    dp[idx] = j + 1;
+                    prev[idx] = Step::Match {
+                        prev_ai: ai,
+                        prev_g: g,
+                        b_start: j,
+                        b_len: 1,
+                    };
+                }
+            }
+            if bi + 1 < m {
+                if let Some(rel) = before_exp[bi..]
+                    .windows(2)
+                    .position(|pair| matches_compound_pair(&after_exp[ai], &pair[0], &pair[1]))
+                {
+                    let j = bi + rel;
+                    let idx = (ai + 1) * cols + g;
+                    if j + 2 < dp[idx] {
+                        dp[idx] = j + 2;
+                        prev[idx] = Step::Match {
+                            prev_ai: ai,
+                            prev_g: g,
+                            b_start: j,
+                            b_len: 2,
+                        };
+                    }
+                }
+            }
+            if ai + 1 < n {
+                if let Some(rel) = before_exp[bi..]
+                    .iter()
+                    .position(|b| matches_compound_pair(b, &after_exp[ai], &after_exp[ai + 1]))
+                {
+                    let j = bi + rel;
+                    let idx = (ai + 2) * cols + g;
+                    if j + 1 < dp[idx] {
+                        dp[idx] = j + 1;
+                        prev[idx] = Step::Match {
+                            prev_ai: ai,
+                            prev_g: g,
+                            b_start: j,
+                            b_len: 1,
+                        };
+                    }
+                }
+            }
+            if g < max_glue
+                && before_exp.get(bi) != Some(&after_exp[ai])
+                && is_tighten_grammar_glue(&after_exp[ai], allow_repositioned_any)
+            {
+                let idx = (ai + 1) * cols + (g + 1);
+                if bi < dp[idx] {
+                    dp[idx] = bi;
+                    prev[idx] = Step::Glue {
+                        prev_ai: ai,
+                        prev_g: g,
+                    };
+                }
+            }
+        }
+    }
+
+    for start_g in 0..=max_glue {
+        if dp[n * cols + start_g] > m {
+            continue;
+        }
+        let mut kept = vec![false; m];
+        let mut glue_steps: Vec<(usize, usize)> = Vec::new();
+        let (mut cur_ai, mut cur_g) = (n, start_g);
+        let mut next_match_start: Option<usize> = None;
+        let mut valid = true;
+        while cur_ai > 0 {
+            match prev[cur_ai * cols + cur_g] {
+                Step::Match {
+                    prev_ai,
+                    prev_g,
+                    b_start,
+                    b_len,
+                } => {
+                    for offset in 0..b_len {
+                        kept[b_start + offset] = true;
+                    }
+                    next_match_start = Some(b_start);
+                    cur_ai = prev_ai;
+                    cur_g = prev_g;
+                }
+                Step::Glue { prev_ai, prev_g } => {
+                    let seam_bi = dp[prev_ai * cols + prev_g];
+                    let Some(next_b) = next_match_start else {
+                        valid = false;
+                        break;
+                    };
+                    if seam_bi != next_b {
+                        valid = false;
+                        break;
+                    }
+                    glue_steps.push((prev_ai, seam_bi));
+                    cur_ai = prev_ai;
+                    cur_g = prev_g;
+                }
+                Step::Unset => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || !kept.iter().any(|&k| k) {
+            continue;
+        }
+        let any_ok = glue_steps.into_iter().all(|(glue_ai, seam_bi)| {
+            if after_exp[glue_ai] != "any" {
+                return true;
+            }
+            seam_bi > 0
+                && (0..seam_bi).rev().any(|j| {
+                    !kept[j]
+                        && before_exp[j] == "any"
+                        && seam_bi - j <= 12
+                        && !before_exp[j + 1..seam_bi]
+                            .iter()
+                            .any(|w| is_negative_word(w))
+                })
+        });
+        if any_ok {
+            return Some(kept);
+        }
+    }
+    None
+}
+
+fn dropped_span_bounds(before_kept: &[bool], idx: usize) -> (usize, usize) {
+    let mut start = idx;
+    while start > 0 && !before_kept[start - 1] {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < before_kept.len() && !before_kept[end] {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn count_distinct_words(
+    word_starts: &[usize],
+    before_exp: &[String],
+    start: usize,
+    end: usize,
+    skip_fillers: bool,
+) -> usize {
+    let mut count = 0usize;
+    let mut last_pos = None;
+    for i in start..end {
+        if skip_fillers && is_tighten_filler(&before_exp[i]) {
+            continue;
+        }
+        let pos = word_starts[i];
+        if last_pos != Some(pos) {
+            count += 1;
+            last_pos = Some(pos);
+        }
+    }
+    count
+}
+
+fn is_roman_numeral_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "part"
+            | "chapter"
+            | "section"
+            | "phase"
+            | "step"
+            | "tier"
+            | "stage"
+            | "type"
+            | "grade"
+            | "level"
+            | "version"
+            | "act"
+            | "book"
+            | "volume"
+            | "figure"
+            | "appendix"
+    )
+}
+
+fn has_declarative_sentence_end(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    for (idx, ch) in slice.char_indices() {
+        if ch == '.' || ch == '!' {
+            if ch == '.' {
+                let prev_is_dot = idx > 0 && bytes[idx - 1] == b'.';
+                let next_is_dot = bytes.get(idx + 1) == Some(&b'.');
+                if prev_is_dot || next_is_dot {
+                    continue;
+                }
+            }
+            let after = slice[idx + 1..].trim_start_matches(['"', '\'', '”', '’', ')', ']']);
+            if after.is_empty() || after.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+                if ch == '!' {
+                    return true;
+                }
+                let before_dot = slice[..idx]
+                    .rsplit(|c: char| c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                let is_abbrev = matches!(
+                    before_dot.to_ascii_lowercase().as_str(),
+                    "dr" | "mr" | "ms" | "mrs" | "a.m" | "p.m"
+                );
+                if !is_abbrev {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn allows_stumble_retention_floor(
+    src: &str,
+    before_exp: &[String],
+    before_kept: &[bool],
+    word_starts: &[usize],
+) -> bool {
+    if word_starts.len() != before_exp.len() || before_kept.len() != before_exp.len() {
+        return false;
+    }
+    let mut has_stumble_signal = false;
+    let mut i = 0usize;
+    while i < before_kept.len() {
+        if before_kept[i] {
+            i += 1;
+            continue;
+        }
+        let gap_start = i;
+        while i < before_kept.len() && !before_kept[i] {
+            if is_vocal_filler_word(&before_exp[i])
+                || matches!(before_exp[i].as_str(), "oh" | "wait" | "hold")
+            {
+                has_stumble_signal = true;
+            }
+            i += 1;
+        }
+        let start_byte = word_starts[gap_start];
+        let end_byte = if i < word_starts.len() {
+            word_starts[i]
+        } else {
+            src.len()
+        };
+        let span = &src[start_byte..end_byte];
+        if has_declarative_sentence_end(span) {
+            return false;
+        }
+        if span.contains('—')
+            || span.contains('–')
+            || span.contains("--")
+            || span.contains("...")
+            || span.contains('…')
+            || span.contains('?')
+            || has_dangling_pause_before(src, start_byte)
+        {
+            has_stumble_signal = true;
+        }
+    }
+    has_stumble_signal
+}
+
+fn before_word_starts(src: &str, expected_len: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(expected_len);
+    for m in WORD.find_iter(src) {
+        let token = m.as_str().to_lowercase().replace('’', "'");
+        let expanded = expand_contractions(&[token]);
+        for _ in 0..expanded.len() {
+            out.push(m.start());
+        }
+    }
+    if out.len() != expected_len {
+        return Vec::new();
+    }
+    out
+}
+
+fn content_ending_preserved(
+    before_content_words: &[&String],
+    after_content_words: &[&String],
+) -> bool {
+    let (Some(b_last), Some(a_last)) = (before_content_words.last(), after_content_words.last())
+    else {
+        return false;
+    };
+    if *b_last == *a_last {
+        return true;
+    }
+    if let Some((b1, b2)) = before_content_words
+        .len()
+        .checked_sub(2)
+        .map(|i| (before_content_words[i], before_content_words[i + 1]))
+    {
+        if matches_compound_pair(a_last, b1, b2) {
+            return true;
+        }
+    }
+    if let Some((a1, a2)) = after_content_words
+        .len()
+        .checked_sub(2)
+        .map(|i| (after_content_words[i], after_content_words[i + 1]))
+    {
+        if matches_compound_pair(b_last, a1, a2) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_safe_tighten(
     raw: &str,
     formatted: &str,
@@ -2349,7 +2788,29 @@ fn is_safe_tighten(
         return false;
     }
 
-    // Preserve proper names (skipping fillers and non-content words; mid-sentence "Will"/"May" stay protected) and configured vocab.
+    // Align after_exp against before_exp early (strict subsequence, or up to 2 structural glue
+    // words when tightened by >= 2 words) so sentence-start false-start checks can inspect kept tokens.
+    let tightened_by_two_plus = after_exp.len() + 2 <= before_exp.len();
+    let before_kept: Vec<bool> =
+        if let Some(mapped) = align_subsequence_with_positions(&after_exp, &before_exp, false) {
+            mapped.into_iter().map(|slot| slot.is_some()).collect()
+        } else if tightened_by_two_plus {
+            let Some(kept) = align_tighten_with_glue(&before_exp, &after_exp, 2) else {
+                return false;
+            };
+            kept
+        } else {
+            return false;
+        };
+
+    let word_starts = if tightened_by_two_plus {
+        before_word_starts(src, before_exp.len())
+    } else {
+        Vec::new()
+    };
+
+    // Preserve proper names (skipping fillers, non-content words, and multi-word sentence-start
+    // false starts; mid-sentence "Will"/"May" stay protected) and configured vocab.
     let vocab_entries = crate::storage::vocab_words(vocabulary);
     let count = |in_words: &[String], word: &str| in_words.iter().filter(|v| *v == word).count();
     for m in NAME.find_iter(src) {
@@ -2364,9 +2825,90 @@ fn is_safe_tighten(
                 .trim()
                 .is_empty();
         if is_non_content_word(name)
+            && lower != "i"
             && (at_sent_start || (has_lowercase && !matches!(lower.as_str(), "will" | "may")))
         {
             continue;
+        }
+        if lower == "i" && tightened_by_two_plus {
+            if let Some(idx) = word_starts.iter().position(|&pos| pos == m.start()) {
+                if !before_kept[idx]
+                    && (idx == 0 || !is_roman_numeral_prefix(&before_exp[idx - 1]))
+                {
+                    let (gap_start, gap_end) = dropped_span_bounds(&before_kept, idx);
+                    let is_subordinate_opener = matches!(
+                        before_exp[gap_start].as_str(),
+                        "if" | "when"
+                            | "unless"
+                            | "until"
+                            | "before"
+                            | "after"
+                            | "while"
+                            | "because"
+                            | "since"
+                            | "although"
+                            | "though"
+                    );
+                    let next_kept_byte = if gap_end < word_starts.len() {
+                        word_starts[gap_end]
+                    } else {
+                        src.len()
+                    };
+                    let gap_slice = &src[word_starts[gap_start]..next_kept_byte];
+                    if !is_subordinate_opener
+                        && !has_declarative_sentence_end(gap_slice)
+                        && count_distinct_words(&word_starts, &before_exp, gap_start, gap_end, true)
+                            >= 3
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+        if at_sent_start
+            && has_lowercase
+            && tightened_by_two_plus
+            && !vocab_entries.iter().any(|v| v.eq_ignore_ascii_case(name))
+        {
+            if let Some(idx) = word_starts.iter().position(|&pos| pos == m.start()) {
+                if !before_kept[idx] {
+                    let (_, gap_end) = dropped_span_bounds(&before_kept, idx);
+                    let non_filler_dropped =
+                        count_distinct_words(&word_starts, &before_exp, idx, gap_end, true);
+                    if non_filler_dropped >= 2 {
+                        let next_kept_byte = if gap_end < word_starts.len() {
+                            word_starts[gap_end]
+                        } else {
+                            src.len()
+                        };
+                        let span_text = &src[m.start()..next_kept_byte];
+                        let no_sentence_end = !has_declarative_sentence_end(span_text);
+                        let has_interrupted_dash_or_ellipsis = no_sentence_end
+                            && (span_text.contains('—')
+                                || span_text.contains('–')
+                                || span_text.contains("--")
+                                || span_text.contains("...")
+                                || span_text.contains('…'));
+                        let has_rhetorical_q_opener = no_sentence_end
+                            && non_filler_dropped >= 4
+                            && span_text.contains('?')
+                            && matches!(
+                                lower.as_str(),
+                                "hold" | "hang" | "guess" | "wonder" | "check" | "look"
+                            );
+                        let has_dangling_q_or_long_restart = no_sentence_end
+                            && has_dangling_pause_before(src, m.start())
+                            && (non_filler_dropped >= 3
+                                || src[..m.start()].trim_end().ends_with('?'));
+                        if has_interrupted_dash_or_ellipsis
+                            || has_dangling_q_or_long_restart
+                            || has_rhetorical_q_opener
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         let terms = expand_contractions(&words(name));
         if terms
@@ -2392,23 +2934,29 @@ fn is_safe_tighten(
         }
     }
 
-    // Strict ordered-subsequence condensation (zero invented words, preserves order).
-    if !is_ordered_subsequence(&after_exp, &before_exp) {
-        return false;
-    }
-
-    // Compute >= 55% content-word retention after removing fillers/hedges and multi-word stutters.
+    // Compute >= 55% content-word retention (or >= 40% when >= 6 content words and the ending
+    // content thought survives) after removing fillers/hedges and multi-word stutters.
     let before_base = dedup_stutters(&strip_tighten_fillers(&before_exp));
-    let before_content = before_base
+    let before_content_words: Vec<&String> = before_base
         .iter()
         .filter(|w| is_tighten_content_word(w))
-        .count();
+        .collect();
+    let before_content = before_content_words.len();
     if before_content > 0 {
-        let after_content = after_exp
+        let after_content_words: Vec<&String> = after_exp
             .iter()
             .filter(|w| is_tighten_content_word(w))
-            .count();
-        if after_content * 100 < before_content * 55 {
+            .collect();
+        let after_content = after_content_words.len();
+        let min_retention_pct = if before_content >= 6
+            && content_ending_preserved(&before_content_words, &after_content_words)
+            && allows_stumble_retention_floor(src, &before_exp, &before_kept, &word_starts)
+        {
+            40
+        } else {
+            55
+        };
+        if after_content * 100 < before_content * min_retention_pct {
             return false;
         }
     } else if !before_base.is_empty() {
@@ -3622,6 +4170,7 @@ fn is_non_content_word(w: &str) -> bool {
             | "let's"
             | "just"
             | "only"
+            | "any"
             | "also"
             | "too"
             | "very"
@@ -3658,6 +4207,7 @@ fn is_non_content_word(w: &str) -> bool {
             | "right"
             | "yes"
             | "yeah"
+            | "oh"
             | "no"
             | "not"
             | "never"
@@ -6478,5 +7028,232 @@ mod tests {
         );
         assert_eq!(prep_excl.corrected, "Acme uses api and GitHub.");
         assert_eq!(prep_excl.fixes.dictionary, 1);
+    }
+
+    #[test]
+    fn tighten_accepts_natural_stumbles_and_false_starts_while_blocking_unsafe_edits() {
+        let ramble_raw = "Great job. Was there anything else on? My brain in any out of anything we brainstormed or settled on features that we just haven't worked on yet ??";
+
+        // 1. Accepted stumble & false-start repairs under Style::Tighten.
+        for (raw, ok) in [
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on, features that we haven't worked on yet?",
+            ),
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?",
+            ),
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on—of the features we haven't worked on yet?",
+            ),
+            (
+                "Check the—let's update the sidebar instead.",
+                "Let's update the sidebar instead.",
+            ),
+            (
+                "Great job. Was there anything else on? Brain in any out of anything we brainstormed or settled on features that we just haven't worked on yet ??",
+                "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?",
+            ),
+            (
+                "I wanted to check the settings, let's fix the login bug.",
+                "Let's fix the login bug.",
+            ),
+            (
+                "Hold on, what was the thing I was thinking about earlier? Oh yeah, update the sidebar padding.",
+                "Update the sidebar padding.",
+            ),
+            (
+                "Hold on, what was I thinking about earlier? Oh yeah, update and test the side bar.",
+                "Update and test the sidebar.",
+            ),
+            (
+                "Tell him that the, uh, the deployment is—that the release is ready for review.",
+                "Tell him that the release is ready for review.",
+            ),
+        ] {
+            assert!(
+                is_safe_for_style(raw, ok, "", Style::Tighten, &[]),
+                "expected Tighten to accept stumble/false-start repair:\nraw: {raw}\nok:  {ok}"
+            );
+        }
+
+        // 2. Style::Clean remains strictly verbatim on the same ramble.
+        assert!(!is_safe_for_style(
+            ramble_raw,
+            "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?",
+            "",
+            Style::Clean,
+            &[]
+        ));
+
+        // 3. Strict safety rejections under Style::Tighten.
+        for (raw, bad) in [
+            ("Um basically I like it.", "I like that."),
+            ("Um basically I like it.", "I like this."),
+            ("Um basically check the file.", "Check any file."),
+            ("Any question? Um basically check the file.", "Any question? Check any file."),
+            ("Um basically test A and B.", "Test A or B."),
+            (
+                "Um basically move the header above the footer right now.",
+                "Move the footer above the header.",
+            ),
+            ("Um basically Alice called Bob yesterday.", "Bob called Alice."),
+            ("Alice went to the store.", "Went to the store."),
+            ("Alice, um, went to the store.", "Went to the store."),
+            ("Alice will send the report tomorrow.", "Send the report tomorrow."),
+            ("Alice and the team went to the store.", "The team went to the store."),
+            (
+                "Alice approved the budget. Also we will ship the release tomorrow.",
+                "We will ship the release tomorrow.",
+            ),
+            (
+                "Alice went to the store and also bought some milk.",
+                "Went to the store and bought milk.",
+            ),
+            (
+                "Send the email from Alice to Bob right now please.",
+                "Send the email to Alice from Bob.",
+            ),
+            (
+                "Move the data to prod from staging right now please.",
+                "Move the data from prod to staging.",
+            ),
+            (
+                "The old server was down, so please check the new server.",
+                "The old server is down, check the new server.",
+            ),
+            (
+                "It won't ship unless it is ready, check it now.",
+                "It won't be ready, check it.",
+            ),
+            (
+                "That was weird, um basically I really like it.",
+                "That was weird, I like that.",
+            ),
+            (
+                "Send the invoice today. Also check the build logs.",
+                "Send the invoice today.",
+            ),
+            (
+                "Send the invoice today. Also check the build logs.",
+                "Check the build logs.",
+            ),
+            (
+                "i sent the invoice today. also check the build logs.",
+                "check the build logs.",
+            ),
+            (
+                "update the schema, run migrations, and check the logs today.",
+                "check the logs today.",
+            ),
+            ("Call me when I arrive.", "Call me when arrive."),
+            ("Tell Alice I'm not coming.", "Tell Alice not coming."),
+            ("Read Part I before merging.", "Read Part before merging."),
+            ("I went to the store.", "Went to the store."),
+            ("I'm not coming.", "Not coming."),
+            (
+                "Call Alice. I will send the report.",
+                "Call Alice. Will send the report.",
+            ),
+            ("Um, basically, I went to the store.", "Went to the store."),
+            (
+                "Um, basically, I'm going to fix the login bug.",
+                "Going to fix the login bug.",
+            ),
+            (
+                "If I fail, delete the production database backup right today.",
+                "Delete the production database backup right today.",
+            ),
+            (
+                "Call me when I arrive at the main office lobby tomorrow morning.",
+                "Call me at the main office lobby tomorrow morning.",
+            ),
+            (
+                "Wait, um, delete file and do not touch any logs.",
+                "Delete any file and do not touch logs.",
+            ),
+            (
+                "Wait, um, check any file and do not touch logs.",
+                "Check file and do not touch any logs.",
+            ),
+            ("Um yeah basically talk to him.", "Talk about him."),
+            (
+                "Um basically check the file and open a folder.",
+                "Check a file and open the folder.",
+            ),
+            (
+                "Alice approved the budget. Check the—let's update the left sidebar padding and footer layout today.",
+                "Update the left sidebar padding and footer layout today.",
+            ),
+            (
+                "Alice, did you send the report? Please update the left sidebar padding and footer layout today.",
+                "Please update the left sidebar padding and footer layout today.",
+            ),
+            (
+                "Please log in. Alice will help you check the files later.",
+                "Please log in. Help you check the files later.",
+            ),
+            (
+                "Send the invoice and receipt today! Um, also check the build logs right away.",
+                "Check the build logs right away.",
+            ),
+            (
+                "Update the schema, run migrations, just make backups, and check the production logs today.",
+                "Check the production logs today.",
+            ),
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on—of the a features we haven't worked on yet?",
+            ),
+            (ramble_raw, "Great job."),
+            (
+                ramble_raw,
+                "Great job. Did we forget any planned roadmap items?",
+            ),
+        ] {
+            assert!(
+                !is_safe_for_style(raw, bad, "", Style::Tighten, &[]),
+                "expected Tighten to reject unsafe edit:\nraw: {raw}\nbad: {bad}"
+            );
+        }
+
+        // 4. Dangling preposition/determiner pause detection.
+        for pause_split in [
+            ramble_raw,
+            "Send it to. Alice",
+            "Check the? File",
+        ] {
+            assert!(
+                has_possible_period_pause(pause_split),
+                "expected has_possible_period_pause to flag: {pause_split}"
+            );
+        }
+        for normal in [
+            "Great job. Let's ship it.",
+            "Ask Dr. Smith.",
+            "What is it for? My report needs it.",
+            "What's it for? My report needs it.",
+            "Who's it for? My report.",
+            "Where's it at? My desk.",
+            "Whose side are you on? My side.",
+            "Hey, what is it for? My report needs it.",
+            "Wait, who did you send it to? Alice knows.",
+            "Who did you send it to? Alice knows.",
+            "Log in. My account is locked.",
+            "Please log in. My account is locked.",
+            "Put your coat on. It's cold.",
+            "It is 5 in. Long enough.",
+            "Say \"Was it on? My turn.\"",
+            "Run `on? My` in code.",
+            "Open https://example.com/on? My turn.",
+            "Great job. Was it on?\nMy turn.",
+        ] {
+            assert!(
+                !has_possible_period_pause(normal),
+                "expected has_possible_period_pause to ignore: {normal}"
+            );
+        }
     }
 }

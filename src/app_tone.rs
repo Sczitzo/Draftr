@@ -514,12 +514,27 @@ pub fn resolve_tone(app_name: &str, auto_enabled: bool, rules: &[AppToneRule]) -
 ///
 /// Returns `""` for [`TonePreset::Default`], or a trimmed sentence (no leading
 /// space) so callers can append it with a single separating space.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tone_prompt_suffix(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "",
-        TonePreset::Casual => "Tone (Casual chat): use light, natural punctuation and relaxed casing suited to chat; omit stiff trailing periods on short single-line remarks and prefer concise line breaks over formal paragraphs. Remove filler words, and never add new words or drop content words, contractions, names, or numbers.",
-        TonePreset::Polished => "Tone (Polished writing): use crisp sentence capitalization, complete terminal punctuation, clean commas, and clear paragraph breaks for longer thoughts. Remove filler words, and never add greetings, sign-offs, or extra words, and never drop or substitute content words, names, or numbers.",
-        TonePreset::Technical => "Tone (Technical): preserve exact casing and literal spelling for identifiers, file paths, CLI flags, commands, numbers, and symbols; wrap unambiguous literal commands or identifiers in backticks only when verbatim, and use minimal, crisp punctuation and structured lines. Remove filler words, and never add new words or drop content words, identifiers, or operators.",
+    tone_prompt_suffix_for_style(tone, crate::storage::Style::Clean)
+}
+
+/// Returns a style-aware tone suffix so `Style::Tighten` can allow dropping
+/// abandoned false starts while `Style::Clean` stays strictly verbatim.
+pub fn tone_prompt_suffix_for_style(tone: TonePreset, style: crate::storage::Style) -> &'static str {
+    match style {
+        crate::storage::Style::Clean => match tone {
+            TonePreset::Default => "",
+            TonePreset::Casual => "Tone (Casual chat): use light, natural punctuation and relaxed casing suited to chat; omit stiff trailing periods on short single-line remarks and prefer concise line breaks over formal paragraphs. Remove filler words, and never add new words or drop content words, contractions, names, or numbers.",
+            TonePreset::Polished => "Tone (Polished writing): use crisp sentence capitalization, complete terminal punctuation, clean commas, and clear paragraph breaks for longer thoughts. Remove filler words, and never add greetings, sign-offs, or extra words, and never drop or substitute content words, names, or numbers.",
+            TonePreset::Technical => "Tone (Technical): preserve exact casing and literal spelling for identifiers, file paths, CLI flags, commands, numbers, and symbols; wrap unambiguous literal commands or identifiers in backticks only when verbatim, and use minimal, crisp punctuation and structured lines. Remove filler words, and never add new words or drop content words, identifiers, or operators.",
+        },
+        crate::storage::Style::Tighten => match tone {
+            TonePreset::Default => "",
+            TonePreset::Casual => "Tone (Casual chat): use light, natural punctuation and relaxed casing suited to chat; omit stiff trailing periods on short single-line remarks and prefer concise line breaks over formal paragraphs. Preserve intended meaning, contractions, names, and numbers without inventing facts or new content words.",
+            TonePreset::Polished => "Tone (Polished writing): use crisp sentence capitalization, complete terminal punctuation, clean commas, and clear paragraph breaks for longer thoughts. Never add greetings, sign-offs, or new facts, and preserve intended meaning, names, and numbers.",
+            TonePreset::Technical => "Tone (Technical): preserve exact casing and literal spelling for identifiers, file paths, CLI flags, commands, numbers, and symbols; wrap unambiguous literal commands or identifiers in backticks only when verbatim, and use minimal, crisp punctuation and structured lines. Preserve intended meaning, identifiers, and operators without inventing new technical terms or content words.",
+        },
     }
 }
 
