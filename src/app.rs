@@ -927,6 +927,14 @@ impl DraftrApp {
         let local_llm_status = local_llm::supervisor().status();
         zonos::supervisor().set_idle_unload_secs(settings.local_ai_idle_unload_secs);
         settings_ui.zonos_supervisor_status = zonos::supervisor().status();
+        settings_ui.zonos_local_voices = if preview {
+            Vec::new()
+        } else {
+            zonos::list_local_zonos_voices(
+                &zonos::models_dir(),
+                zonos::voices_dir_override().as_deref(),
+            )
+        };
         let installed_local_llm_ids: HashSet<String> = if preview {
             HashSet::new()
         } else {
@@ -2084,6 +2092,12 @@ impl DraftrApp {
 
     fn refresh_zonos_status_async(&mut self) {
         let custom_url = self.settings.assistant_zonos_url.trim().to_owned();
+        if !self.preview() {
+            self.settings_ui.zonos_local_voices = zonos::list_local_zonos_voices(
+                &zonos::models_dir(),
+                zonos::voices_dir_override().as_deref(),
+            );
+        }
         if custom_url.is_empty() {
             zonos::supervisor().invalidate_asset_cache();
             self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
@@ -3591,6 +3605,9 @@ impl DraftrApp {
                                 windows_voice: self.settings.assistant_windows_voice.clone(),
                                 elevenlabs_voice: self.settings.assistant_elevenlabs_voice.clone(),
                                 zonos_url: self.settings.assistant_zonos_url.clone(),
+                                zonos_voice: self.settings.assistant_zonos_voice.clone(),
+                                zonos_style: self.settings.assistant_zonos_style,
+                                zonos_speed: self.settings.assistant_zonos_speed,
                                 idle_unload_secs: self.settings.local_ai_idle_unload_secs,
                             },
                             move || c.repaint(),
@@ -4540,6 +4557,12 @@ impl DraftrApp {
                         zonos::supervisor().request_unload();
                     }
                     if next_zonos {
+                        if !self.preview() {
+                            self.settings_ui.zonos_local_voices = zonos::list_local_zonos_voices(
+                                &zonos::models_dir(),
+                                zonos::voices_dir_override().as_deref(),
+                            );
+                        }
                         if !self.settings.assistant_zonos_url.trim().is_empty() {
                             self.refresh_zonos_status_async();
                         } else {
@@ -4577,17 +4600,49 @@ impl DraftrApp {
                         }
                     }
                 }
+                UiAction::SetAssistantZonosVoice(voice) => {
+                    let clean = voice.trim().to_owned();
+                    if self.settings.assistant_zonos_voice != clean {
+                        self.settings.assistant_zonos_voice = clean;
+                        self.settings_ui.voice_preview_error = None;
+                        if self.settings_ui.voice_preview_active.as_deref() == Some("zonos:stock") {
+                            self.core.stop_tts();
+                        }
+                    }
+                }
+                UiAction::SetAssistantZonosStyle(style) => {
+                    if self.settings.assistant_zonos_style != style {
+                        self.settings.assistant_zonos_style = style;
+                        self.settings_ui.voice_preview_error = None;
+                        if self.settings_ui.voice_preview_active.as_deref() == Some("zonos:stock") {
+                            self.core.stop_tts();
+                        }
+                    }
+                }
+                UiAction::SetAssistantZonosSpeed(speed) => {
+                    let clamped = storage::clamp_zonos_speed(speed);
+                    if (self.settings.assistant_zonos_speed - clamped).abs() > 1e-4 {
+                        self.settings.assistant_zonos_speed = clamped;
+                        self.settings_ui.voice_preview_error = None;
+                        if self.settings_ui.voice_preview_active.as_deref() == Some("zonos:stock") {
+                            self.core.stop_tts();
+                        }
+                    }
+                }
                 UiAction::RefreshZonosStatus => self.refresh_zonos_status_async(),
                 UiAction::PreviewZonosVoice => {
                     self.core.live.stop_playback();
                     self.settings_ui.voice_preview_error = None;
                     if !self.preview() {
                         let url = self.settings.assistant_zonos_url.clone();
+                        let voice = self.settings.assistant_zonos_voice.clone();
+                        let style = self.settings.assistant_zonos_style;
+                        let speed = self.settings.assistant_zonos_speed;
                         let idle = self.settings.local_ai_idle_unload_secs;
                         let c = self.core.clone();
                         self.core
                             .tts
-                            .preview_zonos_voice(url, idle, move || c.repaint());
+                            .preview_zonos_voice(url, voice, style, speed, idle, move || c.repaint());
                     }
                 }
                 UiAction::UnloadZonosNow => {
@@ -18632,6 +18687,25 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::SetAssistantZonosUrl("https://bad.invalid:1931".into())]);
         assert!(app.settings_ui.zonos_url_error.is_some());
         assert_eq!(app.settings.assistant_zonos_url, "http://127.0.0.1:1931");
+
+        app.handle_actions(
+            &ctx,
+            vec![
+                UiAction::SetAssistantZonosVoice("  Savannah_en-American_F_1  ".into()),
+                UiAction::SetAssistantZonosStyle(crate::storage::ZonosVoiceStyle::Upbeat),
+                UiAction::SetAssistantZonosSpeed(1.88),
+            ],
+        );
+        assert_eq!(app.settings.assistant_zonos_voice, "Savannah_en-American_F_1");
+        assert_eq!(
+            app.settings.assistant_zonos_style,
+            crate::storage::ZonosVoiceStyle::Upbeat
+        );
+        assert_eq!(app.settings.assistant_zonos_speed, 1.40);
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantZonosSpeed(0.20)]);
+        assert_eq!(app.settings.assistant_zonos_speed, 0.75);
+        app.handle_actions(&ctx, vec![UiAction::SetAssistantZonosSpeed(1.0)]);
+        assert_eq!(app.settings.assistant_zonos_speed, 1.0);
 
         // Stale ZonosStatusLoaded events for a superseded URL are ignored cleanly.
         app.settings_ui.zonos_checking = true;

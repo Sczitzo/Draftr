@@ -311,6 +311,46 @@ impl PromptTarget {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ZonosVoiceStyle {
+    #[default]
+    Natural,
+    Upbeat,
+    Calm,
+}
+
+impl ZonosVoiceStyle {
+    pub const ALL: [Self; 3] = [Self::Natural, Self::Upbeat, Self::Calm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Natural => "Natural",
+            Self::Upbeat => "Upbeat",
+            Self::Calm => "Calm",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Natural => "Balanced, expressive delivery using the voice's natural cadence.",
+            Self::Upbeat => "Brighter, livelier energy and slightly faster pace.",
+            Self::Calm => "Softer, steadier tone for relaxed answers.",
+        }
+    }
+}
+
+pub fn default_zonos_speed() -> f32 {
+    1.0
+}
+
+pub fn clamp_zonos_speed(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    ((v.clamp(0.75, 1.40) * 20.0).round() / 20.0).clamp(0.75, 1.40)
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Destination {
     LastApp,
@@ -364,6 +404,12 @@ pub struct Settings {
     pub assistant_use_zonos: bool,
     #[serde(default)]
     pub assistant_zonos_url: String,
+    #[serde(default)]
+    pub assistant_zonos_voice: String,
+    #[serde(default)]
+    pub assistant_zonos_style: ZonosVoiceStyle,
+    #[serde(default = "default_zonos_speed")]
+    pub assistant_zonos_speed: f32,
     #[serde(default)]
     pub assistant_windows_voice: String,
     #[serde(default)]
@@ -605,6 +651,9 @@ impl Default for Settings {
             assistant_use_elevenlabs: false,
             assistant_use_zonos: false,
             assistant_zonos_url: String::new(),
+            assistant_zonos_voice: String::new(),
+            assistant_zonos_style: ZonosVoiceStyle::Natural,
+            assistant_zonos_speed: default_zonos_speed(),
             assistant_windows_voice: String::new(),
             assistant_elevenlabs_voice: String::new(),
             assistant_elevenlabs_voice_name: String::new(),
@@ -1758,17 +1807,32 @@ mod tests {
         assert!(!legacy.assistant_use_elevenlabs);
         assert!(!legacy.assistant_use_zonos);
         assert!(legacy.assistant_zonos_url.is_empty());
+        assert!(legacy.assistant_zonos_voice.is_empty());
+        assert_eq!(legacy.assistant_zonos_style, ZonosVoiceStyle::Natural);
+        assert_eq!(legacy.assistant_zonos_speed, 1.0);
         assert!(legacy.assistant_windows_voice.is_empty());
         assert!(legacy.assistant_elevenlabs_voice.is_empty());
         assert!(legacy.assistant_elevenlabs_voice_name.is_empty());
 
+        // Speed clamping handles non-finite, out-of-range, and 0.05 step rounding.
+        assert_eq!(clamp_zonos_speed(f32::NAN), 1.0);
+        assert_eq!(clamp_zonos_speed(f32::INFINITY), 1.0);
+        assert_eq!(clamp_zonos_speed(0.20), 0.75);
+        assert_eq!(clamp_zonos_speed(2.50), 1.40);
+        assert_eq!(clamp_zonos_speed(1.13), 1.15);
+
         // Assistant voice fields round-trip cleanly when saved.
-        let mut custom_voice_settings = Settings::default();
-        custom_voice_settings.assistant_windows_voice = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0".into();
-        custom_voice_settings.assistant_elevenlabs_voice = "EXAVITQu4vr4xnSDxMaL".into();
-        custom_voice_settings.assistant_elevenlabs_voice_name = "Sarah".into();
-        custom_voice_settings.assistant_use_zonos = true;
-        custom_voice_settings.assistant_zonos_url = "http://127.0.0.1:1929".into();
+        let custom_voice_settings = Settings {
+            assistant_windows_voice: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0".into(),
+            assistant_elevenlabs_voice: "EXAVITQu4vr4xnSDxMaL".into(),
+            assistant_elevenlabs_voice_name: "Sarah".into(),
+            assistant_use_zonos: true,
+            assistant_zonos_url: "http://127.0.0.1:1929".into(),
+            assistant_zonos_voice: "Savannah_en-American_F_1".into(),
+            assistant_zonos_style: ZonosVoiceStyle::Upbeat,
+            assistant_zonos_speed: 1.15,
+            ..Settings::default()
+        };
         let serialized = serde_json::to_string(&custom_voice_settings).unwrap();
         std::fs::write(&settings_path, serialized).unwrap();
         let (reloaded, reloaded_warn) = load_settings_from(&settings_path);
@@ -1778,6 +1842,9 @@ mod tests {
         assert_eq!(reloaded.assistant_elevenlabs_voice_name, "Sarah");
         assert!(reloaded.assistant_use_zonos);
         assert_eq!(reloaded.assistant_zonos_url, "http://127.0.0.1:1929");
+        assert_eq!(reloaded.assistant_zonos_voice, "Savannah_en-American_F_1");
+        assert_eq!(reloaded.assistant_zonos_style, ZonosVoiceStyle::Upbeat);
+        assert_eq!(reloaded.assistant_zonos_speed, 1.15);
 
         // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>, and is_fresh_install == false.
         std::fs::write(&settings_path, "{broken settings json").unwrap();

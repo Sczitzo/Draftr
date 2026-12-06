@@ -121,7 +121,7 @@ impl SettingsSection {
 
     pub fn keywords(self) -> &'static str {
         match self {
-            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice zonos elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray auto learn edits",
+            Self::General => "general hotkey dictation mouse button command mode screen assistant gemini live vision screenshot speak tts voice zonos speed tone elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray auto learn edits",
             Self::VoiceAi => "voice ai speech recognition engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama benchmark snippets voice triggers expansion templates cleanup gpu memory ai rewording keep words tighten",
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
@@ -643,6 +643,7 @@ pub struct SettingsUiState {
     pub voice_preview_loading: bool,
     pub voice_preview_error: Option<String>,
     pub zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus,
+    pub zonos_local_voices: Vec<crate::zonos::ZonosVoiceOption>,
     pub zonos_url_input: String,
     pub zonos_url_error: Option<String>,
     pub zonos_status: Option<crate::tts::ZonosStatus>,
@@ -1292,6 +1293,9 @@ pub enum UiAction {
     SetAssistantUseElevenLabs(bool),
     SetAssistantTtsBackend(AssistantTtsBackend),
     SetAssistantZonosUrl(String),
+    SetAssistantZonosVoice(String),
+    SetAssistantZonosStyle(crate::storage::ZonosVoiceStyle),
+    SetAssistantZonosSpeed(f32),
     RefreshZonosStatus,
     PreviewZonosVoice,
     UnloadZonosNow,

@@ -123,6 +123,156 @@ fn check_assets_present(runtime: &Path, models: &Path) -> (bool, bool) {
     (rt_ok, backbone_ok && zac_ok)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZonosVoiceOption {
+    pub(crate) key: String,
+    pub(crate) label: String,
+}
+
+fn resolve_voices_dir(models_dir: &Path, voices_dir_override: Option<&Path>) -> Option<PathBuf> {
+    let voices_sub = models_dir.join("voices");
+    if let Some(over) = voices_dir_override.filter(|p| p.is_dir()) {
+        Some(over.to_path_buf())
+    } else if voices_sub.is_dir() {
+        Some(voices_sub)
+    } else if models_dir.join("AmericanFemale.mp3").is_file()
+        || models_dir.join("AmericanFemale.embedding.npy").is_file()
+    {
+        Some(models_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn title_case_ascii(raw: &str) -> String {
+    let mut out = String::new();
+    for word in raw.split(['_', '-', ' ']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(&chars.as_str().to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+pub(crate) fn format_zonos_voice_label(stem: &str) -> String {
+    let trimmed = stem.trim();
+    match trimmed {
+        "AmericanFemale" => return "American Female".into(),
+        "AmericanMale" => return "American Male".into(),
+        "BritishFemale" => return "British Female".into(),
+        _ => {}
+    }
+    let parts: Vec<&str> = trimmed.split('_').collect();
+    if parts.len() >= 3 {
+        let name = parts[0];
+        let lang_tag = parts[1];
+        let gender = parts[2];
+        let descriptor = lang_tag
+            .split_once('-')
+            .map(|(_, d)| d)
+            .unwrap_or(lang_tag);
+        let desc_clean = match descriptor.to_ascii_lowercase().as_str() {
+            "announcervoice" => "Announcer".into(),
+            "asrm" | "asmr" => "ASMR".into(),
+            "energetic" => "Energetic".into(),
+            "american" => "American".into(),
+            "british" => "British".into(),
+            "irish" => "Irish".into(),
+            "witch" => "Witch".into(),
+            "anime" => "Anime".into(),
+            _ => title_case_ascii(descriptor),
+        };
+        let g = match gender.to_ascii_uppercase().as_str() {
+            "F" => Some("F"),
+            "M" => Some("M"),
+            _ => None,
+        };
+        return match (desc_clean.is_empty(), g) {
+            (false, Some(gs)) => format!("{name} ({desc_clean} · {gs})"),
+            (false, None) => format!("{name} ({desc_clean})"),
+            (true, Some(gs)) => format!("{name} ({gs})"),
+            (true, None) => title_case_ascii(trimmed),
+        };
+    }
+    let mut spaced = String::new();
+    let mut prev_lower = false;
+    for ch in trimmed.chars() {
+        if matches!(ch, '_' | '-') {
+            if !spaced.ends_with(' ') && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !spaced.ends_with(' ') {
+            spaced.push(' ');
+        }
+        spaced.push(ch);
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    if spaced.is_empty() {
+        trimmed.to_owned()
+    } else {
+        spaced
+    }
+}
+
+fn collect_voice_stems_in(dir: &Path, stems: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = name
+            .strip_suffix(".embedding.npy")
+            .or_else(|| name.strip_suffix(".codes.npy"));
+        if let Some(stem) = stem.filter(|s| !s.trim().is_empty()) {
+            stems.push(stem.to_owned());
+        }
+    }
+}
+
+pub(crate) fn list_local_zonos_voices(
+    models_dir: &Path,
+    voices_dir_override: Option<&Path>,
+) -> Vec<ZonosVoiceOption> {
+    let Some(dir) = resolve_voices_dir(models_dir, voices_dir_override) else {
+        return Vec::new();
+    };
+    let mut stems = Vec::new();
+    collect_voice_stems_in(&dir, &mut stems);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_voice_stems_in(&p, &mut stems);
+            }
+        }
+    }
+    stems.sort();
+    stems.dedup();
+    let mut options: Vec<ZonosVoiceOption> = stems
+        .into_iter()
+        .map(|key| {
+            let label = format_zonos_voice_label(&key);
+            ZonosVoiceOption { key, label }
+        })
+        .collect();
+    options.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+    options
+}
+
 pub(crate) fn discover_zonos_assets(
     runtime_dir: &Path,
     models_dir: &Path,
@@ -153,18 +303,7 @@ pub(crate) fn discover_zonos_assets(
             )
         })?;
 
-    let voices_sub = models_dir.join("voices");
-    let voices_dir = if let Some(over) = voices_dir_override.filter(|p| p.is_dir()) {
-        Some(over.to_path_buf())
-    } else if voices_sub.is_dir() {
-        Some(voices_sub)
-    } else if models_dir.join("AmericanFemale.mp3").is_file()
-        || models_dir.join("AmericanFemale.embedding.npy").is_file()
-    {
-        Some(models_dir.to_path_buf())
-    } else {
-        None
-    };
+    let voices_dir = resolve_voices_dir(models_dir, voices_dir_override);
 
     Ok(ZonosAssets {
         exe,
@@ -283,8 +422,18 @@ pub(crate) struct ZonosEndpoint {
     pub(crate) access_token: String,
     pub(crate) voice_id: Option<String>,
     pub(crate) voice_label: Option<String>,
+    pub(crate) speakers: Vec<crate::tts::ZonosSpeakerInfo>,
     pub(crate) cpu_fallback: bool,
     _in_flight: Option<InFlightGuard>,
+}
+
+impl ZonosEndpoint {
+    pub(crate) fn resolve_speaker(&self, requested: &str) -> (Option<&str>, bool) {
+        if let Some(sp) = crate::tts::select_zonos_speaker(&self.speakers, requested) {
+            return (Some(sp.id.as_str()), sp.has_reference);
+        }
+        (self.voice_id.as_deref(), false)
+    }
 }
 
 impl fmt::Debug for ZonosEndpoint {
@@ -319,6 +468,7 @@ struct RunningZonosChild {
     access_token: String,
     voice_id: Option<String>,
     voice_label: Option<String>,
+    speakers: Vec<crate::tts::ZonosSpeakerInfo>,
     cpu_fallback: bool,
 }
 
@@ -546,6 +696,7 @@ impl ZonosSupervisor {
                         access_token: running.access_token.clone(),
                         voice_id: running.voice_id.clone(),
                         voice_label: running.voice_label.clone(),
+                        speakers: running.speakers.clone(),
                         cpu_fallback: running.cpu_fallback,
                         _in_flight: Some(guard),
                     });
@@ -628,6 +779,7 @@ impl ZonosSupervisor {
                     access_token: running.access_token.clone(),
                     voice_id: running.voice_id.clone(),
                     voice_label: running.voice_label.clone(),
+                    speakers: running.speakers.clone(),
                     cpu_fallback: running.cpu_fallback,
                     _in_flight: Some(guard),
                 };
@@ -982,6 +1134,7 @@ fn wait_for_child_ready(
                     access_token,
                     voice_id: probed.voice_id,
                     voice_label: probed.voice_label,
+                    speakers: probed.speakers,
                     cpu_fallback,
                 });
             }
@@ -1160,12 +1313,60 @@ mod tests {
     }
 
     #[test]
+    fn list_local_zonos_voices_scans_dedups_and_formats_labels() {
+        assert_eq!(format_zonos_voice_label("AmericanFemale"), "American Female");
+        assert_eq!(
+            format_zonos_voice_label("Savannah_en-American_F_1"),
+            "Savannah (American · F)"
+        );
+        assert_eq!(
+            format_zonos_voice_label("Jett_en-energetic_M_1"),
+            "Jett (Energetic · M)"
+        );
+        assert_eq!(
+            format_zonos_voice_label("Thaddeus_en-announcervoice_M_1"),
+            "Thaddeus (Announcer · M)"
+        );
+        assert_eq!(
+            format_zonos_voice_label("Willow_en-asrm_F_1"),
+            "Willow (ASMR · F)"
+        );
+
+        let root = temp_dir("voices");
+        let models = root.join("models");
+        let voices = models.join("voices");
+        let nested = voices.join("English");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(voices.join("AmericanFemale.embedding.npy"), b"x").unwrap();
+        std::fs::write(voices.join("AmericanFemale.codes.npy"), b"x").unwrap();
+        std::fs::write(voices.join("AmericanFemale.mp3"), b"x").unwrap();
+        std::fs::write(nested.join("Savannah_en-American_F_1.codes.npy"), b"x").unwrap();
+        std::fs::write(nested.join("Jett_en-energetic_M_1.embedding.npy"), b"x").unwrap();
+
+        let opts = list_local_zonos_voices(&models, None);
+        assert_eq!(opts.len(), 3);
+        assert!(opts
+            .iter()
+            .any(|o| o.key == "AmericanFemale" && o.label == "American Female"));
+        assert!(opts
+            .iter()
+            .any(|o| o.key == "Savannah_en-American_F_1" && o.label == "Savannah (American · F)"));
+        assert!(opts
+            .iter()
+            .any(|o| o.key == "Jett_en-energetic_M_1" && o.label == "Jett (Energetic · M)"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn zonos_endpoint_debug_redacts_access_token() {
         let ep = ZonosEndpoint {
             base_url: "http://127.0.0.1:41234".into(),
             access_token: "super-secret-token".into(),
             voice_id: Some("default_1".into()),
             voice_label: Some("AmericanFemale".into()),
+            speakers: Vec::new(),
             cpu_fallback: false,
             _in_flight: None,
         };
@@ -1197,6 +1398,7 @@ mod tests {
                     access_token: "tok1".into(),
                     voice_id: Some("default_af".into()),
                     voice_label: Some("AmericanFemale".into()),
+                    speakers: Vec::new(),
                     cpu_fallback: true,
                 })
             })
@@ -1263,6 +1465,7 @@ mod tests {
                 access_token: "tok".into(),
                 voice_id: None,
                 voice_label: None,
+                speakers: Vec::new(),
                 cpu_fallback: false,
             });
         }
@@ -1297,18 +1500,38 @@ mod tests {
         assert!(!unauth.reachable);
         assert!(unauth.detail.contains("403"), "got: {:?}", unauth);
 
-        // Authenticated requests succeed with AmericanFemale stock voice and stream 44.1 kHz f32 PCM.
+        // Authenticated requests succeed with named English stock voices + style/speed params.
         let stop = Arc::new(AtomicBool::new(false));
-        for prompt in [
-            "Short check.",
-            "Second alternating sentence verifying reused stateful Zonos server context on the RTX 4060.",
-        ] {
+        let (sav_id, sav_ref) = ep.resolve_speaker("Savannah");
+        let (jett_id, jett_ref) = ep.resolve_speaker("Jett");
+        let runs = [
+            (
+                sav_id,
+                crate::tts::zonos_generate_params(
+                    crate::storage::ZonosVoiceStyle::Upbeat,
+                    1.10,
+                    sav_ref,
+                ),
+                "Short check with Savannah upbeat.",
+            ),
+            (
+                jett_id.or(ep.voice_id.as_deref()),
+                crate::tts::zonos_generate_params(
+                    crate::storage::ZonosVoiceStyle::Calm,
+                    0.95,
+                    jett_ref,
+                ),
+                "Second alternating sentence verifying reused stateful Zonos server context on the RTX 4060.",
+            ),
+        ];
+        for (voice_id, params, prompt) in runs {
             let mut player = crate::tts::StreamingPcmPlayer::new(stop.clone(), false);
             let mut first = false;
             let fmt = crate::tts::stream_zonos_into_player(
                 &ep.base_url,
                 Some(&ep.access_token),
-                ep.voice_id.as_deref(),
+                voice_id,
+                params,
                 prompt,
                 &mut player,
                 &stop,

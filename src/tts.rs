@@ -55,7 +55,7 @@ pub struct ElevenLabsVoiceInfo {
     pub preview_url: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TtsVoiceOptions {
     pub use_elevenlabs: bool,
     pub use_zonos: bool,
@@ -63,7 +63,67 @@ pub struct TtsVoiceOptions {
     pub windows_voice: String,
     pub elevenlabs_voice: String,
     pub zonos_url: String,
+    pub zonos_voice: String,
+    pub zonos_style: crate::storage::ZonosVoiceStyle,
+    pub zonos_speed: f32,
     pub idle_unload_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZonosSpeakerInfo {
+    pub id: String,
+    pub label: String,
+    pub original_name: String,
+    pub is_default: bool,
+    pub has_reference: bool,
+    pub has_embedding: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ZonosGenerateParams {
+    pub speaker_mode: &'static str,
+    pub temperature: f32,
+    pub speaking_rate: f32,
+    pub loudness: f32,
+    pub fmax: f32,
+}
+
+impl Default for ZonosGenerateParams {
+    fn default() -> Self {
+        zonos_generate_params(crate::storage::ZonosVoiceStyle::Natural, 1.0, true)
+    }
+}
+
+pub(crate) fn zonos_generate_params(
+    style: crate::storage::ZonosVoiceStyle,
+    speed: f32,
+    has_reference: bool,
+) -> ZonosGenerateParams {
+    let spd = crate::storage::clamp_zonos_speed(speed);
+    let base_rate = 16.2 * spd;
+    match style {
+        crate::storage::ZonosVoiceStyle::Natural => ZonosGenerateParams {
+            speaker_mode: if has_reference { "reference" } else { "embedding" },
+            temperature: 0.78,
+            speaking_rate: base_rate.clamp(8.5, 25.0),
+            loudness: -18.0,
+            fmax: 19_945.0,
+        },
+        crate::storage::ZonosVoiceStyle::Upbeat => ZonosGenerateParams {
+            speaker_mode: if has_reference { "reference" } else { "embedding" },
+            temperature: 0.88,
+            speaking_rate: (base_rate + 1.4).clamp(9.0, 26.0),
+            loudness: -16.5,
+            fmax: 19_945.0,
+        },
+        crate::storage::ZonosVoiceStyle::Calm => ZonosGenerateParams {
+            speaker_mode: "embedding",
+            temperature: 0.65,
+            speaking_rate: (base_rate - 1.2).clamp(8.0, 23.0),
+            loudness: -21.5,
+            fmax: 17_765.0,
+        },
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -71,6 +131,7 @@ pub struct ZonosStatus {
     pub reachable: bool,
     pub voice_id: Option<String>,
     pub voice_label: Option<String>,
+    pub speakers: Vec<ZonosSpeakerInfo>,
     pub sample_rate: Option<u32>,
     pub detail: String,
 }
@@ -251,12 +312,13 @@ pub fn probe_zonos_server(url: &str, bearer_token: Option<&str>) -> ZonosStatus 
             };
         }
     }
-    let (voice_id, voice_label) = match zonos_loopback_get(&host, port, "/v2/speakers", bearer_token) {
-        Ok((200, body)) => match parse_zonos_speakers_json(&body) {
-            Some((id, lbl, _)) => (Some(id), Some(lbl)),
-            None => (None, None),
-        },
-        _ => (None, None),
+    let speakers = match zonos_loopback_get(&host, port, "/v2/speakers", bearer_token) {
+        Ok((200, body)) => parse_zonos_speakers_list(&body),
+        _ => Vec::new(),
+    };
+    let (voice_id, voice_label) = match select_zonos_speaker(&speakers, "") {
+        Some(sp) => (Some(sp.id.clone()), Some(sp.label.clone())),
+        None => (None, None),
     };
     let detail = match voice_label.as_deref() {
         Some(lbl) => format!("Ready ({lbl})"),
@@ -266,15 +328,42 @@ pub fn probe_zonos_server(url: &str, bearer_token: Option<&str>) -> ZonosStatus 
         reachable: true,
         voice_id,
         voice_label,
+        speakers,
         sample_rate: Some(ZONOS_DEFAULT_SAMPLE_RATE),
         detail,
     }
 }
 
-pub(crate) fn parse_zonos_speakers_json(body: &str) -> Option<(String, String, bool)> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let speakers = v["speakers"].as_array()?;
-    let mut first_default: Option<(String, String, bool)> = None;
+fn normalize_speaker_key(raw: &str) -> String {
+    let mut s = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    for ext in [".embedding.npy", ".codes.npy", ".mp3", ".wav", ".ogg", ".npy"] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            s = stripped;
+            break;
+        }
+    }
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn parse_zonos_speakers_list(body: &str) -> Vec<ZonosSpeakerInfo> {
+    let Some(v) = serde_json::from_str::<serde_json::Value>(body).ok() else {
+        return Vec::new();
+    };
+    let Some(speakers) = v["speakers"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for sp in speakers {
         let id = sp["id"].as_str().unwrap_or("").trim();
         if id.is_empty() {
@@ -284,28 +373,75 @@ pub(crate) fn parse_zonos_speakers_json(body: &str) -> Option<(String, String, b
         let mut label: String = raw_label
             .chars()
             .filter(|c| !c.is_control())
-            .take(28)
+            .take(40)
             .collect();
         if label.is_empty() {
-            label = id.chars().filter(|c| !c.is_control()).take(28).collect();
+            label = id.chars().filter(|c| !c.is_control()).take(40).collect();
         }
-        let orig = sp["original_name"].as_str().unwrap_or("");
-        let has_embedding = sp["speaker_modes"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some("embedding")));
-        if label.eq_ignore_ascii_case(ZONOS_STOCK_VOICE_LABEL)
-            || orig
-                .rsplit(['/', '\\'])
-                .next()
-                .is_some_and(|f| f.starts_with(ZONOS_STOCK_VOICE_LABEL))
-        {
-            return Some((id.to_owned(), label, has_embedding));
+        let original_name = sp["original_name"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect::<String>();
+        let modes = sp["speaker_modes"].as_array();
+        let has_reference =
+            modes.is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some("reference")));
+        let has_embedding =
+            modes.is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some("embedding")));
+        let is_default = sp["is_default"].as_bool() == Some(true);
+        out.push(ZonosSpeakerInfo {
+            id: id.to_owned(),
+            label,
+            original_name,
+            is_default,
+            has_reference,
+            has_embedding,
+        });
+    }
+    out
+}
+
+pub(crate) fn select_zonos_speaker<'a>(
+    speakers: &'a [ZonosSpeakerInfo],
+    requested: &str,
+) -> Option<&'a ZonosSpeakerInfo> {
+    let req_trim = requested.trim();
+    if !req_trim.is_empty() {
+        if let Some(sp) = speakers.iter().find(|sp| sp.id == req_trim) {
+            return Some(sp);
         }
-        if first_default.is_none() && sp["is_default"].as_bool() == Some(true) {
-            first_default = Some((id.to_owned(), label, has_embedding));
+        let req_norm = normalize_speaker_key(req_trim);
+        if !req_norm.is_empty() {
+            if let Some(sp) = speakers.iter().find(|sp| {
+                normalize_speaker_key(&sp.label) == req_norm
+                    || normalize_speaker_key(&sp.original_name) == req_norm
+            }) {
+                return Some(sp);
+            }
+            if let Some(sp) = speakers.iter().find(|sp| {
+                let lbl = normalize_speaker_key(&sp.label);
+                let orig = normalize_speaker_key(&sp.original_name);
+                lbl.starts_with(&req_norm) || orig.starts_with(&req_norm)
+            }) {
+                return Some(sp);
+            }
         }
     }
-    first_default
+    speakers
+        .iter()
+        .find(|sp| {
+            sp.label.eq_ignore_ascii_case(ZONOS_STOCK_VOICE_LABEL)
+                || sp
+                    .original_name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|f| f.starts_with(ZONOS_STOCK_VOICE_LABEL))
+        })
+        .or_else(|| speakers.iter().find(|sp| sp.is_default))
+        .or_else(|| speakers.first())
 }
 
 pub(crate) fn align_f32_frame_bytes(
@@ -592,10 +728,12 @@ fn drain_chunked_audio(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_zonos_into_player(
     url: &str,
     bearer_token: Option<&str>,
     stock_voice_id: Option<&str>,
+    params: ZonosGenerateParams,
     text: &str,
     player: &mut StreamingPcmPlayer,
     stop_flag: &Arc<AtomicBool>,
@@ -620,9 +758,18 @@ pub(crate) fn stream_zonos_into_player(
     payload.insert("text".into(), json!(text));
     payload.insert("stream".into(), json!(true));
     payload.insert("language".into(), json!("en_us"));
+    payload.insert("temperature".into(), json!(params.temperature));
+    payload.insert(
+        "condition_values".into(),
+        json!({
+            "speaking_rate": params.speaking_rate,
+            "loudness": params.loudness,
+            "fmax": params.fmax,
+        }),
+    );
     if let Some(id) = stock_voice_id.filter(|s| !s.trim().is_empty()) {
         payload.insert("speaker_embedding_id".into(), json!(id));
-        payload.insert("speaker_mode".into(), json!("embedding"));
+        payload.insert("speaker_mode".into(), json!(params.speaker_mode));
     }
     let body_str = serde_json::Value::Object(payload).to_string();
     let auth_header = bearer_token
@@ -2065,10 +2212,13 @@ impl TtsSpeaker {
         }
     }
 
-    /// Preview the stock local Zonos voice (auto-managed on-demand or custom loopback URL).
+    /// Preview the selected local Zonos voice (auto-managed on-demand or custom loopback URL).
     pub fn preview_zonos_voice(
         &self,
         zonos_url: String,
+        zonos_voice: String,
+        zonos_style: crate::storage::ZonosVoiceStyle,
+        zonos_speed: f32,
         idle_unload_secs: u64,
         on_update: impl Fn() + Send + Sync + 'static,
     ) {
@@ -2099,24 +2249,37 @@ impl TtsSpeaker {
 
                 let res: Result<(), String> = (|| {
                     let managed = zonos_url.trim().is_empty();
-                    let (_managed_ep, url, token, voice_id) = if managed {
+                    let (_managed_ep, url, token, voice_id, has_ref) = if managed {
                         let ep = crate::zonos::supervisor()
                             .ensure_ready(idle_unload_secs, Some(&stop_flag))?;
-                        let voice_id = if ep.voice_id.is_some() {
-                            ep.voice_id.clone()
+                        let (resolved_id, resolved_ref) = ep.resolve_speaker(&zonos_voice);
+                        let (voice_id, has_ref) = if resolved_id.is_some() {
+                            (resolved_id.map(str::to_owned), resolved_ref)
                         } else {
-                            probe_zonos_server(&ep.base_url, Some(&ep.access_token)).voice_id
+                            let probed = probe_zonos_server(&ep.base_url, Some(&ep.access_token));
+                            if let Some(sp) = select_zonos_speaker(&probed.speakers, &zonos_voice) {
+                                (Some(sp.id.clone()), sp.has_reference)
+                            } else {
+                                (probed.voice_id, false)
+                            }
                         };
                         let u = ep.base_url.clone();
                         let t = ep.access_token.clone();
-                        (Some(ep), u, Some(t), voice_id)
+                        (Some(ep), u, Some(t), voice_id, has_ref)
                     } else {
                         let status = probe_zonos_server(&zonos_url, None);
                         if !status.reachable {
                             return Err(status.detail);
                         }
-                        (None, zonos_url.clone(), None, status.voice_id)
+                        let (voice_id, has_ref) =
+                            if let Some(sp) = select_zonos_speaker(&status.speakers, &zonos_voice) {
+                                (Some(sp.id.clone()), sp.has_reference)
+                            } else {
+                                (status.voice_id, false)
+                            };
+                        (None, zonos_url.clone(), None, voice_id, has_ref)
                     };
+                    let gen_params = zonos_generate_params(zonos_style, zonos_speed, has_ref);
                     let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
                     let mut first_audio = false;
                     let phrase = "Hi, I'm Zonos local. This is how I'll read your Screen Assistant answers.";
@@ -2124,6 +2287,7 @@ impl TtsSpeaker {
                         &url,
                         token.as_deref(),
                         voice_id.as_deref(),
+                        gen_params,
                         phrase,
                         &mut player,
                         &stop_flag,
@@ -2218,6 +2382,7 @@ fn run_tts_stream_worker(
     let mut active_zonos_url = String::new();
     let mut active_zonos_token: Option<String> = None;
     let mut zonos_voice_id: Option<String> = None;
+    let mut zonos_has_reference = false;
     let mut zonos_ready = false;
 
     let mut player = if try_zonos || try_elevenlabs {
@@ -2245,13 +2410,27 @@ fn run_tts_stream_worker(
                                 Ok(ep) => {
                                     active_zonos_url = ep.base_url.clone();
                                     active_zonos_token = Some(ep.access_token.clone());
-                                    zonos_voice_id = ep.voice_id.clone().or_else(|| {
-                                        probe_zonos_server(
+                                    let (resolved_id, resolved_ref) =
+                                        ep.resolve_speaker(&opts.zonos_voice);
+                                    if resolved_id.is_some() {
+                                        zonos_voice_id = resolved_id.map(str::to_owned);
+                                        zonos_has_reference = resolved_ref;
+                                    } else {
+                                        let probed = probe_zonos_server(
                                             &active_zonos_url,
                                             active_zonos_token.as_deref(),
-                                        )
-                                        .voice_id
-                                    });
+                                        );
+                                        if let Some(sp) = select_zonos_speaker(
+                                            &probed.speakers,
+                                            &opts.zonos_voice,
+                                        ) {
+                                            zonos_voice_id = Some(sp.id.clone());
+                                            zonos_has_reference = sp.has_reference;
+                                        } else {
+                                            zonos_voice_id = probed.voice_id;
+                                            zonos_has_reference = false;
+                                        }
+                                    }
                                     managed_zonos_ep = Some(ep);
                                 }
                                 Err(err) => {
@@ -2282,14 +2461,28 @@ fn run_tts_stream_worker(
                                 continue;
                             }
                             active_zonos_url = resolved;
-                            zonos_voice_id = status.voice_id;
+                            if let Some(sp) =
+                                select_zonos_speaker(&status.speakers, &opts.zonos_voice)
+                            {
+                                zonos_voice_id = Some(sp.id.clone());
+                                zonos_has_reference = sp.has_reference;
+                            } else {
+                                zonos_voice_id = status.voice_id;
+                                zonos_has_reference = false;
+                            }
                         }
                     }
                     if let Some(pl) = player.as_mut() {
+                        let gen_params = zonos_generate_params(
+                            opts.zonos_style,
+                            opts.zonos_speed,
+                            zonos_has_reference,
+                        );
                         match stream_zonos_into_player(
                             &active_zonos_url,
                             active_zonos_token.as_deref(),
                             zonos_voice_id.as_deref(),
+                            gen_params,
                             &sentence,
                             pl,
                             stop_flag,
@@ -2875,6 +3068,9 @@ mod tests {
             windows_voice: String::new(),
             elevenlabs_voice: String::new(),
             zonos_url: String::new(),
+            zonos_voice: String::new(),
+            zonos_style: crate::storage::ZonosVoiceStyle::Natural,
+            zonos_speed: 1.0,
             idle_unload_secs: 180,
         };
         tts.speak("Hello world", opts.clone(), || {});
@@ -3156,6 +3352,7 @@ mod tests {
             &url,
             Some(expected_token),
             status.voice_id.as_deref(),
+            ZonosGenerateParams::default(),
             "Hello world.",
             &mut player,
             &stop,
@@ -3174,6 +3371,7 @@ mod tests {
             &url,
             Some(expected_token),
             status.voice_id.as_deref(),
+            ZonosGenerateParams::default(),
             "Cancel me.",
             &mut cancel_player,
             &stop_cancel,
@@ -3193,6 +3391,9 @@ mod tests {
                 windows_voice: String::new(),
                 elevenlabs_voice: String::new(),
                 zonos_url: "http://127.0.0.1:1".into(),
+                zonos_voice: String::new(),
+                zonos_style: crate::storage::ZonosVoiceStyle::Natural,
+                zonos_speed: 1.0,
                 idle_unload_secs: 180,
             },
             move || done_cb.store(true, Ordering::Release),
@@ -3249,15 +3450,133 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let mut p1 = StreamingPcmPlayer::new(stop.clone(), false);
-        let err1 = stream_zonos_into_player(&url, None, None, "Truncated.", &mut p1, &stop, || {})
-            .unwrap_err();
+        let err1 = stream_zonos_into_player(
+            &url,
+            None,
+            None,
+            ZonosGenerateParams::default(),
+            "Truncated.",
+            &mut p1,
+            &stop,
+            || {},
+        )
+        .unwrap_err();
         assert!(err1.0.contains("ended unexpectedly"), "got: {err1:?}");
         assert!(err1.1);
 
         let mut p2 = StreamingPcmPlayer::new(stop.clone(), false);
-        let err2 = stream_zonos_into_player(&url, None, None, "Header.", &mut p2, &stop, || {})
-            .unwrap_err();
+        let err2 = stream_zonos_into_player(
+            &url,
+            None,
+            None,
+            ZonosGenerateParams::default(),
+            "Header.",
+            &mut p2,
+            &stop,
+            || {},
+        )
+        .unwrap_err();
         assert!(err2.0.contains("exceeded 1 KB"), "got: {err2:?}");
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn zonos_speaker_selection_and_generate_params_cover_voices_modes_and_speed() {
+        let json_body = r#"{"speakers":[
+            {"id":"default_af","label":"AmericanFemale","original_name":"AmericanFemale.mp3","is_default":true,"speaker_modes":["reference","embedding"]},
+            {"id":"default_sav","label":"Savannah en American F 1","original_name":"Savannah_en-American_F_1.mp3","is_default":false,"speaker_modes":["reference","embedding"]},
+            {"id":"default_emb","label":"EmbeddingOnly","original_name":"EmbeddingOnly.embedding.npy","is_default":false,"speaker_modes":["embedding"]}
+        ]}"#;
+        let list = parse_zonos_speakers_list(json_body);
+        assert_eq!(list.len(), 3);
+        assert_eq!(select_zonos_speaker(&list, "").unwrap().id, "default_af");
+        assert_eq!(
+            select_zonos_speaker(&list, "Savannah_en-American_F_1").unwrap().id,
+            "default_sav"
+        );
+        assert_eq!(
+            select_zonos_speaker(&list, "Savannah").unwrap().id,
+            "default_sav"
+        );
+        assert_eq!(
+            select_zonos_speaker(&list, "default_emb").unwrap().id,
+            "default_emb"
+        );
+        assert_eq!(
+            select_zonos_speaker(&list, "nonexistent").unwrap().id,
+            "default_af"
+        );
+
+        let nat = zonos_generate_params(crate::storage::ZonosVoiceStyle::Natural, 1.0, true);
+        assert_eq!(nat.speaker_mode, "reference");
+        assert!((nat.temperature - 0.78).abs() < 0.01);
+        assert!((nat.speaking_rate - 16.2).abs() < 0.05);
+
+        let up = zonos_generate_params(crate::storage::ZonosVoiceStyle::Upbeat, 1.25, true);
+        assert_eq!(up.speaker_mode, "reference");
+        assert!(up.temperature > nat.temperature);
+        assert!(up.speaking_rate > nat.speaking_rate);
+        assert!(up.loudness > nat.loudness);
+
+        let calm = zonos_generate_params(crate::storage::ZonosVoiceStyle::Calm, 0.85, true);
+        assert_eq!(calm.speaker_mode, "embedding");
+        assert!(calm.temperature < nat.temperature);
+        assert!(calm.speaking_rate < nat.speaking_rate);
+
+        let no_ref = zonos_generate_params(crate::storage::ZonosVoiceStyle::Upbeat, 1.0, false);
+        assert_eq!(no_ref.speaker_mode, "embedding");
+    }
+
+    #[test]
+    fn zonos_stream_request_sends_reference_mode_temperature_and_condition_values() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req_buf = [0u8; 8192];
+                let n = conn.read(&mut req_buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&req_buf[..n]).into_owned());
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nX-Audio-Sample-Rate: 44100\r\nX-Audio-Channels: 1\r\nX-Audio-Format: float32\r\n\r\n";
+                let _ = conn.write_all(hdr.as_bytes());
+                let pcm = 0.25f32.to_le_bytes();
+                let _ = conn.write_all(format!("{:x}\r\n", pcm.len()).as_bytes());
+                let _ = conn.write_all(&pcm);
+                let _ = conn.write_all(b"\r\n0\r\n\r\n");
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut player = StreamingPcmPlayer::new(stop.clone(), false);
+        let params = zonos_generate_params(crate::storage::ZonosVoiceStyle::Upbeat, 1.15, true);
+        let fmt = stream_zonos_into_player(
+            &url,
+            None,
+            Some("default_sav"),
+            params,
+            "Hello upbeat.",
+            &mut player,
+            &stop,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(fmt.sample_rate, 44_100);
+
+        let raw_req = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap();
+        let json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(json["speaker_embedding_id"], "default_sav");
+        assert_eq!(json["speaker_mode"], "reference");
+        assert!(json["temperature"].as_f64().unwrap() > 0.8);
+        assert!(json["condition_values"]["speaking_rate"].as_f64().unwrap() > 18.0);
+        assert!(json["condition_values"]["loudness"].as_f64().unwrap() < -15.0);
+        assert!(json["condition_values"]["fmax"].as_f64().unwrap() > 18000.0);
 
         let _ = srv.join();
     }

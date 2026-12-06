@@ -9,7 +9,7 @@ use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{self, CLEANUP_CATALOG, PARAKEET_ID, SPEECH_CATALOG};
 use crate::storage::{
     Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice,
-    CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
+    ZonosVoiceStyle, CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
 };
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
 use crate::ui::personalize;
@@ -2492,6 +2492,153 @@ fn render_general_screen_assistant_card(
                         }
                     });
 
+                    ui.add_space(6.0);
+                    let voice_choices: Vec<(String, String)> = if !is_managed {
+                        if let Some(st) = state.zonos_status.as_ref().filter(|s| !s.speakers.is_empty()) {
+                            st.speakers
+                                .iter()
+                                .map(|sp| {
+                                    (
+                                        sp.id.clone(),
+                                        crate::zonos::format_zonos_voice_label(&sp.label),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            state
+                                .zonos_local_voices
+                                .iter()
+                                .map(|v| (v.key.clone(), v.label.clone()))
+                                .collect()
+                        }
+                    } else {
+                        state
+                            .zonos_local_voices
+                            .iter()
+                            .map(|v| (v.key.clone(), v.label.clone()))
+                            .collect()
+                    };
+                    let selected_voice_key = view.settings.assistant_zonos_voice.trim();
+                    let selected_voice_lbl = if selected_voice_key.is_empty() {
+                        "Default (American Female)".to_owned()
+                    } else {
+                        voice_choices
+                            .iter()
+                            .find(|(k, _)| k == selected_voice_key)
+                            .map(|(_, lbl)| lbl.clone())
+                            .unwrap_or_else(|| {
+                                crate::zonos::format_zonos_voice_label(selected_voice_key)
+                            })
+                    };
+                    setting_row(
+                        ui,
+                        p,
+                        "Voice",
+                        Some("Choose from local English stock voices in your Zonos voices folder."),
+                        |ui| {
+                            let mut next_voice: Option<String> = None;
+                            let w = ui.available_width().clamp(110.0, 210.0);
+                            widgets::bounded_combo(
+                                ui,
+                                "settings_zonos_voice",
+                                &selected_voice_lbl,
+                                Some(&selected_voice_lbl),
+                                w,
+                                |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            selected_voice_key.is_empty(),
+                                            "Default (American Female)",
+                                        )
+                                        .clicked()
+                                    {
+                                        next_voice = Some(String::new());
+                                    }
+                                    for (key, label) in &voice_choices {
+                                        if ui
+                                            .selectable_label(
+                                                selected_voice_key == key.as_str(),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_voice = Some(key.clone());
+                                        }
+                                    }
+                                },
+                            );
+                            if let Some(v) = next_voice {
+                                actions.push(UiAction::SetAssistantZonosVoice(v));
+                            }
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Voice tone",
+                        Some("Natural and Upbeat preserve the speaker's natural cadence; Calm softens energy."),
+                        |ui| {
+                            let labels = [
+                                ZonosVoiceStyle::Natural.label(),
+                                ZonosVoiceStyle::Upbeat.label(),
+                                ZonosVoiceStyle::Calm.label(),
+                            ];
+                            let tooltips = [
+                                ZonosVoiceStyle::Natural.tooltip(),
+                                ZonosVoiceStyle::Upbeat.tooltip(),
+                                ZonosVoiceStyle::Calm.tooltip(),
+                            ];
+                            let idx = ZonosVoiceStyle::ALL
+                                .iter()
+                                .position(|s| *s == view.settings.assistant_zonos_style)
+                                .unwrap_or(0);
+                            let seg = widgets::segmented(
+                                ui,
+                                p,
+                                "settings_zonos_style",
+                                &labels,
+                                Some(&tooltips),
+                                idx,
+                                false,
+                                true,
+                            );
+                            if let Some(clicked) = seg.clicked {
+                                if let Some(style) = ZonosVoiceStyle::ALL.get(clicked).copied() {
+                                    actions.push(UiAction::SetAssistantZonosStyle(style));
+                                }
+                            }
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Speaking speed",
+                        Some("Adjusts Zonos pacing from 0.75x (slower) to 1.40x (faster)."),
+                        |ui| {
+                            let mut spd =
+                                crate::storage::clamp_zonos_speed(view.settings.assistant_zonos_speed);
+                            let can_reset = (spd - 1.0).abs() > 1e-4;
+                            let pill = format!("{spd:.2}x");
+                            compact_slider_scope(ui, p, |ui| {
+                                if compact_reset_btn(ui, p, can_reset).clicked() {
+                                    actions.push(UiAction::SetAssistantZonosSpeed(1.0));
+                                }
+                                let slider = Slider::new(&mut spd, 0.75..=1.40)
+                                    .step_by(0.05)
+                                    .show_value(false)
+                                    .trailing_fill(true);
+                                if ui.add(slider).changed() {
+                                    actions.push(UiAction::SetAssistantZonosSpeed(spd));
+                                }
+                                compact_readout_pill(ui, p, &pill, false);
+                            });
+                        },
+                    );
+
                     ui.add_space(4.0);
                     if is_managed {
                         if !zst.runtime_installed || !zst.models_installed {
@@ -2511,7 +2658,7 @@ fn render_general_screen_assistant_card(
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "Uses stock AmericanFemale on demand and unloads after {idle_lbl} idle or when a fullscreen game starts."
+                                    "Uses {selected_voice_lbl} on demand and unloads after {idle_lbl} idle or when a fullscreen game starts."
                                 ))
                                 .size(11.5)
                                 .color(p.muted),
@@ -6884,7 +7031,7 @@ mod tests {
             }
         }
         let mut ui_state = SettingsUiState::default();
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -6920,7 +7067,7 @@ mod tests {
             settings: &win_settings,
             ..view
         };
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -6946,25 +7093,42 @@ mod tests {
         }
 
         // Also verify Zonos (local on-demand) renders cleanly in Desktop & Compact across stopped/ready/running/external states.
-        let mut zonos_settings = settings.clone();
-        zonos_settings.assistant_use_elevenlabs = false;
-        zonos_settings.assistant_use_zonos = true;
+        let zonos_settings = Settings {
+            assistant_use_elevenlabs: false,
+            assistant_use_zonos: true,
+            assistant_zonos_voice: "Savannah_en-American_F_1".into(),
+            assistant_zonos_style: ZonosVoiceStyle::Upbeat,
+            assistant_zonos_speed: 1.15,
+            ..settings.clone()
+        };
         let zonos_view = UiView {
             settings: &zonos_settings,
             ..view
         };
-        let mut zonos_state = SettingsUiState::default();
-        zonos_state.zonos_supervisor_status = crate::zonos::ZonosSupervisorStatus {
-            runtime_installed: true,
-            models_installed: true,
-            running: false,
-            cpu_fallback: false,
-            in_flight: 0,
-            idle_unload_secs: 180,
-            voice_label: None,
-            last_error: None,
+        let mut zonos_state = SettingsUiState {
+            zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus {
+                runtime_installed: true,
+                models_installed: true,
+                running: false,
+                cpu_fallback: false,
+                in_flight: 0,
+                idle_unload_secs: 180,
+                voice_label: None,
+                last_error: None,
+            },
+            zonos_local_voices: vec![
+                crate::zonos::ZonosVoiceOption {
+                    key: "AmericanFemale".into(),
+                    label: "American Female".into(),
+                },
+                crate::zonos::ZonosVoiceOption {
+                    key: "Savannah_en-American_F_1".into(),
+                    label: "Savannah (American · F)".into(),
+                },
+            ],
+            ..SettingsUiState::default()
         };
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -6986,6 +7150,12 @@ mod tests {
             let joined = texts.join("\n");
             assert!(joined.contains("Zonos (local · on-demand)"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Ready · on-demand (0 MB VRAM)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Voice"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Savannah (American · F)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Voice tone"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Upbeat"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Speaking speed"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("1.15x"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Custom local server"), "w={w} h={h} got:\n{joined}");
         }
 
@@ -7077,6 +7247,8 @@ mod tests {
         assert!(joined_ext.contains("Unavailable — text kept"), "got:\n{joined_ext}");
         assert!(joined_ext.contains("Check"), "got:\n{joined_ext}");
         assert!(SettingsSection::General.keywords().contains("zonos"));
+        assert!(SettingsSection::General.keywords().contains("speed"));
+        assert!(SettingsSection::General.keywords().contains("tone"));
 
         // Also verify Gemini Live view shows Live model row, Live voice + Preview, and hides Spoken voice row.
         let mut live_settings = settings.clone();
@@ -7087,7 +7259,7 @@ mod tests {
             api_keys_present: (false, false, true),
             ..view
         };
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
