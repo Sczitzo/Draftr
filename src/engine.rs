@@ -94,10 +94,30 @@ pub struct MeetingQaState {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DictationCleanupMode {
+    Plain,
+    LocalClean,
+    #[default]
+    FromSettings,
+}
+
+fn resolve_cleanup_enabled(mode: DictationCleanupMode, settings: &Settings) -> bool {
+    match mode {
+        DictationCleanupMode::Plain => false,
+        DictationCleanupMode::LocalClean => true,
+        DictationCleanupMode::FromSettings => settings.cleanup,
+    }
+}
+
 #[allow(dead_code)]
 pub enum Cmd {
     /// `target` records the original window and its focused child at shortcut activation.
     Start { target: Option<Target>, hands_free: bool },
+    /// Start dictation with AI cleanup forced off (`Plain`).
+    StartPlain { target: Option<Target>, hands_free: bool },
+    /// Start dictation with local-only AI cleanup forced on (`LocalClean`).
+    StartClean { target: Option<Target>, hands_free: bool },
     /// Start Command Mode ("Highlight & Edit Anywhere") targeting the focused app.
     StartCommand { target: Option<Target>, selected_text: Option<String>, hands_free: bool },
     /// Start Screen Assistant (captures screen once at start and answers a spoken question).
@@ -188,6 +208,7 @@ pub struct Shared {
     captured_draft: Option<(u64, u64)>,
     captured_in_app: bool,
     captured_in_app_kind: InAppDictationKind,
+    captured_cleanup: bool,
 }
 
 #[repr(u8)]
@@ -242,6 +263,7 @@ struct LiveCache {
     sealed: bool,
     abandoned: bool,
     preclean_active: bool,
+    preclean_cancel: Arc<AtomicBool>,
 }
 
 impl Default for LiveCache {
@@ -266,6 +288,7 @@ impl Default for LiveCache {
             sealed: false,
             abandoned: false,
             preclean_active: false,
+            preclean_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -438,6 +461,7 @@ struct CapturedDictation {
     draft: Option<(u64, u64)>,
     in_app: bool,
     kind: InAppDictationKind,
+    cleanup_enabled: bool,
 }
 
 struct QueuedDelivery {
@@ -564,6 +588,7 @@ impl Core {
                 captured_draft: None,
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -1533,6 +1558,16 @@ impl Core {
         self.settings.lock().unwrap().clone()
     }
 
+    fn captured_dictation_snapshot(&self) -> CapturedDictation {
+        let sh = self.shared.lock().unwrap();
+        CapturedDictation {
+            draft: sh.captured_draft,
+            in_app: sh.captured_in_app,
+            kind: sh.captured_in_app_kind,
+            cleanup_enabled: sh.captured_cleanup,
+        }
+    }
+
     /// Show how the recording ended on the floating card for `secs` seconds.
     fn set_outcome(&self, text: &str, secs: f32) {
         let mut sh = self.shared.lock().unwrap();
@@ -1802,6 +1837,7 @@ fn abandon_live_cache(core: &Core, gen: u64) {
     if cache.gen == gen {
         cache.sealed = true;
         cache.abandoned = true;
+        cache.preclean_cancel.store(true, Ordering::Release);
         cvar.notify_all();
     }
 }
@@ -1809,7 +1845,6 @@ fn abandon_live_cache(core: &Core, gen: u64) {
 fn uses_builtin_local_ai(settings: &Settings) -> bool {
     uses_builtin_local_ai_with(settings, || {
         crate::local_llm::is_installed(&settings.local_ai_model_id)
-            || crate::local_llm::any_installed_model_id().is_some()
     })
 }
 
@@ -1870,11 +1905,8 @@ fn prewarm_local_ai(settings: &Settings) {
         settings,
         uses_builtin_local_ai(settings),
         |s| {
-            if crate::local_llm::is_installed(&s.local_ai_model_id) {
-                Some(s.local_ai_model_id.clone())
-            } else {
-                crate::local_llm::any_installed_model_id().map(str::to_owned)
-            }
+            crate::local_llm::is_installed(&s.local_ai_model_id)
+                .then(|| s.local_ai_model_id.clone())
         },
         |target_id, idle_secs| {
             let _ = crate::local_llm::supervisor().ensure_ready(target_id, idle_secs);
@@ -1892,6 +1924,7 @@ fn preclean_worker(
     effective_vocab: String,
     exclusions: Vec<String>,
     run_chunks: bool,
+    cancel: Arc<AtomicBool>,
 ) {
     struct PrecleanGuard {
         core: Arc<Core>,
@@ -1910,6 +1943,9 @@ fn preclean_worker(
     }
     let _guard = PrecleanGuard { core: core.clone(), gen };
 
+    if !settings.cleanup || cancel.load(Ordering::Acquire) {
+        return;
+    }
     // Verify the local model and pre-warm the active local AI backend while the user speaks so
     // Finish pays 0 ms cold load (and never warms Ollama when Built-in AI is active).
     prewarm_local_ai(&settings);
@@ -1918,10 +1954,13 @@ fn preclean_worker(
     }
     let (lock, cvar) = &core.live_cache;
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         let next_job = {
             let mut cache = lock.lock().unwrap();
             loop {
-                if cache.gen != gen || cache.abandoned {
+                if cache.gen != gen || cache.abandoned || cancel.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some((idx, piece)) = cache
@@ -1939,7 +1978,7 @@ fn preclean_worker(
             }
         };
         let Some((idx, raw)) = next_job else { return };
-        if !core.settings.lock().unwrap().cleanup {
+        if !settings.cleanup || cancel.load(Ordering::Acquire) {
             return;
         }
         // Only pre-clean chunks that already end at a sentence boundary so mid-sentence thinking
@@ -1953,7 +1992,17 @@ fn preclean_worker(
                 tone,
                 &effective_vocab,
                 &exclusions,
-                |text| clean_dictation_resolved(&settings, text, tone, None, &effective_vocab),
+                |text| {
+                    clean_dictation_resolved_with_timeout(
+                        &settings,
+                        text,
+                        tone,
+                        None,
+                        &effective_vocab,
+                        cleanup::CLEANUP_TIMEOUT,
+                        Arc::clone(&cancel),
+                    )
+                },
             ) {
                 TranscriptResult::Discarded => PieceClean::Skipped,
                 TranscriptResult::Deliver { cleaned, note } if note.is_empty() => {
@@ -3326,6 +3375,315 @@ where
     }
 }
 
+fn run_startup_ollama_probe(
+    core: &Core,
+    result: Result<Vec<String>, String>,
+    disk_fallback: Vec<String>,
+) -> bool {
+    record_ollama_models_probe(core, result, disk_fallback)
+}
+
+fn should_spawn_preclean(cleanup_enabled: bool) -> bool {
+    cleanup_enabled
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_dictation_start_state(
+    core: &Core,
+    s: &Settings,
+    cleanup_enabled: bool,
+    target: Option<Target>,
+    captured_in_app: bool,
+    captured_in_app_kind: InAppDictationKind,
+    hands_free: bool,
+    preclean_vocab: String,
+    preclean_tone: crate::app_tone::TonePreset,
+    run_preclean_chunks: bool,
+) -> (u64, CapturedDictation, Arc<AtomicBool>) {
+    let preclean_cancel = Arc::new(AtomicBool::new(false));
+    let (gen, capture) = {
+        let mut sh = core.shared.lock().unwrap();
+        sh.last_target = target;
+        sh.captured_draft = sh.active_draft;
+        sh.captured_in_app = captured_in_app;
+        sh.captured_in_app_kind = captured_in_app_kind;
+        sh.captured_cleanup = cleanup_enabled;
+        sh.hands_free = hands_free;
+        sh.rec_gen += 1;
+        sh.live_text.clear();
+        sh.live_note.clear();
+        sh.outcome = None;
+        let capture = CapturedDictation {
+            draft: sh.captured_draft,
+            in_app: sh.captured_in_app,
+            kind: sh.captured_in_app_kind,
+            cleanup_enabled: sh.captured_cleanup,
+        };
+        (sh.rec_gen, capture)
+    };
+    {
+        let (lock, cvar) = &core.live_cache;
+        *lock.lock().unwrap() = LiveCache {
+            gen,
+            vocab: preclean_vocab,
+            speech_language: s.speech_language.clone(),
+            cleanup: cleanup_enabled,
+            style: s.style,
+            tone: preclean_tone,
+            quiet_mode: s.quiet_mode,
+            local_ai_backend: s.local_ai_backend,
+            local_ai_model_id: s.local_ai_model_id.clone(),
+            local_model: s.local_model.clone(),
+            ollama_url: s.ollama_url.clone(),
+            preclean_active: cleanup_enabled && run_preclean_chunks,
+            preclean_cancel: Arc::clone(&preclean_cancel),
+            ..LiveCache::default()
+        };
+        cvar.notify_all();
+    }
+    (gen, capture, preclean_cancel)
+}
+
+#[cfg(test)]
+fn lock_dictation_start_state(
+    core: &Core,
+    mode: DictationCleanupMode,
+    target: Option<Target>,
+    hands_free: bool,
+) -> CapturedDictation {
+    let mut s = core.settings();
+    let cleanup_enabled = resolve_cleanup_enabled(mode, &s);
+    s.cleanup = cleanup_enabled;
+    commit_dictation_start_state(
+        core,
+        &s,
+        cleanup_enabled,
+        target,
+        false,
+        InAppDictationKind::None,
+        hands_free,
+        s.vocab.clone(),
+        crate::app_tone::TonePreset::Default,
+        cleanup_enabled,
+    )
+    .1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dictation_start(
+    core: &Arc<Core>,
+    target: Option<Target>,
+    hands_free: bool,
+    cleanup_mode: DictationCleanupMode,
+    recorder: &Recorder,
+    active_command: &mut Option<ActiveCommand>,
+    active_assistant: &mut Option<ActiveAssistant>,
+    recording_clipboard: &mut Option<u32>,
+) {
+    let captured_in_app_kind = if target.is_some_and(Target::is_ours) {
+        core.in_app_dictation_kind()
+    } else {
+        InAppDictationKind::None
+    };
+    let captured_in_app = captured_in_app_kind != InAppDictationKind::None;
+    let phase = core.phase();
+    let allow_stacked_start =
+        phase == Phase::Working
+            && !target.is_some_and(Target::is_ours)
+            && core.settings.lock().unwrap().stacked_messages
+            && core.can_accept_stacked_start();
+    if (phase != Phase::Idle && !allow_stacked_start)
+        || core.capture_paused.load(Ordering::Acquire)
+        || core.draft_delivery_pending.load(Ordering::Acquire)
+    {
+        return;
+    }
+    if core.benchmark_active.load(Ordering::Acquire) {
+        core.set_status("Finish the speech benchmark before dictating.");
+        core.set_outcome("Benchmark active", 2.5);
+        core.cue(Cue::Error);
+        return;
+    }
+    if core.meeting_active() {
+        core.set_status("Stop the active meeting recording before dictating.");
+        core.set_outcome("Meeting recording active", 2.5);
+        core.cue(Cue::Error);
+        return;
+    }
+    if core.file_import_active() {
+        core.set_status("Wait for or cancel the active audio file transcription before dictating.");
+        core.set_outcome("Audio file transcription active", 2.5);
+        core.cue(Cue::Error);
+        return;
+    }
+    core.stop_tts();
+    core.shared.lock().unwrap().recording_error.clear();
+    let engine = core.shared.lock().unwrap().engine.clone();
+    match engine {
+        EngineState::Ready(_) => {}
+        EngineState::Loading => {
+            core.set_status("The speech model is still loading — try again in a moment.");
+            core.cue(Cue::Error);
+            return;
+        }
+        EngineState::Unavailable(e) => {
+            core.set_status(format!("Can't record: speech isn't available ({e})."));
+            core.cue(Cue::Error);
+            return;
+        }
+    }
+    let mut s = core.settings();
+    let cleanup_enabled = resolve_cleanup_enabled(cleanup_mode, &s);
+    s.cleanup = cleanup_enabled;
+    let clipboard = crate::winput::clipboard_sequence();
+    match recorder.start_with_options(&s.microphone, s.quiet_mode) {
+        Ok(label) => {
+            if core.file_import_active()
+                || core.meeting_active()
+                || core.benchmark_active.load(Ordering::Acquire)
+                || core.engine_loading()
+            {
+                recorder.cancel();
+                core.set_status("Another speech task started — canceled recording.");
+                core.cue(Cue::Error);
+                return;
+            }
+            *active_command = None;
+            *active_assistant = None;
+            *recording_clipboard = clipboard;
+            let to_workspace = s.effective_destination() == Destination::Workspace;
+            let is_ours = target.is_some_and(Target::is_ours);
+            let app_name = target.and_then(Target::app_name);
+            let (preclean_tone, preclean_vocab, preclean_exclusions, run_preclean_chunks) =
+                if !core.preview {
+                    let (dict_store, _) = {
+                        let _io = core.dictionary_io.lock().unwrap();
+                        crate::dictionary::load()
+                    };
+                    let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
+                    let exclusions = case_sensitive_vocab_exclusions(&dict_store.entries);
+                    if cleanup_enabled {
+                        let (browser_title, tone, tone_source) =
+                            resolve_finish_browser_title_and_tone(
+                                &s,
+                                to_workspace,
+                                is_ours,
+                                app_name.as_deref(),
+                                || target.and_then(Target::browser_tone_title),
+                            );
+                        let (style_store, transform_store) = if s.dictation_only {
+                            (None, None)
+                        } else {
+                            (
+                                Some(crate::style_profile::load_style_profile()),
+                                Some(crate::transforms::load_transforms()),
+                            )
+                        };
+                        let dict_has_rules = dict_store
+                            .entries
+                            .iter()
+                            .any(|e| !e.wrong.trim().is_empty());
+                        let auto_recipe_active = !to_workspace
+                            && !s.dictation_only
+                            && app_name.as_deref().is_some_and(|app| {
+                                transform_store
+                                    .as_ref()
+                                    .and_then(|store| store.match_auto_apply(app))
+                                    .is_some()
+                            });
+                        let policy = resolve_writing_policy(
+                            &s,
+                            to_workspace,
+                            app_name.as_deref(),
+                            browser_title.as_deref(),
+                            tone,
+                            tone_source,
+                            (!s.dictation_only).then_some(style_store.as_ref()).flatten(),
+                        );
+                        let run_chunks = preclean_chunk_eligible(
+                            &s,
+                            dict_has_rules,
+                            auto_recipe_active,
+                            policy.style_prompt_block.is_some(),
+                        );
+                        (policy.effective_tone, effective_vocab, exclusions, run_chunks)
+                    } else {
+                        (
+                            crate::app_tone::TonePreset::Default,
+                            effective_vocab,
+                            exclusions,
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        crate::app_tone::TonePreset::Default,
+                        s.vocab.clone(),
+                        Vec::new(),
+                        false,
+                    )
+                };
+            let (gen, _, preclean_cancel) = commit_dictation_start_state(
+                core,
+                &s,
+                cleanup_enabled,
+                target,
+                captured_in_app,
+                captured_in_app_kind,
+                hands_free,
+                preclean_vocab.clone(),
+                preclean_tone,
+                run_preclean_chunks,
+            );
+            core.set_phase(Phase::Recording);
+            core.set_status(format!("Listening on {label}."));
+            core.cue(Cue::Start);
+            if s.auto_pause_media {
+                core.media_duck.pause(gen);
+            }
+            if !core.preview {
+                let (c, tap) = (core.clone(), recorder.tap());
+                let quiet = s.quiet_mode;
+                let _ = std::thread::Builder::new()
+                    .name("live-preview".into())
+                    .spawn(move || live_preview(c, tap, gen, quiet));
+                if should_spawn_preclean(cleanup_enabled) {
+                    let c = core.clone();
+                    if std::thread::Builder::new()
+                        .name("live-preclean".into())
+                        .spawn(move || {
+                            preclean_worker(
+                                c,
+                                gen,
+                                s,
+                                preclean_tone,
+                                preclean_vocab,
+                                preclean_exclusions,
+                                run_preclean_chunks,
+                                preclean_cancel,
+                            )
+                        })
+                        .is_err()
+                    {
+                        let (lock, cvar) = &core.live_cache;
+                        let mut cache = lock.lock().unwrap();
+                        if cache.gen == gen {
+                            cache.preclean_active = false;
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let message = format!("Couldn't start recording: {e}.");
+            core.shared.lock().unwrap().recording_error = message.clone();
+            core.set_status(message);
+            core.cue(Cue::Error);
+        }
+    }
+}
+
 fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     if let Some(claim) = core.begin_engine_reload() {
         std::thread::spawn(move || run_claimed_engine_load(claim, || {}, speech::load));
@@ -3342,17 +3700,14 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     if !core.preview {
         crate::winput::prewarm_clipboard();
         let s = core.settings();
-        let s_warm = s.clone();
+        let ollama_url = s.ollama_url.clone();
         let c = core.clone();
         std::thread::spawn(move || {
-            let has_models = record_ollama_models_probe(
+            let _ = run_startup_ollama_probe(
                 &c,
-                cleanup::ollama_models(&s_warm.ollama_url),
+                cleanup::ollama_models(&ollama_url),
                 cleanup::installed_ollama_models_on_disk(),
             );
-            if s_warm.cleanup && has_models && !uses_builtin_local_ai(&s_warm) {
-                cleanup::ollama_warm(&s_warm.ollama_url, &s_warm.local_model);
-            }
         });
         if s.effective_vibe_coding() && !s.vibe_coding_roots.is_empty() {
             spawn_vibe_index_refresh(&core);
@@ -3371,227 +3726,40 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     for cmd in rx {
         match cmd {
             Cmd::Start { target, hands_free } => {
-                let captured_in_app_kind = if target.is_some_and(Target::is_ours) {
-                    core.in_app_dictation_kind()
-                } else {
-                    InAppDictationKind::None
-                };
-                let captured_in_app = captured_in_app_kind != InAppDictationKind::None;
-                let phase = core.phase();
-                let allow_stacked_start =
-                    phase == Phase::Working
-                        && !target.is_some_and(Target::is_ours)
-                        && core.settings.lock().unwrap().stacked_messages
-                        && core.can_accept_stacked_start();
-                if (phase != Phase::Idle && !allow_stacked_start)
-                    || core.capture_paused.load(Ordering::Acquire)
-                    || core.draft_delivery_pending.load(Ordering::Acquire)
-                {
-                    continue;
-                }
-                if core.benchmark_active.load(Ordering::Acquire) {
-                    core.set_status("Finish the speech benchmark before dictating.");
-                    core.set_outcome("Benchmark active", 2.5);
-                    core.cue(Cue::Error);
-                    continue;
-                }
-                if core.meeting_active() {
-                    core.set_status("Stop the active meeting recording before dictating.");
-                    core.set_outcome("Meeting recording active", 2.5);
-                    core.cue(Cue::Error);
-                    continue;
-                }
-                if core.file_import_active() {
-                    core.set_status("Wait for or cancel the active audio file transcription before dictating.");
-                    core.set_outcome("Audio file transcription active", 2.5);
-                    core.cue(Cue::Error);
-                    continue;
-                }
-                core.stop_tts();
-                core.shared.lock().unwrap().recording_error.clear();
-                let engine = core.shared.lock().unwrap().engine.clone();
-                match engine {
-                    EngineState::Ready(_) => {}
-                    EngineState::Loading => {
-                        core.set_status("The speech model is still loading — try again in a moment.");
-                        core.cue(Cue::Error);
-                        continue;
-                    }
-                    EngineState::Unavailable(e) => {
-                        core.set_status(format!("Can't record: speech isn't available ({e})."));
-                        core.cue(Cue::Error);
-                        continue;
-                    }
-                }
-                let s = core.settings();
-                let clipboard = crate::winput::clipboard_sequence();
-                match recorder.start_with_options(&s.microphone, s.quiet_mode) {
-                    Ok(label) => {
-                        if core.file_import_active()
-                            || core.meeting_active()
-                            || core.benchmark_active.load(Ordering::Acquire)
-                            || core.engine_loading()
-                        {
-                            recorder.cancel();
-                            core.set_status("Another speech task started — canceled recording.");
-                            core.cue(Cue::Error);
-                            continue;
-                        }
-                        active_command = None;
-                        active_assistant = None;
-                        recording_clipboard = clipboard;
-                        let to_workspace = s.effective_destination() == Destination::Workspace;
-                        let is_ours = target.is_some_and(Target::is_ours);
-                        let app_name = target.and_then(Target::app_name);
-                        let (preclean_tone, preclean_vocab, preclean_exclusions, run_preclean_chunks) =
-                            if !core.preview {
-                                let (dict_store, _) = {
-                                    let _io = core.dictionary_io.lock().unwrap();
-                                    crate::dictionary::load()
-                                };
-                                let effective_vocab =
-                                    merge_effective_vocab(&s.vocab, &dict_store.entries);
-                                let exclusions =
-                                    case_sensitive_vocab_exclusions(&dict_store.entries);
-                                if s.cleanup {
-                                    let (browser_title, tone, tone_source) =
-                                        resolve_finish_browser_title_and_tone(
-                                            &s,
-                                            to_workspace,
-                                            is_ours,
-                                            app_name.as_deref(),
-                                            || target.and_then(Target::browser_tone_title),
-                                        );
-                                    let (style_store, transform_store) = if s.dictation_only {
-                                        (None, None)
-                                    } else {
-                                        (
-                                            Some(crate::style_profile::load_style_profile()),
-                                            Some(crate::transforms::load_transforms()),
-                                        )
-                                    };
-                                    let dict_has_rules = dict_store
-                                        .entries
-                                        .iter()
-                                        .any(|e| !e.wrong.trim().is_empty());
-                                    let auto_recipe_active = !to_workspace
-                                        && !s.dictation_only
-                                        && app_name.as_deref().is_some_and(|app| {
-                                            transform_store
-                                                .as_ref()
-                                                .and_then(|store| store.match_auto_apply(app))
-                                                .is_some()
-                                        });
-                                    let policy = resolve_writing_policy(
-                                        &s,
-                                        to_workspace,
-                                        app_name.as_deref(),
-                                        browser_title.as_deref(),
-                                        tone,
-                                        tone_source,
-                                        (!s.dictation_only).then_some(style_store.as_ref()).flatten(),
-                                    );
-                                    let run_chunks = preclean_chunk_eligible(
-                                        &s,
-                                        dict_has_rules,
-                                        auto_recipe_active,
-                                        policy.style_prompt_block.is_some(),
-                                    );
-                                    (policy.effective_tone, effective_vocab, exclusions, run_chunks)
-                                } else {
-                                    (
-                                        crate::app_tone::TonePreset::Default,
-                                        effective_vocab,
-                                        exclusions,
-                                        false,
-                                    )
-                                }
-                            } else {
-                                (
-                                    crate::app_tone::TonePreset::Default,
-                                    s.vocab.clone(),
-                                    Vec::new(),
-                                    false,
-                                )
-                            };
-                        let gen = {
-                            let mut sh = core.shared.lock().unwrap();
-                            sh.last_target = target;
-                            sh.captured_draft = sh.active_draft;
-                            sh.captured_in_app = captured_in_app;
-                            sh.captured_in_app_kind = captured_in_app_kind;
-                            sh.hands_free = hands_free;
-                            sh.rec_gen += 1;
-                            sh.live_text.clear();
-                            sh.live_note.clear();
-                            sh.outcome = None;
-                            sh.rec_gen
-                        };
-                        {
-                            let (lock, cvar) = &core.live_cache;
-                            *lock.lock().unwrap() = LiveCache {
-                                gen,
-                                vocab: preclean_vocab.clone(),
-                                speech_language: s.speech_language.clone(),
-                                cleanup: s.cleanup,
-                                style: s.style,
-                                tone: preclean_tone,
-                                quiet_mode: s.quiet_mode,
-                                local_ai_backend: s.local_ai_backend,
-                                local_ai_model_id: s.local_ai_model_id.clone(),
-                                local_model: s.local_model.clone(),
-                                ollama_url: s.ollama_url.clone(),
-                                preclean_active: run_preclean_chunks,
-                                ..LiveCache::default()
-                            };
-                            cvar.notify_all();
-                        }
-                        core.set_phase(Phase::Recording);
-                        core.set_status(format!("Listening on {label}."));
-                        core.cue(Cue::Start);
-                        if s.auto_pause_media {
-                            core.media_duck.pause(gen);
-                        }
-                        if !core.preview {
-                            let (c, tap) = (core.clone(), recorder.tap());
-                            let quiet = s.quiet_mode;
-                            let _ = std::thread::Builder::new()
-                                .name("live-preview".into())
-                                .spawn(move || live_preview(c, tap, gen, quiet));
-                            if s.cleanup {
-                                let c = core.clone();
-                                if std::thread::Builder::new()
-                                    .name("live-preclean".into())
-                                    .spawn(move || {
-                                        preclean_worker(
-                                            c,
-                                            gen,
-                                            s,
-                                            preclean_tone,
-                                            preclean_vocab,
-                                            preclean_exclusions,
-                                            run_preclean_chunks,
-                                        )
-                                    })
-                                    .is_err()
-                                {
-                                    let (lock, cvar) = &core.live_cache;
-                                    let mut cache = lock.lock().unwrap();
-                                    if cache.gen == gen {
-                                        cache.preclean_active = false;
-                                        cvar.notify_all();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let message = format!("Couldn't start recording: {e}.");
-                        core.shared.lock().unwrap().recording_error = message.clone();
-                        core.set_status(message);
-                        core.cue(Cue::Error);
-                    }
-                }
+                handle_dictation_start(
+                    &core,
+                    target,
+                    hands_free,
+                    DictationCleanupMode::FromSettings,
+                    &recorder,
+                    &mut active_command,
+                    &mut active_assistant,
+                    &mut recording_clipboard,
+                );
+            }
+            Cmd::StartPlain { target, hands_free } => {
+                handle_dictation_start(
+                    &core,
+                    target,
+                    hands_free,
+                    DictationCleanupMode::Plain,
+                    &recorder,
+                    &mut active_command,
+                    &mut active_assistant,
+                    &mut recording_clipboard,
+                );
+            }
+            Cmd::StartClean { target, hands_free } => {
+                handle_dictation_start(
+                    &core,
+                    target,
+                    hands_free,
+                    DictationCleanupMode::LocalClean,
+                    &recorder,
+                    &mut active_command,
+                    &mut active_assistant,
+                    &mut recording_clipboard,
+                );
             }
             Cmd::StartCommand { target, selected_text, hands_free } => {
                 if core.settings.lock().unwrap().dictation_only {
@@ -3956,6 +4124,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         draft: state.captured_draft,
                         in_app: state.captured_in_app,
                         kind: state.captured_in_app_kind,
+                        cleanup_enabled: state.captured_cleanup,
                     };
                     // Transition to Working BEFORE stopping the mic so live_preview won't start
                     // another transcription pass while audio is flushing.
@@ -4094,6 +4263,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         state.live_text.clear();
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
+                        state.captured_cleanup = false;
                     }
                     if core.stacked_queue.in_flight() == 0 {
                         core.set_phase(Phase::Idle);
@@ -4133,6 +4303,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         state.live_text.clear();
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
+                        state.captured_cleanup = false;
                     }
                     let next_phase = if core.stacked_queue.in_flight() > 0 {
                         Phase::Working
@@ -4640,7 +4811,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 }
                 let settings = core.settings();
-                let allow_ctrl_v = settings.registered_hotkey.as_deref() != Some("ctrl+v");
+                let allow_ctrl_v = allow_ctrl_v_for_settings(&settings);
                 match crate::winput::deliver_draft(&text, target, allow_ctrl_v, settings.restore_clipboard) {
                     Ok(crate::winput::Delivery::Confirmed) => core.set_status("Draft paste confirmed."),
                     Ok(_) => core.set_status("Draft sent to the original app."),
@@ -5326,6 +5497,80 @@ fn tone_preview_warning(source: &str, example: &str) -> Option<&'static str> {
     None
 }
 
+fn allow_ctrl_v_for_settings(s: &Settings) -> bool {
+    s.registered_hotkey.as_deref() != Some("ctrl+v")
+        && s.clean_hotkey.as_deref() != Some("ctrl+v")
+}
+
+fn build_queued_delivery_settings_flags(s: &Settings) -> (bool, bool) {
+    (allow_ctrl_v_for_settings(s), s.restore_clipboard)
+}
+
+fn run_bounded_work<T, F>(
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err("Local AI cleanup canceled.".into());
+    }
+    if timeout.is_zero() {
+        cancel.store(true, Ordering::Release);
+        return Err("the model took too long".into());
+    }
+    let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    let worker_cancel = Arc::clone(&cancel);
+    let spawn_res = std::thread::Builder::new()
+        .name("bounded-cleanup".into())
+        .spawn(move || {
+            let result = work(Arc::clone(&worker_cancel));
+            if !worker_cancel.load(Ordering::Acquire) {
+                let _ = tx.try_send(result);
+            }
+        });
+    if let Err(e) = spawn_res {
+        return Err(format!("Could not start local AI cleanup worker: {e}"));
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Local AI cleanup canceled.".into());
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            cancel.store(true, Ordering::Release);
+            return Err("the model took too long".into());
+        };
+        let slice = rem.min(Duration::from_millis(25));
+        match rx.recv_timeout(slice) {
+            Ok(res) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Local AI cleanup canceled.".into());
+                }
+                return res;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Local AI cleanup stopped unexpectedly.".into());
+            }
+        }
+    }
+}
+
+pub(crate) fn run_bounded_cleanup<F>(
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    work: F,
+) -> Result<String, String>
+where
+    F: FnOnce(Arc<AtomicBool>) -> Result<String, String> + Send + 'static,
+{
+    run_bounded_work(timeout, cancel, work)
+}
+
 fn clean_dictation_resolved(
     s: &Settings,
     raw: &str,
@@ -5333,24 +5578,53 @@ fn clean_dictation_resolved(
     style_prompt_block: Option<&str>,
     effective_vocab: &str,
 ) -> Result<String, String> {
+    clean_dictation_resolved_with_timeout(
+        s,
+        raw,
+        tone,
+        style_prompt_block,
+        effective_vocab,
+        cleanup::CLEANUP_TIMEOUT,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn clean_dictation_resolved_with_timeout(
+    s: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    style_prompt_block: Option<&str>,
+    effective_vocab: &str,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
         system.push_str(block);
     }
     let prompt = cleanup::wrap_untrusted_xml("transcript", raw);
-    let resolved = resolve_local_endpoint_for_settings(s);
-    let out = cleanup::run_resolved_local_chat(
-        &resolved,
-        &system,
-        &prompt,
-        cleanup::CLEANUP_TIMEOUT,
-        1024,
-        None,
-        false,
-        None,
-        None,
-    )?;
+    let s_owned = s.clone();
+    let out = run_bounded_cleanup(timeout, cancel, move |cancel_flag| {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err("Local AI cleanup canceled.".into());
+        }
+        let resolved = resolve_local_endpoint_for_settings(&s_owned);
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err("Local AI cleanup canceled.".into());
+        }
+        cleanup::run_resolved_local_chat(
+            &resolved,
+            &system,
+            &prompt,
+            timeout,
+            1024,
+            None,
+            false,
+            Some(&cancel_flag),
+            None,
+        )
+    })?;
     let cleaned = cleanup::strip_think(&out).trim().to_owned();
     if cleaned.is_empty() {
         Err("the model returned nothing".into())
@@ -5454,8 +5728,25 @@ fn auto_apply_transform_with(
     text: &str,
     eff_vocab: &str,
 ) -> crate::transforms::TransformResult {
-    auto_apply_transform_with_runner(recipe, text, eff_vocab, || {
-        run_transform_resolved(s, recipe, text, eff_vocab, cleanup::CLEANUP_TIMEOUT, None)
+    let s_owned = s.clone();
+    let recipe_owned = recipe.clone();
+    let text_owned = text.to_owned();
+    let vocab_owned = eff_vocab.to_owned();
+    auto_apply_transform_with_runner(recipe, text, eff_vocab, move || {
+        run_bounded_work(
+            cleanup::CLEANUP_TIMEOUT,
+            Arc::new(AtomicBool::new(false)),
+            move |cancel_flag| {
+                run_transform_resolved(
+                    &s_owned,
+                    &recipe_owned,
+                    &text_owned,
+                    &vocab_owned,
+                    cleanup::CLEANUP_TIMEOUT,
+                    Some(&cancel_flag),
+                )
+            },
+        )
     })
 }
 
@@ -6771,7 +7062,7 @@ fn process_command(
             && (restore_clipboard || !crate::winput::clipboard_recovery_pending())
             && crate::winput::copy_for_manual_paste(text, clipboard, restore_clipboard)
     };
-    let allow_ctrl_v = s.registered_hotkey.as_deref() != Some("ctrl+v");
+    let allow_ctrl_v = allow_ctrl_v_for_settings(&s);
     if let Some(outcome) = save_and_deliver_command(
         core,
         voice_command,
@@ -7322,7 +7613,8 @@ fn process_dictation_into_delivery(
         recording_failed(core, "No audio arrived from the microphone.".into());
         return None;
     }
-    let s = core.settings();
+    let mut s = core.settings();
+    s.cleanup = capture.cleanup_enabled;
     let silence_rms = audio::silence_rms(s.quiet_mode);
     let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
@@ -7373,6 +7665,7 @@ fn process_dictation_into_delivery(
                 sealed: cache.sealed,
                 abandoned: cache.abandoned,
                 preclean_active: cache.preclean_active,
+                preclean_cancel: Arc::clone(&cache.preclean_cancel),
             }
         };
         let can_reuse_engine = g.as_ref().is_some_and(Speech::supports_live_preview);
@@ -7577,6 +7870,7 @@ fn process_dictation_into_delivery(
 
     record_pipeline_side_effects(core, &outcome);
 
+    let (allow_ctrl_v, restore_clipboard) = build_queued_delivery_settings_flags(&s);
     Some(QueuedDelivery {
         raw,
         outcome,
@@ -7585,25 +7879,16 @@ fn process_dictation_into_delivery(
         total_secs: t0.elapsed().as_secs_f32(),
         target,
         clipboard,
-        restore_clipboard: s.restore_clipboard,
-        allow_ctrl_v: s.registered_hotkey.as_deref() != Some("ctrl+v"),
+        restore_clipboard,
+        allow_ctrl_v,
         destination: s.effective_destination(),
         capture,
     })
 }
 
 fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<Target>, clipboard: Option<u32>) {
-    let (gen, capture) = {
-        let sh = core.shared.lock().unwrap();
-        (
-            sh.rec_gen,
-            CapturedDictation {
-                draft: sh.captured_draft,
-                in_app: sh.captured_in_app,
-                kind: sh.captured_in_app_kind,
-            },
-        )
-    };
+    let gen = core.shared.lock().unwrap().rec_gen;
+    let capture = core.captured_dictation_snapshot();
     if let Some(job) = process_dictation_into_delivery(
         core,
         gen,
@@ -7632,8 +7917,8 @@ fn save_and_deliver_command(
 
 pub(crate) fn resolve_delivery_target(start: Option<Target>, live: Option<Target>) -> Option<Target> {
     let start = start?;
-    if live.is_some_and(|l| !l.is_ours() || start.is_ours()) {
-        live
+    if start.is_ours() {
+        live.or(Some(start))
     } else {
         Some(start)
     }
@@ -8012,7 +8297,7 @@ mod offline_flow {
         // so delivery sees focus loss and copies to clipboard instead of routing to Prompt Lab.
         assert_eq!(resolve_delivery_target(Some(external), Some(ours)), Some(external));
         assert_eq!(resolve_delivery_target(Some(external), None), Some(external));
-        assert_eq!(resolve_delivery_target(Some(external), Some(external_other)), Some(external_other));
+        assert_eq!(resolve_delivery_target(Some(external), Some(external_other)), Some(external));
         assert_eq!(resolve_delivery_target(Some(ours), Some(ours)), Some(ours));
         // Missing initial target must never be promoted to a live target clicked mid-flight.
         assert_eq!(resolve_delivery_target(None, Some(external)), None);
@@ -8109,7 +8394,7 @@ mod offline_flow {
             Settings { destination: Destination::LastApp, sounds: false, ..Settings::default() },
             true,
         );
-        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true, kind: InAppDictationKind::OtherInApp };
+        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true, kind: InAppDictationKind::OtherInApp, cleanup_enabled: false };
         core.set_in_app_dictation_target(false);
         let outcome = save_and_deliver_with_store_and_fixes(
             &core,
@@ -10058,6 +10343,7 @@ mod tests {
                 captured_draft: None,
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -10360,6 +10646,7 @@ mod tests {
                 captured_draft: None,
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -10488,6 +10775,7 @@ mod tests {
                 captured_draft: None,
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -11330,8 +11618,7 @@ mod tests {
             !uses_builtin_local_ai_with(&s, || false),
             "Auto without built-in AI installed may use Ollama"
         );
-        let expected_host_auto = crate::local_llm::is_installed(&s.local_ai_model_id)
-            || crate::local_llm::any_installed_model_id().is_some();
+        let expected_host_auto = crate::local_llm::is_installed(&s.local_ai_model_id);
         assert_eq!(uses_builtin_local_ai(&s), expected_host_auto);
     }
 
@@ -12077,6 +12364,7 @@ mod tests {
                 captured_draft: None,
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -12867,6 +13155,7 @@ mod tests {
                 captured_draft: None,
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
             }
         };
         live_core.controller_working.store(true, Ordering::SeqCst);
@@ -12916,6 +13205,7 @@ mod tests {
             draft: None,
             in_app: true,
             kind: InAppDictationKind::HomeSandbox,
+            cleanup_enabled: false,
         };
         let outcome = save_and_deliver_with_store_and_fixes(
             &core,
@@ -13313,5 +13603,469 @@ mod tests {
         assert!(rx.try_iter().any(|e| matches!(e, UiEvent::DictionaryUpdated)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictation_cleanup_mode_locks_start_decision_and_honors_plain_vs_local_clean() {
+        assert!(!resolve_cleanup_enabled(DictationCleanupMode::Plain, &Settings { cleanup: true, ..Settings::default() }));
+        assert!(resolve_cleanup_enabled(DictationCleanupMode::LocalClean, &Settings { cleanup: false, ..Settings::default() }));
+        assert!(!resolve_cleanup_enabled(DictationCleanupMode::FromSettings, &Settings { cleanup: false, ..Settings::default() }));
+        assert!(resolve_cleanup_enabled(DictationCleanupMode::FromSettings, &Settings { cleanup: true, ..Settings::default() }));
+
+        // Verify Cmd::StartPlain and Cmd::StartClean variants exist and preserve Cmd::Start.
+        let t = Some(Target::fixture());
+        let _c1 = Cmd::Start { target: t, hands_free: false };
+        let _c2 = Cmd::StartPlain { target: t, hands_free: true };
+        let _c3 = Cmd::StartClean { target: t, hands_free: false };
+
+        // Plain mode: ZERO prewarm, ZERO live-preclean thread spawn, ZERO should_wait_for_preclean wait,
+        // ZERO LLM cleanup calls, ZERO auto-apply transform LLM calls, while keeping dictionary/snippets/deterministic formatting.
+        let mut s_plain = Settings {
+            cleanup: false, // locked Plain decision even if global settings were true before
+            live_preview: true,
+            style: crate::storage::Style::Tighten,
+            auto_app_tone: true,
+            app_tone_rules: vec![crate::app_tone::AppToneRule {
+                app: "Slack.exe".into(),
+                tone: crate::app_tone::TonePreset::Polished,
+            }],
+            snippets: vec![crate::snippets::Snippet {
+                trigger: "sig".into(),
+                expansion: "Best, Cam".into(),
+                ..Default::default()
+            }],
+            ..Settings::default()
+        };
+        assert!(!should_spawn_preclean(false));
+        assert!(!preclean_chunk_eligible(&s_plain, false, false, false));
+
+        let mut tf_store = crate::transforms::TransformStore::default();
+        tf_store.recipes[0].auto_apply_apps.push("Slack.exe".into());
+        let mut style_store = crate::style_profile::StyleProfileStore::default();
+        style_store.config_for_mut(crate::style_profile::StyleCategory::WorkMessages).level =
+            crate::style_profile::StyleLevel::Formal;
+
+        let prep = crate::formatting::prepare_dictation("Hello world.", "");
+        assert!(!should_wait_for_preclean(&s_plain, &prep, false, true, 1, "Hello world.", false, false));
+
+        let dict = vec![crate::dictionary::DictionaryEntry {
+            id: 1,
+            wrong: "kuber".into(),
+            right: "Kubernetes".into(),
+            source: crate::dictionary::DictSource::Manual,
+            ..Default::default()
+        }];
+        let plain_out = run_dictation_pipeline_with(
+            &s_plain,
+            "deploy kuber sig",
+            crate::app_tone::TonePreset::Polished,
+            crate::app_tone::ToneMatchSource::ExplicitRule,
+            Some("Slack.exe"),
+            None,
+            false,
+            &dict,
+            Some(&style_store),
+            Some(&tf_store),
+            None,
+            None,
+            || None,
+            None,
+            |_, _, _| panic!("Plain mode must NEVER call LLM cleanup"),
+            |_, _, _| panic!("Plain mode must NEVER call auto-apply transform LLM"),
+        );
+        match plain_out {
+            PipelineOutcome::Deliver { cleaned, .. } => {
+                assert!(cleaned.contains("Kubernetes"), "dictionary must still run in Plain mode: {cleaned}");
+                assert!(cleaned.contains("Best, Cam"), "snippets must still run in Plain mode: {cleaned}");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        // LocalClean mode: cleanup_enabled=true even if settings.cleanup==false AND cloud_enabled==true.
+        // Honors local Writing Preferences (Tighten, App Tone, Style Profile, Auto-Apply Transform) and stays strictly local-only.
+        s_plain.cleanup = true;
+        s_plain.cloud_enabled = true;
+        s_plain.prompt_engine = crate::storage::PromptProvider::OpenAi;
+        s_plain.local_ai_backend = crate::storage::LocalAiBackend::Ollama;
+        s_plain.ollama_url = "http://127.0.0.1:1".into();
+        s_plain.local_model = "missing-local-model".into();
+
+        // Even with cloud_enabled=true + OpenAi prompt_engine, local dictation cleanup NEVER calls cloud.
+        let local_err = clean_dictation_resolved(
+            &s_plain,
+            "um hello world",
+            crate::app_tone::TonePreset::Default,
+            None,
+            "",
+        )
+        .unwrap_err();
+        assert!(
+            !local_err.to_lowercase().contains("openai") && !local_err.to_lowercase().contains("api key"),
+            "LocalClean must stay strictly local-only without cloud fallback: {local_err}"
+        );
+
+        // Auto-Apply Transform fires in LocalClean when matching app rule exists.
+        let mut transform_called = false;
+        let clean_auto_out = run_dictation_pipeline_with(
+            &s_plain,
+            "hello team",
+            crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            Some(&style_store),
+            Some(&tf_store),
+            None,
+            None,
+            || None,
+            None,
+            |_, _, _| panic!("auto-apply transform branch handles the text"),
+            |recipe, text, _| {
+                transform_called = true;
+                assert_eq!(recipe.id, tf_store.recipes[0].id);
+                crate::transforms::TransformResult {
+                    output: format!("Transformed: {text}"),
+                    tier: crate::transforms::TransformTier::Tier1Llm,
+                    note: None,
+                }
+            },
+        );
+        assert!(transform_called);
+        assert!(matches!(clean_auto_out, PipelineOutcome::Deliver { cleaned, .. } if cleaned == "Transformed: hello team"));
+    }
+
+    #[test]
+    fn start_handler_locks_cleanup_enabled_across_mid_recording_settings_toggle() {
+        let mut init_s = Settings {
+            cleanup: false,
+            sounds: false,
+            ..Settings::default()
+        };
+        init_s.local_ai_backend = LocalAiBackend::Ollama;
+        let (core, _rx) = Core::new(init_s, true);
+
+        // Lock cleanup_enabled = true via LocalClean even though core.settings.cleanup == false.
+        let locked = lock_dictation_start_state(&core, DictationCleanupMode::LocalClean, Some(Target::fixture()), false);
+        assert!(locked.cleanup_enabled);
+        assert!(core.shared.lock().unwrap().captured_cleanup);
+        assert!(core.live_cache.0.lock().unwrap().cleanup);
+
+        // Simulate user toggling settings.cleanup to false mid-recording (or vice versa):
+        // CapturedDictation and LiveCache stay locked to start-of-recording decision!
+        core.settings.lock().unwrap().cleanup = false;
+        let cap_after_toggle = core.captured_dictation_snapshot();
+        assert!(cap_after_toggle.cleanup_enabled);
+        assert!(core.live_cache.0.lock().unwrap().cleanup);
+
+        // Lock cleanup_enabled = false via Plain even when core.settings.cleanup == true.
+        core.settings.lock().unwrap().cleanup = true;
+        let locked_plain = lock_dictation_start_state(&core, DictationCleanupMode::Plain, Some(Target::fixture()), false);
+        assert!(!locked_plain.cleanup_enabled);
+        assert!(!core.shared.lock().unwrap().captured_cleanup);
+        assert!(!core.live_cache.0.lock().unwrap().cleanup);
+        assert!(!core.captured_dictation_snapshot().cleanup_enabled);
+    }
+
+    #[test]
+    fn bounded_cleanup_timeout_and_late_response_delivers_strictly_once() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // Mock loopback Built-in/OpenAI-compat server that stalls 400ms before sending HTTP 200 OK.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let late_sent = Arc::new(AtomicBool::new(false));
+        let late_sent_srv = Arc::clone(&late_sent);
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(400));
+                let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"Late LLM response that must be discarded."}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                late_sent_srv.store(true, Ordering::Release);
+            }
+        });
+
+        let ep = cleanup::ResolvedLocalEndpoint::BuiltIn(crate::local_llm::LocalLlmEndpoint::for_test(
+            format!("http://{addr}"),
+            "test-secret",
+            "qwen2.5-1.5b",
+            false,
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_work = Arc::clone(&cancel);
+        let started = Instant::now();
+        let settings = Settings {
+            cleanup: true,
+            style: crate::storage::Style::Clean,
+            sounds: false,
+            destination: Destination::LastApp,
+            ..Settings::default()
+        };
+
+        let deliver_count = Arc::new(AtomicUsize::new(0));
+        let copy_count = Arc::new(AtomicUsize::new(0));
+        let delivered_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let outcome = run_dictation_pipeline_with(
+            &settings,
+            "um hello world.",
+            crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
+            Some("Notepad.exe"),
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |input, _style_block, _vocab| {
+                let input_owned = input.to_owned();
+                run_bounded_cleanup(Duration::from_millis(100), cancel_for_work, move |c| {
+                    cleanup::run_resolved_local_chat(
+                        &ep,
+                        "System",
+                        &input_owned,
+                        Duration::from_millis(100),
+                        256,
+                        None,
+                        false,
+                        Some(&c),
+                        None,
+                    )
+                })
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "bounded cleanup must return promptly at ~100ms timeout before 400ms server reply: {elapsed:?}"
+        );
+        assert!(cancel.load(Ordering::Acquire), "timeout must set cooperative cancel flag");
+
+        let (core, _rx) = Core::new(settings.clone(), true);
+        let target = Some(Target::fixture());
+        let dc = Arc::clone(&deliver_count);
+        let cc = Arc::clone(&copy_count);
+        let dt = Arc::clone(&delivered_texts);
+        let delivered_status = apply_pipeline_outcome_with_store(
+            &core,
+            "um hello world.".into(),
+            outcome,
+            1.0,
+            0.2,
+            0.3,
+            target,
+            None,
+            |text, _html, _tgt| {
+                dc.fetch_add(1, Ordering::SeqCst);
+                dt.lock().unwrap().push(text.to_owned());
+                Ok(crate::winput::Delivery::Confirmed)
+            },
+            |_, _| {
+                cc.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(delivered_status.as_deref(), Some("paste confirmed"));
+        assert_eq!(deliver_count.load(Ordering::SeqCst), 1);
+        assert_eq!(copy_count.load(Ordering::SeqCst), 0);
+        assert_eq!(delivered_texts.lock().unwrap().as_slice(), &["hello world."]);
+
+        // Wait until the late 400ms HTTP 200 OK response finishes arriving on the server side.
+        let _ = srv.join();
+        assert!(late_sent.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Still strictly ONE delivery and zero clipboard mutations.
+        assert_eq!(deliver_count.load(Ordering::SeqCst), 1);
+        assert_eq!(copy_count.load(Ordering::SeqCst), 0);
+
+        // Invalid/unsafe AI rewrite also falls back to prepared local transcript and delivers ONCE.
+        let unsafe_out = run_dictation_pipeline_with(
+            &settings,
+            "um ship it today.",
+            crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
+            Some("Notepad.exe"),
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            || None,
+            None,
+            |_input, _style_block, _vocab| {
+                Ok("Completely unrelated fabricated paragraph about bananas and rockets.".into())
+            },
+            |_, _, _| panic!("no transforms"),
+        );
+        match unsafe_out {
+            PipelineOutcome::Deliver { cleaned, note, .. } => {
+                assert_eq!(cleaned, "ship it today.");
+                assert!(note.contains("exact words were used"), "got note: {note}");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn focus_change_external_a_to_b_refuses_injection_and_keeps_in_draftr_recovery() {
+        let ext_a = Target::fixture();
+        let ext_b = Target::fixture();
+        let resolved = resolve_delivery_target(Some(ext_a), Some(ext_b));
+        assert_eq!(
+            resolved,
+            Some(ext_a),
+            "switching focus from App A to App B must NEVER retarget to App B"
+        );
+
+        let (core, rx) = Core::new(
+            Settings {
+                destination: Destination::LastApp,
+                sounds: false,
+                restore_clipboard: true,
+                ..Settings::default()
+            },
+            true,
+        );
+        let injected_targets = std::cell::RefCell::new(Vec::new());
+        let outcome = save_and_deliver_with_store(
+            &core,
+            "keep in recovery".into(),
+            String::new(),
+            1.0,
+            0.2,
+            resolved,
+            false,
+            |_, tgt| {
+                injected_targets.borrow_mut().push(tgt);
+                Err(crate::winput::DeliveryError::NotSentKeepClipboard(
+                    "Focus changed to another app.".into(),
+                ))
+            },
+            |_| panic!("NotSentKeepClipboard must not mutate clipboard"),
+            |_| Ok(()),
+            |_, _| {},
+        );
+        assert_eq!(outcome.as_deref(), Some("kept in Draftr"));
+        assert_eq!(*injected_targets.borrow(), vec![Some(ext_a)]);
+        assert!(rx.try_iter().any(|e| matches!(e, UiEvent::Retained { text, .. } if text == "keep in recovery")));
+    }
+
+    #[test]
+    fn allow_ctrl_v_checks_both_registered_and_clean_hotkey_and_preserves_restore_clipboard() {
+        let mut s = Settings::default();
+        s.registered_hotkey = None;
+        s.clean_hotkey = None;
+        assert!(allow_ctrl_v_for_settings(&s));
+
+        s.registered_hotkey = Some("ctrl+v".into());
+        assert!(!allow_ctrl_v_for_settings(&s));
+
+        s.registered_hotkey = Some("ctrl+space".into());
+        s.clean_hotkey = Some("ctrl+v".into());
+        assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == ctrl+v must also disable synthetic Ctrl+V");
+
+        s.clean_hotkey = Some("ctrl+shift+v".into());
+        assert!(allow_ctrl_v_for_settings(&s));
+
+        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when clean_hotkey="ctrl+v") and restore_clipboard.
+        s.clean_hotkey = Some("ctrl+v".into());
+        s.restore_clipboard = false;
+        let q_false = build_queued_delivery_settings_flags(&s);
+        assert_eq!(q_false, (false, false));
+
+        s.restore_clipboard = true;
+        let q_true = build_queued_delivery_settings_flags(&s);
+        assert_eq!(q_true, (false, true));
+    }
+
+    #[test]
+    fn startup_ollama_probe_is_passive_with_zero_model_warm_calls() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_srv = Arc::clone(&paths);
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(first_line) = req.lines().next() {
+                            paths_srv.lock().unwrap().push(first_line.to_owned());
+                        }
+                        let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let (core, events) = Core::new(
+            Settings {
+                cleanup: true,
+                local_ai_backend: LocalAiBackend::Ollama,
+                ollama_url: url.clone(),
+                local_model: "qwen2.5:7b".into(),
+                ..Settings::default()
+            },
+            true,
+        );
+        let has_models = run_startup_ollama_probe(&core, cleanup::ollama_models_at_base_url(&url), Vec::new());
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(has_models);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(UiEvent::Models { models, available: true }) if models == vec!["qwen2.5:7b"]
+        ));
+        let recorded = paths.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].starts_with("GET /api/tags"));
+        assert!(
+            !recorded.iter().any(|p| p.contains("/api/chat") || p.contains("/api/show")),
+            "startup probe must be passive with zero warm/load requests: {recorded:?}"
+        );
     }
 }
