@@ -381,6 +381,8 @@ pub struct Settings {
     pub hotkey: Hotkey,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered_hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_hotkey: Option<String>,
     pub command_hotkey: Option<Hotkey>,
     #[serde(default)]
     pub assistant_hotkey: Option<Hotkey>,
@@ -567,6 +569,16 @@ impl Settings {
             self.assistant_hotkey
         }
     }
+
+    /// Canonical identifier for the primary Dictate & Paste hotkey (`registered_hotkey` or `hotkey`).
+    pub fn primary_hotkey_id(&self) -> String {
+        self.registered_hotkey
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::settings_bridge::hotkey_id(self.hotkey).to_owned())
+    }
 }
 
 pub const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
@@ -652,6 +664,7 @@ impl Default for Settings {
             schema_version: CURRENT_SCHEMA_VERSION,
             hotkey: Hotkey::RightCtrl,
             registered_hotkey: None,
+            clean_hotkey: None,
             command_hotkey: None,
             assistant_hotkey: None,
             assistant_provider: PromptProvider::Local,
@@ -1812,6 +1825,7 @@ mod tests {
         assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(legacy.hotkey, Hotkey::Pause);
         assert!(!legacy.cleanup);
+        assert_eq!(legacy.clean_hotkey, None);
         assert_eq!(legacy.assistant_hotkey, None);
         assert_eq!(legacy.assistant_provider, PromptProvider::Local);
         assert!(!legacy.assistant_live_mode);
@@ -1850,9 +1864,19 @@ mod tests {
             ..Settings::default()
         };
         let serialized = serde_json::to_string(&custom_voice_settings).unwrap();
+        assert!(!serialized.contains("\"clean_hotkey\""), "None clean_hotkey should be omitted");
         std::fs::write(&settings_path, serialized).unwrap();
         let (reloaded, reloaded_warn) = load_settings_from(&settings_path);
         assert!(reloaded_warn.is_none());
+        assert_eq!(reloaded.clean_hotkey, None);
+
+        let with_clean = Settings {
+            clean_hotkey: Some("ctrl+shift+f8".into()),
+            ..Settings::default()
+        };
+        let with_clean_json = serde_json::to_string(&with_clean).unwrap();
+        let roundtrip_clean: Settings = serde_json::from_str(&with_clean_json).unwrap();
+        assert_eq!(roundtrip_clean.clean_hotkey.as_deref(), Some("ctrl+shift+f8"));
         assert_eq!(reloaded.assistant_windows_voice, custom_voice_settings.assistant_windows_voice);
         assert_eq!(reloaded.assistant_elevenlabs_voice, "EXAVITQu4vr4xnSDxMaL");
         assert_eq!(reloaded.assistant_elevenlabs_voice_name, "Sarah");

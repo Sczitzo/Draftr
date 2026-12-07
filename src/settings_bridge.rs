@@ -18,24 +18,78 @@ pub use crate::gemini_live::{
     LiveVoiceVerification, ValidatedLiveVoice,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotkeySlot {
+    PlainDictation,
+    CleanDictation,
+    CommandMode,
+    ScreenAssistant,
+}
+
+fn normalized_hotkey_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(hk) = parse_hotkey(&trimmed) {
+        hotkey_id(hk).to_owned()
+    } else {
+        trimmed
+    }
+}
+
+pub fn hotkey_conflict_role(
+    candidate: &str,
+    settings: &Settings,
+    editing_slot: HotkeySlot,
+) -> Option<&'static str> {
+    let cand = normalized_hotkey_id(candidate);
+    if cand.is_empty() {
+        return None;
+    }
+    if editing_slot != HotkeySlot::PlainDictation
+        && normalized_hotkey_id(&settings.primary_hotkey_id()) == cand
+    {
+        return Some("Dictate & Paste");
+    }
+    if editing_slot != HotkeySlot::CleanDictation {
+        if let Some(clean) = settings.clean_hotkey.as_deref() {
+            if normalized_hotkey_id(clean) == cand {
+                return Some("Dictate, Clean & Paste");
+            }
+        }
+    }
+    if editing_slot != HotkeySlot::CommandMode {
+        if let Some(cmd) = settings.command_hotkey {
+            if hotkey_id(cmd) == cand {
+                return Some("Command Mode");
+            }
+        }
+    }
+    if editing_slot != HotkeySlot::ScreenAssistant {
+        if let Some(asst) = settings.assistant_hotkey {
+            if hotkey_id(asst) == cand {
+                return Some("Screen Assistant");
+            }
+        }
+    }
+    None
+}
+
 fn validate_optional_hotkey_against(
     candidate: Option<Hotkey>,
-    dict_hotkey: &str,
-    other_hotkey: Option<Hotkey>,
+    settings: &Settings,
+    editing_slot: HotkeySlot,
     self_label: &str,
-    other_label: &str,
 ) -> Result<Option<Hotkey>, String> {
     let Some(key) = candidate else {
         return Ok(None);
     };
-    let clean = validate_secondary_hotkey(hotkey_id(key), dict_hotkey, self_label)?;
-    let parsed = parse_hotkey(&clean);
-    if parsed.is_some() && parsed == other_hotkey {
-        return Err(format!("{self_label} hotkey cannot match the {other_label} hotkey."));
+    let id = hotkey_id(key);
+    if let Some(conflict_role) = hotkey_conflict_role(id, settings, editing_slot) {
+        return Err(format!("{self_label} hotkey cannot match the {conflict_role} hotkey."));
     }
-    Ok(parsed)
+    Ok(Some(key))
 }
 
+#[cfg(test)]
 fn validate_secondary_hotkey(hotkey: &str, dict_hotkey: &str, role_label: &str) -> Result<String, String> {
     let trimmed = hotkey.trim();
     if trimmed.is_empty() {
@@ -60,16 +114,11 @@ pub fn validate_command_hotkey_choice(
     command_hotkey: Option<Hotkey>,
     settings: &Settings,
 ) -> Result<Option<Hotkey>, String> {
-    let dict_hk = settings
-        .registered_hotkey
-        .as_deref()
-        .unwrap_or_else(|| hotkey_id(settings.hotkey));
     validate_optional_hotkey_against(
         command_hotkey,
-        dict_hk,
-        settings.assistant_hotkey,
+        settings,
+        HotkeySlot::CommandMode,
         "Command Mode",
-        "Screen Assistant",
     )
 }
 
@@ -77,16 +126,11 @@ pub fn validate_assistant_hotkey_choice(
     assistant_hotkey: Option<Hotkey>,
     settings: &Settings,
 ) -> Result<Option<Hotkey>, String> {
-    let dict_hk = settings
-        .registered_hotkey
-        .as_deref()
-        .unwrap_or_else(|| hotkey_id(settings.hotkey));
     validate_optional_hotkey_against(
         assistant_hotkey,
-        dict_hk,
-        settings.command_hotkey,
+        settings,
+        HotkeySlot::ScreenAssistant,
         "Screen Assistant",
-        "Command Mode",
     )
 }
 
@@ -488,6 +532,46 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_cmd).is_err());
+
+        // clean_hotkey conflicts with primary, command, and assistant without overwriting.
+        let with_clean = Settings {
+            hotkey: Hotkey::RightCtrl,
+            clean_hotkey: Some("ctrl+shift+f8".into()),
+            command_hotkey: Some(Hotkey::Pause),
+            assistant_hotkey: Some(Hotkey::ScrollLock),
+            ..Default::default()
+        };
+        assert_eq!(
+            hotkey_conflict_role("ctrl_r", &with_clean, HotkeySlot::CleanDictation),
+            Some("Dictate & Paste")
+        );
+        assert_eq!(
+            hotkey_conflict_role("pause", &with_clean, HotkeySlot::CleanDictation),
+            Some("Command Mode")
+        );
+        assert_eq!(
+            hotkey_conflict_role("scroll_lock", &with_clean, HotkeySlot::CleanDictation),
+            Some("Screen Assistant")
+        );
+        assert_eq!(
+            hotkey_conflict_role("Ctrl+Shift+F8", &with_clean, HotkeySlot::CleanDictation),
+            None
+        );
+        assert_eq!(
+            hotkey_conflict_role("ctrl+shift+f8", &with_clean, HotkeySlot::PlainDictation),
+            Some("Dictate, Clean & Paste")
+        );
+
+        let with_legacy_clean = Settings {
+            clean_hotkey: Some("shift_r".into()),
+            ..Default::default()
+        };
+        assert!(validate_command_hotkey_choice(Some(Hotkey::RightShift), &with_legacy_clean).is_err());
+        assert!(validate_assistant_hotkey_choice(Some(Hotkey::RightShift), &with_legacy_clean).is_err());
+        assert_eq!(
+            validate_command_hotkey_choice(Some(Hotkey::Pause), &with_legacy_clean).unwrap(),
+            Some(Hotkey::Pause)
+        );
     }
 
     #[test]
