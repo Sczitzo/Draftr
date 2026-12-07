@@ -221,6 +221,15 @@ pub enum Hotkey {
 
 impl Hotkey {
     pub const ALL: [Hotkey; 5] = [Hotkey::RightCtrl, Hotkey::RightShift, Hotkey::RightAlt, Hotkey::Pause, Hotkey::ScrollLock];
+    pub const fn id(self) -> &'static str {
+        match self {
+            Hotkey::RightCtrl => "ctrl_r",
+            Hotkey::RightShift => "shift_r",
+            Hotkey::RightAlt => "alt_r",
+            Hotkey::Pause => "pause",
+            Hotkey::ScrollLock => "scroll_lock",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Hotkey::RightCtrl => "Right Ctrl",
@@ -577,7 +586,7 @@ impl Settings {
             .filter(|s| !s.trim().is_empty())
             .map(str::trim)
             .map(str::to_owned)
-            .unwrap_or_else(|| crate::settings_bridge::hotkey_id(self.hotkey).to_owned())
+            .unwrap_or_else(|| self.hotkey.id().to_owned())
     }
 }
 

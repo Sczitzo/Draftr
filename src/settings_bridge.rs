@@ -1,6 +1,6 @@
 use crate::engine::{Cmd, Core, Phase};
 use crate::storage::{self, Hotkey, Settings, SpeechChoice};
-use crate::{cleanup, models, speech};
+use crate::{models, speech};
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
@@ -135,13 +135,7 @@ pub fn validate_assistant_hotkey_choice(
 }
 
 pub(crate) fn hotkey_id(hotkey: Hotkey) -> &'static str {
-    match hotkey {
-        Hotkey::RightCtrl => "ctrl_r",
-        Hotkey::RightShift => "shift_r",
-        Hotkey::RightAlt => "alt_r",
-        Hotkey::Pause => "pause",
-        Hotkey::ScrollLock => "scroll_lock",
-    }
+    hotkey.id()
 }
 
 pub(crate) fn parse_hotkey(id: &str) -> Option<Hotkey> {
@@ -161,18 +155,6 @@ fn update(core: &Core, change: impl FnOnce(&mut Settings) -> bool) -> bool {
     }
     *settings = updated;
     true
-}
-
-fn local_models(preview: bool, url: &str) -> Result<Vec<String>, String> {
-    if preview {
-        return Err(
-            "Sample mode doesn't check installed models. Your selection is preserved.".into(),
-        );
-    }
-    let mut models = cleanup::ollama_models(url).map_err(|_| "Could not list installed models. Start Ollama and refresh; your selection is preserved.".to_string())?;
-    models.sort();
-    models.dedup();
-    Ok(models)
 }
 
 fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
@@ -297,32 +279,6 @@ pub(crate) fn clear_log_files(dir: &std::path::Path) -> Result<(), String> {
     match first_error {
         Some(err) => Err(err),
         None => Ok(()),
-    }
-}
-
-pub(crate) fn local_models_response(preview: bool, url: &str, selected: String) -> (Value, Option<Vec<String>>, bool) {
-    match local_models(preview, url) {
-        Ok(models) => {
-            let error = if models.contains(&selected) {
-                ""
-            } else {
-                "The selected model is not installed. Choose an installed model or restore it in Ollama."
-            };
-            let value = json!({"models":models,"selected":selected,"available":true,"error":error});
-            (value, Some(models), true)
-        }
-        Err(error) => {
-            let disk_models = if preview {
-                Vec::new()
-            } else {
-                cleanup::installed_ollama_models_on_disk()
-            };
-            (
-                json!({"models": &disk_models, "selected": selected, "available": false, "error": error}),
-                Some(disk_models),
-                false,
-            )
-        }
     }
 }
 

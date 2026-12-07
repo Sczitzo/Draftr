@@ -5522,6 +5522,7 @@ where
         cancel.store(true, Ordering::Release);
         return Err("the model took too long".into());
     }
+    let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
     let worker_cancel = Arc::clone(&cancel);
     let spawn_res = std::thread::Builder::new()
@@ -5535,7 +5536,6 @@ where
     if let Err(e) = spawn_res {
         return Err(format!("Could not start local AI cleanup worker: {e}"));
     }
-    let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err("Local AI cleanup canceled.".into());
@@ -13839,7 +13839,7 @@ mod tests {
                         &ep,
                         "System",
                         &input_owned,
-                        Duration::from_millis(100),
+                        Duration::from_secs(2),
                         256,
                         None,
                         false,

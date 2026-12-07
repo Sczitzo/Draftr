@@ -1459,8 +1459,7 @@ impl DraftrApp {
         {
             return ("blocked", format!("Already used as the {role} hotkey."));
         }
-        // TODO(integrate): call winput::check_hotkey_for_slot(&self.core, slot, choice)
-        let (level, msg) = winput::check_hotkey(&self.core, choice);
+        let (level, msg) = winput::check_hotkey_for_slot(&self.core, slot, choice);
         (level, msg.to_owned())
     }
 
@@ -5420,39 +5419,36 @@ impl DraftrApp {
                         self.hotkey_modal.warning_message = msg;
                         continue;
                     }
-                    match self.hotkey_modal.target {
-                        crate::settings_bridge::HotkeySlot::CleanDictation => {
-                            // TODO(integrate): call winput::save_hotkey_for_slot(&self.core, HotkeySlot::CleanDictation, &val, true)
-                            self.settings.clean_hotkey = Some(val.clone());
-                            self.persist();
-                            self.cancel_hotkey_modal();
-                            self.toast(format!(
-                                "Dictate, Clean & Paste hotkey set to {}",
-                                format_hotkey_label(&val)
-                            ));
-                        }
-                        _ => {
-                            // TODO(integrate): call winput::save_hotkey_for_slot(&self.core, HotkeySlot::PlainDictation, &val, true)
-                            self.persist();
-                            let saved = winput::save_hotkey(&self.core, &val, true);
-                            self.cancel_hotkey_modal();
-                            if saved {
-                                self.settings = self.core.settings.lock().unwrap().clone();
-                                self.saved = self.settings.clone();
-                                self.toast(format!("Hotkey set to {}", format_hotkey_label(&val)));
-                            } else {
-                                self.toast("Could not save that hotkey.");
+                    let target = self.hotkey_modal.target;
+                    self.persist();
+                    let saved = winput::save_hotkey_for_slot(&self.core, target, &val, true);
+                    self.cancel_hotkey_modal();
+                    if saved {
+                        self.settings = self.core.settings.lock().unwrap().clone();
+                        self.saved = self.settings.clone();
+                        let prefix = match target {
+                            crate::settings_bridge::HotkeySlot::CleanDictation => {
+                                "Dictate, Clean & Paste hotkey set to"
                             }
-                        }
+                            _ => "Dictate & Paste hotkey set to",
+                        };
+                        self.toast(format!("{prefix} {}", format_hotkey_label(&val)));
+                    } else {
+                        self.toast("Could not save that hotkey.");
                     }
                 }
                 UiAction::HotkeyModalClear => {
                     if self.hotkey_modal.target == crate::settings_bridge::HotkeySlot::CleanDictation {
-                        // TODO(integrate): call winput::clear_clean_hotkey(&self.core)
-                        self.settings.clean_hotkey = None;
                         self.persist();
+                        let cleared = winput::clear_clean_hotkey(&self.core);
                         self.cancel_hotkey_modal();
-                        self.toast("Cleared Dictate, Clean & Paste hotkey");
+                        if cleared {
+                            self.settings = self.core.settings.lock().unwrap().clone();
+                            self.saved = self.settings.clone();
+                            self.toast("Cleared Dictate, Clean & Paste hotkey");
+                        } else {
+                            self.toast("Could not clear that hotkey.");
+                        }
                     }
                 }
                 UiAction::HotkeyModalCancel => {

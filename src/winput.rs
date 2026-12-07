@@ -468,7 +468,6 @@ mod imp {
             choice: String,
             acknowledge_warning: Option<bool>,
         },
-        #[allow(dead_code)]
         ClearClean,
     }
 
@@ -549,7 +548,6 @@ mod imp {
         configure(core, slot, choice, Some(warning_acknowledged)).0 == "saved"
     }
 
-    #[allow(dead_code)]
     pub fn clear_clean_hotkey(core: &Core) -> bool {
         if core.phase() != Phase::Idle {
             return false;
@@ -575,10 +573,12 @@ mod imp {
         receive.recv_timeout(timeout).is_ok_and(|res| res.0 == "saved")
     }
 
+    #[cfg(test)]
     pub fn check_hotkey(core: &Core, choice: &str) -> Assessment {
         check_hotkey_for_slot(core, crate::settings_bridge::HotkeySlot::PlainDictation, choice)
     }
 
+    #[cfg(test)]
     pub fn save_hotkey(core: &Core, choice: &str, warning_acknowledged: bool) -> bool {
         save_hotkey_for_slot(
             core,
@@ -1768,8 +1768,7 @@ mod imp {
                                 capture_target()
                             }
                         },
-                        // TODO(integrate): Cmd::StartPlain / Cmd::StartClean
-                        |target, hands_free| Cmd::Start { target, hands_free },
+                        |target, hands_free| Cmd::StartPlain { target, hands_free },
                         |cmd| core.send(cmd),
                     );
 
@@ -1795,8 +1794,7 @@ mod imp {
                                     capture_target()
                                 }
                             },
-                            // TODO(integrate): Cmd::StartPlain / Cmd::StartClean
-                            |target, hands_free| Cmd::Start { target, hands_free },
+                            |target, hands_free| Cmd::StartClean { target, hands_free },
                             |cmd| core.send(cmd),
                         );
                     }
@@ -2744,13 +2742,14 @@ mod imp {
     ) -> bool {
         false
     }
-    #[allow(dead_code)]
     pub fn clear_clean_hotkey(_core: &Core) -> bool {
         false
     }
+    #[cfg(test)]
     pub fn check_hotkey(core: &Core, choice: &str) -> Assessment {
         check_hotkey_for_slot(core, crate::settings_bridge::HotkeySlot::PlainDictation, choice)
     }
+    #[cfg(test)]
     pub fn save_hotkey(core: &Core, choice: &str, warning_acknowledged: bool) -> bool {
         save_hotkey_for_slot(
             core,
@@ -3593,7 +3592,11 @@ mod tests {
             let mut st = imp::St::Idle;
 
             let make_cmd = |tgt, hands_free| -> Cmd {
-                Cmd::Start { target: tgt, hands_free }
+                if is_clean {
+                    Cmd::StartClean { target: tgt, hands_free }
+                } else {
+                    Cmd::StartPlain { target: tgt, hands_free }
+                }
             };
 
             // 1. Mutual exclusion: other_busy suppresses edge from Idle.
@@ -3657,7 +3660,11 @@ mod tests {
             );
             assert!(matches!(st, imp::St::Pressed { announced: true, .. }));
             assert_eq!(sent.len(), 1);
-            assert!(matches!(sent[0], Cmd::Start { target: Some(t), hands_free: false } if t == target));
+            if is_clean {
+                assert!(matches!(sent[0], Cmd::StartClean { target: Some(t), hands_free: false } if t == target));
+            } else {
+                assert!(matches!(sent[0], Cmd::StartPlain { target: Some(t), hands_free: false } if t == target));
+            }
 
             let t_release = t0 + Duration::from_secs_f32(crate::engine::LOCK_TAP_S + 0.1);
             st = imp::step_dictation_hotkey(
@@ -3720,7 +3727,11 @@ mod tests {
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Locked { .. }), "is_clean={is_clean}");
-            assert!(matches!(sent.as_slice(), [Cmd::Start { target: Some(t), hands_free: true }] if *t == target));
+            if is_clean {
+                assert!(matches!(sent.as_slice(), [Cmd::StartClean { target: Some(t), hands_free: true }] if *t == target));
+            } else {
+                assert!(matches!(sent.as_slice(), [Cmd::StartPlain { target: Some(t), hands_free: true }] if *t == target));
+            }
 
             // Second tap while Phase::Recording finishes recording on release.
             let t2 = t1_up + Duration::from_millis(100);
@@ -3881,7 +3892,11 @@ mod tests {
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Pressed { announced: true, .. }));
-            assert!(matches!(sent.as_slice(), [Cmd::Start { hands_free: false, .. }]));
+            if is_clean {
+                assert!(matches!(sent.as_slice(), [Cmd::StartClean { hands_free: false, .. }]));
+            } else {
+                assert!(matches!(sent.as_slice(), [Cmd::StartPlain { hands_free: false, .. }]));
+            }
 
             st = imp::step_dictation_hotkey(
                 st,
