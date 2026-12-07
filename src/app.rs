@@ -10031,27 +10031,48 @@ impl DraftrApp {
                         ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(width);
                             ui.set_max_width(width);
-                            let tabs = ui.horizontal(|ui| {
-                                for (page, label) in [(Page::Transforms, "Rewrite text"), (Page::Lab, "Prompt Lab")] {
-                                    let selected = self.page == page;
-                                    let response = nav_pill_sized(ui, p, label, selected, false, 13.5, 10.0);
-                                    response.widget_info(|| {
-                                        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
-                                    });
-                                    if response.has_focus() {
-                                        ui.painter().rect_stroke(
-                                            response.rect,
-                                            CornerRadius::same(7),
-                                            Stroke::new(2.0_f32, p.accent),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    if response.clicked() {
-                                        actions.push(UiAction::GoPage(page));
-                                    }
-                                }
-                            });
-                            self.tour_registry.track("writing.tabs", &tabs.response);
+                            let compact_writing =
+                                self.settings.layout == LayoutId::Compact || width < 460.0;
+                            let tab_items = [
+                                (ui::widgets::Icon::Edit, "Rewrite text", "Rewrite text (Ctrl+7)"),
+                                (ui::widgets::Icon::Lab, "Prompt Lab", "Prompt Lab (Ctrl+2)"),
+                            ];
+                            let selected_tab = usize::from(self.page == Page::Lab);
+                            let (clicked_tab, tabs_resp) = if !compact_writing {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    ui::widgets::page_title(ui, p, "Writing");
+                                    ui::widgets::icon_tab_switch(
+                                        ui,
+                                        p,
+                                        "writing_mode_tabs",
+                                        &tab_items,
+                                        selected_tab,
+                                        false,
+                                    )
+                                })
+                                .inner
+                            } else {
+                                ui::widgets::page_title(ui, p, "Writing");
+                                ui.add_space(6.0);
+                                ui::widgets::icon_tab_switch(
+                                    ui,
+                                    p,
+                                    "writing_mode_tabs",
+                                    &tab_items,
+                                    selected_tab,
+                                    true,
+                                )
+                            };
+                            self.tour_registry.track("writing.tabs", &tabs_resp);
+                            if let Some(idx) = clicked_tab {
+                                actions.push(UiAction::GoPage(if idx == 1 {
+                                    Page::Lab
+                                } else {
+                                    Page::Transforms
+                                }));
+                            }
+                            ui.add_space(6.0);
                             if self.page == Page::Transforms {
                                 let ai_label = ui::personalize::rewrite_model_label(
                                     view.settings,
@@ -10068,16 +10089,16 @@ impl DraftrApp {
                                     );
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                                    let ai_btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&ai_label).size(12.0).color(p.muted),
-                                            )
-                                            .frame(false)
-                                            .wrap(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Open Voice & AI settings");
+                                    let ai_btn = ui::widgets::clickable_dropdown_chip(
+                                        ui,
+                                        p,
+                                        ui::widgets::Icon::Sparkle,
+                                        &ai_label,
+                                        width,
+                                    )
+                                    .on_hover_text(format!(
+                                        "{ai_label}\nClick to open Voice & AI settings"
+                                    ));
                                     if ai_btn.clicked() {
                                         actions.push(UiAction::GoSettingsSection(
                                             SettingsSection::VoiceAi,
@@ -17607,6 +17628,251 @@ mod close_policy_tests {
         assert_eq!(app.page, Page::Lab);
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn writing_header_shows_title_recessed_icon_tabs_and_clickable_ai_chip() {
+        use super::{Page, SettingsSection, UiAction};
+        use crate::theme::LayoutId;
+        use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+
+        fn has_stroked_rect_near(shapes: &[egui::epaint::ClippedShape], target: Rect) -> bool {
+            fn walk(shape: &Shape, target: Rect) -> bool {
+                match shape {
+                    Shape::Rect(r) => {
+                        r.stroke.width > 0.0
+                            && (r.rect.left() - target.left()).abs() <= 1.0
+                            && (r.rect.top() - target.top()).abs() <= 1.0
+                            && (r.rect.right() - target.right()).abs() <= 1.0
+                            && (r.rect.bottom() - target.bottom()).abs() <= 1.0
+                    }
+                    Shape::Vec(v) => v.iter().any(|s| walk(s, target)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|c| walk(&c.shape, target))
+        }
+
+        fn has_stroked_chip_around(shapes: &[egui::epaint::ClippedShape], pt: Pos2, max_right: f32) -> bool {
+            fn walk(shape: &Shape, pt: Pos2, max_right: f32) -> bool {
+                match shape {
+                    Shape::Rect(r) => {
+                        r.stroke.width > 0.0
+                            && r.rect.contains(pt)
+                            && r.rect.height() >= 20.0
+                            && r.rect.height() <= 32.0
+                            && r.rect.right() <= max_right + 0.5
+                    }
+                    Shape::Vec(v) => v.iter().any(|s| walk(s, pt, max_right)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|c| walk(&c.shape, pt, max_right))
+        }
+
+        fn text_rects(out: &egui::FullOutput, needle: &str, exact: bool) -> Vec<Rect> {
+            fn walk(shape: &Shape, clip: Rect, needle: &str, exact: bool, found: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        let matches = if exact { txt == needle } else { txt.contains(needle) };
+                        if matches {
+                            let r = Rect::from_min_size(t.pos, t.galley.size());
+                            if clip.intersects(r) {
+                                found.push(r);
+                            }
+                        }
+                    }
+                    Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, clip, needle, exact, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, c.clip_rect, needle, exact, &mut found);
+            }
+            found
+        }
+
+        for (layout, win_w) in [(LayoutId::Sidebar, 900.0_f32), (LayoutId::Compact, 480.0_f32)] {
+            let path = test_profile(&format!("writing-opt1-{layout:?}"));
+            let mut app = make_test_app_on_page(&path, Page::Transforms);
+            app.settings.layout = layout;
+            let palette = app.settings.theme.palette();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            super::install_fonts(&ctx);
+
+            let frame = |app: &mut super::DraftrApp, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(win_w, 760.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.tour_registry.begin_frame();
+                        let actions = app.render_shell(ctx, &palette);
+                        app.handle_actions(ctx, actions);
+                    },
+                )
+            };
+            let click = |app: &mut super::DraftrApp, pos| {
+                for pressed in [true, false] {
+                    let _ = frame(
+                        app,
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                pressed,
+                                button: PointerButton::Primary,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+
+            let out = frame(&mut app, vec![]);
+            assert!(
+                !text_rects(&out, "Writing", true).is_empty(),
+                "{layout:?}: expected 'Writing' page title"
+            );
+            let track_rect = app
+                .tour_registry
+                .rect_of("writing.tabs")
+                .expect("writing.tabs tour rect should be registered");
+            assert!(
+                has_stroked_rect_near(&out.shapes, track_rect),
+                "{layout:?}: expected outer recessed switch track stroke around {track_rect:?}"
+            );
+
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            for (label, selected) in [("Rewrite text", true), ("Prompt Lab", false)] {
+                let toggled = if selected {
+                    egui::accesskit::Toggled::True
+                } else {
+                    egui::accesskit::Toggled::False
+                };
+                assert!(
+                    tree.nodes.iter().any(|(_, n)| n.label() == Some(label) && n.toggled() == Some(toggled)),
+                    "{layout:?}: missing AccessKit tab '{label}' selected={selected}"
+                );
+            }
+
+            let ai_label = super::ui::personalize::rewrite_model_label(
+                &app.settings,
+                &app.local_llm_status,
+                &app.installed_local_llm_ids,
+                app.ollama_available.then_some(app.models.as_slice()),
+            );
+            let ai_rects = text_rects(&out, &ai_label, false);
+            let ai_rect = ai_rects
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{layout:?}: expected AI model chip text '{ai_label}'"));
+            assert!(
+                has_stroked_chip_around(&out.shapes, ai_rect.center(), win_w),
+                "{layout:?}: expected stroked chip around AI model label at {ai_rect:?}"
+            );
+            click(&mut app, ai_rect.center());
+            assert_eq!(app.page, Page::Settings, "{layout:?}: clicking AI chip opens Settings");
+            assert_eq!(
+                app.settings_ui.section,
+                SettingsSection::VoiceAi,
+                "{layout:?}: clicking AI chip opens Voice & AI"
+            );
+
+            app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
+            let out = frame(&mut app, vec![]);
+            let rw_pos = text_rects(&out, "Rewrite text", true)[0].center();
+            let pl_pos = text_rects(&out, "Prompt Lab", true)[0].center();
+            click(&mut app, pl_pos);
+            assert_eq!(app.page, Page::Lab, "{layout:?}: clicking Prompt Lab tab switches to Lab");
+            let out_lab = frame(&mut app, vec![]);
+            assert!(
+                !text_rects(&out_lab, "Writing", true).is_empty(),
+                "{layout:?}: Prompt Lab view keeps 'Writing' page title"
+            );
+            assert_eq!(
+                text_rects(&out_lab, "Prompt Lab", true).len(),
+                1,
+                "{layout:?}: Prompt Lab must appear once (tab only, no duplicate title)"
+            );
+            assert!(
+                !text_rects(&out_lab, "Models", false).is_empty()
+                    && !text_rects(&out_lab, "New draft", true).is_empty(),
+                "{layout:?}: Prompt Lab header controls stay visible"
+            );
+
+            click(&mut app, rw_pos);
+            assert_eq!(app.page, Page::Transforms, "{layout:?}: clicking Rewrite text tab switches back");
+            let out = frame(&mut app, vec![]);
+            let rw_node_id = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Rewrite text"))
+                .map(|(nid, _)| *nid)
+                .expect("AccessKit Rewrite text tab id");
+            let mut tab_focused = false;
+            for _ in 0..24 {
+                let tab_out = frame(
+                    &mut app,
+                    vec![Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                if tab_out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map(|u| u.focus)
+                    == Some(rw_node_id)
+                {
+                    tab_focused = true;
+                    break;
+                }
+            }
+            assert!(tab_focused, "{layout:?}: Rewrite text tab must be reachable via Tab key");
+            let _ = frame(&mut app, vec![]);
+            let _ = frame(
+                &mut app,
+                vec![Event::Key {
+                    key: Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(app.page, Page::Lab, "{layout:?}: ArrowRight should switch to Prompt Lab");
+            let _ = frame(
+                &mut app,
+                vec![Event::Key {
+                    key: Key::ArrowLeft,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(app.page, Page::Transforms, "{layout:?}: ArrowLeft should switch back to Rewrite text");
+
+            remove_test_profile(&path);
+        }
     }
 
     #[test]

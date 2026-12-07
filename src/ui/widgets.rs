@@ -1225,6 +1225,77 @@ pub fn clickable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color3
     badge_inner(ui, p, text, tint, BadgeMode::Clickable)
 }
 
+/// Interactive pill chip with a leading vector icon and trailing chevron, clamped cleanly
+/// to `max_width` so status-style links (e.g. active AI model) look unmistakably clickable.
+pub fn clickable_dropdown_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    text: &str,
+    max_width: f32,
+) -> Response {
+    let font = FontId::new(11.8, FontFamily::Name("semibold".into()));
+    let pad_l = 9.0_f32;
+    let icon_sz = 13.0_f32;
+    let gap_l = 6.0_f32;
+    let gap_r = 5.0_f32;
+    let chev_sz = 10.0_f32;
+    let pad_r = 8.0_f32;
+    let chrome_w = pad_l + icon_sz + gap_l + gap_r + chev_sz + pad_r;
+    let cap_w = max_width.max(chrome_w);
+    let max_text_w = (cap_w - chrome_w).max(0.0);
+    let galley = layout_clipped_legend(ui.painter(), text, font, p.fg, max_text_w);
+    let chip_w = (chrome_w + galley.size().x).min(cap_w);
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(chip_w, 24.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let hovered = resp.hovered();
+    let fill = if hovered { p.surface2 } else { p.surface };
+    let stroke_col = if hovered { p.accent } else { p.line_soft() };
+    let icon_col = if hovered { p.accent } else { p.muted };
+    let chev_col = if hovered { p.fg } else { p.muted };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(99),
+        fill,
+        Stroke::new(1.0_f32, stroke_col),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y),
+        vec2(icon_sz, icon_sz),
+    );
+    draw_icon(painter, icon_rect, icon, icon_col);
+    let text_clip = Rect::from_min_max(
+        pos2(rect.left() + pad_l + icon_sz + gap_l, rect.top()),
+        pos2((rect.right() - pad_r - chev_sz - gap_r).max(rect.left() + pad_l + icon_sz + gap_l), rect.bottom()),
+    );
+    painter.with_clip_rect(text_clip).galley(
+        pos2(
+            text_clip.left(),
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.fg,
+    );
+    let chev_rect = Rect::from_center_size(
+        pos2(rect.right() - pad_r - chev_sz * 0.5, rect.center().y),
+        vec2(chev_sz, chev_sz),
+    );
+    draw_icon(painter, chev_rect, Icon::ChevronDown, chev_col);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(99),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    resp
+}
+
 /// Fixed width of Draftr's Studio LED Keycap toggle switch (`42 × 20 px` visual housing).
 pub const TOGGLE_WIDTH: f32 = 42.0;
 
@@ -3071,6 +3142,178 @@ pub fn segmented(
         #[cfg(test)]
         response: _resp,
     }
+}
+
+/// Recessed switch-bar tabs with per-tab vector icons, individual AccessKit selection nodes,
+/// hover fill, and Left/Right arrow keyboard navigation.
+pub fn icon_tab_switch(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    items: &[(Icon, &str, &str)],
+    selected: usize,
+    full_width: bool,
+) -> (Option<usize>, Response) {
+    let bar_id = ui.make_persistent_id(id);
+    if items.is_empty() {
+        let (_, rect) = ui.allocate_space(vec2(0.0, 0.0));
+        let resp = ui.interact(rect, bar_id, Sense::hover());
+        return (None, resp);
+    }
+
+    let count = items.len();
+    let selected = selected.min(count - 1);
+    let active_font = FontId::new(13.0, FontFamily::Name("semibold".into()));
+    let idle_font = FontId::proportional(13.0);
+    let icon_sz = 14.0_f32;
+    let icon_gap = 6.0_f32;
+    let max_label_w = items
+        .iter()
+        .map(|(_, lbl, _)| {
+            ui.fonts(|f| {
+                f.layout_no_wrap((*lbl).to_owned(), active_font.clone(), p.fg)
+                    .size()
+                    .x
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    let min_seg_w = max_label_w + icon_sz + icon_gap + 24.0;
+    let height = ui.spacing().interact_size.y.max(32.0);
+    let avail_w = ui.available_width().max(48.0);
+    let gap = 2.0_f32;
+    let bar_w = if full_width {
+        avail_w
+    } else {
+        (min_seg_w * count as f32 + 4.0 + gap * count.saturating_sub(1) as f32).min(avail_w)
+    };
+
+    let (track_rect, track_resp) = ui.allocate_exact_size(vec2(bar_w, height), Sense::hover());
+    ui.painter().rect(
+        track_rect,
+        CornerRadius::same(8),
+        p.nav,
+        Stroke::new(1.0_f32, p.segmented_track_stroke()),
+        StrokeKind::Inside,
+    );
+
+    let inner = track_rect.shrink(2.0);
+    let total_gaps = gap * count.saturating_sub(1) as f32;
+    let seg_w = ((inner.width() - total_gaps) / count as f32).max(0.0);
+    let mut clicked = None;
+
+    for (idx, &(icon, label, tip)) in items.iter().enumerate() {
+        let x0 = (inner.left() + idx as f32 * (seg_w + gap)).min(inner.right());
+        let x1 = if idx + 1 == count {
+            inner.right()
+        } else {
+            (x0 + seg_w).min(inner.right())
+        };
+        let seg_rect = Rect::from_min_max(pos2(x0, inner.top()), pos2(x1, inner.bottom()));
+        let seg_id = bar_id.with(idx);
+        let is_selected = idx == selected;
+
+        let mut seg_resp = ui
+            .interact(seg_rect, seg_id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !tip.is_empty() {
+            seg_resp = seg_resp.on_hover_text(tip);
+        }
+        seg_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, label)
+        });
+
+        if seg_resp.clicked() {
+            clicked = Some(idx);
+        }
+        if seg_resp.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    seg_id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                let next = if idx == 0 { count - 1 } else { idx - 1 };
+                clicked = Some(next);
+                ui.memory_mut(|m| m.request_focus(bar_id.with(next)));
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                let next = (idx + 1) % count;
+                clicked = Some(next);
+                ui.memory_mut(|m| m.request_focus(bar_id.with(next)));
+            }
+        }
+
+        let painter = ui.painter();
+        let (icon_col, text_col, font) = if is_selected {
+            painter.rect(
+                seg_rect,
+                CornerRadius::same(6),
+                p.surface2,
+                Stroke::new(1.0_f32, p.accent),
+                StrokeKind::Inside,
+            );
+            let top_col = Color32::from_white_alpha(if p.dark { 22 } else { 170 });
+            painter.line_segment(
+                [
+                    pos2(seg_rect.left() + 6.0, seg_rect.top() + 0.75),
+                    pos2(seg_rect.right() - 6.0, seg_rect.top() + 0.75),
+                ],
+                Stroke::new(1.0_f32, top_col),
+            );
+            (p.accent, p.fg, active_font.clone())
+        } else {
+            if seg_resp.hovered() {
+                painter.rect_filled(
+                    seg_rect,
+                    CornerRadius::same(6),
+                    blend(p.nav, p.surface2, 0.55),
+                );
+            }
+            let ic = if seg_resp.hovered() { p.fg } else { p.muted };
+            let tc = if seg_resp.hovered() {
+                p.fg
+            } else {
+                blend(p.muted, p.fg, 0.20)
+            };
+            (ic, tc, idle_font.clone())
+        };
+
+        let max_text_w = (seg_rect.width() - icon_sz - icon_gap - 12.0).max(0.0);
+        let galley = layout_clipped_legend(painter, label, font, text_col, max_text_w);
+        let content_w = icon_sz + icon_gap + galley.size().x;
+        let start_x = (seg_rect.center().x - content_w * 0.5).max(seg_rect.left() + 4.0);
+        let icon_rect = Rect::from_center_size(
+            pos2(start_x + icon_sz * 0.5, seg_rect.center().y),
+            vec2(icon_sz, icon_sz),
+        );
+        draw_icon(painter, icon_rect, icon, icon_col);
+        let text_clip = Rect::from_min_max(
+            pos2(start_x + icon_sz + icon_gap, seg_rect.top()),
+            pos2((seg_rect.right() - 4.0).max(start_x + icon_sz + icon_gap), seg_rect.bottom()),
+        );
+        painter.with_clip_rect(text_clip).galley(
+            pos2(
+                text_clip.left(),
+                seg_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+
+        if seg_resp.has_focus() {
+            painter.rect_stroke(
+                seg_rect,
+                CornerRadius::same(6),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    (clicked, track_resp)
 }
 
 /// Shared two-column preference row (stacks cleanly below 540 px) promoted verbatim from Settings.

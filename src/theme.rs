@@ -1006,6 +1006,26 @@ mod tests {
             let seg_active_bg = contrast_ratio(p.accent, p.bg);
             assert!(seg_active_bg >= 3.0, "{name}: accent vs bg (active segment) = {seg_active_bg:.2} (< 3.0)");
 
+            // Recessed icon tab switch & clickable AI model chip contrast
+            let inactive_tab_fg = blend(p.muted, p.fg, 0.20);
+            let inactive_tab_cr = contrast_ratio(inactive_tab_fg, p.nav);
+            let inactive_ico_cr = contrast_ratio(p.muted, p.nav);
+            let active_tab_cr = contrast_ratio(p.fg, p.surface2);
+            let active_ico_cr = contrast_ratio(p.accent, p.surface2);
+            let chip_sf_cr = contrast_ratio(p.fg, p.surface);
+            let chip_sf2_cr = contrast_ratio(p.fg, p.surface2);
+            let track_stroke = p.segmented_track_stroke();
+            let track_bg_cr = contrast_ratio(track_stroke, p.bg);
+            let track_nav_cr = contrast_ratio(track_stroke, p.nav);
+            assert!(inactive_tab_cr >= 4.5, "{name}: inactive tab fg vs nav = {inactive_tab_cr:.2} (< 4.5)");
+            assert!(inactive_ico_cr >= 3.0, "{name}: inactive tab icon vs nav = {inactive_ico_cr:.2} (< 3.0)");
+            assert!(active_tab_cr >= 4.5, "{name}: active tab fg vs surface2 = {active_tab_cr:.2} (< 4.5)");
+            assert!(active_ico_cr >= 3.0, "{name}: active tab icon vs surface2 = {active_ico_cr:.2} (< 3.0)");
+            assert!(chip_sf_cr >= 4.5, "{name}: AI chip fg vs surface = {chip_sf_cr:.2} (< 4.5)");
+            assert!(chip_sf2_cr >= 4.5, "{name}: AI chip fg vs surface2 = {chip_sf2_cr:.2} (< 4.5)");
+            assert!(track_bg_cr >= 3.0, "{name}: track stroke vs bg = {track_bg_cr:.2} (< 3.0)");
+            assert!(track_nav_cr >= 3.0, "{name}: track stroke vs nav = {track_nav_cr:.2} (< 3.0)");
+
             for (tag_label, is_you, slot) in [
                 ("thread_you", true, 0u8),
                 ("thread_sys_0", false, 0),

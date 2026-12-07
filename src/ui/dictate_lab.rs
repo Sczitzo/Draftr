@@ -3157,7 +3157,7 @@ fn render_lab_header(
     };
     let models_btn_label = format!("Models · {writing} · {runtime_tag}");
 
-    let mut render_right_controls = |ui: &mut Ui, state: &mut LabUiState| {
+    ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if widgets::secondary_btn(ui, p, "New draft", !busy).clicked() {
@@ -3181,24 +3181,7 @@ fn render_lab_header(
                 }
             }
         });
-    };
-
-    if view.settings.layout == crate::theme::LayoutId::Compact {
-        ui.horizontal(|ui| {
-            render_right_controls(ui, state);
-        });
-    } else if ui.available_width() >= 540.0 {
-        ui.horizontal(|ui| {
-            widgets::page_title(ui, p, "Prompt Lab");
-            render_right_controls(ui, state);
-        });
-    } else {
-        widgets::page_title(ui, p, "Prompt Lab");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            render_right_controls(ui, state);
-        });
-    }
+    });
 }
 
 fn models_dropdown_btn(
@@ -10304,9 +10287,9 @@ mod tests {
         );
 
         // 3. Non-vacuous header clamping test at both Compact (480 px) and Sidebar single-row (556 px).
-        for (layout, width, expect_title) in [
-            (crate::theme::LayoutId::Compact, 480.0_f32, false),
-            (crate::theme::LayoutId::Sidebar, 556.0_f32, true),
+        for (layout, width) in [
+            (crate::theme::LayoutId::Compact, 480.0_f32),
+            (crate::theme::LayoutId::Sidebar, 556.0_f32),
         ] {
             let long_settings = crate::storage::Settings {
                 layout,
@@ -10351,12 +10334,10 @@ mod tests {
                 hdr_texts.iter().any(|(t, _)| t.starts_with("Models")),
                 "Expected clamped Models button in header at {width}"
             );
-            if expect_title {
-                assert!(
-                    hdr_texts.iter().any(|(t, _)| t == "Prompt Lab"),
-                    "Expected Prompt Lab title in header at {width}"
-                );
-            }
+            assert!(
+                hdr_texts.iter().all(|(t, _)| t != "Prompt Lab"),
+                "Duplicate Prompt Lab title must not render inside header at {width}"
+            );
         }
 
         // 4. Refactored undo and status/recovery banners stay clean and non-overlapping at 480 px & 320 px.
