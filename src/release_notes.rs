@@ -51,6 +51,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.14.0",
+        date: "December 2026",
+        summary: "Always-on Toolbox context for Prompt Lab alongside any project folder, plus deterministic spoken command expansion in coding apps",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Always-on Tools & Commands in Prompt Lab",
+                detail: "Attach one Toolbox cheat sheet of your plugins, skills, and commands so Prompt Lab uses it alongside any project folder or on its own.",
+            },
+            ReleaseHighlight {
+                title: "Spoken command expansion in coding apps",
+                detail: "Deterministically expands spoken multi-word slash commands and custom say-triggers in coding editors (including Antigravity and Paseo) at 0 MB VRAM.",
+            },
+            ReleaseHighlight {
+                title: "Integrations setup & clickable Prompt Lab badge",
+                detail: "Manage your Toolbox file with Browse, Create starter, and Reload under Settings -> Integrations, or jump straight there from Prompt Lab.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.13.2",
         date: "December 2026",
         summary: "Clearer clickable Writing tabs (Rewrite text & Prompt Lab) with icons, a dedicated Writing title, and a clickable AI model chip",
@@ -431,17 +450,17 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
+        ("1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::Generic,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsGeneral,
         },
-        ("1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
+        ("1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
+        ("1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Voice & AI",
             target: HighlightTarget::SettingsVoiceAi,
