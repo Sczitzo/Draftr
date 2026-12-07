@@ -517,6 +517,10 @@ pub struct Settings {
     pub last_seen_version: String,
     #[serde(default)]
     pub lab_recent_folders: Vec<String>,
+    #[serde(default = "default_true")]
+    pub toolbox_enabled: bool,
+    #[serde(default)]
+    pub toolbox_file_path: String,
 }
 
 impl Settings {
@@ -537,6 +541,13 @@ impl Settings {
     /// Effective vibe-coding setting, disabled in Dictation Only mode.
     pub fn effective_vibe_coding(&self) -> bool {
         !self.dictation_only && self.vibe_coding_enabled
+    }
+
+    /// Effective Toolbox setting, disabled in Dictation Only mode or when no file path is configured.
+    pub fn effective_toolbox(&self) -> bool {
+        !self.dictation_only
+            && self.toolbox_enabled
+            && !self.toolbox_file_path.trim().is_empty()
     }
 
     /// Effective Command Mode hotkey, suppressed in Dictation Only mode while keeping the saved choice.
@@ -723,6 +734,8 @@ impl Default for Settings {
             start_minimized_to_tray: false,
             last_seen_version: String::new(),
             lab_recent_folders: Vec::new(),
+            toolbox_enabled: true,
+            toolbox_file_path: String::new(),
         }
     }
 }
@@ -2012,6 +2025,8 @@ mod tests {
         assert!(legacy_settings.call_auto_detect);
         assert!(legacy_settings.vibe_coding_enabled);
         assert!(legacy_settings.vibe_coding_roots.is_empty());
+        assert!(legacy_settings.toolbox_enabled);
+        assert!(legacy_settings.toolbox_file_path.is_empty());
         assert!(legacy_settings.auto_learn_edits);
         assert!(!legacy_settings.mcp_allow_writes);
         assert!(!legacy_settings.deeplink_registered);
@@ -2038,6 +2053,8 @@ mod tests {
                 "call_auto_detect": false,
                 "vibe_coding_enabled": false,
                 "vibe_coding_roots": ["G:\\Apps\\Listen"],
+                "toolbox_enabled": false,
+                "toolbox_file_path": "C:\\Users\\alice\\AppData\\Roaming\\Draftr\\toolbox.md",
                 "auto_learn_edits": false,
                 "mcp_allow_writes": true,
                 "deeplink_registered": true,
@@ -2060,6 +2077,11 @@ mod tests {
         assert!(!overrides.call_auto_detect);
         assert!(!overrides.vibe_coding_enabled);
         assert_eq!(overrides.vibe_coding_roots, vec!["G:\\Apps\\Listen"]);
+        assert!(!overrides.toolbox_enabled);
+        assert_eq!(
+            overrides.toolbox_file_path,
+            "C:\\Users\\alice\\AppData\\Roaming\\Draftr\\toolbox.md"
+        );
         assert!(!overrides.auto_learn_edits);
         assert!(overrides.mcp_allow_writes);
         assert!(overrides.deeplink_registered);
@@ -2166,12 +2188,15 @@ mod tests {
         s.destination = Destination::Workspace;
         s.call_auto_detect = true;
         s.vibe_coding_enabled = true;
+        s.toolbox_enabled = true;
+        s.toolbox_file_path = r"C:\dev\toolbox.md".into();
         s.command_hotkey = Some(Hotkey::RightShift);
         s.assistant_hotkey = Some(Hotkey::Pause);
 
         assert_eq!(s.effective_destination(), Destination::Workspace);
         assert!(s.effective_call_auto_detect());
         assert!(s.effective_vibe_coding());
+        assert!(s.effective_toolbox());
         assert_eq!(s.effective_command_hotkey(), Some(Hotkey::RightShift));
         assert_eq!(s.effective_assistant_hotkey(), Some(Hotkey::Pause));
 
@@ -2179,6 +2204,7 @@ mod tests {
         assert_eq!(s.effective_destination(), Destination::LastApp);
         assert!(!s.effective_call_auto_detect());
         assert!(!s.effective_vibe_coding());
+        assert!(!s.effective_toolbox());
         assert_eq!(s.effective_command_hotkey(), None);
         assert_eq!(s.effective_assistant_hotkey(), None);
         // Saved fields stay intact for lossless switching back to Full Workspace.

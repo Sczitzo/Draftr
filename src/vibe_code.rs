@@ -291,7 +291,7 @@ pub fn split_identifier_words(ident: &str) -> Vec<String> {
     parts
 }
 
-fn is_all_function_stopwords(words: &[String]) -> bool {
+pub(crate) fn is_all_function_stopwords(words: &[String]) -> bool {
     !words.is_empty()
         && words
             .iter()

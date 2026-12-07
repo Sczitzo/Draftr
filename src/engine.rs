@@ -124,6 +124,8 @@ pub enum Cmd {
     AskMeeting { meeting_id: Option<u64>, question: String },
     /// Rebuild the bounded Vibe Coding workspace file & symbol index asynchronously.
     RefreshVibeIndex,
+    /// Rebuild the bounded Toolbox command & Prompt Lab context index asynchronously.
+    RefreshToolboxIndex,
     /// Record post-paste edit `(wrong, right)` candidates into the Dictionary auto-learn inbox.
     AddAutoLearnCandidates {
         app_name: String,
@@ -483,6 +485,8 @@ pub struct Core {
     transform_cancel: Mutex<Option<Arc<AtomicBool>>>,
     vibe_index: Mutex<Arc<crate::vibe_code::WorkspaceCodeIndex>>,
     vibe_indexing: AtomicBool,
+    toolbox_index: Mutex<Arc<crate::toolbox::ToolboxIndex>>,
+    toolbox_indexing: AtomicBool,
     transform_state: Mutex<TransformRunState>,
     meeting_qa_state: Mutex<MeetingQaState>,
     stacked_queue: Arc<OrderedDeliveryQueue<QueuedDelivery>>,
@@ -612,6 +616,8 @@ impl Core {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
+            toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
@@ -1627,6 +1633,21 @@ impl Core {
     #[allow(dead_code)]
     pub fn vibe_index_stats(&self) -> crate::vibe_code::VibeIndexStats {
         self.vibe_index.lock().unwrap().stats()
+    }
+
+    #[allow(dead_code)]
+    pub fn refresh_toolbox_index(&self) {
+        self.send(Cmd::RefreshToolboxIndex);
+    }
+
+    #[allow(dead_code)]
+    pub fn toolbox_index(&self) -> Arc<crate::toolbox::ToolboxIndex> {
+        Arc::clone(&self.toolbox_index.lock().unwrap())
+    }
+
+    #[allow(dead_code)]
+    pub fn toolbox_stats(&self) -> crate::toolbox::ToolboxStats {
+        self.toolbox_index.lock().unwrap().stats()
     }
 
     pub fn stacked_in_flight(&self) -> usize {
@@ -3331,6 +3352,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
         if s.effective_vibe_coding() && !s.vibe_coding_roots.is_empty() {
             spawn_vibe_index_refresh(&core);
         }
+        if s.effective_toolbox() {
+            spawn_toolbox_index_refresh(&core);
+        }
     }
     let recorder = Recorder::spawn(core.level.clone());
     let meeting_recorder = Arc::new(Mutex::new(audio::MeetingRecorder::spawn(core.level.clone())));
@@ -4846,6 +4870,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             Cmd::RefreshVibeIndex => {
                 spawn_vibe_index_refresh(&core);
             }
+            Cmd::RefreshToolboxIndex => {
+                spawn_toolbox_index_refresh(&core);
+            }
             Cmd::AddAutoLearnCandidates { app_name, candidates } => {
                 if !core.preview && !candidates.is_empty() && core.settings().auto_learn_edits {
                     record_autolearn_candidates_in(
@@ -4887,6 +4914,41 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
         });
     if spawn_res.is_err() {
         core.vibe_indexing.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
+    let s = core.settings();
+    if !s.effective_toolbox() {
+        *core.toolbox_index.lock().unwrap() = Arc::new(crate::toolbox::ToolboxIndex::default());
+        core.repaint();
+        return;
+    }
+    if core
+        .toolbox_indexing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let c = core.clone();
+    let path = s.toolbox_file_path;
+    let spawn_res = std::thread::Builder::new()
+        .name("toolbox-index".into())
+        .spawn(move || {
+            struct Guard(Arc<Core>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.toolbox_indexing.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard(c.clone());
+            let built = crate::toolbox::ToolboxIndex::load_from_str_path(&path);
+            *c.toolbox_index.lock().unwrap() = Arc::new(built);
+            c.repaint();
+        });
+    if spawn_res.is_err() {
+        core.toolbox_indexing.store(false, Ordering::Release);
     }
 }
 
@@ -5691,6 +5753,47 @@ fn run_dictation_pipeline_with(
     transform_store: Option<&crate::transforms::TransformStore>,
     vibe_index: Option<&crate::vibe_code::WorkspaceCodeIndex>,
     snippet_ctx: Option<&crate::snippets::SnippetContext>,
+    fetch_clipboard: impl FnMut() -> Option<String>,
+    precleaned: Option<(String, String)>,
+    clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
+    run_auto_transform: impl FnOnce(&crate::transforms::TransformRecipe, &str, &str) -> crate::transforms::TransformResult,
+) -> PipelineOutcome {
+    run_dictation_pipeline_full(
+        settings,
+        raw,
+        tone,
+        tone_source,
+        app_name,
+        browser_title,
+        to_workspace,
+        dict_entries,
+        style_store,
+        transform_store,
+        vibe_index,
+        None,
+        snippet_ctx,
+        fetch_clipboard,
+        precleaned,
+        clean,
+        run_auto_transform,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dictation_pipeline_full(
+    settings: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    tone_source: crate::app_tone::ToneMatchSource,
+    app_name: Option<&str>,
+    browser_title: Option<&str>,
+    to_workspace: bool,
+    dict_entries: &[crate::dictionary::DictionaryEntry],
+    style_store: Option<&crate::style_profile::StyleProfileStore>,
+    transform_store: Option<&crate::transforms::TransformStore>,
+    vibe_index: Option<&crate::vibe_code::WorkspaceCodeIndex>,
+    toolbox_index: Option<&crate::toolbox::ToolboxIndex>,
+    snippet_ctx: Option<&crate::snippets::SnippetContext>,
     mut fetch_clipboard: impl FnMut() -> Option<String>,
     precleaned: Option<(String, String)>,
     clean: impl FnOnce(&str, Option<&str>, &str) -> Result<String, String>,
@@ -5921,6 +6024,19 @@ fn run_dictation_pipeline_with(
             if vibe_count > 0 {
                 current_text = vibe_text;
                 fixes.dictionary = fixes.dictionary.saturating_add(vibe_count);
+            }
+        }
+    }
+
+    // 7b. Toolbox spoken-command postpass when enabled and targeting Workspace or a coding app.
+    if settings.effective_toolbox()
+        && (to_workspace || app_name.is_some_and(crate::cleanup::is_coding_app_context))
+    {
+        if let Some(tb) = toolbox_index.filter(|idx| !idx.is_empty()) {
+            let (tb_text, tb_count) = tb.apply_commands(&current_text);
+            if tb_count > 0 {
+                current_text = tb_text;
+                fixes.dictionary = fixes.dictionary.saturating_add(tb_count);
             }
         }
     }
@@ -7311,6 +7427,12 @@ fn process_dictation_into_delivery(
         None
     };
 
+    let toolbox_index = if s.effective_toolbox() {
+        Some(core.toolbox_index())
+    } else {
+        None
+    };
+
     let snippet_ctx = crate::snippets::SnippetContext {
         clipboard: None,
         app_name: app_name.clone(),
@@ -7413,7 +7535,7 @@ fn process_dictation_into_delivery(
         abandon_live_cache(core, gen);
     }
 
-    let outcome = run_dictation_pipeline_with(
+    let outcome = run_dictation_pipeline_full(
         &s,
         &raw,
         tone,
@@ -7425,6 +7547,7 @@ fn process_dictation_into_delivery(
         style_store.as_ref(),
         transform_store.as_ref(),
         vibe_index.as_deref(),
+        toolbox_index.as_deref(),
         Some(&snippet_ctx),
         || if core.preview { None } else { crate::winput::read_clipboard_text_safely() },
         precleaned_result,
@@ -9970,6 +10093,8 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
+            toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
@@ -10270,6 +10395,8 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
+            toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
@@ -10396,6 +10523,8 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
+            toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
@@ -10782,6 +10911,89 @@ mod tests {
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
         }
+    }
+
+    #[test]
+    fn dictation_pipeline_rewrites_toolbox_commands_only_in_coding_or_workspace_contexts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-engine-toolbox-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tb_path = dir.join("toolbox.md");
+        std::fs::write(
+            &tb_path,
+            "- `/grill-me` - Interview\n- `/plan` - Plan mode\n",
+        )
+        .unwrap();
+        let tb = crate::toolbox::ToolboxIndex::load_from_path(&tb_path);
+
+        let settings = Settings {
+            cleanup: false,
+            toolbox_enabled: true,
+            toolbox_file_path: tb_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let coding = run_dictation_pipeline_full(
+            &settings,
+            "Run grill me and slash plan.",
+            crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
+            Some("Paseo.exe"),
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            Some(&tb),
+            None,
+            || None,
+            None,
+            |input, _, _| Ok(input.to_owned()),
+            crate::transforms::run_tier0_fallback,
+        );
+        match coding {
+            PipelineOutcome::Deliver { cleaned, fixes, .. } => {
+                assert_eq!(cleaned, "Run /grill-me and /plan.");
+                assert_eq!(fixes.dictionary, 2);
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        let slack = run_dictation_pipeline_full(
+            &settings,
+            "Run grill me and slash plan.",
+            crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
+            Some("Slack.exe"),
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            Some(&tb),
+            None,
+            || None,
+            None,
+            |input, _, _| Ok(input.to_owned()),
+            crate::transforms::run_tier0_fallback,
+        );
+        match slack {
+            PipelineOutcome::Deliver { cleaned, fixes, .. } => {
+                assert!(cleaned.is_empty() || cleaned == "Run grill me and slash plan.");
+                assert_eq!(fixes.dictionary, 0);
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11900,6 +12112,8 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
+            toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),

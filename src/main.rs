@@ -43,6 +43,7 @@ mod storage;
 mod style_profile;
 mod tasks;
 mod theme;
+mod toolbox;
 mod tour;
 mod transforms;
 mod tray;

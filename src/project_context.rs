@@ -231,7 +231,7 @@ fn matches_scoped_gitignore(
     false
 }
 
-fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
@@ -259,7 +259,7 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
         .unwrap_or_else(|_| haystack.replace(needle, replacement))
 }
 
-fn scrub_root_paths(text: &str, root_display: &str, project_name: &str) -> String {
+pub(crate) fn scrub_root_paths(text: &str, root_display: &str, project_name: &str) -> String {
     let mut out = scrub_inline_secrets(text);
     let scrub_path = |s: String, raw: &str, replacement: &str| {
         let s = replace_case_insensitive(&s, &raw.replace('/', "\\"), replacement);
@@ -996,7 +996,7 @@ fn indent_lines(text: &str, prefix: &str) -> String {
         .join("\n")
 }
 
-fn extract_query_tokens(text: &str) -> Vec<String> {
+pub(crate) fn extract_query_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut seen = HashSet::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/') {
