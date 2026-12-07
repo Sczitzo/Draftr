@@ -51,6 +51,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.14.2",
+        date: "December 2026",
+        summary: "Redesigned Precision Instrument Home screen with inline drawers & open Recent rows, plus dual local-only dictation shortcuts and honest local AI status",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Precision Instrument Home screen",
+                detail: "Unified the hero controls into one bottom rail with expandable Voice test and Audio file drawers, open Recent rows with Copy and To Writing, and a slim single-line tip bar.",
+            },
+            ReleaseHighlight {
+                title: "Dual local-only dictation shortcuts",
+                detail: "Keep Dictate & Paste fast with plain speech while optionally binding a second Dictate, Clean & Paste shortcut for strictly local AI cleanup and 4-slot conflict checks.",
+            },
+            ReleaseHighlight {
+                title: "Honest local AI status & passive refresh",
+                detail: "Added an accessible local-model refresh button, separated Ollama offline from no models installed, and aligned Auto backend display with actual runtime routing.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.14.1",
         date: "December 2026",
         summary: "Fixes auto-paste target loss under heavy CPU load for custom shortcuts and stops manual-paste clipboard recovery from restoring early",
@@ -465,17 +484,17 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
+        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::Generic,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsGeneral,
         },
-        ("1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
+        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
+        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Voice & AI",
             target: HighlightTarget::SettingsVoiceAi,
