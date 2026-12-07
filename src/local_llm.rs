@@ -128,6 +128,23 @@ pub(crate) fn active_builtin_model_entry(
         })
 }
 
+/// Strictly resolves ONLY the selected Built-in Local AI catalog entry when it is installed,
+/// never silently switching to another installed catalog model.
+#[allow(dead_code)]
+pub(crate) fn selected_builtin_model_entry(
+    settings: &crate::storage::Settings,
+    installed_ids: &std::collections::HashSet<String>,
+) -> Option<&'static LocalLlmCatalogEntry> {
+    if matches!(
+        settings.local_ai_backend,
+        crate::storage::LocalAiBackend::Ollama
+    ) {
+        return None;
+    }
+    find_catalog_entry(&settings.local_ai_model_id)
+        .filter(|e| installed_ids.contains(e.id))
+}
+
 /// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
 pub(crate) fn runtime_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -211,6 +228,7 @@ pub(crate) fn is_installed(model_id: &str) -> bool {
 
 /// Returns the first catalog model ID that is fully installed (runtime + GGUF), preferring the
 /// fast default entry first.
+#[allow(dead_code)]
 pub(crate) fn any_installed_model_id() -> Option<&'static str> {
     if !runtime_installed() {
         return None;
@@ -1814,5 +1832,37 @@ mod tests {
                 .expect("shutdown_blocking must re-assert stop_signal and never deadlock");
             exit_handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn selected_builtin_model_entry_is_strict_and_never_falls_back_to_other_models() {
+        use std::collections::HashSet;
+
+        let mut installed = HashSet::new();
+        installed.insert("qwen2.5-1.5b".to_owned());
+
+        let mut settings = crate::storage::Settings::default();
+        settings.local_ai_backend = crate::storage::LocalAiBackend::BuiltIn;
+        settings.local_ai_model_id = "qwen3-4b".into();
+
+        // Existing active_builtin_model_entry keeps its fallback behavior for callers that rely on it,
+        // while selected_builtin_model_entry MUST be strict and return None when qwen3-4b is missing.
+        assert_eq!(
+            active_builtin_model_entry(&settings, &installed).map(|e| e.id),
+            Some("qwen2.5-1.5b")
+        );
+        assert!(
+            selected_builtin_model_entry(&settings, &installed).is_none(),
+            "missing selected built-in model must never silently switch to another installed model"
+        );
+
+        installed.insert("qwen3-4b".to_owned());
+        assert_eq!(
+            selected_builtin_model_entry(&settings, &installed).map(|e| e.id),
+            Some("qwen3-4b")
+        );
+
+        settings.local_ai_backend = crate::storage::LocalAiBackend::Ollama;
+        assert!(selected_builtin_model_entry(&settings, &installed).is_none());
     }
 }

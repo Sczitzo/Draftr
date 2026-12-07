@@ -1739,76 +1739,97 @@ pub enum ResolvedLocalEndpoint {
     DeterministicFallback { reason: String },
 }
 
-/// Resolves the best available local AI backend in priority order:
-/// - When `prefer_builtin` is `true`: Built-in `llama-server.exe` (if installed) → local Ollama →
-///   `DeterministicFallback`.
-/// - When `prefer_builtin` is `false`: local Ollama → `DeterministicFallback`.
-#[allow(dead_code)]
-pub fn resolve_local_endpoint(
+fn resolve_strict_builtin_target_with(
+    model_id: &str,
+    is_installed: impl FnOnce(&str) -> bool,
+    runtime_installed: impl FnOnce() -> bool,
+) -> Result<&'static str, String> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Built-in local AI has no model selected. Choose and download a model in Voice & AI."
+                .into(),
+        );
+    }
+    let Some(entry) = crate::local_llm::find_catalog_entry(trimmed) else {
+        return Err(format!(
+            "Built-in local AI model '{trimmed}' is unknown or not installed. Choose a model in Voice & AI."
+        ));
+    };
+    if is_installed(entry.id) {
+        Ok(entry.id)
+    } else if !runtime_installed() {
+        Err(format!(
+            "Built-in local AI model '{}' ({}) is not installed (runtime missing). Download it in Voice & AI or switch AI model to Auto/Ollama.",
+            entry.name, entry.id
+        ))
+    } else {
+        Err(format!(
+            "Built-in local AI model '{}' ({}) is not installed. Download it in Voice & AI or switch AI model to Auto/Ollama.",
+            entry.name, entry.id
+        ))
+    }
+}
+
+fn resolve_strict_builtin_target(model_id: &str) -> Result<&'static str, String> {
+    resolve_strict_builtin_target_with(
+        model_id,
+        crate::local_llm::is_installed,
+        crate::local_llm::runtime_installed,
+    )
+}
+
+fn resolve_ollama_endpoint_at_base_url(base: &str, model_id: &str) -> Result<ResolvedLocalEndpoint, String> {
+    let trimmed_model = model_id.trim();
+    if trimmed_model.is_empty() {
+        return Err(
+            "Selected local AI Ollama model is not set. Choose an installed model in Voice & AI."
+                .into(),
+        );
+    }
+    match check_local_model(
+        local_agent(),
+        base,
+        trimmed_model,
+        Duration::from_secs(2),
+        true,
+    ) {
+        Ok(()) => Ok(ResolvedLocalEndpoint::Ollama {
+            url: base.to_owned(),
+            model: trimmed_model.to_owned(),
+        }),
+        Err(err) => Err(format!(
+            "Selected local AI Ollama model '{trimmed_model}' is unavailable: {err}"
+        )),
+    }
+}
+
+fn resolve_local_endpoint_at_base_url(
     prefer_builtin: bool,
-    ollama_url: &str,
+    ollama_base: Result<&str, String>,
     model_id: &str,
     idle_secs: u64,
 ) -> ResolvedLocalEndpoint {
     let mut builtin_err: Option<String> = None;
     if prefer_builtin {
-        let builtin_target = if crate::local_llm::is_installed(model_id) {
-            Some(model_id)
-        } else {
-            crate::local_llm::any_installed_model_id()
-        };
-        if let Some(target_id) = builtin_target {
-            match crate::local_llm::supervisor().ensure_ready(target_id, idle_secs) {
-                Ok(ep) => return ResolvedLocalEndpoint::BuiltIn(ep),
-                Err(err) => builtin_err = Some(err),
+        match resolve_strict_builtin_target(model_id) {
+            Ok(target_id) => {
+                match crate::local_llm::supervisor().ensure_ready(target_id, idle_secs) {
+                    Ok(ep) => return ResolvedLocalEndpoint::BuiltIn(ep),
+                    Err(err) => builtin_err = Some(err),
+                }
             }
+            Err(err) => builtin_err = Some(err),
         }
     }
 
-    let mut ollama_err: Option<String> = None;
-    match local_ollama_url(ollama_url) {
-        Ok(base) => {
-            let trimmed_model = model_id.trim();
-            let mut ollama_candidate = None;
-            if !trimmed_model.is_empty() {
-                match check_local_model(
-                    local_agent(),
-                    base,
-                    trimmed_model,
-                    Duration::from_secs(2),
-                    true,
-                ) {
-                    Ok(()) => ollama_candidate = Some(trimmed_model.to_owned()),
-                    Err(err) => ollama_err = Some(err),
-                }
-            }
-            if ollama_candidate.is_none()
-                && prefer_builtin
-                && (trimmed_model.is_empty()
-                    || crate::local_llm::find_catalog_entry(trimmed_model).is_some())
-            {
-                // Caller passed an empty or built-in catalog ID while falling back to Ollama: try first local Ollama model.
-                if let Ok(models) = ollama_models(base) {
-                    if let Some(first) = models.into_iter().next() {
-                        if check_local_model(local_agent(), base, &first, Duration::from_secs(2), true)
-                            .is_ok()
-                        {
-                            ollama_candidate = Some(first);
-                        }
-                    }
-                }
-            }
-            if let Some(model) = ollama_candidate {
-                return ResolvedLocalEndpoint::Ollama {
-                    url: base.to_owned(),
-                    model,
-                };
-            }
-        }
-        Err(err) => {
-            ollama_err = Some(err);
-        }
-    }
+    let ollama_err = match ollama_base {
+        Ok(base) => match resolve_ollama_endpoint_at_base_url(base, model_id) {
+            Ok(ep) => return ep,
+            Err(err) => Some(err),
+        },
+        Err(err) => Some(err),
+    };
 
     let reason = builtin_err.or(ollama_err).unwrap_or_else(|| {
         "No local AI model is ready (install Built-in AI or start Ollama). Using deterministic fallback."
@@ -1817,9 +1838,29 @@ pub fn resolve_local_endpoint(
     ResolvedLocalEndpoint::DeterministicFallback { reason }
 }
 
+/// Resolves the best available local AI backend in priority order without silent model switching:
+/// - When `prefer_builtin` is `true`: strictly the selected Built-in `llama-server.exe` model
+///   (if installed) → strictly the selected local Ollama model → `DeterministicFallback`.
+/// - When `prefer_builtin` is `false`: strictly the selected local Ollama model →
+///   `DeterministicFallback`.
+#[allow(dead_code)]
+pub fn resolve_local_endpoint(
+    prefer_builtin: bool,
+    ollama_url: &str,
+    model_id: &str,
+    idle_secs: u64,
+) -> ResolvedLocalEndpoint {
+    resolve_local_endpoint_at_base_url(
+        prefer_builtin,
+        local_ollama_url(ollama_url),
+        model_id,
+        idle_secs,
+    )
+}
+
 /// Unified local endpoint resolver honoring `s.local_ai_backend` (`BuiltIn` / `Ollama` / `Auto`)
 /// and using `override_ollama_model.unwrap_or(&s.local_model)` for Ollama paths (never passing
-/// `s.local_ai_model_id` into Ollama fallback).
+/// `s.local_ai_model_id` into Ollama fallback and never silently switching to another model).
 pub fn resolve_local_endpoint_for_settings(
     s: &Settings,
     override_ollama_model: Option<&str>,
@@ -1828,15 +1869,8 @@ pub fn resolve_local_endpoint_for_settings(
         s,
         override_ollama_model,
         |model_id, idle_secs| {
-            let builtin_target = if crate::local_llm::is_installed(model_id) {
-                Some(model_id.to_owned())
-            } else {
-                crate::local_llm::any_installed_model_id().map(str::to_owned)
-            };
-            let Some(target_id) = builtin_target else {
-                return Err("Built-in local AI is not installed. Download a model in Voice & AI or switch AI model to Auto/Ollama.".into());
-            };
-            crate::local_llm::supervisor().ensure_ready(&target_id, idle_secs)
+            let target_id = resolve_strict_builtin_target(model_id)?;
+            crate::local_llm::supervisor().ensure_ready(target_id, idle_secs)
         },
         |ollama_url, ollama_model| resolve_local_endpoint(
             false,
@@ -2188,6 +2222,10 @@ pub fn prepare_local_model(url: &str, model: &str) {
 
 pub fn ollama_models(url: &str) -> Result<Vec<String>, String> {
     let url = local_ollama_url(url)?;
+    ollama_models_at_base_url(url)
+}
+
+pub(crate) fn ollama_models_at_base_url(url: &str) -> Result<Vec<String>, String> {
     invalidate_verified(url, None);
     let resp = local_agent().get(&format!("{url}/api/tags"))
         .timeout(Duration::from_secs(3))
@@ -7764,5 +7802,116 @@ mod local_tests {
         assert!(err.starts_with("the model service answered 400: "));
         assert!(err.len() < 240);
         let _ = err_srv.join();
+    }
+
+    #[test]
+    fn strict_selected_model_never_falls_back_to_other_builtin_or_ollama_models() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Mock loopback Ollama server that has `other-ollama:latest` installed,
+        // but does NOT have `missing-ollama:latest`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let req_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        req_log_srv.lock().unwrap().push(req.clone());
+                        let (status, body) = if req.starts_with("GET /api/tags") {
+                            ("200 OK", r#"{"models":[{"name":"other-ollama:latest"}]}"#)
+                        } else if req.starts_with("POST /api/show") && req.contains("other-ollama:latest") {
+                            ("200 OK", r#"{"details":{"family":"qwen2"}}"#)
+                        } else {
+                            ("404 Not Found", r#"{"error":"model not found"}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let url = format!("http://{addr}");
+
+        // 1. Ollama missing selected model must hit /api/show for missing-ollama:latest and return DeterministicFallback,
+        //    NEVER falling back to `other-ollama:latest` via /api/tags.
+        let r_prefer = resolve_local_endpoint_at_base_url(true, Ok(&url), "missing-ollama:latest", 180);
+        assert!(
+            matches!(r_prefer, ResolvedLocalEndpoint::DeterministicFallback { .. }),
+            "missing selected Ollama model must return DeterministicFallback, got {r_prefer:?}"
+        );
+
+        let r_empty = resolve_local_endpoint_at_base_url(true, Ok(&url), "", 180);
+        assert!(
+            matches!(r_empty, ResolvedLocalEndpoint::DeterministicFallback { .. }),
+            "empty selected model must not silently pick first /api/tags Ollama model, got {r_empty:?}"
+        );
+
+        let r_ollama_only = resolve_local_endpoint_at_base_url(false, Ok(&url), "missing-ollama:latest", 180);
+        assert!(
+            matches!(r_ollama_only, ResolvedLocalEndpoint::DeterministicFallback { ref reason } if reason.contains("missing-ollama:latest")),
+            "Ollama missing selected model must return DeterministicFallback with clear reason, got {r_ollama_only:?}"
+        );
+
+        // Positive control: when `other-ollama:latest` IS explicitly selected, it resolves to Ollama!
+        let r_selected_ok = resolve_local_endpoint_at_base_url(false, Ok(&url), "other-ollama:latest", 180);
+        assert!(
+            matches!(r_selected_ok, ResolvedLocalEndpoint::Ollama { ref model, .. } if model == "other-ollama:latest"),
+            "explicitly selected installed Ollama model must resolve cleanly, got {r_selected_ok:?}"
+        );
+
+        let logged = req_log.lock().unwrap().clone();
+        assert!(
+            logged.iter().any(|r| r.contains("missing-ollama:latest")),
+            "expected /api/show probe for missing-ollama:latest: {logged:?}"
+        );
+        assert!(
+            !logged.iter().any(|r| r.starts_with("GET /api/tags")),
+            "strict model resolution must never query /api/tags to pick another Ollama model: {logged:?}"
+        );
+
+        // 2. Built-in strict resolution must NOT fall back to another installed Built-in model.
+        let strict_missing = resolve_strict_builtin_target_with(
+            "qwen3-4b",
+            |id| id == "qwen2.5-1.5b",
+            || true,
+        );
+        assert!(
+            strict_missing.is_err(),
+            "missing selected Built-in model must return Err instead of switching to qwen2.5-1.5b"
+        );
+        let err_msg = strict_missing.unwrap_err();
+        assert!(
+            err_msg.contains("qwen3-4b") || err_msg.contains("Qwen"),
+            "missing-model reason should name the missing model: {err_msg}"
+        );
+
+        let strict_ok = resolve_strict_builtin_target_with(
+            "qwen2.5-1.5b",
+            |id| id == "qwen2.5-1.5b",
+            || true,
+        );
+        assert_eq!(strict_ok.as_deref(), Ok("qwen2.5-1.5b"));
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
     }
 }
