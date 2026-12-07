@@ -51,6 +51,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.14.1",
+        date: "December 2026",
+        summary: "Fixes auto-paste target loss under heavy CPU load for custom shortcuts and stops manual-paste clipboard recovery from restoring early",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Reliable auto-paste under heavy load",
+                detail: "Wakes the shortcut listener immediately and tolerates Windows clock jitter so custom key combos like Ctrl+Left Arrow keep your target window.",
+            },
+            ReleaseHighlight {
+                title: "Safer manual-paste clipboard recovery",
+                detail: "Waits for an actual paste shortcut (Ctrl+V, Ctrl+Shift+V, or Shift+Insert) before restoring your previous clipboard, even if another app peeks first.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.14.0",
         date: "December 2026",
         summary: "Always-on Toolbox context for Prompt Lab alongside any project folder, plus deterministic spoken command expansion in coding apps",
@@ -450,17 +465,17 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
+        ("1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::Generic,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsGeneral,
         },
-        ("1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
+        ("1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
+        ("1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Voice & AI",
             target: HighlightTarget::SettingsVoiceAi,
