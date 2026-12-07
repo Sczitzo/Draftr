@@ -50,6 +50,11 @@ pub enum Icon {
     Plug,
     Edit,
     Refresh,
+    Moon,
+    Wave,
+    Screen,
+    AudioFile,
+    ChevronUp,
 }
 
 #[allow(dead_code)]
@@ -407,6 +412,81 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                     pos2(tip.x - 3.0 * s, tip.y + 0.2 * s),
                     tip,
                     pos2(tip.x - 0.1 * s, tip.y - 3.0 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::Moon => {
+            // Crisp tilted crescent moon (closed outer arc + inner Bezier bite, zero Unicode).
+            let r = 5.2 * s;
+            let a0 = -0.85_f32;
+            let a1 = -4.95_f32;
+            let mut pts: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * (i as f32 / 14.0);
+                    pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            let p_end = *pts.last().unwrap();
+            let p_start = pts[0];
+            let ctrl = pos2(c.x - 0.5 * s, c.y + 0.3 * s);
+            for i in 1..=10 {
+                let t = i as f32 / 10.0;
+                let u = 1.0 - t;
+                pts.push(pos2(
+                    u * u * p_end.x + 2.0 * u * t * ctrl.x + t * t * p_start.x,
+                    u * u * p_end.y + 2.0 * u * t * ctrl.y + t * t * p_start.y,
+                ));
+            }
+            painter.add(Shape::line(pts, st));
+        }
+        Icon::Wave => {
+            let heights = [1.2, 3.2, 5.2, 3.2, 1.2];
+            for (idx, h) in heights.iter().enumerate() {
+                let x = c.x + (idx as f32 - 2.0) * 2.6 * s;
+                painter.line_segment(
+                    [pos2(x, c.y - h * s), pos2(x, c.y + h * s)],
+                    st,
+                );
+            }
+        }
+        Icon::Screen => {
+            let monitor = Rect::from_center_size(pos2(c.x, c.y - 1.0 * s), vec2(11.4 * s, 8.2 * s));
+            painter.rect_stroke(
+                monitor,
+                CornerRadius::same((1.5 * s).round() as u8),
+                st,
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y + 3.1 * s), pos2(c.x, c.y + 5.2 * s)],
+                st,
+            );
+            painter.line_segment(
+                [pos2(c.x - 3.2 * s, c.y + 5.2 * s), pos2(c.x + 3.2 * s, c.y + 5.2 * s)],
+                st,
+            );
+        }
+        Icon::AudioFile => {
+            let doc = vec![
+                pos2(c.x - 4.4 * s, c.y - 5.6 * s),
+                pos2(c.x + 1.4 * s, c.y - 5.6 * s),
+                pos2(c.x + 4.4 * s, c.y - 2.6 * s),
+                pos2(c.x + 4.4 * s, c.y + 5.6 * s),
+                pos2(c.x - 4.4 * s, c.y + 5.6 * s),
+                pos2(c.x - 4.4 * s, c.y - 5.6 * s),
+            ];
+            painter.add(Shape::line(doc, st));
+            painter.line_segment([pos2(c.x - 1.8 * s, c.y + 0.4 * s), pos2(c.x - 1.8 * s, c.y + 3.2 * s)], st);
+            painter.line_segment([pos2(c.x, c.y - 1.0 * s), pos2(c.x, c.y + 3.6 * s)], st);
+            painter.line_segment([pos2(c.x + 1.8 * s, c.y + 0.4 * s), pos2(c.x + 1.8 * s, c.y + 3.2 * s)], st);
+        }
+        Icon::ChevronUp => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 4.0 * s, c.y + 2.0 * s),
+                    pos2(c.x, c.y - 2.4 * s),
+                    pos2(c.x + 4.0 * s, c.y + 2.0 * s),
                 ],
                 st,
             ));
@@ -3988,6 +4068,11 @@ mod tests {
             Icon::Plug,
             Icon::Edit,
             Icon::Refresh,
+            Icon::Moon,
+            Icon::Wave,
+            Icon::Screen,
+            Icon::AudioFile,
+            Icon::ChevronUp,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;

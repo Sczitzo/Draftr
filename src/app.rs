@@ -2397,6 +2397,28 @@ impl DraftrApp {
         }
     }
 
+    fn send_text_to_transforms(
+        &mut self,
+        text: String,
+        replace_reason: &str,
+        toast_msg: &'static str,
+    ) {
+        let trimmed = text.trim().to_owned();
+        if self.settings.dictation_only || trimmed.is_empty() {
+            return;
+        }
+        if !self.transforms_ui.input_text.trim().is_empty() {
+            self.retained.push((
+                self.transforms_ui.input_text.clone(),
+                replace_reason.to_owned(),
+            ));
+        }
+        self.transforms_ui.editor.replace_draft();
+        self.transforms_ui.input_text = trimmed;
+        self.switch_page(Page::Transforms);
+        self.toast(toast_msg);
+    }
+
     fn send_text_to_lab(
         &mut self,
         text: String,
@@ -3879,6 +3901,7 @@ impl DraftrApp {
                     };
                 }
                 UiAction::StartDictation => {
+                    self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
                     self.core
                         .set_in_app_dictation_kind(crate::engine::InAppDictationKind::HomeSandbox);
                     self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true });
@@ -3986,6 +4009,7 @@ impl DraftrApp {
                         if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
             self.file_import = fi;
         }
+                        self.dictate_ui.active_drawer = crate::ui::HomeDrawer::AudioFile;
                         self.switch_page(Page::Dictate);
                     }
                 }
@@ -4017,18 +4041,18 @@ impl DraftrApp {
                 }
                 UiAction::SendAudioImportToTransforms => {
                     let text = self.file_import.transcript.trim().to_owned();
-                    if !self.settings.dictation_only && !text.is_empty() {
-                        if !self.transforms_ui.input_text.trim().is_empty() {
-                            self.retained.push((
-                                self.transforms_ui.input_text.clone(),
-                                "Replaced in Rewrite text by imported audio transcript.".into(),
-                            ));
-                        }
-                        self.transforms_ui.editor.replace_draft();
-                        self.transforms_ui.input_text = text;
-                        self.switch_page(Page::Transforms);
-                        self.toast("Sent transcript to Rewrite text");
-                    }
+                    self.send_text_to_transforms(
+                        text,
+                        "Replaced in Rewrite text by imported audio transcript.",
+                        "Sent transcript to Rewrite text",
+                    );
+                }
+                UiAction::SendRecentToWriting(text) => {
+                    self.send_text_to_transforms(
+                        text.trim().to_owned(),
+                        "Replaced in Rewrite text by a recent dictation.",
+                        "Sent dictation to Rewrite text",
+                    );
                 }
                 UiAction::SaveAudioImportToMeetings => {
                     let text = self.file_import.transcript.trim().to_owned();
@@ -7225,6 +7249,7 @@ impl DraftrApp {
                 UiEvent::HomeSandbox(t) => {
                     let trimmed = t.trim();
                     if !trimmed.is_empty() {
+                        self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
                         append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                     }
                 }
@@ -10041,9 +10066,11 @@ impl DraftrApp {
                                     ui.add_space(6.0);
                                     self.render_live_meeting_pill_rtl(ui, p, false, &mut actions);
                                 } else {
-                                    ui.add_space(6.0);
                                     let (status_lbl, status_col) = self.shell_status_badge(p);
-                                    ui::widgets::badge(ui, p, status_lbl, Some(status_col));
+                                    if !(self.page == Page::Dictate && status_lbl == "Ready") {
+                                        ui.add_space(6.0);
+                                        ui::widgets::badge(ui, p, status_lbl, Some(status_col));
+                                    }
                                 }
                             });
                         });
@@ -10817,6 +10844,7 @@ impl DraftrApp {
                 return true;
             }
             FocusedDraftrField::DictateSandbox => {
+                self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
                 append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                 return true;
             }
@@ -10858,6 +10886,7 @@ impl DraftrApp {
             FocusedDraftrField::LabDraft => return false,
             FocusedDraftrField::None => {
                 if self.page == Page::Dictate {
+                    self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
                     append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                     return true;
                 }
@@ -15418,16 +15447,20 @@ mod close_policy_tests {
             "Sidebar setup card must render above WORKSPACE nav: setup_y={setup_y}, workspace_y={workspace_y}"
         );
         assert!(
-            home_boxes.iter().any(|(_, t)| t == "Voice test monitor"),
-            "Home must render Voice test monitor card"
+            home_boxes.iter().any(|(_, t)| t == "Voice test"),
+            "Home hero rail must render Voice test drawer trigger"
         );
         assert!(
-            home_boxes.iter().any(|(_, t)| t == "Transcribe audio file"),
-            "Home must render Transcribe audio file card"
+            home_boxes.iter().any(|(_, t)| t == "Audio file"),
+            "Home hero rail must render Audio file drawer trigger"
         );
         assert!(
             home_boxes.iter().any(|(_, t)| t == "Recent"),
-            "Home must render Recent card"
+            "Home must render Recent section"
+        );
+        assert!(
+            !home_boxes.iter().any(|(_, t)| t == "Latest dictations"),
+            "Home must not duplicate Latest dictations sub-label"
         );
         assert!(
             home_boxes
@@ -15455,9 +15488,9 @@ mod close_policy_tests {
             .expect("Home Recent title must render");
         let tip_y = home_boxes
             .iter()
-            .find(|(_, t)| t.starts_with("Tip ") && t.contains(" of "))
+            .find(|(_, t)| t == "TIP")
             .map(|(r, _)| r.top())
-            .expect("Home tip carousel indicator must render");
+            .expect("Home slim TIP footer must render");
         assert!(
             hero_y < recent_y && recent_y < tip_y,
             "Home hierarchy must place Hero < Recent < Tips: hero_y={hero_y}, recent_y={recent_y}, tip_y={tip_y}"
@@ -17645,6 +17678,18 @@ mod close_policy_tests {
         let path = test_profile("shell-status-badge-palette");
         let mut app = make_test_app_on_page(&path, Page::Dictate);
         let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
         let p = app.settings.theme.palette();
 
         assert_eq!(app.shell_status_badge(&p).0, "Ready");
@@ -17687,6 +17732,106 @@ mod close_policy_tests {
         assert_eq!(app.scratchpad_ui.editor_title, "standup.wav");
         assert_eq!(app.scratchpad_ui.editor_body, "Imported standup notes.");
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn home_option1_drawers_recent_to_writing_and_compact_status_behave_cleanly() {
+        use super::{EngineState, Page, Phase, UiAction, UiEvent};
+        use crate::theme::LayoutId;
+        use crate::ui::HomeDrawer;
+        let path = test_profile("home-option1-behavior");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        let ctx = eframe::egui::Context::default();
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = app.settings.theme.palette();
+
+        // Compact top bar suppresses duplicate "Ready" on Home, keeps active states on Home,
+        // and keeps "Ready" on non-Home pages.
+        fn collect_shape_texts(shape: &eframe::egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                eframe::egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                eframe::egui::Shape::Vec(v) => v.iter().for_each(|x| collect_shape_texts(x, out)),
+                _ => {}
+            }
+        }
+        app.settings.layout = LayoutId::Compact;
+        app.settings.dictation_only = false;
+        let collect_compact_texts = |app: &mut super::DraftrApp| -> Vec<String> {
+            let out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(480.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect_shape_texts(&c.shape, &mut texts);
+            }
+            texts
+        };
+
+        let home_ready_texts = collect_compact_texts(&mut app);
+        assert!(
+            !home_ready_texts.iter().any(|t| t == "Ready"),
+            "Compact Home top bar must omit duplicate Ready badge when idle: {home_ready_texts:?}"
+        );
+        app.snap.phase = Phase::Recording;
+        let home_rec_texts = collect_compact_texts(&mut app);
+        assert!(
+            home_rec_texts.iter().any(|t| t == "Listening"),
+            "Compact Home top bar must still show Listening when recording"
+        );
+        app.snap.phase = Phase::Idle;
+        app.page = Page::Lab;
+        let lab_ready_texts = collect_compact_texts(&mut app);
+        assert!(
+            lab_ready_texts.iter().any(|t| t == "Ready"),
+            "Compact non-Home pages must still show Ready badge in top bar"
+        );
+        app.page = Page::Dictate;
+
+        // Clicking StartDictation and receiving HomeSandbox open VoiceTest drawer automatically.
+        assert_eq!(app.dictate_ui.active_drawer, HomeDrawer::None);
+        app.handle_actions(&ctx, vec![UiAction::StartDictation]);
+        assert_eq!(app.dictate_ui.active_drawer, HomeDrawer::VoiceTest);
+        app.dictate_ui.active_drawer = HomeDrawer::None;
+        app.core.emit(UiEvent::HomeSandbox("Fresh sandbox test".into()));
+        app.drain_events();
+        assert_eq!(app.dictate_ui.active_drawer, HomeDrawer::VoiceTest);
+        assert!(app.dictate_ui.sandbox_text.contains("Fresh sandbox test"));
+
+        // SendRecentToWriting transfers text to Transforms, retains non-empty draft, and respects dictation_only.
+        app.transforms_ui.input_text = "Existing rewrite".into();
+        app.handle_actions(&ctx, vec![UiAction::SendRecentToWriting("Dictated note".into())]);
+        assert_eq!(app.page, Page::Transforms);
+        assert_eq!(app.transforms_ui.input_text, "Dictated note");
+        assert!(app.retained.iter().any(|(t, _)| t == "Existing rewrite"));
+
+        app.settings.dictation_only = true;
+        app.page = Page::Dictate;
+        app.handle_actions(&ctx, vec![UiAction::SendRecentToWriting("Should ignore".into())]);
+        assert_eq!(app.page, Page::Dictate);
+        assert_eq!(app.transforms_ui.input_text, "Dictated note");
+
+        app.snap.engine = EngineState::Ready("Parakeet".into());
         remove_test_profile(&path);
     }
 

@@ -453,12 +453,21 @@ pub struct ArchivedDraftItem {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HomeDrawer {
+    #[default]
+    None,
+    VoiceTest,
+    AudioFile,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DictateUiState {
     pub sandbox_text: String,
     pub active_info_card_idx: usize,
     pub hands_free: bool,
     pub file_picker_open: bool,
+    pub active_drawer: HomeDrawer,
 }
 
 #[derive(Clone, Debug)]
@@ -1038,6 +1047,7 @@ pub enum UiAction {
     CopyAudioImport,
     SendAudioImportToLab,
     SendAudioImportToTransforms,
+    SendRecentToWriting(String),
     SaveAudioImportToMeetings,
     SaveAudioImportToScratchpad,
     AcceptVocabSuggestion(String),
