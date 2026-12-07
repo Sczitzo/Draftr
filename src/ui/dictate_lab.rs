@@ -3880,7 +3880,7 @@ fn render_lab_project_strip(
             .filter(|s| !s.is_empty())
         {
             let tb_label = format!("Toolbox: {tb_summary}");
-            let tb_resp = project_pill_button(ui, p, &tb_label, true, false).on_hover_text(
+            let tb_resp = widgets::clickable_badge(ui, p, &tb_label, Some(p.accent)).on_hover_text(
                 "Always-on tools & commands file included alongside any project folder. Click to configure in Settings → Integrations.",
             );
             if tb_resp.clicked() {

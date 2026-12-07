@@ -3357,6 +3357,7 @@ impl DraftrApp {
         } else if let Ok(mut g) = self.call_detect_shared.try_lock() {
             g.enabled = self.settings.effective_call_auto_detect();
         }
+        self.core.refresh_toolbox_index();
         self.last_min_size_key = None;
     }
 
@@ -6819,6 +6820,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::RefreshToolboxIndex => {
+                    self.settings_ui.toolbox_path_error = None;
+                    self.settings_ui.toolbox_path_input = self.settings.toolbox_file_path.clone();
                     self.persist();
                     self.core.refresh_toolbox_index();
                     self.toast("Reloading Toolbox file…");

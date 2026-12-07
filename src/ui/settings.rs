@@ -1138,7 +1138,7 @@ fn render_integrations_toolbox_card(
                 let input_w = (ui.available_width() - 88.0).clamp(120.0, 320.0);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.toolbox_path_input)
-                        .hint_text(r"e.g. %APPDATA%\Draftr\toolbox.md")
+                        .hint_text(r"e.g. C:\dev\toolbox.md")
                         .desired_width(input_w),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {

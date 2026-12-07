@@ -69,13 +69,6 @@ pub struct ToolboxStats {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolboxCommand {
-    pub command: String,
-    pub triggers: Vec<String>,
-    pub summary: String,
-}
-
 #[derive(Clone, Debug)]
 struct ToolboxEntryLine {
     section: Option<String>,
@@ -86,7 +79,6 @@ struct ToolboxEntryLine {
 #[derive(Clone, Debug, Default)]
 pub struct ToolboxIndex {
     raw_scrubbed: String,
-    commands: Vec<ToolboxCommand>,
     trigger_map: HashMap<String, Option<String>>,
     max_trigger_words: usize,
     entries: Vec<ToolboxEntryLine>,
@@ -133,7 +125,8 @@ fn normalize_trigger_phrase(raw: &str) -> Option<String> {
         return None;
     }
     let words: Vec<String> = stripped
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+        .filter(|s| !s.is_empty())
         .map(|w| w.to_ascii_lowercase())
         .collect();
     if words.is_empty() || words.len() > MAX_TRIGGER_WORDS {
@@ -203,6 +196,10 @@ fn insert_trigger(
 
 impl ToolboxIndex {
     pub fn load_from_path(path: &Path) -> Self {
+        let raw_str = path.to_string_lossy();
+        if raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
+            return error_index("Network paths are not supported for Toolbox files.");
+        }
         let Ok(meta) = fs::symlink_metadata(path) else {
             return error_index("Toolbox file could not be found.");
         };
@@ -214,13 +211,27 @@ impl ToolboxIndex {
         }
         let file_name = path
             .file_name()
-            .and_then(|n| n.to_str())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if project_context::is_sensitive_path(&path.to_string_lossy(), file_name) {
+        if project_context::is_sensitive_path(&raw_str, &file_name) {
+            return error_index("Refusing sensitive credential or database file.");
+        }
+        let Ok(canon) = fs::canonicalize(path) else {
+            return error_index("Could not open toolbox file.");
+        };
+        let canon_display = project_context::normalize_display_path(&canon);
+        if canon_display.starts_with(r"\\") || canon_display.starts_with("//") {
+            return error_index("Network paths are not supported for Toolbox files.");
+        }
+        let canon_name = canon
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if project_context::is_sensitive_path(&canon_display, &canon_name) {
             return error_index("Refusing sensitive credential or database file.");
         }
 
-        let Ok(mut file) = File::open(path) else {
+        let Ok(mut file) = File::open(&canon) else {
             return error_index("Could not open toolbox file.");
         };
         let mut buf = Vec::with_capacity((MAX_TOOLBOX_FILE_BYTES as usize).min(8192));
@@ -239,7 +250,17 @@ impl ToolboxIndex {
 
         let mut truncated = false;
         if buf.len() as u64 > MAX_TOOLBOX_FILE_BYTES {
-            buf.truncate(MAX_TOOLBOX_FILE_BYTES as usize);
+            let mut cap = MAX_TOOLBOX_FILE_BYTES as usize;
+            if cap > 0 && (buf[cap - 1] & 0x80) != 0 {
+                let mut start = cap - 1;
+                while start > cap.saturating_sub(4) && (buf[start] & 0xC0) == 0x80 {
+                    start -= 1;
+                }
+                if std::str::from_utf8(&buf[start..cap]).is_err() {
+                    cap = start;
+                }
+            }
+            buf.truncate(cap);
             truncated = true;
         }
         let raw = String::from_utf8_lossy(&buf).into_owned();
@@ -247,7 +268,7 @@ impl ToolboxIndex {
             .replace("\r\n", "\n")
             .replace('\r', "\n");
 
-        let mut commands = Vec::new();
+        let mut commands_count = 0usize;
         let mut trigger_map: HashMap<String, Option<String>> = HashMap::new();
         let mut max_trigger_words = 0usize;
         let mut entries = Vec::new();
@@ -277,7 +298,7 @@ impl ToolboxIndex {
                 tokens,
             });
 
-            if commands.len() >= MAX_TOOLBOX_COMMANDS {
+            if commands_count >= MAX_TOOLBOX_COMMANDS {
                 continue;
             }
 
@@ -306,11 +327,7 @@ impl ToolboxIndex {
                                 max_trigger_words.max(t.split_whitespace().count());
                             insert_trigger(&mut trigger_map, t, cmd);
                         }
-                        commands.push(ToolboxCommand {
-                            command: cmd.to_owned(),
-                            triggers,
-                            summary: trimmed.to_owned(),
-                        });
+                        commands_count += 1;
                     }
                 }
             }
@@ -318,7 +335,7 @@ impl ToolboxIndex {
 
         let chars_count = raw_scrubbed.chars().count();
         let stats = ToolboxStats {
-            commands_count: commands.len(),
+            commands_count,
             chars_count,
             truncated,
             error: None,
@@ -326,7 +343,6 @@ impl ToolboxIndex {
 
         Self {
             raw_scrubbed,
-            commands,
             trigger_map,
             max_trigger_words,
             entries,
@@ -348,11 +364,6 @@ impl ToolboxIndex {
 
     pub fn stats(&self) -> ToolboxStats {
         self.stats.clone()
-    }
-
-    #[allow(dead_code)]
-    pub fn commands(&self) -> &[ToolboxCommand] {
-        &self.commands
     }
 
     /// Rewrites unambiguous spoken command phrases (e.g. `"slash plan"` -> `"/plan"`,
@@ -405,8 +416,16 @@ impl ToolboxIndex {
                 if !gaps_ok {
                     continue;
                 }
-                if formatting::range_overlaps_protected(&protected, start, end)
+                if formatting::is_protected_span(text, &protected, start, end)
                     || !formatting::has_whole_word_boundaries(text, start, end)
+                {
+                    continue;
+                }
+                if text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c == '-' || c == '@')
+                    || text[end..].starts_with('-')
                 {
                     continue;
                 }
@@ -416,6 +435,9 @@ impl ToolboxIndex {
                     .collect::<Vec<_>>()
                     .join(" ");
                 if let Some(Some(cmd)) = self.trigger_map.get(&phrase) {
+                    if &text[start..end] == cmd {
+                        continue;
+                    }
                     matched = Some((end_idx, end, cmd.as_str()));
                     break;
                 }
@@ -679,12 +701,28 @@ mod tests {
         assert_eq!(c_multi, 3);
 
         let (prot, c_prot) =
-            idx.apply_commands("Keep `grill me` and /grill-me and https://example.com/grill-me.");
+            idx.apply_commands("Keep `grill me` and \"do not grill me\" and /grill-me and ux-upgrade-v2 and @grill me and https://example.com/grill-me.");
         assert_eq!(
             prot,
-            "Keep `grill me` and /grill-me and https://example.com/grill-me."
+            "Keep `grill me` and \"do not grill me\" and /grill-me and ux-upgrade-v2 and @grill me and https://example.com/grill-me."
         );
         assert_eq!(c_prot, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_network_paths_and_hyphenated_say_triggers_match() {
+        let unc = ToolboxIndex::load_from_str_path(r"\\server\share\toolbox.md");
+        assert!(unc.stats().error.is_some());
+
+        let dir = make_temp_dir("hyphen-say");
+        let path = dir.join("toolbox.md");
+        fs::write(&path, "- `/storm` (say: \"deep-dive\") - Research\n").unwrap();
+        let idx = ToolboxIndex::load_from_path(&path);
+        let (out, c) = idx.apply_commands("Run a deep dive on this.");
+        assert_eq!(out, "Run a /storm on this.");
+        assert_eq!(c, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
