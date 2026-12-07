@@ -130,7 +130,7 @@ pub(crate) fn active_builtin_model_entry(
 
 /// Strictly resolves ONLY the selected Built-in Local AI catalog entry when it is installed,
 /// never silently switching to another installed catalog model.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn selected_builtin_model_entry(
     settings: &crate::storage::Settings,
     installed_ids: &std::collections::HashSet<String>,
@@ -224,19 +224,6 @@ fn model_file_installed(model_id: &str) -> bool {
 /// model file are installed and ready to run.
 pub(crate) fn is_installed(model_id: &str) -> bool {
     runtime_installed() && model_file_installed(model_id)
-}
-
-/// Returns the first catalog model ID that is fully installed (runtime + GGUF), preferring the
-/// fast default entry first.
-#[allow(dead_code)]
-pub(crate) fn any_installed_model_id() -> Option<&'static str> {
-    if !runtime_installed() {
-        return None;
-    }
-    LOCAL_LLM_CATALOG
-        .iter()
-        .find(|entry| model_file_installed(entry.id))
-        .map(|entry| entry.id)
 }
 
 /// Generates a 32-byte (64 lowercase hex characters) cryptographically random API key via `ring`.

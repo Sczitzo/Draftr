@@ -145,6 +145,13 @@ pub(crate) enum LocalAiStripState {
 pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
     let st = view.local_llm_status;
     let backend = view.settings.local_ai_backend;
+    let sel_id = view.settings.local_ai_model_id.trim();
+    let selected_builtin_ready =
+        st.runtime_installed && !sel_id.is_empty() && view.installed_local_llm_ids.contains(sel_id);
+    let configured_ollama = view.settings.local_model.trim();
+    let matched_ollama = (!configured_ollama.is_empty())
+        .then(|| super::settings::find_installed_ollama_model(view.models, configured_ollama))
+        .flatten();
     if st.running {
         let model_id = st
             .model_id
@@ -171,35 +178,43 @@ pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
                 idle_unload_secs: st.idle_unload_secs,
             }
         }
-    } else if backend != crate::storage::LocalAiBackend::Ollama
-        && st.runtime_installed
-        && !view.installed_local_llm_ids.is_empty()
-    {
-        let sel_id = view.settings.local_ai_model_id.trim();
-        if !sel_id.is_empty() && view.installed_local_llm_ids.contains(sel_id) {
-            let model_name = crate::local_llm::find_catalog_entry(sel_id).map(|e| e.name.to_owned());
-            LocalAiStripState::ReadyIdle {
-                label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
-                model_name,
-            }
-        } else {
-            LocalAiStripState::NotInstalled {
-                label: "Selected Built-in AI model missing".to_owned(),
-            }
+    } else if backend != crate::storage::LocalAiBackend::Ollama && selected_builtin_ready {
+        let model_name = crate::local_llm::find_catalog_entry(sel_id).map(|e| e.name.to_owned());
+        LocalAiStripState::ReadyIdle {
+            label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
+            model_name,
         }
     } else if backend != crate::storage::LocalAiBackend::BuiltIn
         && view.ollama_available
         && !view.models.is_empty()
     {
-        let active_model = view
-            .models
-            .iter()
-            .find(|m| m.as_str() == view.settings.local_model.trim())
-            .or_else(|| view.models.first())
-            .cloned();
-        LocalAiStripState::OllamaReady {
-            label: "Ollama: Ready".to_owned(),
-            model_name: active_model,
+        if let Some(active_model) = matched_ollama {
+            LocalAiStripState::OllamaReady {
+                label: "Ollama: Ready".to_owned(),
+                model_name: Some(active_model.to_owned()),
+            }
+        } else if backend == crate::storage::LocalAiBackend::Auto
+            && st.runtime_installed
+            && !view.installed_local_llm_ids.is_empty()
+        {
+            LocalAiStripState::NotInstalled {
+                label: "Selected Built-in AI model missing".to_owned(),
+            }
+        } else {
+            LocalAiStripState::NotInstalled {
+                label: if configured_ollama.is_empty() {
+                    "No Ollama model selected".to_owned()
+                } else {
+                    "Selected Ollama model missing".to_owned()
+                },
+            }
+        }
+    } else if backend != crate::storage::LocalAiBackend::Ollama
+        && st.runtime_installed
+        && !view.installed_local_llm_ids.is_empty()
+    {
+        LocalAiStripState::NotInstalled {
+            label: "Selected Built-in AI model missing".to_owned(),
         }
     } else if backend != crate::storage::LocalAiBackend::BuiltIn
         && !view.ollama_available
@@ -9369,6 +9384,96 @@ mod tests {
                 label: "Ollama: no models installed".into(),
             }
         );
+    }
+
+    #[test]
+    fn local_ai_strip_and_hero_reject_missing_or_empty_ollama_model_and_align_auto() {
+        let (_ctx, p) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let ready_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            running: false,
+            model_id: None,
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_unload_secs: 180,
+            last_error: None,
+        };
+        let mut installed_builtin = std::collections::HashSet::new();
+        installed_builtin.insert("qwen2.5-1.5b".to_owned());
+        let installed_ollama = vec!["llama3.2:latest".to_owned()];
+
+        // 1. Ollama online with models, but settings.local_model is missing or empty:
+        //    never fall back to models.first() / OllamaReady, and hero never says "ready, local AI" or "ready, speech + AI".
+        for bad_model in ["missing:latest", ""] {
+            let settings_clean_on = crate::storage::Settings {
+                cleanup: true,
+                cloud_enabled: false,
+                local_ai_backend: crate::storage::LocalAiBackend::Ollama,
+                local_model: bad_model.into(),
+                ..crate::storage::Settings::default()
+            };
+            let view_on = UiView {
+                models: &installed_ollama,
+                ollama_available: true,
+                local_llm_status: &ready_status,
+                installed_local_llm_ids: &installed_builtin,
+                ..crate::ui::make_test_view(Page::Dictate, &settings_clean_on)
+            };
+            let strip_on = local_ai_strip_state(&view_on);
+            assert!(
+                matches!(strip_on, LocalAiStripState::NotInstalled { .. }),
+                "bad_model={bad_model:?} must yield NotInstalled, got {strip_on:?}"
+            );
+            assert_eq!(hero_ready_status(&p, &view_on).0, "ready, AI off");
+
+            let settings_clean_hotkey = crate::storage::Settings {
+                cleanup: false,
+                cloud_enabled: false,
+                clean_hotkey: Some("ctrl+shift+f8".into()),
+                local_ai_backend: crate::storage::LocalAiBackend::Ollama,
+                local_model: bad_model.into(),
+                ..crate::storage::Settings::default()
+            };
+            let view_hk = UiView {
+                models: &installed_ollama,
+                ollama_available: true,
+                local_llm_status: &ready_status,
+                installed_local_llm_ids: &installed_builtin,
+                ..crate::ui::make_test_view(Page::Dictate, &settings_clean_hotkey)
+            };
+            let strip_hk = local_ai_strip_state(&view_hk);
+            assert!(
+                matches!(strip_hk, LocalAiStripState::NotInstalled { .. }),
+                "bad_model={bad_model:?} with clean_hotkey must yield NotInstalled, got {strip_hk:?}"
+            );
+            assert_eq!(hero_ready_status(&p, &view_hk).0, "ready, local speech");
+        }
+
+        // 2. LocalAiBackend::Auto with missing selected Built-in (qwen3-4b selected, qwen2.5-1.5b installed)
+        //    and valid online Ollama model ("llama3.2:latest") routes to OllamaReady.
+        let settings_auto = crate::storage::Settings {
+            cleanup: true,
+            cloud_enabled: false,
+            local_ai_backend: crate::storage::LocalAiBackend::Auto,
+            local_ai_model_id: "qwen3-4b".into(),
+            local_model: "llama3.2:latest".into(),
+            ..crate::storage::Settings::default()
+        };
+        let view_auto = UiView {
+            models: &installed_ollama,
+            ollama_available: true,
+            local_llm_status: &ready_status,
+            installed_local_llm_ids: &installed_builtin,
+            ..crate::ui::make_test_view(Page::Dictate, &settings_auto)
+        };
+        assert_eq!(
+            local_ai_strip_state(&view_auto),
+            LocalAiStripState::OllamaReady {
+                label: "Ollama: Ready".into(),
+                model_name: Some("llama3.2:latest".into()),
+            }
+        );
+        assert_eq!(hero_ready_status(&p, &view_auto).0, "ready, local AI");
     }
 
     #[test]

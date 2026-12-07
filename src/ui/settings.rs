@@ -3151,18 +3151,24 @@ fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
 
 pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
     let st = view.local_llm_status;
+    let model_id = resolved_builtin_model_id(view);
+    let is_selected_installed = st.runtime_installed
+        && !model_id.is_empty()
+        && view.installed_local_llm_ids.contains(model_id);
     let any_builtin_installed = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
+    let ollama_ready = view.ollama_available
+        && !view.settings.local_model.trim().is_empty()
+        && find_installed_ollama_model(view.models, &view.settings.local_model).is_some();
     let selected_builtin = match view.settings.local_ai_backend {
         LocalAiBackend::BuiltIn => true,
-        LocalAiBackend::Auto => any_builtin_installed || (!view.ollama_available && view.models.is_empty()),
+        LocalAiBackend::Auto => {
+            is_selected_installed
+                || (!ollama_ready && (any_builtin_installed || (!view.ollama_available && view.models.is_empty())))
+        }
         LocalAiBackend::Ollama => false,
     };
     if selected_builtin {
-        let model_id = resolved_builtin_model_id(view);
         let entry = local_llm::find_catalog_entry(model_id);
-        let is_selected_installed = st.runtime_installed
-            && !model_id.is_empty()
-            && view.installed_local_llm_ids.contains(model_id);
         let matches_running =
             is_selected_installed && st.running && st.model_id.as_deref() == Some(model_id);
         let missing_selected = !is_selected_installed
@@ -12087,6 +12093,28 @@ mod tests {
         let sum_missing = resolve_active_ai_summary(&view_missing_builtin);
         assert_eq!(sum_missing.model_label, "Qwen 3 4B (Q4_K_M)");
         assert!(sum_missing.missing_selected, "missing selected Built-in must be flagged");
+
+        // Auto backend with missing selected Built-in (qwen3-4b) and online valid Ollama model routes to Ollama.
+        let auto_ollama_fallback = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Auto,
+            local_ai_model_id: "qwen3-4b".into(),
+            local_model: "llama3.2:latest".into(),
+            ..Settings::default()
+        };
+        let online_ollama = vec!["llama3.2:latest".to_owned()];
+        let view_auto_fallback = UiView {
+            models: &online_ollama,
+            ollama_available: true,
+            local_llm_status: &builtin_runtime,
+            installed_local_llm_ids: &only_15b,
+            ..crate::ui::make_test_view(Page::Settings, &auto_ollama_fallback)
+        };
+        let sum_auto = resolve_active_ai_summary(&view_auto_fallback);
+        assert!(!sum_auto.selected_builtin, "Auto must fall back to Ollama when Built-in selection is missing and Ollama model is ready");
+        assert_eq!(sum_auto.backend_tag, "Ollama");
+        assert_eq!(sum_auto.status_label, "ready on Ollama");
+        assert!(!sum_auto.missing_selected);
 
         // 2. Offline Ollama with disk-cached models -> "Ollama unavailable" (not ready), strictly distinct from online 0-model "No models installed".
         let disk_models = vec!["qwen3.5:4b".to_owned()];

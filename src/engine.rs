@@ -3375,18 +3375,6 @@ where
     }
 }
 
-fn run_startup_ollama_probe(
-    core: &Core,
-    result: Result<Vec<String>, String>,
-    disk_fallback: Vec<String>,
-) -> bool {
-    record_ollama_models_probe(core, result, disk_fallback)
-}
-
-fn should_spawn_preclean(cleanup_enabled: bool) -> bool {
-    cleanup_enabled
-}
-
 #[allow(clippy::too_many_arguments)]
 fn commit_dictation_start_state(
     core: &Core,
@@ -3647,7 +3635,7 @@ fn handle_dictation_start(
                 let _ = std::thread::Builder::new()
                     .name("live-preview".into())
                     .spawn(move || live_preview(c, tap, gen, quiet));
-                if should_spawn_preclean(cleanup_enabled) {
+                if cleanup_enabled {
                     let c = core.clone();
                     if std::thread::Builder::new()
                         .name("live-preclean".into())
@@ -3703,7 +3691,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
         let ollama_url = s.ollama_url.clone();
         let c = core.clone();
         std::thread::spawn(move || {
-            let _ = run_startup_ollama_probe(
+            let _ = record_ollama_models_probe(
                 &c,
                 cleanup::ollama_models(&ollama_url),
                 cleanup::installed_ollama_models_on_disk(),
@@ -5497,9 +5485,15 @@ fn tone_preview_warning(source: &str, example: &str) -> Option<&'static str> {
     None
 }
 
+fn is_ctrl_v_binding(hotkey: Option<&str>) -> bool {
+    hotkey
+        .map(str::trim)
+        .is_some_and(|raw| raw.eq_ignore_ascii_case("ctrl+v"))
+}
+
 fn allow_ctrl_v_for_settings(s: &Settings) -> bool {
-    s.registered_hotkey.as_deref() != Some("ctrl+v")
-        && s.clean_hotkey.as_deref() != Some("ctrl+v")
+    !is_ctrl_v_binding(s.registered_hotkey.as_deref())
+        && !is_ctrl_v_binding(s.clean_hotkey.as_deref())
 }
 
 fn build_queued_delivery_settings_flags(s: &Settings) -> (bool, bool) {
@@ -13636,7 +13630,6 @@ mod tests {
             }],
             ..Settings::default()
         };
-        assert!(!should_spawn_preclean(false));
         assert!(!preclean_chunk_eligible(&s_plain, false, false, false));
 
         let mut tf_store = crate::transforms::TransformStore::default();
@@ -13986,6 +13979,9 @@ mod tests {
         s.clean_hotkey = Some("ctrl+v".into());
         assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == ctrl+v must also disable synthetic Ctrl+V");
 
+        s.clean_hotkey = Some("  Ctrl+V  ".into());
+        assert!(!allow_ctrl_v_for_settings(&s), "case-variant clean_hotkey Ctrl+V must also disable synthetic Ctrl+V");
+
         s.clean_hotkey = Some("ctrl+shift+v".into());
         assert!(allow_ctrl_v_for_settings(&s));
 
@@ -14051,7 +14047,7 @@ mod tests {
             },
             true,
         );
-        let has_models = run_startup_ollama_probe(&core, cleanup::ollama_models_at_base_url(&url), Vec::new());
+        let has_models = record_ollama_models_probe(&core, cleanup::ollama_models_at_base_url(&url), Vec::new());
         stop.store(true, Ordering::Release);
         let _ = srv.join();
 

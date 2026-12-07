@@ -150,12 +150,6 @@ pub fn hotkey_label(value: &str) -> String {
         .join(" + ")
 }
 
-/// Returns `true` when `value` parses as any supported dictation hotkey binding.
-#[cfg(test)]
-pub fn is_valid_hotkey_binding(value: &str) -> bool {
-    binding(value).is_some()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binding {
     Legacy(Hotkey),
@@ -3124,8 +3118,6 @@ mod tests {
         assert_eq!(binding("mouse_back"), Some(Binding::MouseButton(0x05)));
         assert_eq!(binding("mouse_forward"), Some(Binding::MouseButton(0x06)));
         assert_eq!(binding("mouse_middle"), Some(Binding::MouseButton(0x04)));
-        assert!(is_valid_hotkey_binding("mouse_back"));
-        assert!(!is_valid_hotkey_binding("mouse_left"));
 
         assert_eq!(hotkey_label("mouse_back"), "Mouse Back");
         assert_eq!(hotkey_label("mouse_forward"), "Mouse Forward");
@@ -3614,7 +3606,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(target),
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Idle), "is_clean={is_clean}");
@@ -3635,7 +3627,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(target),
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Pressed { announced: false, .. }));
@@ -3655,7 +3647,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Pressed { announced: true, .. }));
@@ -3681,7 +3673,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Idle));
@@ -3705,7 +3697,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(target),
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             let t1_up = t1 + Duration::from_millis(50);
@@ -3723,7 +3715,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Locked { .. }), "is_clean={is_clean}");
@@ -3749,7 +3741,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Finishing));
@@ -3767,7 +3759,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Idle));
@@ -3790,7 +3782,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(target),
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             let t3_ann = t3 + Duration::from_secs_f32(crate::engine::ANNOUNCE_S + 0.05);
@@ -3808,7 +3800,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             let mut chord_keys = [false; 256];
@@ -3827,7 +3819,7 @@ mod tests {
                 false,
                 || chord_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::WaitRelease));
@@ -3848,7 +3840,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Idle));
@@ -3870,7 +3862,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(target),
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             let t4_ann = t4 + Duration::from_secs_f32(crate::engine::ANNOUNCE_S + 0.05);
@@ -3888,7 +3880,7 @@ mod tests {
                 false,
                 || chord_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Pressed { announced: true, .. }));
@@ -3912,7 +3904,7 @@ mod tests {
                 false,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Locked { .. }));
@@ -3933,7 +3925,7 @@ mod tests {
                 true,
                 || no_keys,
                 || None,
-                &make_cmd,
+                make_cmd,
                 |cmd| sent.push(cmd),
             );
             assert!(matches!(st, imp::St::Idle));
@@ -3956,7 +3948,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(own_target),
-                &make_cmd,
+                make_cmd,
                 |_| {},
             );
             assert!(matches!(stacked_own, imp::St::WaitRelease));
@@ -3975,7 +3967,7 @@ mod tests {
                 false,
                 || no_keys,
                 || Some(target),
-                &make_cmd,
+                make_cmd,
                 |_| {},
             );
             assert!(matches!(stacked_ext, imp::St::Pressed { target: Some(t), .. } if t == target));
