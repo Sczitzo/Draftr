@@ -570,6 +570,16 @@ pub fn pick_audio_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> 
 }
 
 #[cfg(windows)]
+pub fn pick_text_file_for_owner(owner_hwnd: Option<isize>) -> Option<PathBuf> {
+    win_mf::pick_text_file_sta(owner_hwnd)
+}
+
+#[cfg(not(windows))]
+pub fn pick_text_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
 #[allow(dead_code)]
 pub fn pick_audio_file() -> Option<PathBuf> {
     win_mf::pick_audio_file_sta(None)
@@ -1102,12 +1112,17 @@ mod win_mf {
         Some(PathBuf::from(String::from_utf16_lossy(slice)))
     }
 
-    pub(super) fn pick_audio_file_sta(owner_hwnd: Option<isize>) -> Option<PathBuf> {
-        let name1: Vec<u16> = "Audio & Video files"
+    fn pick_filtered_file_sta(
+        title: &str,
+        filter_label: &str,
+        filter_glob: &str,
+        owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
+        let name1: Vec<u16> = filter_label
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let spec1: Vec<u16> = supported_extensions_glob()
+        let spec1: Vec<u16> = filter_glob
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -1126,10 +1141,23 @@ mod win_mf {
                 pszSpec: PCWSTR(spec2.as_ptr()),
             },
         ];
-        show_open_dialog_sta(
-            FOS_FILEMUSTEXIST,
+        show_open_dialog_sta(FOS_FILEMUSTEXIST, title, &filters, owner_hwnd)
+    }
+
+    pub(super) fn pick_audio_file_sta(owner_hwnd: Option<isize>) -> Option<PathBuf> {
+        pick_filtered_file_sta(
             "Open audio file to transcribe",
-            &filters,
+            "Audio & Video files",
+            &supported_extensions_glob(),
+            owner_hwnd,
+        )
+    }
+
+    pub(super) fn pick_text_file_sta(owner_hwnd: Option<isize>) -> Option<PathBuf> {
+        pick_filtered_file_sta(
+            "Select Toolbox Markdown or Text File",
+            "Markdown & Text files",
+            "*.md;*.markdown;*.txt",
             owner_hwnd,
         )
     }

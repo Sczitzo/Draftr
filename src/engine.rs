@@ -1650,6 +1650,11 @@ impl Core {
         self.toolbox_index.lock().unwrap().stats()
     }
 
+    #[cfg(test)]
+    pub fn set_toolbox_index_for_test(&self, idx: crate::toolbox::ToolboxIndex) {
+        *self.toolbox_index.lock().unwrap() = Arc::new(idx);
+    }
+
     pub fn stacked_in_flight(&self) -> usize {
         self.stacked_queue.in_flight()
     }

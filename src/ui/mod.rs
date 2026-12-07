@@ -126,7 +126,7 @@ impl SettingsSection {
             Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
-            Self::Integrations => "integrations mcp model context protocol claude desktop cursor antigravity vscode cli command line deep links protocol hkcu vibe coding workspace symbols call auto detect zoom teams discord slack capture exclusion screen share",
+            Self::Integrations => "integrations mcp model context protocol claude desktop cursor antigravity vscode cli command line deep links protocol hkcu vibe coding workspace symbols call auto detect zoom teams discord slack capture exclusion screen share toolbox plugins skills commands",
         }
     }
 }
@@ -513,6 +513,7 @@ pub struct LabUiState {
     pub project_scanning: bool,
     pub project_error: Option<String>,
     pub project_preview: Option<crate::project_context::ProjectContextPreview>,
+    pub toolbox_summary: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -656,6 +657,9 @@ pub struct SettingsUiState {
     // Wave 4 upgrades: Vibe Coding roots & Integrations MCP client config/handshake
     pub vibe_root_input: String,
     pub vibe_root_error: Option<String>,
+    pub toolbox_path_input: String,
+    pub toolbox_path_error: Option<String>,
+    pub toolbox_stats: crate::toolbox::ToolboxStats,
     pub mcp_client_tab: String,
     pub mcp_test_status: Option<Result<String, String>>,
     pub zoom_draft: Option<f32>,
@@ -1377,6 +1381,12 @@ pub enum UiAction {
     AddVibeCodingRoot(String),
     RemoveVibeCodingRoot(usize),
     RefreshVibeIndex,
+    SetToolboxEnabled(bool),
+    SetToolboxFilePath(String),
+    BrowseToolboxFile,
+    CreateStarterToolboxFile,
+    RefreshToolboxIndex,
+    ClearToolboxFilePath,
     SetAutoLearnEdits(bool),
     SetMcpAllowWrites(bool),
     CopyMcpConfig(String),

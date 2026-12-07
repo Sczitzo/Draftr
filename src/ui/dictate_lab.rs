@@ -3873,6 +3873,20 @@ fn render_lab_project_strip(
                 ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.faint)).wrap());
             }
         }
+
+        if let Some(tb_summary) = state
+            .toolbox_summary
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            let tb_label = format!("Toolbox: {tb_summary}");
+            let tb_resp = project_pill_button(ui, p, &tb_label, true, false).on_hover_text(
+                "Always-on tools & commands file included alongside any project folder. Click to configure in Settings → Integrations.",
+            );
+            if tb_resp.clicked() {
+                actions.push(UiAction::GoSettingsSection(SettingsSection::Integrations));
+            }
+        }
     });
 }
 
@@ -10646,6 +10660,42 @@ mod tests {
             let texts = assert_painted_texts_clean(&out, width, &format!("proj unattached w={width}"));
             assert!(texts.iter().any(|(t, _)| t == "Add project folder"));
             assert!(texts.iter().any(|(t, _)| t == "Engineer"));
+
+            // Toolbox pill renders cleanly alongside unattached & attached project bar at Compact and Desktop widths
+            let mut st_tb = LabUiState {
+                draft: "Run grill me on my plan".into(),
+                toolbox_summary: Some("18 cmds".into()),
+                ..Default::default()
+            };
+            let tb_h = if use_pinned_lab_footer(layout, width) {
+                760.0
+            } else {
+                900.0
+            };
+            let mut out_tb = egui::FullOutput::default();
+            for _ in 0..2 {
+                out_tb = ctx_p.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, tb_h))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let pinned = use_pinned_lab_footer(layout, width);
+                        if pinned {
+                            egui::TopBottomPanel::bottom("tb_pill_footer")
+                                .min_height(compact_footer_min_height(&st_tb, &proj_view))
+                                .show(ctx, |ui| {
+                                    render_lab_compact_footer(ui, &p_p, &proj_view, &mut st_tb, &mut p_actions);
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_lab_with_footer_mode(ui, &p_p, &proj_view, &mut st_tb, pinned, &mut p_actions);
+                        });
+                    },
+                );
+            }
+            let tb_texts = assert_painted_texts_clean(&out_tb, width, &format!("toolbox pill w={width}"));
+            assert!(tb_texts.iter().any(|(t, _)| t == "Toolbox: 18 cmds"));
 
             // Attached + popover open + preview expanded (including long dual-route label)
             let mut st_attached = LabUiState {

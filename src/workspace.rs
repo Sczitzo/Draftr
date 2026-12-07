@@ -465,6 +465,8 @@ pub struct ProjectContextInput {
     pub writing_context: Option<String>,
     pub checking_context: Option<String>,
     pub is_code_project: bool,
+    pub writing_toolbox: Option<String>,
+    pub checking_toolbox: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -598,6 +600,7 @@ struct LocalOperation {
     vocab: String,
     app_context: Option<String>,
     checking_project_context: Option<String>,
+    checking_toolbox_context: Option<String>,
     context: u64,
     edit: i64,
     model: String,
@@ -796,6 +799,15 @@ impl Workspace {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(writing_project_ctx);
+        let writing_toolbox_ctx = project_ctx
+            .and_then(|p| p.writing_toolbox.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let checking_toolbox_ctx = project_ctx
+            .and_then(|p| p.checking_toolbox.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(writing_toolbox_ctx);
         let has_code_project = project_ctx.is_some_and(|p| p.is_code_project);
 
         let selected_rev = draft.selected.and_then(|i| draft.revisions.get(i));
@@ -835,11 +847,11 @@ impl Workspace {
         let mut applied_items = Vec::new();
         let mut selected_gap_count = 0usize;
         let mut note_item_count = 0usize;
-        let append_project_xml = |prompt: &mut String, ctx_opt: Option<&str>| -> bool {
+        let append_optional_xml = |prompt: &mut String, tag: &str, ctx_opt: Option<&str>| -> bool {
             let Some(ctx_text) = ctx_opt else {
                 return true;
             };
-            let block = cleanup::wrap_untrusted_xml("project_context", ctx_text);
+            let block = cleanup::wrap_untrusted_xml(tag, ctx_text);
             if prompt.len().saturating_add(1).saturating_add(block.len()) > MAX_TEXT_BYTES {
                 return false;
             }
@@ -850,17 +862,20 @@ impl Workspace {
         let (kind, stage, system, user_prompt, json_output) = match name {
             "feedback" => {
                 let mut prompt = wrap_draft(text);
-                if !append_project_xml(&mut prompt, checking_project_ctx) {
+                if !append_optional_xml(&mut prompt, "project_context", checking_project_ctx)
+                    || !append_optional_xml(&mut prompt, "toolbox_context", checking_toolbox_ctx)
+                {
                     return None;
                 }
                 (
                     LocalKind::Feedback,
                     StageKind::Assess,
-                    cleanup::assess_system_with_project_context(
+                    cleanup::assess_system_with_contexts(
                         target,
                         vocab,
                         clean_app_ctx,
                         checking_project_ctx.is_some(),
+                        checking_toolbox_ctx.is_some(),
                     ),
                     prompt,
                     true,
@@ -964,7 +979,9 @@ impl Workspace {
                         applied_items.push(summary);
                     }
                     let mut prompt = prompt_parts.join("\n");
-                    if !append_project_xml(&mut prompt, writing_project_ctx) {
+                    if !append_optional_xml(&mut prompt, "project_context", writing_project_ctx)
+                        || !append_optional_xml(&mut prompt, "toolbox_context", writing_toolbox_ctx)
+                    {
                         return None;
                     }
                     let allow_same_score =
@@ -976,11 +993,12 @@ impl Workspace {
                             kind_label: "refine",
                         },
                         StageKind::Refine,
-                        cleanup::refine_system_with_project_context(
+                        cleanup::refine_system_with_contexts(
                             target,
                             vocab,
                             clean_app_ctx,
                             writing_project_ctx.is_some(),
+                            writing_toolbox_ctx.is_some(),
                         ),
                         prompt,
                         false,
@@ -1009,7 +1027,9 @@ impl Workspace {
                         applied_items.push(summary);
                     }
                     let mut prompt = prompt_parts.join("\n");
-                    if !append_project_xml(&mut prompt, writing_project_ctx) {
+                    if !append_optional_xml(&mut prompt, "project_context", writing_project_ctx)
+                        || !append_optional_xml(&mut prompt, "toolbox_context", writing_toolbox_ctx)
+                    {
                         return None;
                     }
                     (
@@ -1019,11 +1039,12 @@ impl Workspace {
                             kind_label: "engineer",
                         },
                         StageKind::Engineer,
-                        cleanup::engineer_system_with_project_context(
+                        cleanup::engineer_system_with_contexts(
                             target,
                             vocab,
                             clean_app_ctx,
                             writing_project_ctx.is_some(),
+                            writing_toolbox_ctx.is_some(),
                         ),
                         prompt,
                         false,
@@ -1033,7 +1054,9 @@ impl Workspace {
             "rebuild" => {
                 let has_fresh_score = selected_rev.is_some_and(|r| r.score.is_some() && !r.stale);
                 let mut prompt = wrap_draft(text);
-                if !append_project_xml(&mut prompt, writing_project_ctx) {
+                if !append_optional_xml(&mut prompt, "project_context", writing_project_ctx)
+                    || !append_optional_xml(&mut prompt, "toolbox_context", writing_toolbox_ctx)
+                {
                     return None;
                 }
                 (
@@ -1043,11 +1066,12 @@ impl Workspace {
                         kind_label: "rebuild",
                     },
                     StageKind::Rebuild,
-                    cleanup::rebuild_system_with_project_context(
+                    cleanup::rebuild_system_with_contexts(
                         target,
                         vocab,
                         clean_app_ctx,
                         writing_project_ctx.is_some(),
+                        writing_toolbox_ctx.is_some(),
                     ),
                     prompt,
                     false,
@@ -1065,6 +1089,7 @@ impl Workspace {
             vocab: vocab.to_owned(),
             app_context: clean_app_ctx.map(str::to_owned),
             checking_project_context: checking_project_ctx.map(str::to_owned),
+            checking_toolbox_context: checking_toolbox_ctx.map(str::to_owned),
             context: self.context(),
             edit: self.state.edit_id,
             model: model.to_owned(),
@@ -1328,11 +1353,23 @@ impl Workspace {
                                 attached_proj = true;
                             }
                         }
-                        let system = cleanup::assess_system_with_project_context(
+                        let mut attached_tb = false;
+                        if let Some(tb_ctx) = op.checking_toolbox_context.as_deref() {
+                            let block = cleanup::wrap_untrusted_xml("toolbox_context", tb_ctx);
+                            if user_prompt.len().saturating_add(1).saturating_add(block.len())
+                                <= MAX_TEXT_BYTES
+                            {
+                                user_prompt.push('\n');
+                                user_prompt.push_str(&block);
+                                attached_tb = true;
+                            }
+                        }
+                        let system = cleanup::assess_system_with_contexts(
                             target,
                             &op.vocab,
                             op.app_context.as_deref(),
                             attached_proj,
+                            attached_tb,
                         );
                         op.proposal = Some(text.clone());
                         self.local = Some(op);
@@ -3284,6 +3321,7 @@ mod tests {
             writing_context: Some("Project: sample-repo\nStack: Rust\nRelevant files:\n- src/router.rs".into()),
             checking_context: Some("Project: sample-repo\nStack: Rust\nRelevant files:\n- src/router.rs (compact)".into()),
             is_code_project: true,
+            ..Default::default()
         };
         let req1 = reloaded
             .begin_local_with_project_context(
@@ -3343,6 +3381,66 @@ mod tests {
         assert!(fb_proj.system.contains("<project_context>"));
         assert!(fb_proj.user_prompt.contains("src/router.rs (compact)"));
         reloaded.cancel_local(fb_proj.id);
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn prompt_lab_injects_toolbox_context_standalone_and_with_project_folder() {
+        let path = profile("toolbox-ctx");
+        let mut w = Workspace::load(&path);
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!("Plan a UI audit"), json!(ctx0), json!(0)]));
+
+        let tb_only = ProjectContextInput {
+            writing_toolbox: Some("- `/grill-me` - Interview".into()),
+            checking_toolbox: Some("- `/grill-me` - Interview".into()),
+            ..Default::default()
+        };
+        let req1 = w
+            .begin_local_with_project_context(
+                "draft_pass",
+                &[json!(w.context()), json!("Plan a UI audit"), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                None,
+                Some(&tb_only),
+            )
+            .expect("standalone toolbox pass starts");
+        assert!(req1.system.contains("<toolbox_context>"));
+        assert!(!req1.system.contains("<project_context>"));
+        assert!(req1.user_prompt.contains("<toolbox_context>"));
+        assert!(req1.user_prompt.contains("/grill-me"));
+
+        let req2 = w
+            .finish_local(req1.id, Ok("Goal: Run /grill-me.".into()), "Writer")
+            .expect("step 2 starts");
+        assert!(req2.system.contains("<toolbox_context>"));
+        assert!(req2.user_prompt.contains("<toolbox_context>"));
+        w.cancel_local(req2.id);
+
+        let both = ProjectContextInput {
+            writing_context: Some("Project: demo\nStack: Rust".into()),
+            checking_context: Some("Project: demo".into()),
+            is_code_project: true,
+            writing_toolbox: Some("- `/ponytail-review` - Review".into()),
+            checking_toolbox: Some("- `/ponytail-review` - Review".into()),
+        };
+        let req_both = w
+            .begin_local_with_project_context(
+                "draft_pass",
+                &[json!(w.context()), json!("Plan a UI audit"), json!(false), json!([]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+                "",
+                None,
+                Some(&both),
+            )
+            .expect("combined pass starts");
+        assert!(req_both.user_prompt.contains("<project_context>"));
+        assert!(req_both.user_prompt.contains("<toolbox_context>"));
+        w.cancel_local(req_both.id);
 
         clean_profile(&path);
     }

@@ -539,6 +539,8 @@ fn render_integrations(
                 render_integrations_call_detect_card(ui, p, view, actions);
                 ui.add_space(12.0);
                 render_integrations_vibe_coding_card(ui, p, view, state, actions);
+                ui.add_space(12.0);
+                render_integrations_toolbox_card(ui, p, view, state, actions);
             });
         });
     } else {
@@ -551,6 +553,8 @@ fn render_integrations(
         render_integrations_call_detect_card(ui, p, view, actions);
         ui.add_space(12.0);
         render_integrations_vibe_coding_card(ui, p, view, state, actions);
+        ui.add_space(12.0);
+        render_integrations_toolbox_card(ui, p, view, state, actions);
     }
 }
 
@@ -1073,6 +1077,112 @@ fn render_integrations_vibe_coding_card(
                 }
                 if stats.truncated {
                     widgets::badge(ui, p, "Index capped at 10,000 files", Some(p.amber));
+                }
+            });
+        },
+    );
+}
+
+fn render_integrations_toolbox_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let stats = &state.toolbox_stats;
+    let has_path = !view.settings.toolbox_file_path.trim().is_empty();
+    let (badge_text, badge_tint) = if stats.error.is_some() {
+        ("File error".to_owned(), Some(p.rec))
+    } else if stats.commands_count > 0 {
+        (format!("{} commands", stats.commands_count), Some(p.green))
+    } else if stats.chars_count > 0 {
+        ("Loaded".to_owned(), Some(p.accent))
+    } else if has_path {
+        ("Ready".to_owned(), None)
+    } else {
+        ("No file".to_owned(), None)
+    };
+
+    widgets::frame_titled_badge_help(
+        ui,
+        p,
+        "My Tools & Commands (Toolbox)",
+        &badge_text,
+        badge_tint,
+        Some("Point Draftr at one Markdown/text cheat sheet of your plugins, skills, and commands. Always included in Prompt Lab alongside any project folder, and rewrites spoken commands in coding apps (0 MB VRAM)."),
+        false,
+        |ui| {
+            let mut enabled = view.settings.toolbox_enabled;
+            if setting_toggle_row(
+                ui,
+                p,
+                "Use Toolbox in Prompt Lab & Cleanup",
+                Some(
+                    "Adds matching plugin/skill instructions to Prompt Lab and expands spoken commands like \"grill me\" or \"slash plan\".",
+                ),
+                &mut enabled,
+            ) {
+                actions.push(UiAction::SetToolboxEnabled(enabled));
+            }
+
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+
+            section_overline(ui, p, "Toolbox file (.md or .txt)");
+            ui.add_space(6.0);
+
+            let mut submit_path = false;
+            ui.horizontal_wrapped(|ui| {
+                let input_w = (ui.available_width() - 88.0).clamp(120.0, 320.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut state.toolbox_path_input)
+                        .hint_text(r"e.g. %APPDATA%\Draftr\toolbox.md")
+                        .desired_width(input_w),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_path = true;
+                }
+                if widgets::primary_btn(ui, p, "Save", true).clicked() {
+                    submit_path = true;
+                }
+            });
+            if submit_path {
+                actions.push(UiAction::SetToolboxFilePath(state.toolbox_path_input.clone()));
+            }
+
+            if let Some(err) = state
+                .toolbox_path_error
+                .as_deref()
+                .or(stats.error.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::secondary_btn(ui, p, "Browse…", true).clicked() {
+                    actions.push(UiAction::BrowseToolboxFile);
+                }
+                if widgets::secondary_btn(ui, p, "Create starter", true)
+                    .on_hover_text("Create %APPDATA%\\Draftr\\toolbox.md if missing and load it")
+                    .clicked()
+                {
+                    actions.push(UiAction::CreateStarterToolboxFile);
+                }
+                if widgets::secondary_btn(ui, p, "Reload", has_path).clicked() {
+                    actions.push(UiAction::RefreshToolboxIndex);
+                }
+                let can_clear = has_path || !state.toolbox_path_input.trim().is_empty();
+                if widgets::ghost_btn(ui, p, "Clear", can_clear).clicked() {
+                    actions.push(UiAction::ClearToolboxFilePath);
+                }
+                if stats.truncated {
+                    widgets::badge(ui, p, "File capped at 32 KiB", Some(p.amber));
                 }
             });
         },
@@ -7671,6 +7781,10 @@ mod tests {
             "hkcu",
             "vibe coding",
             "call auto detect",
+            "toolbox",
+            "plugins",
+            "skills",
+            "commands",
         ] {
             assert!(
                 section_matches(SettingsSection::Integrations, query, false),
@@ -7888,6 +8002,8 @@ mod tests {
             assert!(joined.contains("Call Auto-Detect"));
             assert!(joined.contains("Vibe Coding (@file & variables)"));
             assert!(joined.contains("Re-index workspaces"));
+            assert!(joined.contains("My Tools & Commands (Toolbox)"));
+            assert!(joined.contains("Create starter"));
         }
 
         // 3. Hotkey modal renders mouse-button quick bindings with non-consuming advisory

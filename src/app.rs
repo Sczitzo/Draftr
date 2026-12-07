@@ -551,6 +551,7 @@ pub struct DraftrApp {
     file_import: FileImportSnapshot,
     last_file_import_ver: u64,
     file_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    toolbox_file_picker_rx: Option<Receiver<Option<PathBuf>>>,
     lab_folder_picker_rx: Option<(u64, Option<String>, Receiver<Option<PathBuf>>)>,
     lab_project_index: Option<ProjectFolderIndex>,
     lab_project_scan_gen: u64,
@@ -821,6 +822,7 @@ impl DraftrApp {
             assistant_live_model_input: settings.assistant_live_model.clone(),
             gemini_live_custom_voice_input: settings.assistant_live_voice.clone(),
             zonos_url_input: settings.assistant_zonos_url.clone(),
+            toolbox_path_input: settings.toolbox_file_path.clone(),
             mcp_client_tab: "claude-desktop".into(),
             ..Default::default()
         };
@@ -1090,6 +1092,7 @@ impl DraftrApp {
             file_import: FileImportSnapshot::default(),
             last_file_import_ver: 0,
             file_picker_rx: None,
+            toolbox_file_picker_rx: None,
             lab_folder_picker_rx: None,
             lab_project_index: None,
             lab_project_scan_gen: 0,
@@ -1737,6 +1740,23 @@ impl DraftrApp {
         }
     }
 
+    fn poll_toolbox_file_picker(&mut self, actions: &mut Vec<UiAction>) {
+        if let Some(rx) = &self.toolbox_file_picker_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.toolbox_file_picker_rx = None;
+                    actions.push(UiAction::SetToolboxFilePath(
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.toolbox_file_picker_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn poll_lab_folder_picker(&mut self, actions: &mut Vec<UiAction>) {
         if let Some((origin_draft_id, origin_folder, rx)) = &self.lab_folder_picker_rx {
             match rx.try_recv() {
@@ -1781,8 +1801,74 @@ impl DraftrApp {
         settings: &Settings,
         checking_only: bool,
     ) -> Result<Option<crate::workspace::ProjectContextInput>, String> {
+        let tb_index = if settings.effective_toolbox() {
+            Some(self.core.toolbox_index())
+        } else {
+            None
+        }
+        .filter(|tb| !tb.is_empty());
+
         let Some(folder) = self.lab_ui.project_folder.clone() else {
-            return Ok(None);
+            let Some(tb) = tb_index else {
+                return Ok(None);
+            };
+            let target = cleanup::resolve_prompt_target_with_project(
+                settings.prompt_target,
+                draft,
+                self.lab_app_context.as_deref(),
+                false,
+            );
+            let base_overhead = gaps.iter().map(String::len).sum::<usize>() + note.len() + 800;
+            let writing_toolbox = if checking_only {
+                None
+            } else {
+                let base_writing_sys = cleanup::engineer_system_with_contexts(
+                    target,
+                    &settings.vocab,
+                    self.lab_app_context.as_deref(),
+                    false,
+                    true,
+                );
+                let writing_budget = cleanup::prompt_lab_context_char_budget(
+                    settings.prompt_engine,
+                    false,
+                    &base_writing_sys,
+                    draft,
+                    base_overhead,
+                )
+                .min(crate::toolbox::MAX_TOOLBOX_PROMPT_CHARS);
+                let body = tb.build_for_draft(draft, gaps, note, writing_budget);
+                (!body.is_empty()).then_some(body)
+            };
+            let checking_toolbox = {
+                let base_checking_sys = cleanup::assess_system_with_contexts(
+                    target,
+                    &settings.vocab,
+                    self.lab_app_context.as_deref(),
+                    false,
+                    true,
+                );
+                let checking_budget = cleanup::prompt_lab_context_char_budget(
+                    settings.prompt_judge,
+                    true,
+                    &base_checking_sys,
+                    draft,
+                    0,
+                )
+                .min(crate::toolbox::MAX_TOOLBOX_PROMPT_CHARS);
+                let body = tb.build_for_draft(draft, gaps, note, checking_budget);
+                (!body.is_empty()).then_some(body)
+            };
+            if writing_toolbox.is_none() && checking_toolbox.is_none() {
+                return Ok(None);
+            }
+            return Ok(Some(crate::workspace::ProjectContextInput {
+                writing_context: None,
+                checking_context: None,
+                is_code_project: false,
+                writing_toolbox,
+                checking_toolbox,
+            }));
         };
         if self.lab_ui.project_scanning {
             return Err("Still scanning the attached project folder. Wait a moment or detach it before running.".into());
@@ -1816,45 +1902,73 @@ impl DraftrApp {
         );
         let base_overhead = gaps.iter().map(String::len).sum::<usize>() + note.len() + 800;
 
-        let writing_render = if checking_only {
-            crate::project_context::ProjectContextRender::default()
+        let has_tb = tb_index.is_some();
+        let (writing_render, writing_toolbox) = if checking_only {
+            (crate::project_context::ProjectContextRender::default(), None)
         } else {
-            let base_writing_sys = cleanup::engineer_system_with_project_context(
+            let base_writing_sys = cleanup::engineer_system_with_contexts(
                 target,
                 &settings.vocab,
                 self.lab_app_context.as_deref(),
                 true,
+                has_tb,
             );
-            let writing_budget = cleanup::prompt_lab_context_char_budget(
+            let total_writing_budget = cleanup::prompt_lab_context_char_budget(
                 settings.prompt_engine,
                 false,
                 &base_writing_sys,
                 draft,
                 base_overhead,
             );
-            idx.build_for_draft(draft, gaps, note, writing_budget, true)
+            let w_tb = tb_index.as_ref().and_then(|tb| {
+                let tb_cap = if settings.prompt_engine == PromptProvider::Local {
+                    (total_writing_budget / 3).min(1_400)
+                } else {
+                    crate::toolbox::MAX_TOOLBOX_PROMPT_CHARS
+                };
+                let body = tb.build_for_draft(draft, gaps, note, tb_cap);
+                (!body.is_empty()).then_some(body)
+            });
+            let proj_budget = total_writing_budget
+                .saturating_sub(w_tb.as_ref().map_or(0, |s| s.chars().count()));
+            (
+                idx.build_for_draft(draft, gaps, note, proj_budget, true),
+                w_tb,
+            )
         };
 
-        let base_checking_sys = cleanup::assess_system_with_project_context(
+        let base_checking_sys = cleanup::assess_system_with_contexts(
             target,
             &settings.vocab,
             self.lab_app_context.as_deref(),
             true,
+            has_tb,
         );
-        let checking_budget = cleanup::prompt_lab_context_char_budget(
+        let total_checking_budget = cleanup::prompt_lab_context_char_budget(
             settings.prompt_judge,
             true,
             &base_checking_sys,
             draft,
             0,
         );
+        let checking_toolbox = tb_index.as_ref().and_then(|tb| {
+            let tb_cap = if settings.prompt_judge == PromptProvider::Local {
+                (total_checking_budget / 3).min(1_400)
+            } else {
+                crate::toolbox::MAX_TOOLBOX_PROMPT_CHARS
+            };
+            let body = tb.build_for_draft(draft, gaps, note, tb_cap);
+            (!body.is_empty()).then_some(body)
+        });
+        let proj_checking_budget = total_checking_budget
+            .saturating_sub(checking_toolbox.as_ref().map_or(0, |s| s.chars().count()));
         let checking_render = if !checking_only
             && !writing_render.body.is_empty()
-            && checking_budget >= writing_render.body.chars().count()
+            && proj_checking_budget >= writing_render.body.chars().count()
         {
             writing_render.clone()
-        } else if checking_budget >= 250 {
-            idx.build_for_draft(draft, gaps, note, checking_budget, true)
+        } else if proj_checking_budget >= 250 {
+            idx.build_for_draft(draft, gaps, note, proj_checking_budget, true)
         } else {
             crate::project_context::ProjectContextRender {
                 is_code_project: idx.is_code_project,
@@ -1882,6 +1996,8 @@ impl DraftrApp {
             writing_context: (!writing_render.body.is_empty()).then_some(writing_render.body),
             checking_context: (!checking_render.body.is_empty()).then_some(checking_render.body),
             is_code_project: idx.is_code_project,
+            writing_toolbox,
+            checking_toolbox,
         }))
     }
 
@@ -6633,6 +6749,87 @@ impl DraftrApp {
                     self.core.refresh_vibe_index();
                     self.toast("Refreshing workspace file & symbol index…");
                 }
+                UiAction::SetToolboxEnabled(v) => {
+                    self.settings.toolbox_enabled = v;
+                    self.persist();
+                    self.core.refresh_toolbox_index();
+                }
+                UiAction::SetToolboxFilePath(raw_path) => {
+                    let clean = raw_path.trim().to_owned();
+                    if clean.is_empty() {
+                        self.settings_ui.toolbox_path_error =
+                            Some("Enter a Toolbox file path (e.g. toolbox.md).".into());
+                    } else {
+                        let probe = crate::toolbox::ToolboxIndex::load_from_str_path(&clean);
+                        if let Some(err) = probe.stats().error {
+                            self.settings_ui.toolbox_path_error = Some(err);
+                        } else {
+                            self.settings.toolbox_file_path = clean.clone();
+                            self.settings_ui.toolbox_path_input = clean;
+                            self.settings_ui.toolbox_path_error = None;
+                            self.persist();
+                            self.core.refresh_toolbox_index();
+                            self.toast("Toolbox file saved and loaded");
+                        }
+                    }
+                }
+                UiAction::BrowseToolboxFile => {
+                    if self.preview() {
+                        self.toast("File picker disabled in preview mode");
+                    } else if self.toolbox_file_picker_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let repaint_ctx = ctx.clone();
+                        let owner_hwnd = Some(self.hwnd).filter(|&h| h != 0);
+                        match std::thread::Builder::new()
+                            .name("toolbox-file-picker".into())
+                            .spawn(move || {
+                                let picked = file_import::pick_text_file_for_owner(owner_hwnd);
+                                let _ = tx.send(picked);
+                                repaint_ctx.request_repaint();
+                            })
+                        {
+                            Ok(_) => self.toolbox_file_picker_rx = Some(rx),
+                            Err(e) => self.toast(format!("Could not open file picker: {e}")),
+                        }
+                    }
+                }
+                UiAction::CreateStarterToolboxFile => {
+                    if self.preview() {
+                        self.toast("Starter file disabled in preview mode");
+                    } else {
+                        let path = crate::toolbox::starter_toolbox_path();
+                        match crate::toolbox::write_starter_toolbox_if_missing(&path) {
+                            Ok(created) => {
+                                let path_str = path.to_string_lossy().into_owned();
+                                self.settings.toolbox_file_path = path_str.clone();
+                                self.settings_ui.toolbox_path_input = path_str;
+                                self.settings_ui.toolbox_path_error = None;
+                                self.persist();
+                                self.core.refresh_toolbox_index();
+                                self.toast(if created {
+                                    "Created starter toolbox.md and loaded it"
+                                } else {
+                                    "Loaded existing toolbox.md"
+                                });
+                            }
+                            Err(err) => {
+                                self.settings_ui.toolbox_path_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                UiAction::RefreshToolboxIndex => {
+                    self.persist();
+                    self.core.refresh_toolbox_index();
+                    self.toast("Reloading Toolbox file…");
+                }
+                UiAction::ClearToolboxFilePath => {
+                    self.settings.toolbox_file_path.clear();
+                    self.settings_ui.toolbox_path_input.clear();
+                    self.settings_ui.toolbox_path_error = None;
+                    self.persist();
+                    self.core.refresh_toolbox_index();
+                }
                 UiAction::SetAutoLearnEdits(v) => {
                     self.settings.auto_learn_edits = v;
                 }
@@ -9846,6 +10043,22 @@ impl DraftrApp {
         self.local_llm_status = local_llm::supervisor().status();
         self.settings_ui.zonos_supervisor_status = zonos::supervisor().status();
         self.vibe_stats = self.core.vibe_index_stats();
+        if self.settings.effective_toolbox() {
+            let tb_stats = self.core.toolbox_stats();
+            self.settings_ui.toolbox_stats = tb_stats.clone();
+            self.lab_ui.toolbox_summary = if tb_stats.error.is_none() && tb_stats.chars_count > 0 {
+                Some(if tb_stats.commands_count > 0 {
+                    format!("{} cmds", tb_stats.commands_count)
+                } else {
+                    "Loaded".to_owned()
+                })
+            } else {
+                None
+            };
+        } else {
+            self.settings_ui.toolbox_stats = crate::toolbox::ToolboxStats::default();
+            self.lab_ui.toolbox_summary = None;
+        }
         self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
         self.refresh_diagnostics_disk_status();
 
@@ -11737,6 +11950,7 @@ impl eframe::App for DraftrApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_toolbox_file_picker(&mut actions);
         self.poll_lab_folder_picker(&mut actions);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) && !self.preview() {
             let screen = ctx.screen_rect();
@@ -11840,6 +12054,7 @@ impl eframe::App for DraftrApp {
             || self.meeting_ui.active
             || self.meeting_ui.summarizing
             || self.file_import.active
+            || self.toolbox_file_picker_rx.is_some()
             || self.lab_folder_picker_rx.is_some()
             || self.lab_ui.project_scanning
             || self.installer.is_active()
@@ -13186,6 +13401,7 @@ mod close_policy_tests {
             assistant_live_model_input: settings.assistant_live_model.clone(),
             gemini_live_custom_voice_input: settings.assistant_live_voice.clone(),
             zonos_url_input: settings.assistant_zonos_url.clone(),
+            toolbox_path_input: settings.toolbox_file_path.clone(),
             ..Default::default()
         };
         let (core, rx) = Core::new(settings.clone(), true);
@@ -13240,6 +13456,7 @@ mod close_policy_tests {
             file_import: crate::engine::FileImportSnapshot::default(),
             last_file_import_ver: 0,
             file_picker_rx: None,
+            toolbox_file_picker_rx: None,
             lab_folder_picker_rx: None,
             lab_project_index: None,
             lab_project_scan_gen: 0,
@@ -14229,6 +14446,96 @@ mod close_policy_tests {
         assert_eq!(app.settings_ui.section, SettingsSection::PromptLab);
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn lab_toolbox_context_works_standalone_and_alongside_project_folder() {
+        let profile = test_profile("lab-toolbox-ctx");
+        let mut app = make_test_app_on_page(&profile, super::Page::Lab);
+        let ctx = eframe::egui::Context::default();
+        let tb_path = profile.join("toolbox.md");
+        std::fs::write(
+            &tb_path,
+            "# Tools\n- `/grill-me` - Interactive interview\n- `/ponytail-review` - Hunt bloat\n",
+        )
+        .unwrap();
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetToolboxFilePath(
+                tb_path.to_string_lossy().into_owned(),
+            )],
+        );
+        assert!(app.settings.effective_toolbox());
+        assert_eq!(app.settings_ui.toolbox_path_error, None);
+
+        let loaded = crate::toolbox::ToolboxIndex::load_from_path(&tb_path);
+        app.core.set_toolbox_index_for_test(loaded);
+
+        let standalone = app
+            .build_lab_project_context_input(
+                "Run grill me on my plan",
+                &[],
+                "",
+                &app.settings.clone(),
+                false,
+            )
+            .expect("no error")
+            .expect("toolbox context builds standalone");
+        assert!(standalone.writing_context.is_none());
+        assert!(!standalone.is_code_project);
+        assert!(standalone
+            .writing_toolbox
+            .as_deref()
+            .is_some_and(|s| s.contains("/grill-me")));
+        assert!(standalone
+            .checking_toolbox
+            .as_deref()
+            .is_some_and(|s| s.contains("/grill-me")));
+
+        // Combined: Toolbox remains active alongside an attached project folder.
+        let proj_dir = profile.join("sample-proj");
+        std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+        std::fs::write(proj_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(proj_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::LabSetProjectFolder(Some(
+                proj_dir.to_string_lossy().into_owned(),
+            ))],
+        );
+        let scanned_idx =
+            crate::project_context::ProjectFolderIndex::scan_folder(&proj_dir).unwrap();
+        let scanned_gen = app.lab_project_scan_gen;
+        let scanned_path = app.lab_ui.project_folder.clone().unwrap();
+        app.core.emit(crate::engine::UiEvent::LabProjectScanned {
+            path: scanned_path,
+            generation: scanned_gen,
+            result: Ok(scanned_idx),
+        });
+        app.drain_events();
+        let combined = app
+            .build_lab_project_context_input(
+                "Run grill me on src/main.rs",
+                &[],
+                "",
+                &app.settings.clone(),
+                false,
+            )
+            .expect("no error")
+            .expect("combined context builds");
+        assert!(combined.is_code_project);
+        assert!(combined
+            .writing_context
+            .as_deref()
+            .is_some_and(|s| s.contains("src/main.rs")));
+        assert!(combined
+            .writing_toolbox
+            .as_deref()
+            .is_some_and(|s| s.contains("/grill-me")));
+
+        app.core.shutdown_media_duck();
+        remove_test_profile(&profile);
     }
 
     #[test]
