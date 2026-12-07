@@ -497,6 +497,52 @@ pub(crate) fn effective_capture_exclusion(exclude_setting: bool, preview: bool) 
     !preview && exclude_setting
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalModelsRefreshResult {
+    pub(crate) runtime_installed: bool,
+    pub(crate) installed_builtin_ids: HashSet<String>,
+    pub(crate) ollama_models: Vec<String>,
+    pub(crate) ollama_available: bool,
+}
+
+pub(crate) fn probe_local_models(ollama_url: &str) -> LocalModelsRefreshResult {
+    // (a) Built-in local AI probe: invalidate 5 s runtime cache and inspect installed GGUF files only.
+    // Never calls ensure_ready(), never downloads, and never spawns llama-server.
+    local_llm::supervisor().invalidate_runtime_cache();
+    let runtime_installed = local_llm::runtime_installed();
+    let installed_builtin_ids: HashSet<String> = if runtime_installed {
+        local_llm::LOCAL_LLM_CATALOG
+            .iter()
+            .filter(|e| local_llm::is_installed(e.id))
+            .map(|e| e.id.to_owned())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    // (b) Ollama loopback-only GET /api/tags, falling back to disk manifests with available=false.
+    let (ollama_models, ollama_available) = match cleanup::ollama_models(ollama_url) {
+        Ok(mut models) => {
+            models.sort();
+            models.dedup();
+            (models, true)
+        }
+        Err(_) => {
+            let mut disk = cleanup::installed_ollama_models_on_disk();
+            disk.sort();
+            disk.dedup();
+            (disk, false)
+        }
+    };
+
+    LocalModelsRefreshResult {
+        runtime_installed,
+        installed_builtin_ids,
+        ollama_models,
+        ollama_available,
+    }
+}
+
 pub struct DraftrApp {
     core: Arc<Core>,
     rx: Receiver<UiEvent>,
@@ -619,6 +665,10 @@ pub struct DraftrApp {
     levels: VecDeque<f32>,
     models: Vec<String>,
     ollama_available: bool,
+    models_refresh_rx: Option<Receiver<LocalModelsRefreshResult>>,
+    models_refreshing: bool,
+    was_voice_ai_open: bool,
+    was_voice_modal_2_open: bool,
     mics: Vec<String>,
 
     ui_check: Option<PathBuf>,
@@ -1161,6 +1211,10 @@ impl DraftrApp {
                 cleanup::installed_ollama_models_on_disk()
             },
             ollama_available: preview,
+            models_refresh_rx: None,
+            models_refreshing: false,
+            was_voice_ai_open: false,
+            was_voice_modal_2_open: false,
             mics: if preview { vec!["Default Microphone (Simulated)".into()] } else { audio::input_devices() },
             ui_check: opts.ui_check,
             ui_check_step_idx: 0,
@@ -1324,17 +1378,90 @@ impl DraftrApp {
     }
 
     fn refresh_local_models_async(&mut self) {
-        let core = self.core.clone();
+        if self.models_refresh_rx.is_some() {
+            return;
+        }
         let url = self.settings.ollama_url.clone();
-        let current = self.settings.local_model.clone();
-        let _ = std::thread::Builder::new().name("ollama-models".into()).spawn(move || {
-            let (_, models_opt, available) =
-                crate::settings_bridge::local_models_response(false, &url, current);
-            core.emit(UiEvent::Models {
-                models: models_opt.unwrap_or_default(),
-                available,
-            });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.models_refresh_rx = Some(rx);
+        self.models_refreshing = true;
+        if std::thread::Builder::new()
+            .name("local-models-refresh".into())
+            .spawn(move || {
+                let res = probe_local_models(&url);
+                let _ = tx.send(res);
+            })
+            .is_err()
+        {
+            self.models_refresh_rx = None;
+            self.models_refreshing = false;
+        }
+    }
+
+    fn poll_local_models_refresh(&mut self, ctx: &egui::Context) -> bool {
+        let Some(rx) = &self.models_refresh_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.models_refresh_rx = None;
+                self.models_refreshing = false;
+                let mut st = local_llm::supervisor().status();
+                st.runtime_installed = res.runtime_installed;
+                self.local_llm_status = st;
+                self.installed_local_llm_ids = res.installed_builtin_ids;
+                self.models = res.ollama_models;
+                self.ollama_available = res.ollama_available;
+                self.invalidate_model_cache();
+                self.cached_diagnostics_summary = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.models_refresh_rx = None;
+                self.models_refreshing = false;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+                false
+            }
+        }
+    }
+
+    fn sync_voice_ai_auto_refresh_with(&mut self, on_trigger: impl FnOnce(&mut Self)) {
+        let voice_ai_open =
+            self.page == Page::Settings && self.settings_ui.section == SettingsSection::VoiceAi;
+        let modal2_open = voice_ai_open && self.settings_ui.voice_modal == 2;
+        let should_trigger =
+            (!self.was_voice_ai_open && voice_ai_open) || (!self.was_voice_modal_2_open && modal2_open);
+        self.was_voice_ai_open = voice_ai_open;
+        self.was_voice_modal_2_open = modal2_open;
+        if should_trigger {
+            on_trigger(self);
+        }
+    }
+
+    fn sync_voice_ai_auto_refresh(&mut self) {
+        self.sync_voice_ai_auto_refresh_with(|app| {
+            if !app.preview() {
+                app.refresh_local_models_async();
+            }
         });
+    }
+
+    fn assess_hotkey_for_slot(
+        &self,
+        slot: crate::settings_bridge::HotkeySlot,
+        choice: &str,
+    ) -> (&'static str, String) {
+        if let Some(role) =
+            crate::settings_bridge::hotkey_conflict_role(choice, &self.settings, slot)
+        {
+            return ("blocked", format!("Already used as the {role} hotkey."));
+        }
+        // TODO(integrate): call winput::check_hotkey_for_slot(&self.core, slot, choice)
+        let (level, msg) = winput::check_hotkey(&self.core, choice);
+        (level, msg.to_owned())
     }
 
     fn hotkey_display_parts(&self) -> (String, Vec<String>) {
@@ -3307,10 +3434,16 @@ impl DraftrApp {
             if next == Page::Settings {
                 self.invalidate_model_cache();
                 self.refresh_local_llm_installed();
-                if !self.preview() {
+                let voice_ai_open = self.settings_ui.section == SettingsSection::VoiceAi;
+                if !self.preview() && voice_ai_open {
                     self.refresh_local_models_async();
                 }
+                self.was_voice_ai_open = voice_ai_open;
+                self.was_voice_modal_2_open = voice_ai_open && self.settings_ui.voice_modal == 2;
                 self.diagnostics_disk_dirty = true;
+            } else {
+                self.was_voice_ai_open = false;
+                self.was_voice_modal_2_open = false;
             }
             if next == Page::Help {
                 self.diagnostics_disk_dirty = true;
@@ -3703,6 +3836,8 @@ impl DraftrApp {
                     let (label, _) = self.hotkey_display_parts();
                     self.hotkey_modal = HotkeyModalState {
                         open: true,
+                        target: crate::settings_bridge::HotkeySlot::PlainDictation,
+                        can_clear: false,
                         listening: true,
                         captured_value: self
                             .settings
@@ -3710,6 +3845,35 @@ impl DraftrApp {
                             .clone()
                             .unwrap_or_else(|| crate::settings_bridge::hotkey_id(self.settings.hotkey).into()),
                         captured_label: label,
+                        warning_level: String::new(),
+                        warning_message: String::new(),
+                        controller_mode: false,
+                    };
+                }
+                UiAction::OpenCleanHotkeyPicker => {
+                    if self.core.phase() != Phase::Idle {
+                        self.toast("Finish the active recording before changing the hotkey.");
+                        continue;
+                    }
+                    self.lease_count += 1;
+                    let token = format!("capture-{}", self.lease_count);
+                    self.hotkey_lease = Some((token, Instant::now() + Duration::from_secs(60)));
+                    self.core.capture_paused.store(true, Ordering::Relaxed);
+                    let clean_raw = self
+                        .settings
+                        .clean_hotkey
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let captured_value = clean_raw.unwrap_or_default().to_owned();
+                    let captured_label = clean_raw.map_or_else(String::new, winput::hotkey_label);
+                    self.hotkey_modal = HotkeyModalState {
+                        open: true,
+                        target: crate::settings_bridge::HotkeySlot::CleanDictation,
+                        can_clear: clean_raw.is_some(),
+                        listening: true,
+                        captured_value,
+                        captured_label,
                         warning_level: String::new(),
                         warning_message: String::new(),
                         controller_mode: false,
@@ -4846,7 +5010,7 @@ impl DraftrApp {
                         self.refresh_local_models_async();
                     }
                     self.invalidate_model_cache();
-                    self.toast("Refreshing Ollama models…");
+                    self.toast("Refreshing local models…");
                 }
                 UiAction::InstallSpeechModel(id) => {
                     if self.core.meeting_active()
@@ -5227,11 +5391,11 @@ impl DraftrApp {
 
                 // Hotkey modal
                 UiAction::HotkeyModalCaptureKey(val) => {
-                    let (level, msg) = winput::check_hotkey(&self.core, &val);
+                    let (level, msg) = self.assess_hotkey_for_slot(self.hotkey_modal.target, &val);
                     self.hotkey_modal.captured_value = val.clone();
                     self.hotkey_modal.captured_label = format_hotkey_label(&val);
                     self.hotkey_modal.warning_level = level.to_owned();
-                    self.hotkey_modal.warning_message = msg.to_owned();
+                    self.hotkey_modal.warning_message = msg;
                 }
                 UiAction::HotkeyModalBeginController => {
                     let connected = if self.preview() { [None; 4] } else { crate::controller::read() };
@@ -5250,15 +5414,45 @@ impl DraftrApp {
                     }
                 }
                 UiAction::HotkeyModalApply(val) => {
-                    self.persist();
-                    let saved = winput::save_hotkey(&self.core, &val, true);
-                    self.cancel_hotkey_modal();
-                    if saved {
-                        self.settings = self.core.settings.lock().unwrap().clone();
-                        self.saved = self.settings.clone();
-                        self.toast(format!("Hotkey set to {}", format_hotkey_label(&val)));
-                    } else {
-                        self.toast("Could not save that hotkey.");
+                    let (level, msg) = self.assess_hotkey_for_slot(self.hotkey_modal.target, &val);
+                    if level == "blocked" {
+                        self.hotkey_modal.warning_level = level.to_owned();
+                        self.hotkey_modal.warning_message = msg;
+                        continue;
+                    }
+                    match self.hotkey_modal.target {
+                        crate::settings_bridge::HotkeySlot::CleanDictation => {
+                            // TODO(integrate): call winput::save_hotkey_for_slot(&self.core, HotkeySlot::CleanDictation, &val, true)
+                            self.settings.clean_hotkey = Some(val.clone());
+                            self.persist();
+                            self.cancel_hotkey_modal();
+                            self.toast(format!(
+                                "Dictate, Clean & Paste hotkey set to {}",
+                                format_hotkey_label(&val)
+                            ));
+                        }
+                        _ => {
+                            // TODO(integrate): call winput::save_hotkey_for_slot(&self.core, HotkeySlot::PlainDictation, &val, true)
+                            self.persist();
+                            let saved = winput::save_hotkey(&self.core, &val, true);
+                            self.cancel_hotkey_modal();
+                            if saved {
+                                self.settings = self.core.settings.lock().unwrap().clone();
+                                self.saved = self.settings.clone();
+                                self.toast(format!("Hotkey set to {}", format_hotkey_label(&val)));
+                            } else {
+                                self.toast("Could not save that hotkey.");
+                            }
+                        }
+                    }
+                }
+                UiAction::HotkeyModalClear => {
+                    if self.hotkey_modal.target == crate::settings_bridge::HotkeySlot::CleanDictation {
+                        // TODO(integrate): call winput::clear_clean_hotkey(&self.core)
+                        self.settings.clean_hotkey = None;
+                        self.persist();
+                        self.cancel_hotkey_modal();
+                        self.toast("Cleared Dictate, Clean & Paste hotkey");
                     }
                 }
                 UiAction::HotkeyModalCancel => {
@@ -7014,11 +7208,11 @@ impl DraftrApp {
                 .and_then(|c| c.picked.map(str::to_owned));
             if let Some(binding) = picked {
                 self.hotkey_modal.controller_mode = false;
-                let (level, msg) = winput::check_hotkey(&self.core, &binding);
+                let (level, msg) = self.assess_hotkey_for_slot(self.hotkey_modal.target, &binding);
                 self.hotkey_modal.captured_value = binding.clone();
                 self.hotkey_modal.captured_label = format_hotkey_label(&binding);
                 self.hotkey_modal.warning_level = level.to_owned();
-                self.hotkey_modal.warning_message = msg.to_owned();
+                self.hotkey_modal.warning_message = msg;
             }
         }
     }
@@ -11921,6 +12115,7 @@ impl eframe::App for DraftrApp {
         self.poll_tone_comparison();
         let prev_history_len = self.history.len();
         self.drain_events();
+        self.poll_local_models_refresh(ctx);
         if self.history.len() > prev_history_len && self.checklist.mark_done("first_dictation") {
             self.checklist.sync_to_settings(&mut self.settings);
         }
@@ -11940,6 +12135,7 @@ impl eframe::App for DraftrApp {
 
         let p = self.settings.theme.palette();
         self.render_scratchpad_transform_confirmation(ctx, &p);
+        self.settings_ui.models_refreshing = self.models_refreshing;
         let mut actions = self.render_shell(ctx, &p);
         if let Some(rx) = &self.file_picker_rx {
             match rx.try_recv() {
@@ -12040,6 +12236,7 @@ impl eframe::App for DraftrApp {
         }
         self.update_focused_draftr_field(ctx);
         self.handle_actions(ctx, actions);
+        self.sync_voice_ai_auto_refresh();
         if self.palette_open {
             self.command_palette(ctx, &p);
         }
@@ -13526,6 +13723,10 @@ mod close_policy_tests {
             levels: std::collections::VecDeque::new(),
             models: Vec::new(),
             ollama_available: false,
+            models_refresh_rx: None,
+            models_refreshing: false,
+            was_voice_ai_open: false,
+            was_voice_modal_2_open: false,
             mics: Vec::new(),
             ui_check: None,
             ui_check_step_idx: 0,
@@ -14774,7 +14975,7 @@ mod close_policy_tests {
         let mut source = app.transforms.clone();
         let custom = source.add_custom("Project notes", "Summary", "Keep the deadlines.").unwrap().id.clone();
         let palette = app.settings.theme.palette();
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         super::install_fonts(&ctx);
         let frame = |app: &mut super::DraftrApp, events| ctx.run(
             egui::RawInput {
@@ -14845,7 +15046,7 @@ mod close_policy_tests {
                 app.settings.theme = theme;
                 let palette = theme.palette();
                 for (input, label) in [("", "Try sample"), (draft.as_str(), "Go to your text")] {
-                    let ctx = egui::Context::default();
+                    let ctx = eframe::egui::Context::default();
                     super::install_fonts(&ctx);
                     app.transforms_ui = crate::ui::TransformsUiState {
                         input_text: input.to_owned(),
@@ -14901,7 +15102,7 @@ mod close_policy_tests {
                     app.transforms_ui.editor.manage_recipes = true;
                     app.transforms_ui.creating_custom = true;
                     app.transforms_ui.custom_prompt = "Keep these instructions.".into();
-                    let ctx = egui::Context::default();
+                    let ctx = eframe::egui::Context::default();
                     super::install_fonts(&ctx);
                     let custom = frame(&ctx, &mut app, vec![]);
                     assert!(visible_text(&custom, "Transform works anywhere you write").is_some());
@@ -16212,7 +16413,7 @@ mod close_policy_tests {
         let style_link = "draftr://page/style";
         for dictation_only in [false, true] {
             for entry in ["Ctrl+9", "direct", "action", "running link", "--page style", "pending link"] {
-                let ctx = egui::Context::default();
+                let ctx = eframe::egui::Context::default();
                 let mut app = make_test_app_on_page(&profile, Page::Dictate);
                 app.settings.dictation_only = dictation_only;
                 app.settings_ui.filter = "unrelated settings".into();
@@ -16292,7 +16493,7 @@ mod close_policy_tests {
         let mut app = make_test_app_on_page(&profile, Page::Settings);
         app.settings.layout = crate::theme::LayoutId::Compact;
         app.settings_ui.section = SettingsSection::VoiceAi;
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         ctx.enable_accesskit();
         super::install_fonts(&ctx);
         let palette = app.settings.theme.palette();
@@ -16339,7 +16540,7 @@ mod close_policy_tests {
         let initial_out = frame(&mut app, vec![]);
         at(&initial_out, "Voice & AI");
         at(&initial_out, "Voice recognition");
-        at(&initial_out, "AI writing cleanup");
+        at(&initial_out, "In-app Dictate AI cleanup");
 
         // Trigger Writing preferences reveal (e.g., --page style / Ctrl+9 / History link) and settle Align::TOP scroll.
         app.tour_registry.request_reveal("settings.writing_preferences");
@@ -16601,7 +16802,7 @@ mod close_policy_tests {
         let path = test_profile("expand-narrow-sidebar");
         let mut app = make_test_app(&path);
         app.settings.layout = LayoutId::Sidebar;
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
 
         for (width, was_collapsed, should_resize, should_collapse) in [
             (850.0, false, true, false),
@@ -17197,7 +17398,7 @@ mod close_policy_tests {
         app.last_layout = LayoutId::Sidebar;
         app.settings.zoom = 1.0;
 
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
             .families
@@ -17389,7 +17590,7 @@ mod close_policy_tests {
 
         let path = test_profile("mic-quiz-shortcut-guard");
         let mut app = make_test_app_on_page(&path, Page::Dictate);
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         super::install_fonts(&ctx);
 
         let press = |app: &mut super::DraftrApp, key: Key, modifiers: Modifiers| {
@@ -17504,7 +17705,7 @@ mod close_policy_tests {
 
         let path = test_profile("writing-passive-provider");
         let mut app = make_test_app_on_page(&path, Page::Lab);
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         super::install_fonts(&ctx);
         app.settings.prompt_engine = PromptProvider::OpenAi;
         app.settings.prompt_judge = PromptProvider::OpenAi;
@@ -17623,7 +17824,7 @@ mod close_policy_tests {
         let path = test_profile("writing-late-results");
         let mut app = make_test_app_on_page(&path, Page::Lab);
         app.settings.layout = crate::theme::LayoutId::Compact;
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         super::install_fonts(&ctx);
         app.handle_actions(&ctx, vec![UiAction::LabDraftChanged("Lab draft".into()), UiAction::GoPage(Page::Transforms)]);
         let original = "Début | old | fin";
@@ -17705,7 +17906,7 @@ mod close_policy_tests {
         let mut app = make_test_app_on_page(&path, Page::Scratchpad);
         app.settings.layout = crate::theme::LayoutId::Compact;
         let palette = app.settings.theme.palette();
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         app.transforms_ui.input_text = "Existing Rewrite draft".into();
         let note_id = app.scratchpad.create_note("Sample", "Copied note ✓", None, "manual", 1).id;
         let other_note = app.scratchpad.create_note("Another sample", "Another note", None, "manual", 1).id;
@@ -17865,7 +18066,7 @@ mod close_policy_tests {
         let mut app = make_test_app_on_page(&path, Page::Dictate);
         app.settings.layout = crate::theme::LayoutId::Compact;
         let palette = app.settings.theme.palette();
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         ctx.enable_accesskit();
         super::install_fonts(&ctx);
         let frame = |app: &mut super::DraftrApp, events| {
@@ -18013,7 +18214,7 @@ mod close_policy_tests {
             let mut app = make_test_app_on_page(&path, Page::Transforms);
             app.settings.layout = layout;
             let palette = app.settings.theme.palette();
-            let ctx = egui::Context::default();
+            let ctx = eframe::egui::Context::default();
             ctx.enable_accesskit();
             super::install_fonts(&ctx);
 
@@ -18195,7 +18396,7 @@ mod close_policy_tests {
         app.settings.layout = crate::theme::LayoutId::Compact;
         app.settings.command_hotkey = None;
         let palette = app.settings.theme.palette();
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         super::install_fonts(&ctx);
 
         let frame = |app: &mut super::DraftrApp, events| {
@@ -18414,7 +18615,7 @@ mod close_policy_tests {
         app.settings.dictation_only = true;
         app.page = super::Page::Dictate;
 
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let press = |app: &mut super::DraftrApp, key: Key, modifiers: Modifiers| {
             let _ = ctx.run(
                 egui::RawInput {
@@ -18547,7 +18748,7 @@ mod close_policy_tests {
 
         let path = test_profile("dictation-only-picker-shell");
         let mut app = make_test_app(&path);
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
             .families
@@ -18828,7 +19029,7 @@ mod close_policy_tests {
         let path = test_profile("whats-new-modal");
         let mut app = make_test_app(&path);
         app.show_whats_new = true;
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
             .families
@@ -20110,7 +20311,7 @@ mod close_policy_tests {
         }
         app.settings.dictation_only = false;
 
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
             .families
@@ -20200,7 +20401,7 @@ mod close_policy_tests {
 
         let path = test_profile("dict-ctrl-f-esc");
         let mut app = make_test_app(&path);
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
             .families
@@ -20445,7 +20646,7 @@ mod close_policy_tests {
         app.page = super::Page::Dictionary;
         app.tour_registry.request_reveal("dictionary.add");
 
-        let ctx = egui::Context::default();
+        let ctx = eframe::egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
             .families
@@ -20652,6 +20853,203 @@ mod close_policy_tests {
         assert_eq!(app.settings.snippets.len(), 2);
         assert_eq!(app.settings.snippets[0].trigger, "s1");
         assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(1));
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn clean_hotkey_modal_checks_conflicts_saves_persists_and_clears() {
+        let path = test_profile("clean_hotkey_modal");
+        let mut app = make_test_app_on_page(&path, super::Page::Settings);
+        app.settings.hotkey = crate::storage::Hotkey::RightCtrl;
+        app.settings.command_hotkey = Some(crate::storage::Hotkey::Pause);
+        app.saved = app.settings.clone();
+        *app.core.settings.lock().unwrap() = app.settings.clone();
+        let ctx = eframe::egui::Context::default();
+
+        // Open CleanDictation hotkey picker.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenCleanHotkeyPicker]);
+        assert!(app.hotkey_modal.open);
+        assert_eq!(
+            app.hotkey_modal.target,
+            crate::settings_bridge::HotkeySlot::CleanDictation
+        );
+        assert!(!app.hotkey_modal.can_clear);
+
+        // Capturing primary hotkey (ctrl_r) is blocked and cannot apply.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::HotkeyModalCaptureKey("ctrl_r".into())]);
+        assert_eq!(app.hotkey_modal.warning_level, "blocked");
+        assert!(app.hotkey_modal.warning_message.contains("Dictate & Paste"));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::HotkeyModalApply("ctrl_r".into())]);
+        assert_eq!(app.settings.clean_hotkey, None);
+        assert!(app.hotkey_modal.open);
+
+        // Capturing Command Mode hotkey (pause) is blocked.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::HotkeyModalCaptureKey("pause".into())]);
+        assert_eq!(app.hotkey_modal.warning_level, "blocked");
+        assert!(app.hotkey_modal.warning_message.contains("Command Mode"));
+
+        // Capturing a free combo succeeds and saves clean_hotkey without altering primary or command_hotkey.
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::HotkeyModalCaptureKey("ctrl+shift+f8".into())],
+        );
+        assert_eq!(app.hotkey_modal.warning_level, "clear");
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::HotkeyModalApply("ctrl+shift+f8".into())],
+        );
+        assert!(!app.hotkey_modal.open);
+        assert_eq!(app.settings.clean_hotkey.as_deref(), Some("ctrl+shift+f8"));
+        assert_eq!(app.settings.hotkey, crate::storage::Hotkey::RightCtrl);
+        assert_eq!(app.settings.command_hotkey, Some(crate::storage::Hotkey::Pause));
+        assert_eq!(
+            app.core.settings.lock().unwrap().clean_hotkey.as_deref(),
+            Some("ctrl+shift+f8")
+        );
+
+        // Re-opening shows can_clear=true and HotkeyModalClear clears clean_hotkey.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenCleanHotkeyPicker]);
+        assert!(app.hotkey_modal.can_clear);
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::HotkeyModalClear]);
+        assert!(!app.hotkey_modal.open);
+        assert_eq!(app.settings.clean_hotkey, None);
+        assert_eq!(app.core.settings.lock().unwrap().clean_hotkey, None);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn local_models_refresh_coalesces_auto_triggers_on_open_rejects_non_loopback_and_uses_tags_get_only() {
+        let path = test_profile("models_refresh");
+        let mut app = make_test_app_on_page(&path, super::Page::Settings);
+        app.settings.local_ai_model_id = "qwen3-4b".into();
+        app.settings.local_model = "missing-model:latest".into();
+        app.settings.ollama_url = "https://evil.example.com:11434".into();
+        app.settings_ui.section = crate::ui::SettingsSection::General;
+        let ctx = eframe::egui::Context::default();
+
+        // Non-loopback URL is rejected without network access and falls back to available=false.
+        let non_loopback = super::probe_local_models("https://evil.example.com:11434");
+        assert!(!non_loopback.ollama_available);
+        let wrong_port = super::probe_local_models("http://127.0.0.1:11435");
+        assert!(!wrong_port.ollama_available);
+
+        // Auto-refresh triggers once when Voice & AI opens, coalesces duplicate calls, and once when Modal 2 opens.
+        let mut trigger_count = 0usize;
+        app.sync_voice_ai_auto_refresh_with(|app| {
+            trigger_count += 1;
+            app.models_refreshing = true;
+        });
+        assert_eq!(trigger_count, 0, "General section must not auto-refresh");
+
+        app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
+        app.sync_voice_ai_auto_refresh_with(|app| {
+            trigger_count += 1;
+            app.models_refreshing = true;
+        });
+        assert_eq!(trigger_count, 1, "Opening Voice & AI must auto-refresh once");
+        app.sync_voice_ai_auto_refresh_with(|app| {
+            trigger_count += 1;
+            app.models_refreshing = true;
+        });
+        assert_eq!(trigger_count, 1, "Staying on Voice & AI must not re-trigger auto-refresh");
+
+        // Complete refresh, then open Modal 2 -> auto-refreshes once more.
+        app.models_refreshing = false;
+        app.settings_ui.voice_modal = 2;
+        app.sync_voice_ai_auto_refresh_with(|app| {
+            trigger_count += 1;
+            app.models_refreshing = true;
+        });
+        assert_eq!(trigger_count, 2, "Opening Modal 2 must auto-refresh once");
+
+        // Coalescing: calling refresh_local_models_async while models_refresh_rx is Some does not replace the channel.
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.models_refresh_rx = Some(rx);
+        app.models_refreshing = true;
+        app.refresh_local_models_async();
+        assert!(app.models_refreshing);
+
+        // Models appearing then disappearing via channel never mutates saved selections.
+        let mut set1 = std::collections::HashSet::new();
+        set1.insert("qwen2.5-1.5b".to_owned());
+        tx.send(super::LocalModelsRefreshResult {
+            runtime_installed: true,
+            installed_builtin_ids: set1,
+            ollama_models: vec!["qwen3.5:2b".into(), "qwen3.5:4b".into()],
+            ollama_available: true,
+        })
+        .unwrap();
+        assert!(app.poll_local_models_refresh(&ctx));
+        assert!(!app.models_refreshing);
+        assert!(app.ollama_available);
+        assert_eq!(app.models, vec!["qwen3.5:2b", "qwen3.5:4b"]);
+        assert!(app.installed_local_llm_ids.contains("qwen2.5-1.5b"));
+        assert_eq!(app.settings.local_ai_model_id, "qwen3-4b");
+        assert_eq!(app.settings.local_model, "missing-model:latest");
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        app.models_refresh_rx = Some(rx2);
+        app.models_refreshing = true;
+        tx2.send(super::LocalModelsRefreshResult {
+            runtime_installed: false,
+            installed_builtin_ids: std::collections::HashSet::new(),
+            ollama_models: Vec::new(),
+            ollama_available: true,
+        })
+        .unwrap();
+        assert!(app.poll_local_models_refresh(&ctx));
+        assert!(app.models.is_empty());
+        assert!(app.installed_local_llm_ids.is_empty());
+        assert!(app.ollama_available);
+        assert_eq!(app.settings.local_ai_model_id, "qwen3-4b");
+        assert_eq!(app.settings.local_model, "missing-model:latest");
+
+        // Wire-protocol check when 127.0.0.1:11434 is free: verify refresh ONLY sends GET /api/tags.
+        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:11434") {
+            use std::io::{Read, Write};
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let reqs_clone = std::sync::Arc::clone(&requests);
+            let server = std::thread::spawn(move || {
+                for body in [
+                    r#"{"models":[{"name":"qwen3.5:2b"}]}"#,
+                    r#"{"models":[]}"#,
+                ] {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let line = String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        reqs_clone.lock().unwrap().push(line);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            let r1 = super::probe_local_models("http://127.0.0.1:11434");
+            assert!(r1.ollama_available);
+            assert_eq!(r1.ollama_models, vec!["qwen3.5:2b"]);
+            let r2 = super::probe_local_models("http://127.0.0.1:11434");
+            assert!(r2.ollama_available);
+            assert!(r2.ollama_models.is_empty());
+            let _ = server.join();
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for req in recorded.iter() {
+                assert!(
+                    req.starts_with("GET /api/tags "),
+                    "Refresh must ONLY send GET /api/tags, got: {req}"
+                );
+            }
+        }
 
         remove_test_profile(&path);
     }

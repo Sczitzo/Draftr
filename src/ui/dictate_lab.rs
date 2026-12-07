@@ -175,12 +175,17 @@ pub(crate) fn local_ai_strip_state(view: &UiView<'_>) -> LocalAiStripState {
         && st.runtime_installed
         && !view.installed_local_llm_ids.is_empty()
     {
-        let model_name =
-            crate::local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
-                .map(|e| e.name.to_owned());
-        LocalAiStripState::ReadyIdle {
-            label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
-            model_name,
+        let sel_id = view.settings.local_ai_model_id.trim();
+        if !sel_id.is_empty() && view.installed_local_llm_ids.contains(sel_id) {
+            let model_name = crate::local_llm::find_catalog_entry(sel_id).map(|e| e.name.to_owned());
+            LocalAiStripState::ReadyIdle {
+                label: "Local AI: Ready (0 MB VRAM idle)".to_owned(),
+                model_name,
+            }
+        } else {
+            LocalAiStripState::NotInstalled {
+                label: "Selected Built-in AI model missing".to_owned(),
+            }
         }
     } else if backend != crate::storage::LocalAiBackend::BuiltIn
         && view.ollama_available
@@ -669,7 +674,9 @@ fn render_home_utility_strip(
     let show_ai_state = match &strip_state {
         LocalAiStripState::LoadedGpu { .. } | LocalAiStripState::LoadedCpu { .. } => true,
         LocalAiStripState::OllamaOfflineInstalled { .. } => !cloud_ready,
-        LocalAiStripState::NotInstalled { .. } => view.settings.cleanup && !cloud_ready,
+        LocalAiStripState::NotInstalled { .. } => {
+            (view.settings.cleanup || view.settings.clean_hotkey.is_some()) && !cloud_ready
+        }
         LocalAiStripState::ReadyIdle { .. } | LocalAiStripState::OllamaReady { .. } => false,
     };
     let ai_err = view
@@ -1620,9 +1627,32 @@ fn render_hotkey_keycap(ui: &mut Ui, p: &Palette, hotkey_text: &str, actions: &m
         widgets::KeycapStyle::STANDARD,
         Some(max_w),
     )
-    .on_hover_text(format!("Click to change dictation hotkey ({hotkey_text})"));
+    .on_hover_text(format!("Click to change Dictate & Paste hotkey ({hotkey_text})"));
     if resp.clicked() {
         actions.push(UiAction::OpenHotkeyPicker);
+    }
+}
+
+fn render_clean_hotkey_keycap(
+    ui: &mut Ui,
+    p: &Palette,
+    clean_hotkey_raw: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    let clean_label = crate::winput::hotkey_label(clean_hotkey_raw);
+    let max_w = ui.available_width().max(120.0);
+    let resp = widgets::shortcut_well(
+        ui,
+        p,
+        &clean_label,
+        widgets::KeycapStyle::STANDARD,
+        Some(max_w),
+    )
+    .on_hover_text(format!(
+        "Dictate, Clean & Paste hotkey ({clean_label}) — click to change"
+    ));
+    if resp.clicked() {
+        actions.push(UiAction::OpenCleanHotkeyPicker);
     }
 }
 
@@ -1631,7 +1661,31 @@ pub(crate) fn hero_ready_status(
     p: &Palette,
     view: &UiView<'_>,
 ) -> (&'static str, Color32, bool, Option<&'static str>) {
+    let has_clean_hotkey = view
+        .settings
+        .clean_hotkey
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     if !view.settings.cleanup {
+        if has_clean_hotkey {
+            return match local_ai_strip_state(view) {
+                LocalAiStripState::LoadedGpu { .. }
+                | LocalAiStripState::LoadedCpu { .. }
+                | LocalAiStripState::ReadyIdle { .. }
+                | LocalAiStripState::OllamaReady { .. } => (
+                    "ready, speech + AI",
+                    p.green,
+                    false,
+                    Some("Dictate & Paste skips AI cleanup; Dictate, Clean & Paste runs local AI cleanup."),
+                ),
+                _ => (
+                    "ready, local speech",
+                    p.green,
+                    false,
+                    Some("Dictate, Clean & Paste needs a local AI model — set one up in Settings -> Voice & AI."),
+                ),
+            };
+        }
         return ("ready, local speech", p.green, false, None);
     }
     let (anthropic_ok, openai_ok, gemini_ok) = view.api_keys_present;
@@ -1785,6 +1839,15 @@ fn render_hero_details(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     render_hotkey_keycap(ui, p, hotkey_text, actions);
+                    if let Some(clean_raw) = view
+                        .settings
+                        .clean_hotkey
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        render_clean_hotkey_keycap(ui, p, clean_raw, actions);
+                    }
                     if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                         actions.push(UiAction::CancelDictation);
                     }
@@ -1869,6 +1932,15 @@ fn render_hero_details(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             render_hotkey_keycap(ui, p, hotkey_text, actions);
+            if let Some(clean_raw) = view
+                .settings
+                .clean_hotkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                render_clean_hotkey_keycap(ui, p, clean_raw, actions);
+            }
             if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                 actions.push(UiAction::CancelDictation);
             }
