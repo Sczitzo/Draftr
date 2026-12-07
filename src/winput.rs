@@ -391,7 +391,7 @@ mod imp {
     use super::{exceeds_recording_limit, locks_recording, starts_recording};
     use crate::storage;
     use std::cell::Cell;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::{Arc, OnceLock};
@@ -401,12 +401,13 @@ mod imp {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_INSERT, VK_V,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, GUITHREADINFO, HHOOK, IsChild, IsIconic,
-        KBDLLHOOKSTRUCT, LLKHF_INJECTED, PeekMessageW, MSG, PM_REMOVE, SetWindowsHookExW,
+        CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GUITHREADINFO, HHOOK,
+        IsChild, IsIconic, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MsgWaitForMultipleObjects,
+        PeekMessageW, MSG, PM_REMOVE, QS_ALLINPUT, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
         WM_SYSKEYUP,
     };
@@ -579,20 +580,77 @@ mod imp {
         static OBSERVED_BINDING: Cell<Option<(usize, Binding)>> = const { Cell::new(None) };
         static OBSERVED_PRESS: Cell<Option<Press>> = const { Cell::new(None) };
         static OBSERVED_DOWN: Cell<bool> = const { Cell::new(false) };
+        static HOOK_MODIFIERS: Cell<u8> = const { Cell::new(0) };
+    }
+
+    const OBSERVED_PRESS_MAX_SKEW_MS: u32 = 100;
+
+    fn update_hook_modifiers(mods: u8, vk_code: u32, is_down: bool) -> u8 {
+        let bit = match vk_code {
+            0x12 | 0xA4 | 0xA5 => 0x01, // Alt
+            0x11 | 0xA2 | 0xA3 => 0x02, // Ctrl
+            0x10 | 0xA0 | 0xA1 => 0x04, // Shift
+            0x5B | 0x5C => 0x08,        // Win
+            _ => return mods,
+        };
+        if is_down { mods | bit } else { mods & !bit }
+    }
+
+    fn is_manual_paste_keydown(
+        vk_code: u32,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        win: bool,
+        ctrl_v_bound_as_hotkey: bool,
+    ) -> bool {
+        if vk_code == u32::from(VK_V) {
+            if ctrl_v_bound_as_hotkey && !shift {
+                return false;
+            }
+            return ctrl && !alt && !win;
+        }
+        vk_code == u32::from(VK_INSERT) && shift && !ctrl && !alt && !win
     }
 
     unsafe extern "system" fn observe_shortcut(code: i32, message: usize, data: isize) -> isize {
         if code == 0 && data != 0 {
             let event = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
             if event.flags & LLKHF_INJECTED == 0 {
-                if let Some((registration, Binding::Registered { modifiers, key })) = OBSERVED_BINDING.get() {
+                let msg = message as u32;
+                let is_keydown = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let is_keyup = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+                if is_keydown || is_keyup {
+                    HOOK_MODIFIERS.set(update_hook_modifiers(
+                        HOOK_MODIFIERS.get(),
+                        event.vkCode,
+                        is_keydown,
+                    ));
+                }
+                let hm = HOOK_MODIFIERS.get();
+                let alt = (hm & 0x01) != 0 || down(0x12);
+                let ctrl = (hm & 0x02) != 0 || down(0x11);
+                let shift = (hm & 0x04) != 0 || down(0x10);
+                let win = (hm & 0x08) != 0 || down(0x5B) || down(0x5C);
+                let binding = OBSERVED_BINDING.get();
+                let ctrl_v_bound = matches!(
+                    binding,
+                    Some((_, Binding::Registered { modifiers: 2, key })) if key == u32::from(VK_V)
+                );
+                if is_keydown
+                    && is_manual_paste_keydown(event.vkCode, ctrl, shift, alt, win, ctrl_v_bound)
+                {
+                    super::clipboard_paste::record_user_paste_gesture();
+                }
+                if let Some((registration, Binding::Registered { modifiers, key })) = binding {
                     if event.vkCode == key {
-                        match message as u32 {
+                        match msg {
                             WM_KEYUP | WM_SYSKEYUP => OBSERVED_DOWN.set(false),
                             WM_KEYDOWN | WM_SYSKEYDOWN if !OBSERVED_DOWN.replace(true) => {
-                                let active_modifiers = u32::from(down(0x12)) | (u32::from(down(0x11)) << 1)
-                                    | (u32::from(down(0x10)) << 2);
-                                if active_modifiers == modifiers && !down(0x5B) && !down(0x5C) {
+                                let active_modifiers = u32::from(alt)
+                                    | (u32::from(ctrl) << 1)
+                                    | (u32::from(shift) << 2);
+                                if active_modifiers == modifiers && !win {
                                     OBSERVED_PRESS.set(Some(Press { registration, tick: event.time, target: capture_target() }));
                                 }
                             }
@@ -614,7 +672,12 @@ mod imp {
     }
 
     fn matching_target(press: Option<Press>, id: usize, tick: u32) -> Option<Target> {
-        press.filter(|press| press.registration == id && press.tick == tick).and_then(|press| press.target)
+        press
+            .filter(|press| {
+                press.registration == id
+                    && tick.wrapping_sub(press.tick) <= OBSERVED_PRESS_MAX_SKEW_MS
+            })
+            .and_then(|press| press.target)
     }
 
     #[test]
@@ -622,24 +685,84 @@ mod imp {
         let target = Target { window: 1, pid: 2, focus_pid: 2, thread: 3, focus: 4 };
         let observed = Some(Press { registration: 8, tick: 120, target: Some(target) });
         assert_eq!(matching_target(observed, 8, 120), Some(target));
+        assert_eq!(matching_target(observed, 8, 136), Some(target));
+        assert_eq!(matching_target(observed, 8, 220), Some(target));
+        let wrap = Some(Press { registration: 8, tick: u32::MAX - 5, target: Some(target) });
+        assert_eq!(matching_target(wrap, 8, 10), Some(target));
+        assert_eq!(matching_target(observed, 8, 221), None);
+        assert_eq!(matching_target(observed, 8, 119), None);
         assert_eq!(matching_target(observed, 9, 120), None);
-        assert_eq!(matching_target(observed, 8, 121), None);
         assert_eq!(matching_target(None, 8, 120), None);
+    }
+
+    #[test]
+    fn manual_paste_keydown_matches_ctrl_v_ctrl_shift_v_and_shift_insert_only() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_V};
+        let v = u32::from(VK_V);
+        let ins = u32::from(VK_INSERT);
+        assert!(is_manual_paste_keydown(v, true, false, false, false, false));
+        assert!(is_manual_paste_keydown(v, true, true, false, false, false));
+        assert!(is_manual_paste_keydown(ins, false, true, false, false, false));
+
+        // When Ctrl+V is bound as Draftr's own shortcut, Ctrl+V is intercepted by RegisterHotKey,
+        // while Ctrl+Shift+V and Shift+Insert remain manual paste gestures.
+        assert!(!is_manual_paste_keydown(v, true, false, false, false, true));
+        assert!(is_manual_paste_keydown(v, true, true, false, false, true));
+        assert!(is_manual_paste_keydown(ins, false, true, false, false, true));
+
+        assert!(!is_manual_paste_keydown(v, false, false, false, false, false));
+        assert!(!is_manual_paste_keydown(v, true, false, true, false, false));
+        assert!(!is_manual_paste_keydown(v, true, false, false, true, false));
+        assert!(!is_manual_paste_keydown(ins, false, false, false, false, false));
+        assert!(!is_manual_paste_keydown(ins, true, false, false, false, false));
+        assert!(!is_manual_paste_keydown(ins, false, true, true, false, false));
+        assert!(!is_manual_paste_keydown(ins, false, true, false, true, false));
+        assert!(!is_manual_paste_keydown(0x43, true, false, false, false, false));
+    }
+
+    #[test]
+    fn hook_modifiers_tracks_keydown_and_keyup_for_fast_rolloff() {
+        let mut m = 0u8;
+        m = update_hook_modifiers(m, 0xA2, true); // LCtrl down
+        assert_eq!(m, 0x02);
+        m = update_hook_modifiers(m, 0xA0, true); // LShift down
+        assert_eq!(m, 0x06);
+        m = update_hook_modifiers(m, 0xA4, true); // LAlt down
+        assert_eq!(m, 0x07);
+        m = update_hook_modifiers(m, 0x5B, true); // LWin down
+        assert_eq!(m, 0x0F);
+        m = update_hook_modifiers(m, 0x56, true); // 'V' ignored
+        assert_eq!(m, 0x0F);
+        m = update_hook_modifiers(m, 0x5C, false); // RWin up clears Win bit
+        assert_eq!(m, 0x07);
+        m = update_hook_modifiers(m, 0x12, false); // generic Alt up
+        assert_eq!(m, 0x06);
+        m = update_hook_modifiers(m, 0xA1, false); // RShift up
+        assert_eq!(m, 0x02);
+        m = update_hook_modifiers(m, 0xA3, false); // RCtrl up
+        assert_eq!(m, 0x00);
     }
 
     fn received_press(registration: Option<&Registration>) -> Option<Option<Target>> {
         let mut pressed = None;
         let mut event: MSG = unsafe { std::mem::zeroed() };
-        while unsafe { PeekMessageW(&mut event, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) } != 0 {
-            if let Some(registration) = registration {
-                let packed = event.lParam as u32;
-                let event_binding = Binding::Registered { modifiers: packed & 0xF, key: packed >> 16 };
-                let age = unsafe { GetTickCount() }.wrapping_sub(event.time);
-                let newer = event.time.wrapping_sub(registration.at);
-                if event.wParam == registration.id as usize && age <= 100
-                    && registration.binding == event_binding && (1..0x8000_0000).contains(&newer) {
-                    // shortcut: unmatched Windows and physical events can still record for manual recovery.
-                    pressed = Some(matching_target(OBSERVED_PRESS.take(), event.wParam, event.time));
+        while unsafe { PeekMessageW(&mut event, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            if event.message == WM_HOTKEY {
+                if let Some(registration) = registration {
+                    let packed = event.lParam as u32;
+                    let event_binding = Binding::Registered { modifiers: packed & 0xF, key: packed >> 16 };
+                    let age = unsafe { GetTickCount() }.wrapping_sub(event.time);
+                    let newer = event.time.wrapping_sub(registration.at);
+                    if event.wParam == registration.id as usize && age <= 100
+                        && registration.binding == event_binding && (1..0x8000_0000).contains(&newer) {
+                        // shortcut: unmatched Windows and physical events can still record for manual recovery.
+                        pressed = Some(matching_target(OBSERVED_PRESS.take(), event.wParam, event.time));
+                    }
+                }
+            } else if !event.hwnd.is_null() {
+                unsafe {
+                    TranslateMessage(&event);
+                    DispatchMessageW(&event);
                 }
             }
         }
@@ -911,7 +1034,7 @@ mod imp {
                 let mut esc_was_down = false;
                 let mut pad = crate::controller::Gesture::default();
                 loop {
-                    std::thread::sleep(Duration::from_millis(8));
+                    unsafe { MsgWaitForMultipleObjects(0, null(), 0, 8, QS_ALLINPUT) };
                     if let Ok(request) = requests.try_recv() {
                         let (result, stop) = handle_control(&core, &request, &mut current, &mut next_id);
                         let _ = request.reply.send(result);
@@ -966,6 +1089,15 @@ mod imp {
                         }
                     };
                     let message_edge = received_press(current.as_ref());
+                    if registered && hot != 0 && !down(hot) {
+                        OBSERVED_DOWN.set(false);
+                    }
+                    HOOK_MODIFIERS.set(
+                        u8::from(down(0x12))
+                            | (u8::from(down(0x11)) << 1)
+                            | (u8::from(down(0x10)) << 2)
+                            | (u8::from(down(0x5B) || down(0x5C)) << 3),
+                    );
                     if core.capture_paused.load(Ordering::Acquire) {
                         if let Some(capture) = core.controller_capture.lock().unwrap().as_mut() {
                             if capture.poll(crate::controller::read()) { core.repaint(); }

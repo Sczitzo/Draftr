@@ -33,9 +33,11 @@ const WM_RENDERFORMAT: u32 = 0x0305;
 const WM_RENDERALLFORMATS: u32 = 0x0306;
 const WM_DESTROYCLIPBOARD: u32 = 0x0307;
 const WM_TIMER: u32 = 0x0113;
+const WM_APP_MANUAL_PASTE_GESTURE: u32 = 0x8001;
 const TIMER_MANUAL_RESTORE: usize = 1;
-const MANUAL_RESTORE_SETTLE_MS: u32 = 150;
-const MANUAL_RESTORE_MIN_ELAPSED: Duration = Duration::from_millis(350);
+const MANUAL_RESTORE_SETTLE_MS: u32 = 300;
+const MANUAL_RESTORE_PRE_RENDERED_SETTLE_MS: u32 = 450;
+const USER_PASTE_GESTURE_WINDOW_US: u64 = 2_000_000;
 const MANUAL_RESTORE_RETRY_MS: u32 = 80;
 const MANUAL_RESTORE_MAX_RETRIES: u8 = 25;
 const GMEM_MOVEABLE: u32 = 0x0002;
@@ -103,7 +105,7 @@ struct ActiveDelivery {
     sent_paste: bool,
     pre_paste_rendered: bool,
     manual_restore: bool,
-    staged_at: Instant,
+    staged_at_us: u64,
     target_read: bool,
     null_reader_read_at: Option<Instant>,
     render_error: bool,
@@ -197,15 +199,70 @@ EndFragment:{end_fragment:010}\r\n"
     out
 }
 
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_USER_PASTE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWNER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static MANUAL_PRE_RENDERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn monotonic_now_us() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_micros() as u64).saturating_add(1)
+}
+
+pub(super) fn record_user_paste_gesture() {
+    LAST_USER_PASTE_US.store(monotonic_now_us(), std::sync::atomic::Ordering::Release);
+    if MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire) {
+        let hwnd = OWNER_HWND.load(std::sync::atomic::Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_MANUAL_PASTE_GESTURE, 0, 0) };
+        }
+    }
+}
+
+fn arm_pre_rendered_manual_restore_if_ready(now_us: u64, last_paste_us: u64) -> bool {
+    if !MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let staged_matches = {
+        let guard = ACTIVE.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|d| d.manual_restore && is_recent_user_paste(last_paste_us, d.staged_at_us, now_us))
+    };
+    if !staged_matches {
+        return false;
+    }
+    let mut mr_guard = MANUAL_RESTORE.lock().unwrap();
+    let Some(mr) = mr_guard.as_mut() else {
+        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    };
+    if mr.rendered {
+        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    mr.rendered = true;
+    mr.retries = 0;
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+    true
+}
+
+fn is_recent_user_paste(last_paste_us: u64, staged_at_us: u64, now_us: u64) -> bool {
+    last_paste_us != 0
+        && last_paste_us > staged_at_us
+        && now_us >= last_paste_us
+        && now_us - last_paste_us <= USER_PASTE_GESTURE_WINDOW_US
+}
+
 fn should_trigger_manual_restore(
     manual_restore: bool,
     reader_pid: u32,
     own_pid: u32,
     reader_matches_foreground: bool,
-    elapsed: Duration,
+    recent_user_paste: bool,
 ) -> bool {
     manual_restore
-        && elapsed >= MANUAL_RESTORE_MIN_ELAPSED
+        && recent_user_paste
         && (reader_pid == 0 || (reader_pid != own_pid && reader_matches_foreground))
 }
 
@@ -219,6 +276,7 @@ fn can_inject_paste_clipboard(
 }
 
 fn clear_manual_active() {
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let mut guard = ACTIVE.lock().unwrap();
     if guard.as_ref().is_some_and(|d| d.manual_restore) {
         *guard = None;
@@ -458,12 +516,17 @@ unsafe extern "system" fn owner_wnd_proc(
                                     delivery.null_reader_read_at = Some(Instant::now());
                                 }
                             }
+                            let recent_user_paste = is_recent_user_paste(
+                                LAST_USER_PASTE_US.load(std::sync::atomic::Ordering::Acquire),
+                                delivery.staged_at_us,
+                                monotonic_now_us(),
+                            );
                             if should_trigger_manual_restore(
                                 delivery.manual_restore,
                                 reader_pid,
                                 std::process::id(),
                                 reader_matches_foreground,
-                                delivery.staged_at.elapsed(),
+                                recent_user_paste,
                             ) {
                                 trigger_manual = true;
                             }
@@ -481,10 +544,29 @@ unsafe extern "system" fn owner_wnd_proc(
                         }
                     }
                     if trigger_manual {
+                        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
                         unsafe {
                             SetTimer(hwnd, TIMER_MANUAL_RESTORE, MANUAL_RESTORE_SETTLE_MS, null());
                         }
+                    } else {
+                        MANUAL_PRE_RENDERED.store(true, std::sync::atomic::Ordering::Release);
                     }
+                }
+            }
+            0
+        }
+        WM_APP_MANUAL_PASTE_GESTURE => {
+            if arm_pre_rendered_manual_restore_if_ready(
+                monotonic_now_us(),
+                LAST_USER_PASTE_US.load(std::sync::atomic::Ordering::Acquire),
+            ) {
+                unsafe {
+                    SetTimer(
+                        hwnd,
+                        TIMER_MANUAL_RESTORE,
+                        MANUAL_RESTORE_PRE_RENDERED_SETTLE_MS,
+                        null(),
+                    );
                 }
             }
             0
@@ -522,6 +604,7 @@ unsafe extern "system" fn owner_wnd_proc(
         WM_DESTROYCLIPBOARD => {
             if unsafe { GetClipboardOwner() } != hwnd {
                 unsafe { KillTimer(hwnd, TIMER_MANUAL_RESTORE) };
+                MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
                 *MANUAL_RESTORE.lock().unwrap() = None;
                 clear_manual_active();
             }
@@ -530,6 +613,7 @@ unsafe extern "system" fn owner_wnd_proc(
         WM_RENDERALLFORMATS => {
             if let Some(mr) = MANUAL_RESTORE.lock().unwrap().take() {
                 unsafe { KillTimer(hwnd, TIMER_MANUAL_RESTORE) };
+                MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
                 clear_manual_active();
                 if unsafe { OpenClipboard(hwnd) } != 0 {
                     if unsafe { GetClipboardOwner() } == hwnd
@@ -571,6 +655,7 @@ unsafe extern "system" fn owner_wnd_proc(
             0
         }
         WM_DESTROY => {
+            OWNER_HWND.store(0, std::sync::atomic::Ordering::Release);
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -630,6 +715,7 @@ fn ensure_owner() -> Option<HWND> {
         })
         .ok()?;
     let hwnd = rx.recv_timeout(Duration::from_secs(2)).ok().filter(|&h| h != 0)?;
+    OWNER_HWND.store(hwnd, std::sync::atomic::Ordering::Release);
     *guard = Some(OwnerState { hwnd, thread: Some(thread) });
     Some(hwnd as HWND)
 }
@@ -971,7 +1057,7 @@ fn build_active_full(
         sent_paste: false,
         pre_paste_rendered: false,
         manual_restore,
-        staged_at: Instant::now(),
+        staged_at_us: monotonic_now_us(),
         target_read: false,
         null_reader_read_at: None,
         render_error: false,
@@ -1055,6 +1141,7 @@ fn take_manual_restore_if_owned<F>(kill_timer: impl FnOnce(), is_owned_at: F) ->
 where
     F: FnOnce(u32) -> bool,
 {
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let mr = MANUAL_RESTORE.lock().unwrap().take()?;
     kill_timer();
     clear_manual_active();
@@ -1139,6 +1226,7 @@ fn publish_delayed_clipboard_open(
     active: ActiveDelivery,
     saved: &Option<Snapshot>,
 ) -> Result<u32, ()> {
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let locale_bytes = unsafe { GetThreadLocale() }.to_le_bytes().to_vec();
     let mut metadata = vec![(CF_LOCALE, locale_bytes)];
     for fmt in privacy {
@@ -2929,6 +3017,8 @@ pub(crate) fn shutdown() {
             }
         }
     }
+    OWNER_HWND.store(0, std::sync::atomic::Ordering::Release);
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let state = OWNER.lock().unwrap().take();
     if let Some(mut state) = state {
         if state.hwnd != 0 {
@@ -3211,19 +3301,100 @@ mod tests {
 
     #[test]
     fn manual_restore_trigger_guards_background_and_early_readers() {
-        let ready = MANUAL_RESTORE_MIN_ELAPSED;
-        let too_early = Duration::from_millis(50);
+        assert!(!should_trigger_manual_restore(false, 0, 100, true, true));
+        assert!(!should_trigger_manual_restore(false, 200, 100, true, true));
+        assert!(!should_trigger_manual_restore(true, 100, 100, true, true));
+        // Passive foreground peeks or OpenClipboard(NULL) without a recent user paste gesture must NOT wipe staged text.
+        assert!(!should_trigger_manual_restore(true, 0, 100, false, false));
+        assert!(!should_trigger_manual_restore(true, 200, 100, true, false));
+        // Background clipboard monitors (non-foreground PID) must not trigger even during a paste gesture.
+        assert!(!should_trigger_manual_restore(true, 200, 100, false, true));
+        // Real foreground reader or OpenClipboard(NULL) reader during a recent user paste gesture triggers restore.
+        assert!(should_trigger_manual_restore(true, 0, 100, false, true));
+        assert!(should_trigger_manual_restore(true, 200, 100, true, true));
+    }
 
-        assert!(!should_trigger_manual_restore(false, 0, 100, true, ready));
-        assert!(!should_trigger_manual_restore(false, 200, 100, true, ready));
-        assert!(!should_trigger_manual_restore(true, 100, 100, true, ready));
-        // Background clipboard monitors (non-foreground PID) or early reads (< 350 ms) must not wipe staged text.
-        assert!(!should_trigger_manual_restore(true, 200, 100, false, ready));
-        assert!(!should_trigger_manual_restore(true, 200, 100, true, too_early));
-        assert!(!should_trigger_manual_restore(true, 0, 100, false, too_early));
-        // Real foreground reader or OpenClipboard(NULL) reader after 350 ms triggers restore.
-        assert!(should_trigger_manual_restore(true, 0, 100, false, ready));
-        assert!(should_trigger_manual_restore(true, 200, 100, true, ready));
+    #[test]
+    fn is_recent_user_paste_requires_post_stage_gesture_within_window() {
+        let staged = 1_000_000u64;
+        assert!(!is_recent_user_paste(0, staged, staged + 500));
+        assert!(!is_recent_user_paste(staged - 10, staged, staged + 500));
+        assert!(!is_recent_user_paste(staged, staged, staged + 500));
+        assert!(is_recent_user_paste(staged + 1, staged, staged + 500));
+        assert!(is_recent_user_paste(
+            staged + 100,
+            staged,
+            staged + 100 + USER_PASTE_GESTURE_WINDOW_US,
+        ));
+        assert!(!is_recent_user_paste(
+            staged + 100,
+            staged,
+            staged + 100 + USER_PASTE_GESTURE_WINDOW_US + 1,
+        ));
+        // Clock monotonicity guard: now_us < last_paste_us must return false instead of panicking.
+        assert!(!is_recent_user_paste(staged + 500, staged, staged + 400));
+    }
+
+    #[test]
+    fn pre_rendered_manual_paste_arms_restore_on_subsequent_user_paste_gesture() {
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        struct PreRenderReset;
+        impl Drop for PreRenderReset {
+            fn drop(&mut self) {
+                *MANUAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = PreRenderReset;
+        *MANUAL_RESTORE.lock().unwrap() = None;
+        *ACTIVE.lock().unwrap() = None;
+        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+
+        let staged_at_us = 1_000_000u64;
+        let mut active = build_active_with_manual("staged text", Target::fixture(), true);
+        active.staged_at_us = staged_at_us;
+        *ACTIVE.lock().unwrap() = Some(active);
+        *MANUAL_RESTORE.lock().unwrap() = Some(ManualRestore {
+            saved: vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])],
+            sequence: 55,
+            rendered: false,
+            retries: 3,
+        });
+
+        // 1. Not pre-rendered -> returns false.
+        assert!(!arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 200,
+            staged_at_us + 100
+        ));
+
+        // 2. Pre-rendered, but no post-stage user paste -> returns false and keeps flag armed.
+        MANUAL_PRE_RENDERED.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 200,
+            staged_at_us
+        ));
+        assert!(MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!MANUAL_RESTORE.lock().unwrap().as_ref().unwrap().rendered);
+
+        // 3. Pre-rendered + recent post-stage user paste -> arms restore, resets retries, clears flag.
+        assert!(arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 500,
+            staged_at_us + 200
+        ));
+        assert!(!MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire));
+        {
+            let mr_guard = MANUAL_RESTORE.lock().unwrap();
+            let mr = mr_guard.as_ref().unwrap();
+            assert!(mr.rendered);
+            assert_eq!(mr.retries, 0);
+        }
+
+        // 4. Second call after already armed -> returns false.
+        assert!(!arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 600,
+            staged_at_us + 200
+        ));
     }
 
     #[test]
