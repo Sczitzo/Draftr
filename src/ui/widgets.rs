@@ -49,6 +49,7 @@ pub enum Icon {
     Cut,
     Plug,
     Edit,
+    Refresh,
 }
 
 #[allow(dead_code)]
@@ -387,6 +388,28 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 [pos2(c.x + 1.0 * s, c.y - 3.6 * s), pos2(c.x + 3.6 * s, c.y - 1.0 * s)],
                 st,
             );
+        }
+        Icon::Refresh => {
+            // Circular clockwise arrow with crisp arrowhead at top-right (zero Unicode glyphs).
+            let r = 5.0 * s;
+            let a0 = 0.25_f32;
+            let a1 = std::f32::consts::TAU - 0.72_f32;
+            let arc: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * (i as f32 / 16.0);
+                    pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            painter.add(Shape::line(arc, st));
+            let tip = pos2(c.x + a1.cos() * r, c.y + a1.sin() * r);
+            painter.add(Shape::line(
+                vec![
+                    pos2(tip.x - 3.0 * s, tip.y + 0.2 * s),
+                    tip,
+                    pos2(tip.x - 0.1 * s, tip.y - 3.0 * s),
+                ],
+                st,
+            ));
         }
     }
 }
@@ -1132,6 +1155,62 @@ pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respon
         (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
     };
     themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
+}
+
+pub(crate) fn icon_action_btn_colors(
+    p: &Palette,
+    hovered: bool,
+    enabled: bool,
+) -> (Color32, Color32, Stroke) {
+    if !enabled {
+        return (
+            p.disabled_btn_fg(),
+            p.disabled_btn_fill(),
+            Stroke::new(1.0_f32, p.line_soft()),
+        );
+    }
+    let fill = if hovered { p.surface2 } else { p.surface };
+    let fg_cand = if hovered { p.fg } else { p.muted };
+    let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
+    let stroke = Stroke::new(1.0_f32, if hovered { p.accent } else { p.line });
+    (fg, fill, stroke)
+}
+
+/// Compact square vector-icon action button with tooltip and accessible label.
+pub fn icon_action_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hovered = enabled && resp.hovered();
+    let (fg, fill, stroke) = icon_action_btn_colors(p, hovered, enabled);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    if enabled && resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    draw_icon(painter, rect.shrink(6.0), icon, fg);
+    if enabled {
+        resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label);
+    } else {
+        resp.flags
+            .remove(egui::response::Flags::ENABLED | egui::response::Flags::HOVERED);
+        resp = resp.on_disabled_hover_text(label);
+    }
+    resp
 }
 
 pub(crate) fn badge_colors(
@@ -3908,6 +3987,7 @@ mod tests {
             Icon::Cut,
             Icon::Plug,
             Icon::Edit,
+            Icon::Refresh,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;
@@ -5329,5 +5409,158 @@ mod tests {
             }
         });
         assert!(has_focus_stroke, "focused frame_titled_disclosure must paint 2px accent focus ring");
+    }
+
+    #[test]
+    fn icon_action_btn_renders_vector_refresh_accessible_label_tooltip_and_contrast() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut clicked = false;
+        let mut btn_rect = Rect::NOTHING;
+
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                    btn_rect = resp.rect;
+                    if resp.clicked() {
+                        clicked = true;
+                    }
+                });
+            },
+        );
+        assert!(!clicked);
+        let update = out1.platform_output.accesskit_update.expect("accesskit update");
+        assert!(
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Refresh local models")
+            }),
+            "icon_action_btn must expose WidgetInfo Button label 'Refresh local models'"
+        );
+        // Hover to trigger tooltip and verify tooltip text renders.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                time: Some(0.1),
+                events: vec![egui::Event::PointerMoved(btn_rect.center())],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                });
+            },
+        );
+        let hover_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                time: Some(0.7),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                });
+            },
+        );
+        fn collect_texts(s: &Shape, out: &mut Vec<String>) {
+            match s {
+                Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                Shape::Vec(v) => v.iter().for_each(|x| collect_texts(x, out)),
+                _ => {}
+            }
+        }
+        let mut tip_texts = Vec::new();
+        hover_out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut tip_texts));
+        assert!(
+            tip_texts.iter().any(|t| t.contains("Refresh local models")),
+            "hovering icon_action_btn must show tooltip 'Refresh local models', got {tip_texts:?}"
+        );
+
+        let mut hovered_on_click = false;
+        let mut down_on_click = false;
+        for (idx, pressed) in [true, false].into_iter().enumerate() {
+            let t = 1.0 + (idx as f64) * 0.05;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(btn_rect.center()),
+                        egui::Event::PointerButton {
+                            pos: btn_rect.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                        hovered_on_click |= resp.hovered();
+                        down_on_click |= resp.is_pointer_button_down_on();
+                        if resp.clicked() {
+                            clicked = true;
+                        }
+                    });
+                },
+            );
+        }
+        assert!(
+            clicked,
+            "enabled icon_action_btn must emit clicked() (rect={btn_rect:?}, hovered={hovered_on_click}, down={down_on_click})"
+        );
+
+        // Disabled button stays non-clickable.
+        let mut dis_clicked = false;
+        let dis_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                events: vec![
+                    egui::Event::PointerMoved(btn_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: btn_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", false);
+                    assert!(!resp.enabled());
+                    if resp.clicked() {
+                        dis_clicked = true;
+                    }
+                });
+            },
+        );
+        assert!(!dis_clicked, "disabled icon_action_btn must not fire clicked()");
+        let _ = dis_out;
+
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for (hovered, enabled) in [(false, true), (true, true), (false, false)] {
+                let (fg, fill, _) = icon_action_btn_colors(&tp, hovered, enabled);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: icon_action_btn contrast (hovered={hovered}, enabled={enabled}) = {ratio:.2} (< 4.5)",
+                    theme.label()
+                );
+            }
+        }
     }
 }

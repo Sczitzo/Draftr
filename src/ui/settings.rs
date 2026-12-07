@@ -444,7 +444,7 @@ fn render_setup_strip(
                 }
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let resp = if k == "Hotkey" {
-                    resp.on_hover_text(format!("Dictation hotkey: {v}"))
+                    resp.on_hover_text(format!("Dictate & Paste hotkey: {v}"))
                 } else {
                     resp
                 };
@@ -1493,6 +1493,22 @@ fn render_general(
     }
 }
 
+pub(crate) fn secondary_hotkey_conflict_label(
+    hk: Hotkey,
+    settings: &crate::storage::Settings,
+    slot: crate::settings_bridge::HotkeySlot,
+) -> Option<&'static str> {
+    let id = crate::settings_bridge::hotkey_id(hk);
+    match crate::settings_bridge::hotkey_conflict_role(id, settings, slot) {
+        Some("Dictate & Paste") => Some("dictation key"),
+        Some("Dictate, Clean & Paste") => Some("clean dictation key"),
+        Some("Command Mode") => Some("command key"),
+        Some("Screen Assistant") => Some("assistant key"),
+        Some(_) => Some("in use"),
+        None => None,
+    }
+}
+
 fn render_secondary_hotkey_combo(
     ui: &mut Ui,
     id_salt: &str,
@@ -1531,8 +1547,8 @@ fn render_general_dictation_card(
         setting_row(
             ui,
             p,
-            "Dictation hotkey",
-            Some("Hold to talk or tap to lock hands-free dictation."),
+            "Dictate & Paste hotkey",
+            Some("Hold to talk or tap to lock hands-free. Local speech only — skips AI cleanup."),
             |ui| {
                 let label = if view.hotkey_display.is_empty() {
                     "Right Ctrl"
@@ -1547,10 +1563,48 @@ fn render_general_dictation_card(
                     widgets::KeycapStyle::STANDARD,
                     Some(max_w),
                 )
-                .on_hover_text(format!("Click to change dictation hotkey ({label})"))
+                .on_hover_text(format!("Click to change Dictate & Paste hotkey ({label})"))
                 .clicked()
                 {
                     actions.push(UiAction::OpenHotkeyPicker);
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        setting_row(
+            ui,
+            p,
+            "Dictate, Clean & Paste hotkey",
+            Some("Hold to talk or tap to lock hands-free. Always runs local AI cleanup."),
+            |ui| {
+                let clean_raw = view
+                    .settings
+                    .clean_hotkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let label = clean_raw.map_or_else(|| "Not set".to_owned(), winput::hotkey_label);
+                let tip = if clean_raw.is_some() {
+                    format!("Click to change Dictate, Clean & Paste hotkey ({label})")
+                } else {
+                    "Click to set Dictate, Clean & Paste hotkey".to_owned()
+                };
+                let max_w = ui.available_width().max(120.0);
+                if widgets::shortcut_well(
+                    ui,
+                    p,
+                    &label,
+                    widgets::KeycapStyle::STANDARD,
+                    Some(max_w),
+                )
+                .on_hover_text(tip)
+                .clicked()
+                {
+                    actions.push(UiAction::OpenCleanHotkeyPicker);
                 }
             },
         );
@@ -1571,18 +1625,11 @@ fn render_general_dictation_card(
                         "settings_command_hotkey",
                         view.settings.command_hotkey,
                         |hk| {
-                            if view.settings.assistant_hotkey == Some(hk) {
-                                Some("assistant key")
-                            } else if crate::settings_bridge::validate_command_hotkey_choice(
-                                Some(hk),
+                            secondary_hotkey_conflict_label(
+                                hk,
                                 view.settings,
+                                crate::settings_bridge::HotkeySlot::CommandMode,
                             )
-                            .is_err()
-                            {
-                                Some("dictation key")
-                            } else {
-                                None
-                            }
                         },
                     ) {
                         actions.push(UiAction::SetCommandHotkey(next_hk));
@@ -1967,18 +2014,11 @@ fn render_general_screen_assistant_card(
                     "settings_assistant_hotkey",
                     view.settings.assistant_hotkey,
                     |hk| {
-                        if view.settings.command_hotkey == Some(hk) {
-                            Some("command key")
-                        } else if crate::settings_bridge::validate_assistant_hotkey_choice(
-                            Some(hk),
+                        secondary_hotkey_conflict_label(
+                            hk,
                             view.settings,
+                            crate::settings_bridge::HotkeySlot::ScreenAssistant,
                         )
-                        .is_err()
-                        {
-                            Some("dictation key")
-                        } else {
-                            None
-                        }
                     },
                 ) {
                     actions.push(UiAction::SetAssistantHotkey(next_hk));
@@ -3096,6 +3136,7 @@ fn render_general_screen_assistant_card(
 pub(super) struct ActiveAiSummary {
     selected_builtin: bool,
     using_builtin: bool,
+    pub(super) missing_selected: bool,
     pub(super) backend_tag: &'static str,
     pub(super) model_label: String,
     pub(super) status_label: String,
@@ -3104,59 +3145,75 @@ pub(super) struct ActiveAiSummary {
 }
 
 fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
-    if let Some(entry) =
-        local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
-    {
-        return entry.id;
-    }
-    let st = view.local_llm_status;
-    if st.running {
-        if let Some(id) = st.model_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            return id;
-        }
-    }
-    view.settings.local_ai_model_id.as_str()
+    // Never silently switch to another Built-in model when settings.local_ai_model_id is missing.
+    view.settings.local_ai_model_id.trim()
 }
 
 pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
     let st = view.local_llm_status;
-    let builtin_ready = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
+    let any_builtin_installed = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
     let selected_builtin = match view.settings.local_ai_backend {
         LocalAiBackend::BuiltIn => true,
-        LocalAiBackend::Auto => builtin_ready || (!view.ollama_available && view.models.is_empty()),
+        LocalAiBackend::Auto => any_builtin_installed || (!view.ollama_available && view.models.is_empty()),
         LocalAiBackend::Ollama => false,
     };
     if selected_builtin {
         let model_id = resolved_builtin_model_id(view);
         let entry = local_llm::find_catalog_entry(model_id);
-        let matches_running = st.running && st.model_id.as_deref() == Some(model_id);
-        let model_label = if builtin_ready || matches_running {
-            entry.map_or_else(|| model_id.to_owned(), |e| e.name.to_owned())
+        let is_selected_installed = st.runtime_installed
+            && !model_id.is_empty()
+            && view.installed_local_llm_ids.contains(model_id);
+        let matches_running =
+            is_selected_installed && st.running && st.model_id.as_deref() == Some(model_id);
+        let missing_selected = !is_selected_installed
+            && (any_builtin_installed || st.runtime_installed || model_id != "qwen2.5-1.5b");
+        let model_label = if is_selected_installed || missing_selected {
+            entry.map_or_else(
+                || {
+                    if model_id.is_empty() {
+                        "No Built-in model selected".to_owned()
+                    } else {
+                        model_id.to_owned()
+                    }
+                },
+                |e| e.name.to_owned(),
+            )
         } else {
             "Not installed yet".to_owned()
         };
-        let status_label = if matches_running && st.cpu_fallback {
+        let status_label = if missing_selected {
+            if model_id.is_empty() {
+                "no Built-in model selected — pick a model in Change".to_owned()
+            } else if !st.runtime_installed {
+                "Built-in runtime missing — install in Change".to_owned()
+            } else {
+                "selected model not installed — install or pick another".to_owned()
+            }
+        } else if matches_running && st.cpu_fallback {
             "CPU mode (0 MB VRAM)".to_owned()
         } else if matches_running {
             let mb = entry.map_or(1550, |e| e.est_vram_mb);
             format!("loaded (~{mb} MB VRAM)")
-        } else if builtin_ready {
+        } else if is_selected_installed {
             "0 MB GPU idle".to_owned()
         } else {
             "needs 1-click install".to_owned()
         };
-        let strip_label = if builtin_ready || matches_running {
+        let strip_label = if is_selected_installed {
             model_label.clone()
-        } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
+        } else if missing_selected {
+            format!("{model_label} (missing)")
+        } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn)
+            || view.settings.local_model.trim().is_empty()
+        {
             "Built-in AI (not installed)".to_owned()
-        } else if view.settings.local_model.trim().is_empty() {
-            "Ollama default".to_owned()
         } else {
             view.settings.local_model.clone()
         };
         ActiveAiSummary {
             selected_builtin: true,
-            using_builtin: true,
+            using_builtin: is_selected_installed,
+            missing_selected,
             backend_tag: "Built-in",
             model_label,
             status_label,
@@ -3167,20 +3224,28 @@ pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
         let configured = view.settings.local_model.trim();
         let matched = !configured.is_empty()
             && find_installed_ollama_model(view.models, configured).is_some();
+        let missing_selected = configured.is_empty() || (view.ollama_available && !matched);
         let model_label = if configured.is_empty() {
             "No Ollama model selected".to_owned()
         } else {
             configured.to_owned()
         };
         let (status_label, warn) = if !view.ollama_available {
-            ("Ollama offline".to_owned(), view.settings.cleanup)
+            let lbl = if configured.is_empty() || view.models.is_empty() {
+                "Ollama unavailable".to_owned()
+            } else if matched {
+                "Ollama unavailable (cached on disk)".to_owned()
+            } else {
+                "Ollama unavailable (selected model not on disk)".to_owned()
+            };
+            (lbl, view.settings.cleanup || view.settings.clean_hotkey.is_some())
         } else if view.models.is_empty() {
-            ("Ollama online, no models pulled".to_owned(), false)
+            ("No models installed".to_owned(), false)
         } else if configured.is_empty() {
-            ("pick an installed model in Change".to_owned(), false)
+            ("no model selected — pick an installed model".to_owned(), false)
         } else if !matched {
             (
-                "not pulled in Ollama — pick an installed model".to_owned(),
+                "selected model missing in Ollama — pick or download a model".to_owned(),
                 false,
             )
         } else {
@@ -3194,6 +3259,7 @@ pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
         ActiveAiSummary {
             selected_builtin: false,
             using_builtin: false,
+            missing_selected,
             backend_tag: "Ollama",
             model_label,
             status_label,
@@ -3659,10 +3725,10 @@ fn render_ollama_offline_callout(
             let noun = if count == 1 { "model" } else { "models" };
             let msg = if count > 0 {
                 format!(
-                    "Ollama isn't responding on 127.0.0.1:11434 ({count} {noun} detected on disk). Start Ollama or switch to Built-in AI."
+                    "Ollama unavailable on 127.0.0.1:11434 ({count} {noun} cached on disk, not ready). Start Ollama or switch to Built-in AI."
                 )
             } else {
-                "Ollama isn't running on 127.0.0.1:11434. Start Ollama to run or download Ollama models.".to_owned()
+                "Ollama unavailable on 127.0.0.1:11434. Start Ollama to run or download Ollama models.".to_owned()
             };
             ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(p.fg)).wrap());
             ui.add_space(6.0);
@@ -3793,12 +3859,12 @@ fn render_voice_ai(
 
                 widgets::hline_soft(ui, p);
 
-                // Row 2: AI writing cleanup
-                let cleanup_help = "Removes filler words and fixes grammar in your dictated text.";
+                // Row 2: In-app Dictate AI cleanup
+                let cleanup_help = "Cleans up text dictated inside Draftr. Dictate & Paste hotkey always skips AI cleanup; Dictate, Clean & Paste always runs local AI cleanup.";
                 grouped_pref_row(
                     ui,
                     p,
-                    "AI writing cleanup",
+                    "In-app Dictate AI cleanup",
                     None,
                     Some(cleanup_help),
                     p.muted,
@@ -3814,14 +3880,20 @@ fn render_voice_ai(
 
                 // Row 3: AI model (`settings.local_ai` tour anchor)
                 let builtin_ready = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
-                let builtin_missing = ai.selected_builtin && !builtin_ready;
+                let builtin_missing = ai.selected_builtin && !ai.using_builtin;
 
                 let model_summary = if ai.ollama_offline_warning {
                     let count = view.models.len();
                     let noun = if count == 1 { "model" } else { "models" };
-                    format!(
-                        "Ollama is offline — {count} {noun} saved on disk. Start Ollama or use Built-in AI"
-                    )
+                    if count > 0 {
+                        format!(
+                            "Ollama unavailable — {count} {noun} cached on disk (not ready). Start Ollama or use Built-in AI"
+                        )
+                    } else {
+                        "Ollama unavailable — start Ollama or use Built-in AI".to_owned()
+                    }
+                } else if ai.selected_builtin && ai.missing_selected {
+                    format!("Built-in {} missing — {}", ai.model_label, ai.status_label)
                 } else if builtin_missing {
                     "Built-in AI not installed — Recommended Qwen 2.5 1.5B (0 MB GPU idle)"
                         .to_owned()
@@ -3864,7 +3936,7 @@ fn render_voice_ai(
                 let ai_subtitle = if view.settings.cleanup {
                     model_summary
                 } else {
-                    format!("Dictation cleanup off — {model_summary}")
+                    format!("In-app cleanup off — {model_summary}")
                 };
 
                 let ai_row_scope = ui.scope(|ui| {
@@ -3874,19 +3946,33 @@ fn render_voice_ai(
                         "AI model",
                         Some(&ai_subtitle),
                         Some("Runs locally on your device. Built-in AI automatically frees GPU VRAM when idle or gaming."),
-                        if ai.ollama_offline_warning {
+                        if ai.ollama_offline_warning || ai.missing_selected {
                             p.amber
                         } else {
                             p.muted
                         },
                         |ui| {
-                            let btn = widgets::secondary_btn(ui, p, "Change", true);
-                            change_ai_id = btn.id;
-                            if btn.clicked() {
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
-                                state.voice_modal = 2;
-                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let btn = widgets::secondary_btn(ui, p, "Change", true);
+                                change_ai_id = btn.id;
+                                if btn.clicked() {
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
+                                    state.voice_modal = 2;
+                                }
+                                if widgets::icon_action_btn(
+                                    ui,
+                                    p,
+                                    widgets::Icon::Refresh,
+                                    "Refresh local models",
+                                    !state.models_refreshing,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::RefreshModels);
+                                }
+                            });
                             if !ai.selected_builtin && !view.ollama_available && builtin_ready {
                                 if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
                                     actions.push(UiAction::SetLocalAiBackend(
@@ -3898,7 +3984,15 @@ fn render_voice_ai(
                                 && !ms.benchmark_active
                                 && widgets::primary_btn(ui, p, "Install Built-in", true).clicked()
                             {
-                                actions.push(UiAction::InstallLocalLlm("qwen2.5-1.5b".into()));
+                                let target_id = if ai.missing_selected
+                                    && local_llm::find_catalog_entry(resolved_builtin_model_id(view))
+                                        .is_some()
+                                {
+                                    resolved_builtin_model_id(view).to_owned()
+                                } else {
+                                    "qwen2.5-1.5b".into()
+                                };
+                                actions.push(UiAction::InstallLocalLlm(target_id));
                             }
                         },
                     );
@@ -4144,6 +4238,7 @@ fn render_download_model_row(
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
             ui.spacing_mut().interact_size.y = 20.0;
             widgets::badge(ui, p, badge_text, Some(badge_color));
+            widgets::badge(ui, p, "Downloadable", None);
             ui.label(RichText::new(name).size(13.0).strong().color(p.fg));
             if let Some(r) = rec_tag {
                 ui.label(RichText::new(r).size(11.5).strong().color(p.fg));
@@ -4581,7 +4676,15 @@ fn render_voice_modals(
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                        if track_focus(widgets::ghost_btn(ui, p, "Refresh", true)).clicked() {
+                                        if track_focus(widgets::icon_action_btn(
+                                            ui,
+                                            p,
+                                            widgets::Icon::Refresh,
+                                            "Refresh local models",
+                                            !state.models_refreshing,
+                                        ))
+                                        .clicked()
+                                        {
                                             actions.push(UiAction::RefreshModels);
                                         }
                                         if track_focus(widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all))
@@ -4608,7 +4711,15 @@ fn render_voice_modals(
                                     {
                                         actions.push(UiAction::StartBenchmark);
                                     }
-                                    if track_focus(widgets::ghost_btn(ui, p, "Refresh", true)).clicked() {
+                                    if track_focus(widgets::icon_action_btn(
+                                        ui,
+                                        p,
+                                        widgets::Icon::Refresh,
+                                        "Refresh local models",
+                                        !state.models_refreshing,
+                                    ))
+                                    .clicked()
+                                    {
                                         actions.push(UiAction::RefreshModels);
                                     }
                                 });
@@ -4715,6 +4826,37 @@ fn render_voice_modals(
                                 let resolved_builtin = resolved_builtin_model_id(view);
                                 let mut any_installed = false;
 
+                                if ai.missing_selected {
+                                    let missing_msg = if ai.selected_builtin {
+                                        format!(
+                                            "Selected Built-in model “{}” is not installed. Pick an installed model below or download it in Download more.",
+                                            ai.model_label
+                                        )
+                                    } else if view.models.is_empty() {
+                                        "No Ollama model is installed yet. Download a model in Download more or switch to Built-in AI.".to_owned()
+                                    } else {
+                                        format!(
+                                            "Selected Ollama model “{}” is not installed in Ollama. Pick an installed model below or download it in Download more.",
+                                            ai.model_label
+                                        )
+                                    };
+                                    Frame::default()
+                                        .fill(blend(p.surface, p.amber, 0.12))
+                                        .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(missing_msg).size(12.0).color(p.fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    ui.add_space(8.0);
+                                }
+
                                 let installed_builtins: Vec<_> = LOCAL_LLM_CATALOG
                                     .iter()
                                     .filter(|e| view.installed_local_llm_ids.contains(e.id))
@@ -4757,6 +4899,12 @@ fn render_voice_modals(
                                                         ui,
                                                         p,
                                                         "Built-in",
+                                                        Some(p.green),
+                                                    );
+                                                    widgets::badge(
+                                                        ui,
+                                                        p,
+                                                        "Ready",
                                                         Some(p.green),
                                                     );
                                                     if is_top {
@@ -4879,18 +5027,23 @@ fn render_voice_modals(
                                     }
                                 }
 
-                                if !view.models.is_empty() {
+                                if !view.models.is_empty()
+                                    || (view.ollama_available
+                                        && view.settings.local_ai_backend == LocalAiBackend::Ollama)
+                                {
                                     if any_installed {
                                         ui.add_space(6.0);
                                     }
-                                    any_installed = true;
+                                    if !view.models.is_empty() {
+                                        any_installed = true;
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
                                         section_overline(ui, p, "Ollama models");
                                         widgets::badge(
                                             ui,
                                             p,
-                                            if view.ollama_available { "Online" } else { "Offline" },
+                                            if view.ollama_available { "Online" } else { "Ollama unavailable" },
                                             Some(if view.ollama_available {
                                                 p.green
                                             } else {
@@ -4898,11 +5051,20 @@ fn render_voice_modals(
                                             }),
                                         );
                                     });
+                                    if view.models.is_empty() && any_installed {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new("No models installed")
+                                                .size(12.0)
+                                                .color(p.muted),
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                 }
 
                                 for m in view.models {
-                                    let active = !ai.using_builtin
+                                    let active = !ai.selected_builtin
+                                        && view.ollama_available
                                         && (view.settings.local_model == *m
                                             || find_installed_ollama_model(
                                                 std::slice::from_ref(m),
@@ -4934,9 +5096,9 @@ fn render_voice_modals(
                                                     ui,
                                                     p,
                                                     if view.ollama_available {
-                                                        "Ollama"
+                                                        "Ollama · Ready"
                                                     } else {
-                                                        "Ollama (offline)"
+                                                        "Ollama unavailable"
                                                     },
                                                     if view.ollama_available {
                                                         Some(p.accent)
@@ -4969,11 +5131,16 @@ fn render_voice_modals(
                                                     &ms.benchmark_stage,
                                                 );
                                             } else {
+                                                let empty_hint = if view.ollama_available {
+                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup"
+                                                } else {
+                                                    "Cached on disk — Ollama unavailable until started"
+                                                };
                                                 render_benchmark_score_strip(
                                                     ui,
                                                     p,
                                                     saved_rec,
-                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                                    empty_hint,
                                                 );
                                                 if !ms.benchmark_active
                                                     && ms.benchmark_target_kind == "ollama"
@@ -5055,6 +5222,19 @@ fn render_voice_modals(
                                 }
 
                                 if !any_installed {
+                                    let (empty_title, empty_body) = if !view.ollama_available
+                                        && view.settings.local_ai_backend == LocalAiBackend::Ollama
+                                    {
+                                        (
+                                            "Ollama unavailable",
+                                            "Start Ollama on 127.0.0.1:11434 to check installed models, or switch to Built-in AI.",
+                                        )
+                                    } else {
+                                        (
+                                            "No models installed",
+                                            "Install the recommended Built-in model (0 MB VRAM idle) or switch to Download more.",
+                                        )
+                                    };
                                     Frame::default()
                                         .fill(p.bg)
                                         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -5063,7 +5243,7 @@ fn render_voice_modals(
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.label(
-                                                RichText::new("No local AI models installed yet")
+                                                RichText::new(empty_title)
                                                     .size(13.5)
                                                     .strong()
                                                     .color(p.fg),
@@ -5071,11 +5251,9 @@ fn render_voice_modals(
                                             ui.add_space(4.0);
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(
-                                                        "Install the recommended Built-in model (0 MB VRAM idle) or switch to Download more.",
-                                                    )
-                                                    .size(12.0)
-                                                    .color(p.muted),
+                                                    RichText::new(empty_body)
+                                                        .size(12.0)
+                                                        .color(p.muted),
                                                 )
                                                 .wrap(),
                                             );
@@ -6622,30 +6800,40 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
         } else {
             view.hotkey_display
         };
+        let clean_key = view
+            .settings
+            .clean_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(winput::hotkey_label);
         let cmd_key = view
             .settings
             .command_hotkey
             .map_or("Off", Hotkey::label);
 
-        let rows: Vec<(&str, &str)> = if view.settings.dictation_only {
+        let mut rows: Vec<(String, &'static str)> = if view.settings.dictation_only {
             vec![
-                (dictation_key, "Start or finish dictation"),
-                ("Esc", "Cancel active recording"),
-                ("Ctrl+1 to Ctrl+3", "Switch between pages"),
-                ("Ctrl+K", "Open command palette"),
+                (dictation_key.to_owned(), "Start or finish dictation"),
+                ("Esc".to_owned(), "Cancel active recording"),
+                ("Ctrl+1 to Ctrl+3".to_owned(), "Switch between pages"),
+                ("Ctrl+K".to_owned(), "Open command palette"),
             ]
         } else {
             vec![
-                (dictation_key, "Start or finish dictation"),
-                (cmd_key, "Command Mode (edit highlighted text)"),
-                ("Esc", "Cancel active recording"),
-                ("Ctrl+1 to Ctrl+5", "Switch between pages"),
-                ("Ctrl+8", "Dictionary & Snippets"),
-                ("Ctrl+K", "Open command palette"),
-                ("Ctrl+Enter", "Check or refine active Prompt Lab draft"),
-                ("Ctrl+Shift+Enter", "Paste active Prompt Lab draft"),
+                (dictation_key.to_owned(), "Start or finish dictation"),
+                (cmd_key.to_owned(), "Command Mode (edit highlighted text)"),
+                ("Esc".to_owned(), "Cancel active recording"),
+                ("Ctrl+1 to Ctrl+5".to_owned(), "Switch between pages"),
+                ("Ctrl+8".to_owned(), "Dictionary & Snippets"),
+                ("Ctrl+K".to_owned(), "Open command palette"),
+                ("Ctrl+Enter".to_owned(), "Check or refine active Prompt Lab draft"),
+                ("Ctrl+Shift+Enter".to_owned(), "Paste active Prompt Lab draft"),
             ]
         };
+        if let Some(clean_lbl) = clean_key {
+            rows.insert(1, (clean_lbl, "Dictate, Clean & Paste (local AI)"));
+        }
 
         for (idx, (key_lbl, desc)) in rows.iter().enumerate() {
             if idx > 0 {
@@ -6843,7 +7031,11 @@ pub fn render_hotkey_modal(
         });
 
     let modal_w = (screen.width() - 48.0).clamp(320.0, 440.0);
-    egui::Window::new("Change dictation hotkey")
+    let modal_title = match state.target {
+        crate::settings_bridge::HotkeySlot::CleanDictation => "Change Dictate, Clean & Paste hotkey",
+        _ => "Change Dictate & Paste hotkey",
+    };
+    egui::Window::new(modal_title)
         .id(Id::new("hotkey_picker_modal"))
         .order(Order::Foreground)
         .collapsible(false)
@@ -7043,6 +7235,11 @@ pub fn render_hotkey_modal(
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
+                if state.target == crate::settings_bridge::HotkeySlot::CleanDictation && state.can_clear {
+                    if widgets::danger_btn(ui, p, "Clear shortcut", true).clicked() {
+                        actions.push(UiAction::HotkeyModalClear);
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_apply =
                         !state.captured_value.is_empty() && state.warning_level != "blocked";
@@ -7906,7 +8103,7 @@ mod tests {
             out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
             let joined = texts.join("\n");
             assert!(joined.contains("Voice recognition"));
-            assert!(joined.contains("AI writing cleanup"));
+            assert!(joined.contains("In-app Dictate AI cleanup"));
             assert!(joined.contains("AI model"));
             assert!(joined.contains("AI rewording"));
             assert!(!joined.contains("Writing mode"));
@@ -8583,8 +8780,7 @@ mod tests {
                 if modal == 2 {
                     assert_no_overlap(&m_texts, "Installed", "Download more", &format!("Modal 2 {w}x{h}"));
                     assert_no_overlap(&m_texts, "Download more", "Benchmark all", &format!("Modal 2 {w}x{h}"));
-                    assert_no_overlap(&m_texts, "Benchmark all", "Refresh", &format!("Modal 2 {w}x{h}"));
-                    for btn_lbl in ["Installed", "Download more", "Benchmark all", "Refresh"] {
+                    for btn_lbl in ["Installed", "Download more", "Benchmark all"] {
                         let (_, brect) = m_texts
                             .iter()
                             .find(|(t, _)| t == btn_lbl)
@@ -9123,7 +9319,7 @@ mod tests {
             );
         }
 
-        // Dictation only mode hides "App exceptions" and shows "AI rewording" in both cleanup ON and OFF states.
+        // Dictation only mode hides "App exceptions" and keeps "AI rewording" editable in both cleanup ON and OFF states.
         for cleanup_on in [true, false] {
             let dict_only_settings = Settings {
                 dictation_only: true,
@@ -9151,29 +9347,27 @@ mod tests {
             let d_joined: String = d_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
             assert!(!d_joined.contains("App exceptions"), "Dictation only must hide App exceptions");
             assert!(d_joined.contains("AI rewording"), "Dictation only must render AI rewording");
-            if cleanup_on {
-                assert!(d_joined.contains("Keep words") && d_joined.contains("Tighten"));
-            } else {
-                assert!(d_joined.contains("AI cleanup is off") && d_joined.contains("Turn on"));
-                let turn_on_pos = d_texts
+            assert!(d_joined.contains("Keep words") && d_joined.contains("Tighten"));
+            if !cleanup_on {
+                let tighten_pos = d_texts
                     .iter()
-                    .find(|(t, _)| t == "Turn on")
+                    .find(|(t, _)| t == "Tighten")
                     .map(|(_, r)| r.center())
-                    .expect("Turn on button must render when cleanup is off");
+                    .expect("Tighten option must stay editable when cleanup is off");
                 for events in [
                     vec![
-                        Event::PointerMoved(turn_on_pos),
+                        Event::PointerMoved(tighten_pos),
                         Event::PointerButton {
-                            pos: turn_on_pos,
+                            pos: tighten_pos,
                             button: egui::PointerButton::Primary,
                             pressed: true,
                             modifiers: Modifiers::NONE,
                         },
                     ],
                     vec![
-                        Event::PointerMoved(turn_on_pos),
+                        Event::PointerMoved(tighten_pos),
                         Event::PointerButton {
-                            pos: turn_on_pos,
+                            pos: tighten_pos,
                             button: egui::PointerButton::Primary,
                             pressed: false,
                             modifiers: Modifiers::NONE,
@@ -9195,8 +9389,8 @@ mod tests {
                     );
                 }
                 assert!(
-                    actions.iter().any(|a| matches!(a, UiAction::SetCleanup(true))),
-                    "Clicking Turn on must emit SetCleanup(true)"
+                    actions.iter().any(|a| matches!(a, UiAction::SetStyle(crate::storage::Style::Tighten))),
+                    "Clicking Tighten when cleanup=false must emit SetStyle(Tighten)"
                 );
             }
         }
@@ -9987,7 +10181,7 @@ mod tests {
                     }
                     SettingsSection::VoiceAi => {
                         assert!(joined.contains("Voice recognition"));
-                        assert!(joined.contains("AI writing cleanup"));
+                        assert!(joined.contains("In-app Dictate AI cleanup"));
                         assert!(joined.contains("AI model"));
                         assert!(joined.contains("Dictionary & voice snippets"));
                         assert!(!joined.contains("Dictation tone"));
@@ -11663,6 +11857,505 @@ mod tests {
                 "{}: compact_cancel_btn contrast = {ratio:.2} (< 4.5)",
                 theme.label()
             );
+        }
+    }
+
+    #[test]
+    fn general_dictation_renders_plain_and_clean_hotkeys_with_clear_and_conflict_labels() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::CadSlate.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_t(s, out)),
+                _ => {}
+            }
+        }
+
+        for dictation_only in [false, true] {
+            let settings = Settings {
+                dictation_only,
+                clean_hotkey: None,
+                ..Settings::default()
+            };
+            let view = crate::ui::make_test_view(Page::Settings, &settings);
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general_dictation_card(ui, &p, &view, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
+            let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(
+                joined.contains("Dictate & Paste hotkey"),
+                "dictation_only={dictation_only}: missing Dictate & Paste hotkey"
+            );
+            assert!(
+                !joined.contains("Dictation hotkey"),
+                "dictation_only={dictation_only}: old 'Dictation hotkey' label should be renamed"
+            );
+            assert!(
+                joined.contains("Dictate, Clean & Paste hotkey"),
+                "dictation_only={dictation_only}: missing Dictate, Clean & Paste hotkey"
+            );
+            let not_set_pos = texts
+                .iter()
+                .find(|(t, _)| t == "Not set")
+                .map(|(_, r)| r.center())
+                .expect("Not set well must render when clean_hotkey is None");
+            for pressed in [true, false] {
+                actions.clear();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                        events: vec![
+                            Event::PointerMoved(not_set_pos),
+                            Event::PointerButton {
+                                pos: not_set_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                render_general_dictation_card(ui, &p, &view, &mut actions);
+                            });
+                        });
+                    },
+                );
+            }
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::OpenCleanHotkeyPicker)),
+                "Clicking Not set must emit OpenCleanHotkeyPicker, got {actions:?}"
+            );
+        }
+
+        // CleanDictation modal shows Clear shortcut when assigned and disables Apply when blocked.
+        let mut modal_state = HotkeyModalState {
+            open: true,
+            target: crate::settings_bridge::HotkeySlot::CleanDictation,
+            can_clear: true,
+            captured_value: "ctrl+shift+f8".into(),
+            captured_label: "Ctrl + Shift + F8".into(),
+            warning_level: "blocked".into(),
+            warning_message: "Already used as the Dictate & Paste hotkey.".into(),
+            ..Default::default()
+        };
+        let mut modal_actions = Vec::new();
+        let mut modal_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            modal_actions.clear();
+            modal_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
+            );
+        }
+        let mut m_texts = Vec::new();
+        modal_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut m_texts));
+        let clear_pos = m_texts
+            .iter()
+            .find(|(t, _)| t == "Clear shortcut")
+            .map(|(_, r)| r.center())
+            .expect("Clear shortcut button must render when CleanDictation is assigned");
+        let apply_pos = m_texts
+            .iter()
+            .find(|(t, _)| t == "Use hotkey")
+            .map(|(_, r)| r.center())
+            .expect("Use hotkey button must render");
+
+        for pos in [apply_pos] {
+            for pressed in [true, false] {
+                modal_actions.clear();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
+                );
+            }
+            assert!(
+                modal_actions.iter().all(|a| !matches!(a, UiAction::HotkeyModalApply(_))),
+                "Blocked hotkey must disable Use hotkey apply button"
+            );
+        }
+        for pressed in [true, false] {
+            modal_actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                    events: vec![
+                        Event::PointerMoved(clear_pos),
+                        Event::PointerButton {
+                            pos: clear_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
+            );
+        }
+        assert!(
+            modal_actions.iter().any(|a| matches!(a, UiAction::HotkeyModalClear)),
+            "Clicking Clear shortcut must emit HotkeyModalClear, got {modal_actions:?}"
+        );
+
+        // Command Mode and Screen Assistant conflict helper reports "clean dictation key" for clean_hotkey.
+        let conflict_settings = Settings {
+            clean_hotkey: Some("pause".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            secondary_hotkey_conflict_label(Hotkey::Pause, &conflict_settings, crate::settings_bridge::HotkeySlot::CommandMode),
+            Some("clean dictation key")
+        );
+        assert_eq!(
+            secondary_hotkey_conflict_label(Hotkey::Pause, &conflict_settings, crate::settings_bridge::HotkeySlot::ScreenAssistant),
+            Some("clean dictation key")
+        );
+    }
+
+    #[test]
+    fn voice_ai_and_modal2_show_refresh_icon_btn_with_accessible_label_and_model_states() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let stores = crate::ui::test_stores();
+
+        // 1. Missing selected Built-in model must NOT silently switch to another installed Built-in model.
+        let mut only_15b = HashSet::new();
+        only_15b.insert("qwen2.5-1.5b".to_owned());
+        let builtin_runtime = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let missing_builtin_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::BuiltIn,
+            local_ai_model_id: "qwen3-4b".into(),
+            ..Settings::default()
+        };
+        let view_missing_builtin = UiView {
+            local_llm_status: &builtin_runtime,
+            installed_local_llm_ids: &only_15b,
+            ..crate::ui::make_test_view(Page::Settings, &missing_builtin_settings)
+        };
+        let sum_missing = resolve_active_ai_summary(&view_missing_builtin);
+        assert_eq!(sum_missing.model_label, "Qwen 3 4B (Q4_K_M)");
+        assert!(sum_missing.missing_selected, "missing selected Built-in must be flagged");
+
+        // 2. Offline Ollama with disk-cached models -> "Ollama unavailable" (not ready), strictly distinct from online 0-model "No models installed".
+        let disk_models = vec!["qwen3.5:4b".to_owned()];
+        let ollama_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Ollama,
+            local_model: "qwen3.5:4b".into(),
+            ..Settings::default()
+        };
+        let view_ollama_offline = UiView {
+            models: &disk_models,
+            ollama_available: false,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            ..crate::ui::make_test_view(Page::Settings, &ollama_settings)
+        };
+        let sum_offline = resolve_active_ai_summary(&view_ollama_offline);
+        assert!(
+            sum_offline.status_label.contains("Ollama unavailable"),
+            "Expected 'Ollama unavailable', got {:?}",
+            sum_offline.status_label
+        );
+        assert_ne!(sum_offline.status_label, "No models installed");
+
+        let view_ollama_empty = UiView {
+            models: &[],
+            ollama_available: true,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            ..crate::ui::make_test_view(Page::Settings, &ollama_settings)
+        };
+        let sum_empty = resolve_active_ai_summary(&view_ollama_empty);
+        assert_eq!(sum_empty.status_label, "No models installed");
+
+        // 3. Row 3 & Modal 2 expose "Refresh local models" icon button (AccessKit Button) at wide and 480x760 Compact,
+        //    emit RefreshModels on click, and disable when models_refreshing == true.
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 0,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let row_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view_missing_builtin, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let row_update = row_out.platform_output.accesskit_update.expect("accesskit update");
+        let row_refresh_node = row_update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Refresh local models"))
+                .then_some(node)
+            })
+            .expect("Row 3 must expose 'Refresh local models' icon button");
+        let row_bounds = row_refresh_node.bounds().expect("Row 3 refresh button bounds");
+        let row_refresh_pos = pos2(
+            ((row_bounds.x0 + row_bounds.x1) * 0.5) as f32,
+            ((row_bounds.y0 + row_bounds.y1) * 0.5) as f32,
+        );
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    events: vec![
+                        Event::PointerMoved(row_refresh_pos),
+                        Event::PointerButton {
+                            pos: row_refresh_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_ai(ui, &p, &view_missing_builtin, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::RefreshModels)),
+            "Clicking Row 3 Refresh local models must emit UiAction::RefreshModels"
+        );
+
+        // Also verify models_refreshing == true disables the Row 3 Refresh button in AccessKit.
+        ui_state.models_refreshing = true;
+        let disabled_row_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view_missing_builtin, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let disabled_row_update = disabled_row_out
+            .platform_output
+            .accesskit_update
+            .expect("disabled row accesskit update");
+        let disabled_row_btn = disabled_row_update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Refresh local models"))
+                .then_some(node)
+            })
+            .expect("Row 3 Refresh local models must still exist when disabled");
+        assert!(
+            disabled_row_btn.is_disabled(),
+            "Row 3 Refresh local models must be disabled while models_refreshing == true"
+        );
+        ui_state.models_refreshing = false;
+
+        // Modal 2 wide & narrow: Refresh local models accessible label, click, no overlap,
+        // Installed/Ready vs Downloadable, missing Built-in banner without Active on qwen2.5-1.5b.
+        for (w, h) in [(900.0_f32, 800.0_f32), (480.0_f32, 760.0_f32)] {
+            ui_state.voice_modal = 2;
+            ui_state.voice_ai_tab = 0;
+            ui_state.models_refreshing = false;
+            let _ = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let (m_texts, _) = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let m_joined: String = m_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(!m_texts.is_empty(), "Modal 2 must render shapes at {w}x{h}");
+            assert!(!m_texts.iter().any(|(t, _)| t == "Active"), "Missing selected qwen3-4b must not mark qwen2.5-1.5b Active");
+            assert!(m_joined.contains("Qwen 3 4B (Q4_K_M)"), "Missing selected model must be flagged in Modal 2; got:\n{m_joined}");
+            assert!(m_joined.contains("Ready"), "Installed tab must mark ready models");
+            assert!(!m_texts.iter().any(|(t, _)| t == "Refresh"), "Text 'Refresh' button must be replaced by icon_action_btn");
+            let bench_r = m_texts
+                .iter()
+                .find(|(t, _)| t == "Benchmark all")
+                .map(|(_, r)| *r)
+                .expect("Modal 2 must render Benchmark all");
+
+            let (modal_ctx, _) = init_modal_test_ctx();
+            modal_ctx.enable_accesskit();
+            let mut m2_state = SettingsUiState {
+                section: SettingsSection::VoiceAi,
+                voice_modal: 2,
+                voice_ai_tab: 0,
+                models_refreshing: false,
+                ..Default::default()
+            };
+            let _ = run_modal2_pass(&modal_ctx, &p, &view_missing_builtin, &mut m2_state, vec2(w, h), vec![]);
+            let m_out = modal_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view_missing_builtin, &mut m2_state, &mut actions);
+                    });
+                },
+            );
+            let m_update = m_out.platform_output.accesskit_update.expect("Modal 2 accesskit update");
+            let m_refresh_bounds = m_update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    (node.role() == egui::accesskit::Role::Button
+                        && node.label() == Some("Refresh local models"))
+                    .then(|| node.bounds())
+                    .flatten()
+                })
+                .find(|b| (((b.y0 + b.y1) * 0.5) as f32 - bench_r.center().y).abs() < 24.0)
+                .expect("Modal 2 must expose 'Refresh local models' icon button on toolbar row");
+            assert!(
+                m_refresh_bounds.x1 <= f64::from(w) + 1.0,
+                "Modal 2 Refresh local models overflowed width {w}: {m_refresh_bounds:?}"
+            );
+            assert!(
+                bench_r.right() <= m_refresh_bounds.x0 as f32 + 1.0
+                    || m_refresh_bounds.x1 as f32 <= bench_r.left() + 1.0
+                    || bench_r.bottom() <= m_refresh_bounds.y0 as f32 + 1.0,
+                "Modal 2 Benchmark all {bench_r:?} overlapped Refresh local models {m_refresh_bounds:?} at {w}x{h}"
+            );
+            let m_refresh_pos = pos2(
+                ((m_refresh_bounds.x0 + m_refresh_bounds.x1) * 0.5) as f32,
+                ((m_refresh_bounds.y0 + m_refresh_bounds.y1) * 0.5) as f32,
+            );
+            let refresh_actions =
+                click_text_target(&modal_ctx, &p, &view_missing_builtin, &mut m2_state, vec2(w, h), m_refresh_pos);
+            assert!(
+                refresh_actions.iter().any(|a| matches!(a, UiAction::RefreshModels)),
+                "Clicking Modal 2 Refresh local models at {w}x{h} must emit RefreshModels"
+            );
+
+            ui_state.voice_ai_tab = 1;
+            let _ = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let (d_texts, _) = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let d_joined: String = d_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(d_joined.contains("Downloadable"), "Download more tab must distinguish Downloadable models");
+        }
+
+        // 4. Modal 2 keeps disk-cached Ollama models visible when offline and marks them "Ollama unavailable" (not "No models installed"),
+        //    strictly distinct from online 0-model "No models installed", and flags missing selected Ollama model.
+        ui_state.voice_modal = 2;
+        ui_state.voice_ai_tab = 0;
+        let _ = run_modal2_pass(&ctx, &p, &view_ollama_offline, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let (off_m_texts, _) =
+            run_modal2_pass(&ctx, &p, &view_ollama_offline, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let off_m_joined: String = off_m_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(off_m_joined.contains("qwen3.5:4b"), "Disk-cached Ollama model must stay visible when offline");
+        assert!(off_m_joined.contains("Ollama unavailable"));
+        assert!(!off_m_joined.contains("No models installed"));
+
+        let _ = run_modal2_pass(&ctx, &p, &view_ollama_empty, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let (emp_m_texts, _) =
+            run_modal2_pass(&ctx, &p, &view_ollama_empty, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let emp_m_joined: String = emp_m_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(emp_m_joined.contains("No models installed"));
+        assert!(!emp_m_joined.contains("Ollama unavailable"));
+
+        let missing_ollama_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Ollama,
+            local_model: "llama3:8b".into(),
+            ..Settings::default()
+        };
+        let view_missing_ollama = UiView {
+            models: &disk_models,
+            ollama_available: true,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            ..crate::ui::make_test_view(Page::Settings, &missing_ollama_settings)
+        };
+        let sum_missing_ollama = resolve_active_ai_summary(&view_missing_ollama);
+        assert!(sum_missing_ollama.missing_selected);
+        let _ = run_modal2_pass(&ctx, &p, &view_missing_ollama, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let (miss_o_texts, _) =
+            run_modal2_pass(&ctx, &p, &view_missing_ollama, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let miss_o_joined: String = miss_o_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(miss_o_joined.contains("llama3:8b"));
+        assert!(!miss_o_texts.iter().any(|(t, _)| t == "Active"));
+
+        // 5. All 18 themes meet WCAG AA contrast on badge & icon_action_btn colors.
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for tint in [None, Some(tp.green), Some(tp.amber), Some(tp.accent)] {
+                let (fg, fill, _) = widgets::badge_colors(&tp, tint, false);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{}: badge contrast = {ratio:.2}", theme.label());
+            }
+            for (hov, en) in [(false, true), (true, true), (false, false)] {
+                let (fg, fill, _) = widgets::icon_action_btn_colors(&tp, hov, en);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{}: icon_action_btn contrast = {ratio:.2}", theme.label());
+            }
         }
     }
 }

@@ -553,9 +553,9 @@ fn render_recipe_settings(
     if !view.settings.cleanup {
         ui.add(
             Label::new(
-                RichText::new("Paused while AI cleanup is off")
+                RichText::new("Applies to Dictate, Clean & Paste (in-app AI cleanup is off).")
                     .size(12.0)
-                    .color(p.amber),
+                    .color(p.muted),
             )
             .wrap(),
         );
@@ -2104,7 +2104,7 @@ pub(super) fn render_ai_rewording_row(
     let sub = if view.settings.cleanup {
         "Keep words preserves your phrasing; Tighten trims rambling words without inventing meaning."
     } else {
-        "AI cleanup is off"
+        "Keep words preserves your phrasing; Tighten trims rambling words. Applies to Dictate, Clean & Paste."
     };
     widgets::grouped_pref_row(
         ui,
@@ -2114,12 +2114,6 @@ pub(super) fn render_ai_rewording_row(
         None,
         p.muted,
         |ui| {
-            if !view.settings.cleanup {
-                if widgets::secondary_btn(ui, p, "Turn on", true).clicked() {
-                    actions.push(UiAction::SetCleanup(true));
-                }
-                return;
-            }
             let sel = usize::from(view.settings.style == Style::Tighten);
             let res = widgets::segmented(
                 ui,
@@ -2452,7 +2446,7 @@ pub(super) fn render_style_tone_and_preferences(
                     ui.add(
                         Label::new(
                             RichText::new(
-                                "AI cleanup is off — previews show how AI would rewrite if turned on.",
+                                "In-app AI cleanup is off — previews show how Dictate, Clean & Paste (or AI cleanup) will rewrite.",
                             )
                             .size(12.0)
                             .color(p.muted),
@@ -3045,15 +3039,15 @@ pub(super) fn render_app_exceptions_card(
         p,
         "App exceptions",
         None,
-        Some("Give one app its own AI tone. Applies when AI cleanup is on."),
+        Some("Give one app its own AI tone. Applies to Dictate, Clean & Paste and when in-app AI cleanup is on."),
         false,
         |ui| {
             if !view.settings.cleanup {
                 ui.add(
                     Label::new(
-                        RichText::new("Paused while AI cleanup is off")
+                        RichText::new("Applies to Dictate, Clean & Paste (in-app AI cleanup is off).")
                             .size(12.0)
-                            .color(p.amber),
+                            .color(p.muted),
                     )
                     .wrap(),
                 );
@@ -4100,7 +4094,7 @@ mod tests {
             .map(|(t, _)| t.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(off_joined.contains("Paused while AI cleanup is off"));
+        assert!(off_joined.contains("Applies to Dictate, Clean & Paste (in-app AI cleanup is off)."));
         assert!(!off_joined.contains("AI tone and context level disagree"));
         assert!(
             !off_actions
@@ -4940,7 +4934,7 @@ mod tests {
         assert!(joined_off.contains("Deleted custom recipe"));
         assert!(joined_off.contains("Reset to default"));
         assert!(joined_off.contains("Built-in (edited)"));
-        assert!(joined_off.contains("Paused while AI cleanup is off"));
+        assert!(joined_off.contains("Applies to Dictate, Clean & Paste (in-app AI cleanup is off)."));
         assert!(joined_off.contains("Sample validation error"));
         assert!(!joined_off.contains("Overridden by Auto-Apply recipe"));
 
