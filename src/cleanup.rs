@@ -593,12 +593,7 @@ fn fit_xml_block(
     if avail_chars >= 280 {
         let max_inner = avail_chars.saturating_sub(48);
         let inner = &user_prompt[inner_start..inner_end];
-        let mut clipped: String = inner.chars().take(max_inner).collect();
-        if let Some(nl) = clipped.rfind('\n') {
-            if nl >= max_inner / 2 {
-                clipped.truncate(nl);
-            }
-        }
+        let clipped = crate::project_context::truncate_chars_clean(inner, max_inner);
         let wrapped = wrap_untrusted_xml(tag, clipped.trim_end());
         let mut next_prompt = String::with_capacity(prefix.len() + 1 + wrapped.len() + suffix.len());
         next_prompt.push_str(&prefix);
@@ -693,9 +688,18 @@ fn strip_outer_draft_wrapper(text: &str) -> &str {
 /// `<annotations_to_apply>`, `<resolved_annotations>`, `<project_context>`), and outer echoed `<draft>...</draft>`
 /// wrappers from non-JSON model outputs.
 pub fn sanitize_lab_output(text: &str) -> String {
-    static ECHOED_AUX_BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<\s*(feedback|edit_request|annotations_to_apply|resolved_annotations|project_context|toolbox_context)\s*>.*?<\s*/\s*(feedback|edit_request|annotations_to_apply|resolved_annotations|project_context|toolbox_context)\s*>")
-            .unwrap()
+    static ECHOED_AUX_TAG_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        [
+            "feedback",
+            "edit_request",
+            "annotations_to_apply",
+            "resolved_annotations",
+            "project_context",
+            "toolbox_context",
+        ]
+        .iter()
+        .map(|tag| Regex::new(&format!(r"(?is)<\s*{tag}\s*>.*?<\s*/\s*{tag}\s*>")).unwrap())
+        .collect()
     });
     static LEAKED_AUX_TAGS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)</?\s*(?:feedback|edit_request|annotations_to_apply|resolved_annotations|project_context|toolbox_context)\s*>").unwrap()
@@ -714,13 +718,10 @@ pub fn sanitize_lab_output(text: &str) -> String {
     });
 
     let normalized = strip_think(text).replace("\r\n", "\n").replace('\r', "\n");
-    let without_aux = ECHOED_AUX_BLOCKS.replace_all(&normalized, |caps: &regex::Captures| {
-        if caps[1].eq_ignore_ascii_case(&caps[2]) {
-            String::new()
-        } else {
-            caps[0].to_owned()
-        }
-    });
+    let mut without_aux = normalized;
+    for re in ECHOED_AUX_TAG_REGEXES.iter() {
+        without_aux = re.replace_all(&without_aux, "").into_owned();
+    }
     let without_tags = LEAKED_AUX_TAGS.replace_all(&without_aux, "");
     let mut trimmed = strip_outer_draft_wrapper(&without_tags);
 
@@ -3494,6 +3495,7 @@ fn read_gemini_sse_stream<R: BufRead>(
     }
 }
 
+#[cfg(test)]
 pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &str) {
     let (provider, chosen_local) = if checking {
         (settings.prompt_judge, settings.judge_local_model.as_str())
@@ -3504,6 +3506,48 @@ pub fn prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, &st
     (provider, provider.model_for_settings(local_model, settings))
 }
 
+pub fn builtin_local_prompt_label(settings: &Settings) -> &str {
+    let model_id = settings.local_ai_model_id.trim();
+    if let Some(entry) = crate::local_llm::find_catalog_entry(model_id) {
+        entry.name
+    } else if !model_id.is_empty() {
+        model_id
+    } else {
+        "Built-in AI"
+    }
+}
+
+pub fn resolved_prompt_route(settings: &Settings, checking: bool) -> (PromptProvider, String) {
+    let (provider, chosen_local) = if checking {
+        (settings.prompt_judge, settings.judge_local_model.as_str())
+    } else {
+        (settings.prompt_engine, settings.engine_local_model.as_str())
+    };
+    if provider != PromptProvider::Local {
+        return (
+            provider,
+            provider.model_for_settings(chosen_local, settings).to_owned(),
+        );
+    }
+    let pinned = chosen_local.trim();
+    if !pinned.is_empty() {
+        return (PromptProvider::Local, pinned.to_owned());
+    }
+    let use_builtin = match settings.local_ai_backend {
+        crate::storage::LocalAiBackend::BuiltIn => true,
+        crate::storage::LocalAiBackend::Auto => {
+            crate::local_llm::is_installed(&settings.local_ai_model_id)
+        }
+        crate::storage::LocalAiBackend::Ollama => false,
+    };
+    let model = if use_builtin {
+        builtin_local_prompt_label(settings).to_owned()
+    } else {
+        settings.local_model.clone()
+    };
+    (PromptProvider::Local, model)
+}
+
 fn is_prompt_stage_pinned(settings: &Settings, trimmed_model: &str, json_output: bool) -> bool {
     let engine_pinned = !json_output
         && !settings.engine_local_model.trim().is_empty()
@@ -3511,8 +3555,19 @@ fn is_prompt_stage_pinned(settings: &Settings, trimmed_model: &str, json_output:
     let judge_pinned = json_output
         && !settings.judge_local_model.trim().is_empty()
         && trimmed_model == settings.judge_local_model.trim();
+    let stage_override_empty = if json_output {
+        settings.judge_local_model.trim().is_empty()
+    } else {
+        settings.engine_local_model.trim().is_empty()
+    };
+    let is_builtin_label = settings.local_ai_backend != crate::storage::LocalAiBackend::Ollama
+        && (trimmed_model == settings.local_ai_model_id.trim()
+            || crate::local_llm::find_catalog_entry(&settings.local_ai_model_id)
+                .is_some_and(|e| e.name == trimmed_model)
+            || trimmed_model == "Built-in AI");
     let explicit_other_model = !trimmed_model.is_empty()
-        && trimmed_model != settings.local_model.trim();
+        && trimmed_model != settings.local_model.trim()
+        && !(stage_override_empty && is_builtin_label);
     engine_pinned || judge_pinned || explicit_other_model
 }
 
@@ -5744,6 +5799,30 @@ mod local_tests {
         );
         assert!(escaped_ann.contains("[/annotations_to_apply]"));
         assert!(escaped_ann.contains("[/resolved_annotations]"));
+        assert_eq!(
+            sanitize_lab_output("Goal: Clean output.\n<feedback>\n<edit_request>echoed req</edit_request>"),
+            "Goal: Clean output."
+        );
+    }
+
+    #[test]
+    fn resolved_prompt_route_uses_builtin_ai_even_when_ollama_model_empty() {
+        let s = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::BuiltIn,
+            local_model: String::new(),
+            local_ai_model_id: "qwen2.5-1.5b".into(),
+            ..Settings::default()
+        };
+        let (prov, label) = resolved_prompt_route(&s, false);
+        assert_eq!(prov, PromptProvider::Local);
+        assert!(
+            !label.trim().is_empty() && label != "qwen2.5:7b",
+            "Built-in AI route must return Built-in model label, got: {label}"
+        );
+        assert!(
+            !is_prompt_stage_pinned(&s, &label, false),
+            "Unpinned Built-in AI label must not be misclassified as a pinned Ollama model"
+        );
     }
 
     #[test]

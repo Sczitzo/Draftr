@@ -479,6 +479,13 @@ pub struct FloatingAnnotationState {
     pub needs_focus: bool,
 }
 
+#[derive(Clone, Debug)]
+pub enum LabUndoRecord {
+    DeletedArchived { title: String, draft_json: String },
+    DismissedWorkspaceRetained { text: String, message: String },
+    DismissedAppRetained { text: String, reason: String },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LabUiState {
     pub draft: String,
@@ -506,6 +513,7 @@ pub struct LabUiState {
     pub save_fav_open: bool,
     pub save_fav_name: String,
     pub last_removed_favorite: Option<(usize, Favorite)>,
+    pub last_undo: Option<LabUndoRecord>,
     pub archived: Vec<ArchivedDraftItem>,
     pub selected_archived: String,
     pub show_archived: bool,
@@ -523,6 +531,20 @@ pub struct LabUiState {
     pub project_error: Option<String>,
     pub project_preview: Option<crate::project_context::ProjectContextPreview>,
     pub toolbox_summary: Option<String>,
+    pub toolbox_error: Option<String>,
+}
+
+impl LabUiState {
+    pub fn clear_draft_ephemeral(&mut self, clear_annotations: bool) {
+        self.gaps_signature.clear();
+        self.expanded_annotations.clear();
+        self.floating_annotation = None;
+        self.draft_selection = None;
+        if clear_annotations {
+            self.custom_annotations.clear();
+            self.annotation_draft.clear();
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1073,6 +1095,9 @@ pub enum UiAction {
     LabUndoDeleteFavorite,
     LabRestoreArchived(String),
     LabDeleteArchived(String),
+    LabLoadRetained(usize),
+    LabUndo,
+    LabDismissUndo,
     LabBrowseProjectFolder,
     LabSetProjectFolder(Option<String>),
     LabRefreshProjectFolder,

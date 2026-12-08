@@ -131,11 +131,16 @@ impl Assessment {
             return Some(parsed);
         }
         let mut idx = 0;
-        while idx < trimmed.len() {
+        let mut attempts = 0usize;
+        while idx < trimmed.len() && attempts < 64 {
             let Some(rel) = trimmed[idx..].find('{') else {
                 break;
             };
             let start = idx + rel;
+            if !trimmed[start..].contains('}') {
+                break;
+            }
+            attempts += 1;
             let mut depth = 0usize;
             let mut in_string = false;
             let mut escaped = false;
@@ -482,7 +487,7 @@ pub struct LocalRequest {
     pub stage: StageKind,
     pub system: String,
     pub user_prompt: String,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub text: String,
     pub json_output: bool,
 }
@@ -524,11 +529,7 @@ fn refine_improved(
             || candidate.gaps.len() < previous.gaps.len())
 }
 
-fn sanitize_feedback_line(line: &str) -> String {
-    line.trim().to_owned()
-}
-
-fn format_refine_feedback(score: &Assessment, gaps_override: Option<&[String]>) -> String {
+fn format_refine_feedback(score: &Assessment) -> String {
     let weak: Vec<String> = REQUIRED_CRITERIA
         .iter()
         .filter_map(|&name| {
@@ -536,10 +537,10 @@ fn format_refine_feedback(score: &Assessment, gaps_override: Option<&[String]>) 
             (value <= 3.0).then(|| format!("{name} ({}/5)", fmt_score(value)))
         })
         .collect();
-    let raw_gaps = gaps_override.unwrap_or(&score.gaps);
-    let gaps: Vec<String> = raw_gaps
+    let gaps: Vec<String> = score
+        .gaps
         .iter()
-        .map(|g| sanitize_feedback_line(g))
+        .map(|g| g.trim().to_owned())
         .filter(|g| !g.is_empty())
         .collect();
     let below_five: Vec<String> = if weak.is_empty() && gaps.is_empty() {
@@ -628,7 +629,6 @@ struct DraftPassNotice {
 pub struct Workspace {
     path: PathBuf,
     state: State,
-    version: u64,
     read_only: bool,
     save_error: &'static str,
     saved_sequence: u64,
@@ -669,7 +669,6 @@ impl Workspace {
             path,
             saved_sequence: state.sequence,
             state,
-            version: 0,
             read_only,
             save_error: if read_only {
                 "Draft recovery could not be read. The original file is preserved."
@@ -712,7 +711,6 @@ impl Workspace {
 
     pub fn cancel_local(&mut self, id: u64) {
         let mut proposal_to_retain = None;
-        let mut changed = false;
         if self.local.as_ref().is_some_and(|op| op.id == id) {
             if let Some(mut op) = self.local.take() {
                 if let Some(text) = op.proposal.take() {
@@ -721,20 +719,13 @@ impl Workspace {
                     }
                 }
             }
-            changed = true;
         }
         if let Some(text) = proposal_to_retain {
             self.retain(
                 &text,
                 "Canceled during readiness check; completed rewrite saved in recovery.",
             );
-        } else if changed {
-            self.version += 1;
         }
-    }
-
-    pub fn retain_text(&mut self, text: &str, reason: &str) -> bool {
-        self.retain(text, reason)
     }
 
     /// Starts a Prompt Lab LLM operation when the workspace is idle and matches the editor snapshot.
@@ -742,7 +733,7 @@ impl Workspace {
     /// Expected `args`:
     /// - `"feedback"` | `"rebuild"`: `[context, editor_text]`
     /// - `"draft_pass"`: `[context, editor_text, refine, opt_selected_gaps, opt_note]`
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn begin_local(
         &mut self,
         name: &str,
@@ -753,6 +744,7 @@ impl Workspace {
         self.begin_local_with_context(name, args, model, prompt_target, "", None)
     }
 
+    #[cfg(test)]
     pub fn begin_local_with_context(
         &mut self,
         name: &str,
@@ -937,7 +929,7 @@ impl Workspace {
                         let feedback = format!("Score: {}/10", fmt_score(rev_score.score));
                         let annotations_body = selected_gaps
                             .iter()
-                            .map(|g| format!("- {}", sanitize_feedback_line(g)))
+                            .map(|g| format!("- {}", g.trim()))
                             .collect::<Vec<_>>()
                             .join("\n");
                         if feedback
@@ -957,7 +949,7 @@ impl Workspace {
                         }
                         applied_items.extend(selected_gaps.iter().cloned());
                     } else {
-                        let feedback = format_refine_feedback(rev_score, None);
+                        let feedback = format_refine_feedback(rev_score);
                         if feedback.len().saturating_add(note.len()) > MAX_TEXT_BYTES {
                             return None;
                         }
@@ -968,7 +960,7 @@ impl Workspace {
                             rev_score
                                 .gaps
                                 .iter()
-                                .map(|g| sanitize_feedback_line(g))
+                                .map(|g| g.trim().to_owned())
                                 .filter(|g| !g.is_empty()),
                         );
                     }
@@ -1006,7 +998,7 @@ impl Workspace {
                 } else {
                     let annotations_body = selected_gaps
                         .iter()
-                        .map(|g| format!("- {}", sanitize_feedback_line(g)))
+                        .map(|g| format!("- {}", g.trim()))
                         .collect::<Vec<_>>()
                         .join("\n");
                     if annotations_body.len().saturating_add(note.len()) > MAX_TEXT_BYTES {
@@ -1100,12 +1092,12 @@ impl Workspace {
         });
         self.last_pass = None;
         self.local_error = None;
-        self.version += 1;
         Some(LocalRequest {
             id,
             stage,
             system,
             user_prompt,
+            #[cfg(test)]
             text,
             json_output,
         })
@@ -1116,7 +1108,6 @@ impl Workspace {
             return None;
         }
         let mut op = self.local.take().unwrap();
-        self.version += 1;
         if !op.current(&self.state) {
             return None;
         }
@@ -1328,7 +1319,7 @@ impl Workspace {
                             let resolved_list = op
                                 .applied_items
                                 .iter()
-                                .map(|item| format!("- {}", sanitize_feedback_line(item)))
+                                .map(|item| format!("- {}", item.trim()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             let candidate = format!(
@@ -1378,6 +1369,7 @@ impl Workspace {
                             stage: StageKind::Assess,
                             system,
                             user_prompt,
+                            #[cfg(test)]
                             text,
                             json_output: true,
                         });
@@ -1427,14 +1419,26 @@ impl Workspace {
         None
     }
 
-    fn commit(&mut self, next: State) -> bool {
+    fn commit(&mut self, mut next: State) -> bool {
         if self.read_only {
             return false;
+        }
+        let invalidated_proposal = self
+            .local
+            .as_ref()
+            .filter(|op| !op.current(&next))
+            .and_then(|op| op.proposal.as_deref())
+            .filter(|t| !t.trim().is_empty() && t.trim() != next.active.text().trim())
+            .map(str::to_owned);
+        if let Some(ref text) = invalidated_proposal {
+            next.retain(
+                text,
+                "A finished rewrite was kept in recovery after the draft changed.",
+            );
         }
         let saved = serde_json::to_vec(&next)
             .map_err(io::Error::other)
             .and_then(|bytes| storage::atomic_write(&self.path, &bytes));
-        self.version += 1;
         if saved.is_err() {
             self.save_error = "Draft recovery could not be saved. Try again before closing Draftr.";
             return false;
@@ -1473,7 +1477,6 @@ impl Workspace {
             return true;
         }
         self.state = next;
-        self.version += 1;
         false
     }
 
@@ -1665,7 +1668,6 @@ impl Workspace {
                 next.change_context();
                 if self.read_only {
                     self.state = next;
-                    self.version += 1;
                     json!(true)
                 } else {
                     json!(self.commit(next))
@@ -1737,7 +1739,40 @@ impl Workspace {
                 let row = next.retained.remove(index);
                 if row.id > self.saved_sequence {
                     self.state = next;
-                    self.version += 1;
+                    json!(true)
+                } else {
+                    json!(self.commit(next))
+                }
+            }
+            "load_retained" => {
+                let Some(index) = self
+                    .state
+                    .retained
+                    .iter()
+                    .position(|row| Some(row.id) == number(0))
+                else {
+                    return Some(json!(false));
+                };
+                let mut next = self.state.clone();
+                let row = next.retained.remove(index);
+                let normalized = normalize_line_endings(&row.text);
+                if next.active.text().trim().is_empty() {
+                    if let Some(sel) = next.active.selected {
+                        let rev = &mut next.active.revisions[sel];
+                        rev.text = normalized;
+                        rev.kind = "typed".to_owned();
+                        rev.by = None;
+                        rev.score = None;
+                        rev.stale = false;
+                    } else {
+                        next.active.add_revision(normalized, "typed");
+                    }
+                } else {
+                    next.active.add_revision(normalized, "typed");
+                }
+                next.change_context();
+                if self.read_only {
+                    self.state = next;
                     json!(true)
                 } else {
                     json!(self.commit(next))
@@ -1757,6 +1792,39 @@ impl Workspace {
             }
             _ => return None,
         })
+    }
+
+    pub fn export_archived_draft(&self, id: &str) -> Option<String> {
+        let parsed = id.parse::<u64>().ok()?;
+        let draft = self.state.archived.iter().find(|d| d.id == parsed)?;
+        serde_json::to_string(draft).ok()
+    }
+
+    pub fn restore_exported_archived_draft(&mut self, json_str: &str) -> bool {
+        let Ok(draft) = serde_json::from_str::<Draft>(json_str) else {
+            return false;
+        };
+        if draft.id == 0
+            || draft.composer.len() > MAX_TEXT_BYTES
+            || draft.project_folder.as_ref().is_some_and(|p| p.len() > 4096)
+            || draft.revisions.iter().any(|r| r.text.len() > MAX_TEXT_BYTES)
+            || draft.selected.is_some_and(|i| i >= draft.revisions.len())
+        {
+            return false;
+        }
+        if self.state.archived.iter().any(|d| d.id == draft.id) {
+            return true;
+        }
+        let mut next = self.state.clone();
+        next.sequence = next.sequence.max(draft.id);
+        next.archived.push(draft);
+        next.prune_archived();
+        if self.read_only {
+            self.state = next;
+            true
+        } else {
+            self.commit(next)
+        }
     }
 }
 
@@ -2255,7 +2323,7 @@ mod tests {
         assert_eq!(parsed.score, 9.0);
         assert_eq!(parsed.criteria.len(), 6);
         assert!(parsed.gaps.is_empty());
-        let fb = format_refine_feedback(&parsed, None);
+        let fb = format_refine_feedback(&parsed);
         assert!(fb.contains("Room to strengthen: context (4.5/5)"), "got: {fb}");
 
         // All 5s with no gaps produces empty feedback so Refine omits <feedback>.
@@ -2264,7 +2332,7 @@ mod tests {
             "Checker".into(),
             8,
         ).unwrap();
-        assert!(format_refine_feedback(&perfect, None).is_empty());
+        assert!(format_refine_feedback(&perfect).is_empty());
 
         // Echoed outer <draft> tags and preambles are stripped by cleanup::sanitize_lab_output.
         assert_eq!(cleanup::sanitize_lab_output("<draft>\nClean prompt\n</draft>"), "Clean prompt");
@@ -3443,5 +3511,99 @@ mod tests {
         w.cancel_local(req_both.id);
 
         clean_profile(&path);
+    }
+
+    #[test]
+    fn commit_retains_step2_proposal_when_draft_or_folder_changes() {
+        let path = profile("retain-on-commit");
+        let mut w = Workspace::load(&path);
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!("Initial draft"), json!(ctx0), json!(1)]));
+        assert!(w.call("set_project_folder", &[json!(r"C:\repo\demo")]) == Some(json!(true)));
+
+        // Case 1: Detaching project folder mid-Step 2 retains the finished Step 1 rewrite.
+        let ctx1 = w.context();
+        let req1 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx1), json!("Initial draft"), json!(false)],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        assert!(w.finish_local(req1.id, Ok("Step 1 finished rewrite".into()), "Writer").is_some());
+        assert!(w.call("set_project_folder", &[Value::Null]) == Some(json!(true)));
+        let retained1 = w.call("get_retained", &[]).unwrap();
+        assert!(
+            retained1
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["text"] == "Step 1 finished rewrite"),
+            "detaching project folder mid-Step 2 must retain op.proposal: {retained1}"
+        );
+
+        // Case 2: Dictating into Draft mid-Step 2 retains the finished Step 1 rewrite.
+        let ctx2 = w.context();
+        let req2 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx2), json!("Initial draft"), json!(false)],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        assert!(w.finish_local(req2.id, Ok("Second finished rewrite".into()), "Writer").is_some());
+        assert!(w.accept_dictation("More spoken context", ctx2));
+        let retained2 = w.call("get_retained", &[]).unwrap();
+        assert!(
+            retained2
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["text"] == "Second finished rewrite"),
+            "accept_dictation mid-Step 2 must retain op.proposal: {retained2}"
+        );
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn load_retained_and_archived_export_restore_preserve_revisions() {
+        let path = profile("load-retained-undo");
+        let mut w = Workspace::load(&path);
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!("Draft A"), json!(ctx0), json!(1)]));
+        assert!(w.call("new_draft", &[]) == Some(json!(true)));
+
+        let drafts = w.call("list_drafts", &[]).unwrap();
+        let arch_id = drafts[0]["id"].as_str().unwrap().to_owned();
+        let exported = w
+            .export_archived_draft(&arch_id)
+            .expect("export archived draft");
+        assert!(w.call("delete_draft", &[json!(arch_id), json!("DELETE")]) == Some(json!(true)));
+        assert_eq!(w.call("list_drafts", &[]).unwrap().as_array().unwrap().len(), 0);
+        assert!(w.restore_exported_archived_draft(&exported));
+        assert_eq!(w.call("list_drafts", &[]).unwrap()[0]["text"], "Draft A");
+
+        assert!(w.retain("Recovered rewrite text", "Saved in recovery"));
+        let retained_id = w.call("get_retained", &[]).unwrap()[0]["id"].as_u64().unwrap();
+        assert_eq!(w.call("load_retained", &[json!(retained_id)]), Some(json!(true)));
+        assert_eq!(w.snapshot()["text"], "Recovered rewrite text");
+        assert_eq!(w.call("get_retained", &[]).unwrap().as_array().unwrap().len(), 0);
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn parse_json_candidate_handles_many_unclosed_braces_fast() {
+        let pathological = "{".repeat(10_000);
+        let start = std::time::Instant::now();
+        assert!(Assessment::parse(&pathological, "Checker".into(), 1).is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "parse_json_candidate took {:?}",
+            start.elapsed()
+        );
     }
 }

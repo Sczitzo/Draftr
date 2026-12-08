@@ -2440,7 +2440,7 @@ impl DraftrApp {
             return false;
         }
         if self.workspace.is_read_only() {
-            self.workspace.retain_text(&trimmed, read_only_msg);
+            self.workspace.retain(&trimmed, read_only_msg);
             self.lab_ui.show_recovery = true;
             self.sync_lab_ui();
             self.switch_page(Page::Lab);
@@ -2450,7 +2450,7 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_lab_edits();
         if self.lab_draft_save_error.is_some() {
-            self.workspace.retain_text(&trimmed, save_err_msg);
+            self.workspace.retain(&trimmed, save_err_msg);
             self.lab_ui.show_recovery = true;
             self.sync_lab_ui();
             self.switch_page(Page::Lab);
@@ -2460,7 +2460,7 @@ impl DraftrApp {
         if !self.lab_ui.draft.trim().is_empty()
             && self.workspace.call("new_draft", &[]) != Some(json!(true))
         {
-            self.workspace.retain_text(&trimmed, archive_err_msg);
+            self.workspace.retain(&trimmed, archive_err_msg);
             self.lab_ui.show_recovery = true;
             self.sync_lab_ui();
             self.switch_page(Page::Lab);
@@ -2859,8 +2859,7 @@ impl DraftrApp {
         checking: bool,
         is_step_two: bool,
     ) -> bool {
-        let (provider, model) = cleanup::prompt_route(&settings, checking);
-        let model = model.to_owned();
+        let (provider, model) = cleanup::resolved_prompt_route(&settings, checking);
         let id = request.id;
         let skip_preview_request = self.preview();
         #[cfg(test)]
@@ -2982,7 +2981,7 @@ impl DraftrApp {
         }
         let settings = self.settings.clone();
         let checking = name == "feedback";
-        let (_, model) = cleanup::prompt_route(&settings, checking);
+        let (_, model) = cleanup::resolved_prompt_route(&settings, checking);
         let draft_text = args
             .get(1)
             .and_then(Value::as_str)
@@ -2998,7 +2997,7 @@ impl DraftrApp {
         let Some(request) = self.workspace.begin_local_with_project_context(
             name,
             args,
-            model,
+            &model,
             settings.prompt_target,
             &settings.vocab,
             self.lab_app_context.as_deref(),
@@ -3837,11 +3836,24 @@ impl DraftrApp {
                 }
                 UiAction::DismissRetained(idx) => {
                     if idx < self.retained.len() {
+                        let (text, reason) = self.retained[idx].clone();
                         self.remove_retained_at(idx);
+                        if self.page == Page::Lab || self.lab_ui.show_recovery {
+                            self.lab_ui.last_undo = Some(crate::ui::LabUndoRecord::DismissedAppRetained {
+                                text,
+                                reason,
+                            });
+                        }
                     } else {
                         let ws_idx = idx - self.retained.len();
-                        if let Some((id, _, _)) = self.workspace_retained.get(ws_idx).cloned() {
-                            let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
+                        if let Some((id, text, message)) = self.workspace_retained.get(ws_idx).cloned() {
+                            if self.workspace.call("dismiss_retained", &[json!(id)]) == Some(json!(true)) {
+                                self.lab_ui.last_undo =
+                                    Some(crate::ui::LabUndoRecord::DismissedWorkspaceRetained {
+                                        text,
+                                        message,
+                                    });
+                            }
                             self.sync_lab_ui();
                         }
                     }
@@ -4194,12 +4206,7 @@ impl DraftrApp {
                     self.lab_app_context = None;
                     let _ = self.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
-                    self.lab_ui.gaps_signature.clear();
-                    self.lab_ui.custom_annotations.clear();
-                    self.lab_ui.annotation_draft.clear();
-                    self.lab_ui.expanded_annotations.clear();
-                    self.lab_ui.floating_annotation = None;
-                    self.lab_ui.draft_selection = None;
+                    self.lab_ui.clear_draft_ephemeral(true);
                     self.lab_ui.show_project_popover = false;
                     self.sync_lab_ui();
                 }
@@ -4215,7 +4222,7 @@ impl DraftrApp {
                     let ctx_id = self.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     let settings = self.settings.clone();
-                    let model_name = cleanup::prompt_route(&settings, false).1.to_owned();
+                    let model_name = cleanup::resolved_prompt_route(&settings, false).1;
                     let try_refine = self
                         .lab_ui
                         .assessment
@@ -4298,10 +4305,7 @@ impl DraftrApp {
                     if self.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
                         self.lab_draft_dirty = None;
                         self.lab_draft_save_error = None;
-                        self.lab_ui.gaps_signature.clear();
-                        self.lab_ui.expanded_annotations.clear();
-                        self.lab_ui.floating_annotation = None;
-                        self.lab_ui.draft_selection = None;
+                        self.lab_ui.clear_draft_ephemeral(false);
                     }
                     self.sync_lab_ui();
                 }
@@ -4353,12 +4357,7 @@ impl DraftrApp {
                         self.lab_app_context = None;
                         self.clear_lab_unsaved_guards();
                         self.lab_ui.draft = text.clone();
-                        self.lab_ui.gaps_signature.clear();
-                        self.lab_ui.custom_annotations.clear();
-                        self.lab_ui.annotation_draft.clear();
-                        self.lab_ui.expanded_annotations.clear();
-                        self.lab_ui.floating_annotation = None;
-                        self.lab_ui.draft_selection = None;
+                        self.lab_ui.clear_draft_ephemeral(true);
                         let _ = self.save_lab_text(&text);
                         self.sync_lab_ui();
                         if self.workspace.is_read_only() {
@@ -4414,21 +4413,99 @@ impl DraftrApp {
                     self.lab_app_context = None;
                     if self.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
                         self.clear_lab_unsaved_guards();
-                        self.lab_ui.gaps_signature.clear();
-                        self.lab_ui.custom_annotations.clear();
-                        self.lab_ui.annotation_draft.clear();
-                        self.lab_ui.expanded_annotations.clear();
-                        self.lab_ui.floating_annotation = None;
-                        self.lab_ui.draft_selection = None;
+                        self.lab_ui.clear_draft_ephemeral(true);
                     }
                     self.sync_lab_ui();
                     self.toast("Restored draft");
                 }
                 UiAction::LabDeleteArchived(id) => {
                     self.flush_lab_edits();
-                    let _ = self.workspace.call("delete_draft", &[json!(id), json!("DELETE")]);
+                    let exported = self.workspace.export_archived_draft(&id);
+                    let title = self
+                        .lab_ui
+                        .archived
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.label.clone())
+                        .unwrap_or_else(|| "archived draft".into());
+                    if self.workspace.call("delete_draft", &[json!(id), json!("DELETE")])
+                        == Some(json!(true))
+                    {
+                        if let Some(draft_json) = exported {
+                            self.lab_ui.last_undo =
+                                Some(crate::ui::LabUndoRecord::DeletedArchived { title, draft_json });
+                        }
+                        self.toast("Deleted archived draft");
+                    }
                     self.sync_lab_ui();
-                    self.toast("Deleted archived draft");
+                }
+                UiAction::LabLoadRetained(idx) => {
+                    self.cancel_active_lab_job();
+                    self.flush_lab_edits();
+                    if idx < self.retained.len() {
+                        let (text, _) = self.retained[idx].clone();
+                        if !self.lab_ui.draft.trim().is_empty() && !self.workspace.is_read_only() {
+                            let _ = self.workspace.call("new_draft", &[]);
+                        }
+                        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                        self.lab_app_context = None;
+                        self.clear_lab_unsaved_guards();
+                        self.lab_ui.draft = text.clone();
+                        self.lab_ui.clear_draft_ephemeral(true);
+                        let _ = self.save_lab_text(&text);
+                        self.remove_retained_at(idx);
+                        self.sync_lab_ui();
+                        if self.workspace.is_read_only() {
+                            self.lab_ui.draft = text;
+                        }
+                        self.lab_ui.show_recovery = false;
+                        self.lab_ui.status_note = "Loaded recovery text into draft.".into();
+                        self.lab_ui.status_kind = "applied".into();
+                        self.lab_ui.status_retained = false;
+                    } else {
+                        let ws_idx = idx - self.retained.len();
+                        if let Some((id, _, _)) = self.workspace_retained.get(ws_idx).cloned() {
+                            if self.workspace.call("load_retained", &[json!(id)]) == Some(json!(true)) {
+                                self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                                self.lab_app_context = None;
+                                self.clear_lab_unsaved_guards();
+                                self.lab_ui.clear_draft_ephemeral(true);
+                                self.lab_ui.show_recovery = false;
+                                self.sync_lab_ui();
+                                self.lab_ui.status_note = "Loaded recovery text into draft.".into();
+                                self.lab_ui.status_kind = "applied".into();
+                                self.lab_ui.status_retained = false;
+                            }
+                        }
+                    }
+                }
+                UiAction::LabUndo => {
+                    if let Some(record) = self.lab_ui.last_undo.take() {
+                        match record {
+                            crate::ui::LabUndoRecord::DeletedArchived { draft_json, .. } => {
+                                if self.workspace.restore_exported_archived_draft(&draft_json) {
+                                    self.sync_lab_ui();
+                                    self.toast("Restored archived draft");
+                                }
+                            }
+                            crate::ui::LabUndoRecord::DismissedWorkspaceRetained {
+                                text,
+                                message,
+                            } => {
+                                self.workspace.retain(&text, &message);
+                                self.sync_lab_ui();
+                                self.toast("Restored recovery item");
+                            }
+                            crate::ui::LabUndoRecord::DismissedAppRetained { text, reason } => {
+                                self.retained.push((text, reason));
+                                self.sync_lab_ui();
+                                self.toast("Restored recovery item");
+                            }
+                        }
+                    }
+                }
+                UiAction::LabDismissUndo => {
+                    self.lab_ui.last_undo = None;
                 }
                 UiAction::LabBrowseProjectFolder => {
                     if self.preview() {
@@ -4515,22 +4592,23 @@ impl DraftrApp {
                             self.lab_ui.project_error =
                                 Some("Could not save project folder to this draft.".into());
                         }
-                    } else if self.workspace.call("set_project_folder", &[Value::Null])
-                        == Some(json!(true))
-                    {
-                        self.cancel_lab_job_if_busy();
-                        self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
-                        self.lab_project_index = None;
-                        self.lab_ui.project_folder = None;
-                        self.lab_ui.project_preview = None;
-                        self.lab_ui.project_error = None;
-                        self.lab_ui.project_scanning = false;
-                        self.lab_ui.show_project_context_preview = false;
-                        self.sync_lab_ui();
                     } else {
-                        self.lab_ui.project_error =
-                            Some("Could not detach project folder from this draft.".into());
-                        self.sync_lab_ui();
+                        self.cancel_lab_job_if_busy();
+                        if self.workspace.call("set_project_folder", &[Value::Null]) == Some(json!(true))
+                        {
+                            self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
+                            self.lab_project_index = None;
+                            self.lab_ui.project_folder = None;
+                            self.lab_ui.project_preview = None;
+                            self.lab_ui.project_error = None;
+                            self.lab_ui.project_scanning = false;
+                            self.lab_ui.show_project_context_preview = false;
+                            self.sync_lab_ui();
+                        } else {
+                            self.lab_ui.project_error =
+                                Some("Could not detach project folder from this draft.".into());
+                            self.sync_lab_ui();
+                        }
                     }
                 }
                 UiAction::LabRefreshProjectFolder => {
@@ -7287,6 +7365,7 @@ impl DraftrApp {
                     if target_is_ours
                         && self.settings.destination != Destination::Workspace
                         && self.focused_draftr_field != FocusedDraftrField::LabDraft
+                        && !self.is_lab_draft_dictation_target()
                     {
                         let copied = !self.core.preview
                             && !crate::winput::clipboard_recovery_pending()
@@ -7319,9 +7398,10 @@ impl DraftrApp {
                         }
                         continue;
                     }
+                    self.cancel_lab_job_if_busy();
                     self.flush_lab_edits();
                     if self.workspace.is_read_only() {
-                        self.workspace.retain_text(
+                        self.workspace.retain(
                             &t,
                             "Prompt Lab is read-only. Copy your dictation from recovery.",
                         );
@@ -7332,7 +7412,7 @@ impl DraftrApp {
                             self.lab_app_context = app_label;
                         }
                     } else {
-                        self.workspace.retain_text(
+                        self.workspace.retain(
                             &t,
                             "The active draft changed while dictating. Copy your dictation into the draft you want.",
                         );
@@ -10288,6 +10368,7 @@ impl DraftrApp {
         if self.settings.effective_toolbox() {
             let tb_stats = self.core.toolbox_stats();
             self.settings_ui.toolbox_stats = tb_stats.clone();
+            self.lab_ui.toolbox_error = tb_stats.error.clone();
             self.lab_ui.toolbox_summary = if tb_stats.error.is_none() && tb_stats.chars_count > 0 {
                 Some(if tb_stats.commands_count > 0 {
                     format!("{} cmds", tb_stats.commands_count)
@@ -10300,6 +10381,7 @@ impl DraftrApp {
         } else {
             self.settings_ui.toolbox_stats = crate::toolbox::ToolboxStats::default();
             self.lab_ui.toolbox_summary = None;
+            self.lab_ui.toolbox_error = None;
         }
         self.settings_ui.diagnostics_summary = self.diagnostics_summary_cached().to_owned();
         self.refresh_diagnostics_disk_status();
@@ -10745,6 +10827,16 @@ impl DraftrApp {
         }
     }
 
+    fn is_lab_draft_dictation_target(&self) -> bool {
+        !self.settings.dictation_only
+            && self.page == Page::Lab
+            && self.focused_draftr_field == FocusedDraftrField::None
+            && self.lab_ui.floating_annotation.is_none()
+            && !self.lab_ui.show_models_popover
+            && !self.lab_ui.show_project_popover
+            && !self.lab_ui.save_fav_open
+    }
+
     fn update_focused_draftr_field(&mut self, ctx: &egui::Context) {
         if self.snap.phase != Phase::Idle {
             return;
@@ -10764,6 +10856,7 @@ impl DraftrApp {
                 crate::engine::InAppDictationKind::HomeSandbox
             } else if (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
                 || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some())
+                || self.is_lab_draft_dictation_target()
             {
                 crate::engine::InAppDictationKind::OtherInApp
             } else {
@@ -10808,6 +10901,7 @@ impl DraftrApp {
         } else if next != FocusedDraftrField::None
             || (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
             || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some())
+            || (self.is_lab_draft_dictation_target() && !ctx.wants_keyboard_input())
         {
             crate::engine::InAppDictationKind::OtherInApp
         } else {
@@ -14920,6 +15014,60 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn unfocused_lab_dictation_routes_to_draft_and_detach_preserves_step2() {
+        let path = test_profile("unfocused-lab-dictate");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.page = super::Page::Lab;
+        app.settings.destination = crate::storage::Destination::LastApp;
+        app.focused_draftr_field = super::FocusedDraftrField::None;
+
+        // With Page::Lab open and no blocking popover, unfocused window keeps OtherInApp target.
+        let _ = ctx.run(eframe::egui::RawInput { focused: true, ..Default::default() }, |ctx| {
+            app.update_focused_draftr_field(ctx);
+        });
+        assert!(
+            app.is_lab_draft_dictation_target(),
+            "unfocused Page::Lab should route hotkey dictation straight into Draft"
+        );
+
+        let matching = (app.workspace.context(), app.draft_change_stamp);
+        app.core.emit(UiEvent::ToWorkspace {
+            text: "Write a release checklist".into(),
+            draft: Some(matching),
+            app_label: None,
+            target_is_ours: true,
+        });
+        app.drain_events();
+        assert_eq!(app.lab_ui.draft, "Write a release checklist");
+
+        // Detaching a project folder cancels busy Step 2 job and retains its rewrite.
+        let repo_dir = test_profile("unfocused-lab-repo");
+        assert!(app.workspace.call("set_project_folder", &[json!(repo_dir.to_string_lossy().to_string())]) == Some(json!(true)));
+        let ctx1 = app.workspace.context();
+        let req = app
+            .workspace
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx1), json!("Write a release checklist"), json!(false)],
+                "Writer",
+                crate::storage::PromptTarget::Auto,
+            )
+            .unwrap();
+        assert!(app.workspace.finish_local(req.id, Ok("Step 1 finished".into()), "Writer").is_some());
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::LabSetProjectFolder(None)]);
+        assert!(
+            app.workspace_retained
+                .iter()
+                .any(|(_, txt, _)| txt == "Step 1 finished"),
+            "detaching folder must retain Step 2 rewrite"
+        );
+
+        remove_test_profile(&repo_dir);
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn missed_delivery_outcome_filter_and_snippet_in_place_rename() {
         assert!(super::is_missed_delivery_outcome("Open Draftr to recover text"));
         assert!(super::is_missed_delivery_outcome("Check the original app first"));
@@ -17878,7 +18026,7 @@ mod close_policy_tests {
             UiAction::LabNewDraft,
             UiAction::LabDraftChanged("Active fixture".into()),
         ]);
-        assert!(app.workspace.retain_text("Recovered fixture", "Test fixture"));
+        assert!(app.workspace.retain("Recovered fixture", "Test fixture"));
         assert!(app.lab_draft_dirty.is_some());
         app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
         assert!(app.lab_draft_dirty.is_none(), "navigation flushes the existing pending Lab edit");
