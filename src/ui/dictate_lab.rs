@@ -3681,14 +3681,20 @@ fn resolved_local_stage_summary(
     if !pinned.is_empty() {
         return (pinned.to_owned(), false, !view.ollama_available);
     }
-    if let Some(entry) =
-        crate::local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
-            .filter(|_| view.local_llm_status.runtime_installed)
+    if let Some(entry) = crate::local_llm::selected_builtin_model_entry(
+        view.settings,
+        view.installed_local_llm_ids,
+    )
+    .filter(|_| view.local_llm_status.runtime_installed)
     {
         return (format!("Built-in · {}", entry.name), true, false);
     }
     if view.settings.local_ai_backend == crate::storage::LocalAiBackend::BuiltIn {
-        return ("Built-in AI".to_owned(), true, false);
+        return (
+            crate::cleanup::builtin_local_prompt_label(view.settings).to_owned(),
+            true,
+            false,
+        );
     }
     (
         view.settings.local_model.clone(),
@@ -3970,9 +3976,13 @@ fn render_model_role_block(
     let (display_local, using_builtin, raw_ollama_offline) =
         resolved_local_stage_summary(view, local_model);
     let ollama_offline = provider == PromptProvider::Local && !using_builtin && raw_ollama_offline;
-    let builtin_missing = provider == PromptProvider::Local
-        && using_builtin
-        && !view.local_llm_status.runtime_installed;
+    let builtin_ready = view.local_llm_status.runtime_installed
+        && crate::local_llm::selected_builtin_model_entry(
+            view.settings,
+            view.installed_local_llm_ids,
+        )
+        .is_some();
+    let builtin_missing = provider == PromptProvider::Local && using_builtin && !builtin_ready;
     ui.horizontal_wrapped(|ui| {
         ui.set_min_height(20.0);
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -12793,6 +12803,64 @@ mod tests {
                 .iter()
                 .any(|(t, _)| t.contains("Qwen 2.5 1.5B") || t.contains("Built-in")),
             "expected Built-in AI model name in header/popover: {texts:?}"
+        );
+
+        // If Auto selects missing local_ai_model_id while a different GGUF is downloaded,
+        // resolved_local_stage_summary must reflect the Ollama fallback rather than a sibling GGUF.
+        let mut auto_settings = crate::storage::Settings::default();
+        auto_settings.local_ai_backend = crate::storage::LocalAiBackend::Auto;
+        auto_settings.local_ai_model_id = "qwen2.5-3b".into();
+        auto_settings.local_model = "qwen2.5:7b".into();
+        let auto_view = UiView {
+            settings: &auto_settings,
+            ollama_available: false,
+            installed_local_llm_ids: &installed_ids,
+            local_llm_status: &local_llm_status,
+            ..view
+        };
+        let (lbl, is_builtin, offline) = resolved_local_stage_summary(&auto_view, "");
+        assert!(!is_builtin && offline && lbl == "qwen2.5:7b");
+
+        // Under BuiltIn when runtime exists but selected GGUF is missing, Check Settings badge must show.
+        let mut missing_gguf = crate::storage::Settings::default();
+        missing_gguf.local_ai_backend = crate::storage::LocalAiBackend::BuiltIn;
+        missing_gguf.local_ai_model_id = "qwen2.5-3b".into();
+        let mut missing_state = LabUiState {
+            show_models_popover: true,
+            ..Default::default()
+        };
+        let mut missing_actions = Vec::new();
+        let missing_view = UiView {
+            settings: &missing_gguf,
+            installed_local_llm_ids: &installed_ids,
+            local_llm_status: &local_llm_status,
+            ..view
+        };
+        let out_missing = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(
+                        ui,
+                        &p,
+                        &missing_view,
+                        &mut missing_state,
+                        false,
+                        &mut missing_actions,
+                    );
+                });
+            },
+        );
+        let mut missing_texts = Vec::new();
+        for clipped in &out_missing.shapes {
+            collect_text_rects(&clipped.shape, &mut missing_texts);
+        }
+        assert!(
+            missing_texts.iter().any(|(t, _)| t == "Check Settings"),
+            "missing selected GGUF under BuiltIn must surface Check Settings: {missing_texts:?}"
         );
     }
 }

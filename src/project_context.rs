@@ -117,14 +117,11 @@ pub fn normalize_display_path(path: &Path) -> String {
     }
 }
 
-/// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\\?\UNC\...`)
-/// and raw device paths (`\\.\...`) so local-only scanners never trigger SMB probes or hangs.
+/// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\/...`, `/\...`,
+/// `\\?\UNC\...`) and raw device paths (`\\.\...`) so local-only scanners never trigger SMB probes.
 pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
-    let t = raw.trim();
-    if t.starts_with("//") {
-        return true;
-    }
-    if let Some(rest) = t.strip_prefix(r"\\") {
+    let norm = raw.trim().replace('/', "\\");
+    if let Some(rest) = norm.strip_prefix(r"\\") {
         if let Some(after_q) = rest.strip_prefix(r"?\") {
             if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
                 return true;
@@ -1408,6 +1405,9 @@ mod tests {
             );
         }
         assert!(!is_disallowed_network_or_device_path(r"G:\Apps\Listen"));
+        assert!(is_disallowed_network_or_device_path(r"\/server\share"));
+        assert!(is_disallowed_network_or_device_path(r"/\server/share"));
+        assert!(is_disallowed_network_or_device_path(r"//?\UNC\server\share"));
     }
 
     #[test]

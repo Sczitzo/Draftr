@@ -197,8 +197,8 @@ fn insert_trigger(
 impl ToolboxIndex {
     pub fn load_from_path(path: &Path) -> Self {
         let raw_str = path.to_string_lossy();
-        if raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
-            return error_index("Network paths are not supported for Toolbox files.");
+        if project_context::is_disallowed_network_or_device_path(&raw_str) {
+            return error_index("Network or device paths are not supported for Toolbox files.");
         }
         let Ok(meta) = fs::symlink_metadata(path) else {
             return error_index("Toolbox file could not be found.");
@@ -220,8 +220,8 @@ impl ToolboxIndex {
             return error_index("Could not open toolbox file.");
         };
         let canon_display = project_context::normalize_display_path(&canon);
-        if canon_display.starts_with(r"\\") || canon_display.starts_with("//") {
-            return error_index("Network paths are not supported for Toolbox files.");
+        if project_context::is_disallowed_network_or_device_path(&canon_display) {
+            return error_index("Network or device paths are not supported for Toolbox files.");
         }
         let canon_name = canon
             .file_name()

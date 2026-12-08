@@ -4443,28 +4443,45 @@ impl DraftrApp {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
                     if idx < self.retained.len() {
-                        let (text, _) = self.retained[idx].clone();
-                        if !self.lab_ui.draft.trim().is_empty() && !self.workspace.is_read_only() {
-                            let _ = self.workspace.call("new_draft", &[]);
-                        }
-                        self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                        self.lab_app_context = None;
-                        self.clear_lab_unsaved_guards();
-                        self.lab_ui.draft = text.clone();
-                        self.lab_ui.clear_draft_ephemeral(true);
-                        let _ = self.save_lab_text(&text);
-                        self.remove_retained_at(idx);
-                        self.sync_lab_ui();
                         if self.workspace.is_read_only() {
-                            self.lab_ui.draft = text;
+                            let cur_draft = self.lab_ui.draft.clone();
+                            let msg = self.lab_save_failure_message(&cur_draft);
+                            self.sync_lab_ui();
+                            self.lab_ui.error = Some(msg);
+                        } else if self.lab_draft_save_error.is_some()
+                            || (!self.lab_ui.draft.trim().is_empty()
+                                && self.workspace.call("new_draft", &[]) != Some(json!(true)))
+                        {
+                            self.sync_lab_ui();
+                            self.lab_ui.error = Some(
+                                "Could not archive the current draft before loading recovery."
+                                    .into(),
+                            );
+                        } else {
+                            let (text, _) = self.retained[idx].clone();
+                            if self.save_lab_text(&text) {
+                                self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                                self.lab_app_context = None;
+                                self.clear_lab_unsaved_guards();
+                                self.lab_ui.draft = text;
+                                self.lab_ui.clear_draft_ephemeral(true);
+                                self.remove_retained_at(idx);
+                                self.sync_lab_ui();
+                                self.lab_ui.show_recovery = false;
+                                self.lab_ui.status_note = "Loaded recovery text into draft.".into();
+                                self.lab_ui.status_kind = "applied".into();
+                                self.lab_ui.status_retained = false;
+                            } else {
+                                let save_err = self.lab_ui.error.clone();
+                                self.sync_lab_ui();
+                                if self.lab_ui.error.is_none() {
+                                    self.lab_ui.error = save_err;
+                                }
+                            }
                         }
-                        self.lab_ui.show_recovery = false;
-                        self.lab_ui.status_note = "Loaded recovery text into draft.".into();
-                        self.lab_ui.status_kind = "applied".into();
-                        self.lab_ui.status_retained = false;
                     } else {
                         let ws_idx = idx - self.retained.len();
-                        if let Some((id, _, _)) = self.workspace_retained.get(ws_idx).cloned() {
+                        if let Some((id, ws_text, _)) = self.workspace_retained.get(ws_idx).cloned() {
                             if self.workspace.call("load_retained", &[json!(id)]) == Some(json!(true)) {
                                 self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                                 self.lab_app_context = None;
@@ -4475,6 +4492,10 @@ impl DraftrApp {
                                 self.lab_ui.status_note = "Loaded recovery text into draft.".into();
                                 self.lab_ui.status_kind = "applied".into();
                                 self.lab_ui.status_retained = false;
+                            } else {
+                                let msg = self.lab_save_failure_message(&ws_text);
+                                self.sync_lab_ui();
+                                self.lab_ui.error = Some(msg);
                             }
                         }
                     }
@@ -14303,6 +14324,20 @@ mod close_policy_tests {
             ro_app.handle_actions(&ctx, vec![action]);
             assert_eq!(ro_app.lab_ui.error.as_deref(), Some(expected_ro));
         }
+        ro_app
+            .retained
+            .push(("Recoverable prompt".into(), "test".into()));
+        ro_app.lab_ui.error = None;
+        ro_app.handle_actions(&ctx, vec![crate::ui::UiAction::LabLoadRetained(0)]);
+        assert_eq!(
+            ro_app.retained.len(),
+            1,
+            "failed recovery load in read-only workspace must preserve retained item"
+        );
+        assert_eq!(
+            ro_app.lab_ui.error.as_deref(),
+            Some("Prompt Lab is read-only; edits stay in this session until recovery is resolved.")
+        );
 
         remove_test_profile(&ro_path);
     }

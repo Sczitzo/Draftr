@@ -130,7 +130,6 @@ pub(crate) fn active_builtin_model_entry(
 
 /// Strictly resolves ONLY the selected Built-in Local AI catalog entry when it is installed,
 /// never silently switching to another installed catalog model.
-#[cfg(test)]
 pub(crate) fn selected_builtin_model_entry(
     settings: &crate::storage::Settings,
     installed_ids: &std::collections::HashSet<String>,

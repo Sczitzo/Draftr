@@ -1071,6 +1071,7 @@ impl Workspace {
             }
             _ => return None,
         };
+        #[cfg(test)]
         let text = text.to_owned();
         let id = self.state.next_id();
         self.local = Some(LocalOperation {
