@@ -11,6 +11,9 @@ pub enum HighlightVisual {
     InsightsDrillDown,
     VocabTriage,
     StorageAndContrast,
+    PromptLabFooterAndAi,
+    PromptLabVoiceAndRecovery,
+    PromptLabFocusAndSafety,
 }
 
 #[allow(dead_code)]
@@ -22,6 +25,7 @@ pub enum HighlightTarget {
     SettingsAppearance,
     SettingsGeneral,
     SettingsVoiceAi,
+    PromptLab,
 }
 
 #[allow(dead_code)]
@@ -500,20 +504,41 @@ pub fn current() -> &'static ReleaseEntry {
 }
 
 #[allow(dead_code)]
+pub fn has_release_walkthrough(version: &str) -> bool {
+    let clean = version.trim().trim_start_matches('v');
+    matches!(clean, "1.14.3")
+}
+
+#[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.14.3" | "1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
+        ("1.14.3", 0) => HighlightSpotlight {
+            visual: HighlightVisual::PromptLabFooterAndAi,
+            cta_label: "Open Prompt Lab",
+            target: HighlightTarget::PromptLab,
+        },
+        ("1.14.3", 1) => HighlightSpotlight {
+            visual: HighlightVisual::PromptLabVoiceAndRecovery,
+            cta_label: "Open Prompt Lab",
+            target: HighlightTarget::PromptLab,
+        },
+        ("1.14.3", 2) => HighlightSpotlight {
+            visual: HighlightVisual::PromptLabFocusAndSafety,
+            cta_label: "Open Prompt Lab",
+            target: HighlightTarget::PromptLab,
+        },
+        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::Generic,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsGeneral,
         },
-        ("1.14.3" | "1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
+        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.14.3" | "1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
+        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Voice & AI",
             target: HighlightTarget::SettingsVoiceAi,
@@ -606,5 +631,37 @@ mod tests {
         // Explicit --after-update relaunch always shows What's New.
         assert!(should_show_whats_new(false, true, "1.6.0", "1.6.0"));
         assert!(should_show_whats_new(true, true, "", "1.6.0"));
+    }
+
+    #[test]
+    fn current_version_has_custom_visuals_and_walkthrough() {
+        let cur = current();
+        for (idx, item) in cur.highlights.iter().enumerate() {
+            let sp = spotlight_for(cur.version, idx);
+            assert_ne!(
+                sp.visual,
+                HighlightVisual::Generic,
+                "slide {idx} ({}) for v{} must use a bespoke animated visual",
+                item.title,
+                cur.version
+            );
+            assert_ne!(
+                sp.target,
+                HighlightTarget::None,
+                "slide {idx} ({}) for v{} must link to a real app target",
+                item.title,
+                cur.version
+            );
+            assert!(
+                !sp.cta_label.trim().is_empty(),
+                "slide {idx} for v{} must set a non-empty cta_label",
+                cur.version
+            );
+        }
+        assert!(
+            has_release_walkthrough(cur.version),
+            "v{} must ship an interactive release walkthrough",
+            cur.version
+        );
     }
 }

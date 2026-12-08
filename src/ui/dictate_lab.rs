@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
 pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
+pub const LAB_SAMPLE_PROMPT: &str = "Summarize the key decisions, blockers, and next owners from today's standup into 3 crisp bullets.";
 pub const LAB_ANNOTATION_DRAFT_ID: &str = "lab_annotation_draft";
 pub const LAB_FLOATING_ANNOTATION_ID: &str = "lab_floating_annotation_note";
 pub const LAB_PROJECT_PATH_ID: &str = "lab_project_path_input";
@@ -3551,6 +3552,9 @@ fn render_lab_cta_row(
             more_resp = more_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("More draft actions");
+            if let Some(reg) = tour_registry {
+                reg.track("lab.more", &more_resp);
+            }
             if more_resp.clicked() {
                 state.show_more_menu = !state.show_more_menu;
             }
@@ -3746,6 +3750,7 @@ fn render_lab_header_controls_rtl(
             actions.push(UiAction::LabNewDraft);
         }
         let toggle = models_dropdown_btn(ui, p, &models_btn_label, state.show_models_popover);
+        view.tour_registry.track("lab.models", &toggle);
         if toggle
             .on_hover_text(format!(
                 "{models_btn_label}\nClick to change Prompt Lab target and models"
@@ -3770,7 +3775,7 @@ fn render_lab_combined_utility_row(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        render_lab_project_add_and_toolbox(ui, p, state, actions, None);
+        render_lab_project_add_and_toolbox(ui, p, state, actions, None, Some(view.tour_registry));
         render_lab_header_controls_rtl(ui, p, view, state, busy, actions);
     });
 }
@@ -4436,6 +4441,7 @@ fn render_lab_project_add_and_toolbox(
     state: &mut LabUiState,
     actions: &mut Vec<UiAction>,
     hint: Option<&str>,
+    tour_registry: Option<&TourRegistry>,
 ) {
     let pill_resp = project_pill_button(
         ui,
@@ -4447,6 +4453,9 @@ fn render_lab_project_add_and_toolbox(
     .on_hover_text(
         "Point Prompt Lab at a local project folder for file paths, stack, and commands",
     );
+    if let Some(reg) = tour_registry {
+        reg.track("lab.project", &pill_resp);
+    }
     if pill_resp.clicked() {
         state.show_project_popover = !state.show_project_popover;
         if state.show_project_popover {
@@ -4487,6 +4496,7 @@ fn render_lab_project_strip(
                 .on_hover_text(format!(
                     "{folder_path}\nClick to inspect, switch, or preview project context"
                 ));
+            view.tour_registry.track("lab.project", &pill_resp);
             if pill_resp.clicked() {
                 state.show_project_popover = !state.show_project_popover;
                 if state.show_project_popover {
@@ -4569,7 +4579,14 @@ fn render_lab_project_strip(
                     "Ground prompts in a repo's files, stack, and commands"
                 },
             );
-            render_lab_project_add_and_toolbox(ui, p, state, actions, hint);
+            render_lab_project_add_and_toolbox(
+                ui,
+                p,
+                state,
+                actions,
+                hint,
+                Some(view.tour_registry),
+            );
         }
     });
 }
@@ -6538,7 +6555,7 @@ fn render_annotations_margin(
                 if !has_draft && !busy {
                     ui.add_space(6.0);
                     if widgets::secondary_btn(ui, p, "Try a sample prompt", true).clicked() {
-                        state.draft = "Summarize the key decisions, blockers, and next owners from today's standup into 3 crisp bullets.".to_owned();
+                        state.draft = LAB_SAMPLE_PROMPT.to_owned();
                         actions.push(UiAction::LabDraftChanged(state.draft.clone()));
                         ui.ctx()
                             .memory_mut(|m| m.request_focus(egui::Id::new(LAB_DRAFT_ID)));
@@ -10440,21 +10457,29 @@ mod tests {
             }
         }
 
-        // Prompt Lab anchors (inline Desk + Compact pinned footer)
-        for pinned in [false, true] {
+        // Prompt Lab anchors (Desk inline, Sidebar pinned footer, Compact pinned footer)
+        for (pinned, width, with_sidebar) in [
+            (false, 960.0_f32, false),
+            (true, 920.0_f32, true),
+            (true, 480.0_f32, false),
+        ] {
             registry.begin_frame();
             let mut lab_state = LabUiState {
                 draft: "Draft a crisp release checklist.".into(),
                 ..Default::default()
             };
             let mut actions = Vec::new();
-            let width = if pinned { 480.0 } else { 960.0 };
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
                     ..Default::default()
                 },
                 |ctx| {
+                    if with_sidebar {
+                        egui::SidePanel::left("test_lab_sidebar")
+                            .exact_width(216.0)
+                            .show(ctx, |_ui| {});
+                    }
                     if pinned {
                         egui::TopBottomPanel::bottom("test_lab_footer").show(ctx, |ui| {
                             render_lab_compact_footer(ui, &p, &view, &mut lab_state, &mut actions);
@@ -10472,10 +10497,10 @@ mod tests {
                     });
                 },
             );
-            for id in ["lab.draft", "lab.editor", "lab.engineer"] {
+            for id in ["lab.models", "lab.project", "lab.draft", "lab.editor", "lab.engineer", "lab.more"] {
                 assert!(
                     registry.rect_of(id).is_some(),
-                    "Prompt Lab pinned={pinned}: expected TourRegistry anchor '{id}'"
+                    "Prompt Lab pinned={pinned} width={width} sidebar={with_sidebar}: expected TourRegistry anchor '{id}'"
                 );
             }
         }

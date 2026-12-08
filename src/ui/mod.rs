@@ -1027,6 +1027,7 @@ pub enum UiAction {
     TourSkip,
     TourFinish,
     TourSpotlight(String),
+    TourLoadLabSample,
     DismissInfoBanner(String),
     RestoreAllInfoBanners,
     ChecklistComplete(String),
@@ -1418,6 +1419,7 @@ pub enum UiAction {
     DismissAppUpdate(String),
     SetAutoCheckUpdates(bool),
     OpenWhatsNew,
+    WhatsNewStartWalkthrough,
     OpenReleaseNotesUrl(String),
 
     // Local AI, Privacy & Integrations Settings

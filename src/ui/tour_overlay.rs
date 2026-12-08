@@ -15,7 +15,8 @@ use eframe::egui::{
 
 const CALLOUT_MAX_W: f32 = 340.0;
 const CALLOUT_MIN_W: f32 = 240.0;
-const CALLOUT_EST_H: f32 = 168.0;
+const CALLOUT_EST_H: f32 = 215.0;
+const CALLOUT_WITH_SAMPLE_EST_H: f32 = 255.0;
 const VIEWPORT_PAD: f32 = 12.0;
 const CUTOUT_GAP: f32 = 12.0;
 
@@ -99,6 +100,7 @@ pub fn render_tour_overlay(
     tour_state: &TourState,
     registry: &TourRegistry,
     animated: bool,
+    can_load_lab_sample: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let Some(card) = tour_state.active_card() else {
@@ -152,10 +154,28 @@ pub fn render_tour_overlay(
     }
 
     // Floating callout card in Foreground order above the scrim.
+    let show_sample_btn = card.sample_action
+        == Some(crate::tour::TourSampleAction::LoadLabSamplePrompt)
+        && can_load_lab_sample;
     let card_w = (screen.width() - VIEWPORT_PAD * 2.0).clamp(CALLOUT_MIN_W, CALLOUT_MAX_W);
-    let callout_pos = compute_callout_pos(screen, target_rect, vec2(card_w, CALLOUT_EST_H));
+    let height_key = Id::new((
+        "draftr_tour_callout_h",
+        card.target_id.as_str(),
+        show_sample_btn,
+        card_w.round() as i32,
+    ));
+    let fallback_h = if show_sample_btn {
+        CALLOUT_WITH_SAMPLE_EST_H
+    } else {
+        CALLOUT_EST_H
+    };
+    let est_h = ctx
+        .data(|d| d.get_temp::<f32>(height_key))
+        .unwrap_or(fallback_h)
+        .max(120.0);
+    let callout_pos = compute_callout_pos(screen, target_rect, vec2(card_w, est_h));
 
-    egui::Area::new(Id::new("draftr-tour-callout"))
+    let area_resp = egui::Area::new(Id::new("draftr-tour-callout"))
         .order(Order::Foreground)
         .fixed_pos(callout_pos)
         .constrain(true)
@@ -175,25 +195,40 @@ pub fn render_tour_overlay(
                     ui.set_width(card_w - 32.0);
                     // Header row: step counter pill + Painter close button
                     ui.horizontal(|ui| {
-                        let badge_text = if card.is_ad_hoc {
-                            "Spotlight".to_owned()
-                        } else {
-                            format!("Step {} of {}", card.step_num, card.total_steps)
-                        };
+                        let badge_fill = blend(
+                            p.tour_callout_fill(),
+                            p.accent,
+                            if p.dark { 0.20 } else { 0.14 },
+                        );
                         Frame::default()
-                            .fill(blend(p.tour_callout_fill(), p.accent, if p.dark { 0.20 } else { 0.14 }))
+                            .fill(badge_fill)
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(badge_text)
+                                    RichText::new(&card.badge_label)
                                         .size(11.5)
                                         .strong()
-                                        .color(p.fg),
+                                        .color(Palette::ensure_text_aa(p.fg, badge_fill, p.fg)),
                                 );
                             });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (x_r, x_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            x_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    "Close tour",
+                                )
+                            });
+                            if x_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    x_r.expand(2.0),
+                                    CornerRadius::same(5),
+                                    Stroke::new(2.0_f32, p.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
                             widgets::draw_close_x(
                                 ui.painter(),
                                 x_r,
@@ -213,6 +248,15 @@ pub fn render_tour_overlay(
                     ui.label(RichText::new(&card.title).size(15.5).strong().color(p.fg));
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new(&card.body).size(13.0).color(p.muted)).wrap());
+                    if show_sample_btn {
+                        ui.add_space(8.0);
+                        if widgets::secondary_btn(ui, p, "Load sample prompt", true)
+                            .on_hover_text("Load an example prompt into your empty Draft so you can test Engineer or Check")
+                            .clicked()
+                        {
+                            actions.push(UiAction::TourLoadLabSample);
+                        }
+                    }
                     ui.add_space(12.0);
 
                     // Footer buttons: Skip on left; Back + Next/Done on right.
@@ -239,6 +283,17 @@ pub fn render_tour_overlay(
                     });
                 });
         });
+    let measured_h = area_resp.response.rect.height();
+    if measured_h.is_finite() && measured_h > 40.0 {
+        let prev_h = ctx.data(|d| d.get_temp::<f32>(height_key));
+        ctx.data_mut(|d| {
+            d.insert_temp(height_key, measured_h);
+            d.insert_temp(Id::new("draftr-tour-callout-rect"), area_resp.response.rect);
+        });
+        if prev_h.is_none_or(|old| (old - measured_h).abs() > 1.0) {
+            ctx.request_repaint();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -297,9 +352,39 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                render_tour_overlay(ctx, &p, &tour, &reg, false, &mut actions);
+                render_tour_overlay(ctx, &p, &tour, &reg, false, true, &mut actions);
             },
         );
         assert!(!out.shapes.is_empty(), "active tour overlay must paint scrim and callout shapes");
+
+        // Release tour renders custom badge label, optional Load sample prompt button, and
+        // positions its callout strictly above pinned footer buttons without overlapping them.
+        let mut r_tour = TourState::default();
+        let _ = r_tour.start_release_tour("1.14.3").unwrap();
+        let _ = r_tour.next().unwrap();
+        let _ = r_tour.next().unwrap(); // lab.engineer
+        let eng_rect = Rect::from_min_size(pos2(24.0, 660.0), vec2(96.0, 32.0));
+        let r_reg = TourRegistry::new();
+        r_reg.register("lab.engineer", eng_rect);
+        let mut r_actions = Vec::new();
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    render_tour_overlay(ctx, &p, &r_tour, &r_reg, false, true, &mut r_actions);
+                },
+            );
+        }
+        let callout_r = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("draftr-tour-callout-rect")))
+            .expect("callout rect recorded");
+        assert!(
+            callout_r.bottom() <= eng_rect.expand(4.0).top(),
+            "callout {callout_r:?} must stay above spotlighted Engineer cutout {:?}",
+            eng_rect.expand(4.0)
+        );
     }
 }

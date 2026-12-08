@@ -5522,6 +5522,15 @@ impl DraftrApp {
                     self.whats_new_slide = 0;
                     self.show_whats_new = true;
                 }
+                UiAction::WhatsNewStartWalkthrough => {
+                    self.dismiss_whats_new();
+                    if !self.settings.dictation_only {
+                        let ver = crate::release_notes::current().version;
+                        if let Some(nav) = self.tour_state.start_release_tour(ver) {
+                            self.apply_tour_nav(nav);
+                        }
+                    }
+                }
                 UiAction::OpenReleaseNotesUrl(ver) => {
                     if self.preview() {
                         self.toast("Sample mode skips opening external links.");
@@ -5667,6 +5676,28 @@ impl DraftrApp {
                     if !self.settings.dictation_only {
                         let nav = self.tour_state.spotlight_target(&target);
                         self.apply_tour_nav(nav);
+                    }
+                }
+                UiAction::TourLoadLabSample => {
+                    if !self.settings.dictation_only {
+                        if !self.lab_ui.draft.trim().is_empty() {
+                            self.toast("Keeping your current draft");
+                        } else if self.workspace.is_read_only() {
+                            let cur = self.lab_ui.draft.clone();
+                            let msg = self.lab_save_failure_message(&cur);
+                            self.lab_ui.error = Some(msg);
+                        } else {
+                            let sample = ui::dictate_lab::LAB_SAMPLE_PROMPT.to_owned();
+                            self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
+                            self.lab_app_context = None;
+                            self.clear_lab_unsaved_guards();
+                            if self.save_lab_text(&sample) {
+                                self.lab_ui.draft = sample;
+                                self.lab_ui.clear_draft_ephemeral(true);
+                                self.sync_lab_ui();
+                                self.toast("Loaded sample prompt — try Engineer or Check");
+                            }
+                        }
                     }
                 }
                 UiAction::DismissInfoBanner(id) => {
@@ -9189,7 +9220,7 @@ impl DraftrApp {
 
         match visual {
             HighlightVisual::InsightsDrillDown => {
-                let (b_fill, b_fg, b_stroke) = ui::widgets::badge_colors(p, Some(p.green), false);
+                let (b_fg, b_fill, b_stroke) = ui::widgets::badge_colors(p, Some(p.green), false);
                 let b_font = FontId::new(10.0, semibold.clone());
                 let b_galley = ui.fonts(|f| f.layout_no_wrap("+28%".into(), b_font.clone(), b_fg));
                 let badge_w = (b_galley.size().x + 14.0).max(40.0);
@@ -9260,10 +9291,10 @@ impl DraftrApp {
                 painter.circle_stroke(cur_pt, press_r, Stroke::new(1.5_f32, p.fg));
 
                 // Animated History jump pill (AA contrast in both active and resting states)
-                let (p_fill, p_fg, p_stroke) = if clicked_phase {
+                let (p_fg, p_fill, p_stroke) = if clicked_phase {
                     ui::widgets::badge_colors(p, Some(p.green), false)
                 } else {
-                    (p.surface2, p.muted, Stroke::new(1.0_f32, p.line))
+                    (p.muted, p.surface2, Stroke::new(1.0_f32, p.line))
                 };
                 let pill_font = FontId::new(10.8, semibold);
                 let full_pill = "-> Opens History for that day";
@@ -9293,7 +9324,7 @@ impl DraftrApp {
                 let counter_w = ui.fonts(|f| f.layout_no_wrap("1/25".into(), FontId::monospace(11.0), p.faint).size().x);
                 painter.text(inner.left_top(), Align2::LEFT_TOP, hero_txt, hero_font, p.fg);
 
-                let (t_fill, t_fg, t_stroke) = ui::widgets::badge_colors(p, Some(p.accent), false);
+                let (t_fg, t_fill, t_stroke) = ui::widgets::badge_colors(p, Some(p.accent), false);
                 let t_font = FontId::new(10.0, semibold.clone());
                 let t_w = ui.fonts(|f| f.layout_no_wrap("Correction".into(), t_font.clone(), t_fg).size().x) + 14.0;
                 let tag_x = inner.left() + hero_w + 8.0;
@@ -9343,10 +9374,10 @@ impl DraftrApp {
 
                 // Animated saved chip on right when space permits (AA contrast in both states)
                 let saved_active = (0.48..=0.88).contains(&anim_t);
-                let (s_fill, s_fg, s_stroke) = if saved_active {
+                let (s_fg, s_fill, s_stroke) = if saved_active {
                     ui::widgets::badge_colors(p, Some(p.green), false)
                 } else {
-                    (p.surface2, p.muted, Stroke::new(1.0_f32, p.line))
+                    (p.muted, p.surface2, Stroke::new(1.0_f32, p.line))
                 };
                 let s_font = FontId::new(10.0, semibold);
                 let s_w = ui.fonts(|f| f.layout_no_wrap("Saved & synced".into(), s_font.clone(), s_fg).size().x) + 16.0;
@@ -9435,6 +9466,195 @@ impl DraftrApp {
                     p.fg,
                 );
             }
+            HighlightVisual::PromptLabFooterAndAi => {
+                // Header strip: Built-in AI badge + right status label
+                let badge_txt = "Built-in · Qwen 2.5";
+                let b_font = FontId::new(10.0, semibold.clone());
+                let (b_fg, b_fill, b_stroke) = ui::widgets::badge_colors(p, Some(p.green), false);
+                let bw = (ui.fonts(|f| f.layout_no_wrap(badge_txt.into(), b_font.clone(), b_fg).size().x) + 14.0)
+                    .min(inner.width() * 0.68);
+                let b_rect = Rect::from_min_size(inner.left_top(), vec2(bw, 18.0));
+                painter.rect_filled(b_rect, CornerRadius::same(9), b_fill);
+                painter.rect_stroke(b_rect, CornerRadius::same(9), b_stroke, StrokeKind::Inside);
+                painter.text(b_rect.center(), Align2::CENTER_CENTER, badge_txt, b_font, b_fg);
+
+                if inner.width() >= 250.0 {
+                    painter.text(
+                        pos2(inner.right(), inner.top() + 9.0),
+                        Align2::RIGHT_CENTER,
+                        "Pinned footer",
+                        FontId::new(10.0, semibold.clone()),
+                        p.muted,
+                    );
+                }
+
+                // Scrollable middle cards drifting behind a rock-steady pinned footer
+                let scroll_top = inner.top() + 24.0;
+                let footer_h = 30.0_f32;
+                let footer_top = inner.bottom() - footer_h;
+                let scroll_clip = Rect::from_min_max(
+                    pos2(inner.left(), scroll_top),
+                    pos2(inner.right(), footer_top - 4.0),
+                );
+                let scroll_p = ui.painter().with_clip_rect(scroll_clip);
+                let phase = ((anim_t * 2.0 * std::f32::consts::PI).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                let scroll_off = phase * 16.0;
+                let c1 = Rect::from_min_size(
+                    pos2(inner.left(), scroll_top + 2.0 - scroll_off),
+                    vec2(inner.width(), 24.0),
+                );
+                let c2 = Rect::from_min_size(
+                    pos2(inner.left(), c1.bottom() + 6.0),
+                    vec2(inner.width(), 24.0),
+                );
+                for (r, lbl) in [(c1, "Draft · Ask for 3 crisp bullets"), (c2, "Annotations · 2 checked")] {
+                    scroll_p.rect_filled(r, CornerRadius::same(5), p.surface2);
+                    scroll_p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                    scroll_p.text(
+                        pos2(r.left() + 8.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        lbl,
+                        FontId::new(10.5, FontFamily::Proportional),
+                        p.muted,
+                    );
+                }
+
+                // Pinned bottom bar (stays fixed & unclipped while content scrolls above)
+                let bar_r = Rect::from_min_max(pos2(inner.left(), footer_top), inner.max);
+                painter.rect_filled(bar_r, CornerRadius::same(6), p.nav);
+                painter.line_segment(
+                    [bar_r.left_top(), bar_r.right_top()],
+                    Stroke::new(1.0_f32, p.line),
+                );
+                let eng_r = Rect::from_min_size(pos2(bar_r.left() + 6.0, bar_r.center().y - 11.0), vec2(74.0, 22.0));
+                painter.rect_filled(eng_r, CornerRadius::same(6), p.accent);
+                painter.text(eng_r.center(), Align2::CENTER_CENTER, "Engineer", FontId::new(10.8, semibold.clone()), p.accent_fg);
+
+                let more_r = Rect::from_min_size(pos2(bar_r.right() - 32.0, bar_r.center().y - 11.0), vec2(26.0, 22.0));
+                painter.rect_filled(more_r, CornerRadius::same(6), p.surface2);
+                painter.rect_stroke(more_r, CornerRadius::same(6), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                ui::widgets::draw_icon(
+                    &painter,
+                    Rect::from_center_size(more_r.center(), vec2(12.0, 12.0)),
+                    ui::widgets::Icon::More,
+                    p.fg,
+                );
+            }
+            HighlightVisual::PromptLabVoiceAndRecovery => {
+                // Top row: hotkey dictation waveform sliding into Draft
+                let draft_box = Rect::from_min_size(inner.left_top(), vec2(inner.width(), 44.0));
+                painter.rect_filled(draft_box, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(
+                    draft_box,
+                    CornerRadius::same(7),
+                    Stroke::new(1.0_f32, p.accent),
+                    StrokeKind::Inside,
+                );
+                let wave_t = anim_t * std::f32::consts::TAU;
+                for i in 0..5 {
+                    let bx = draft_box.left() + 10.0 + i as f32 * 5.0;
+                    let amp = 4.0 + 7.0 * (0.5 + 0.5 * (wave_t + i as f32 * 0.9).sin());
+                    painter.rect_filled(
+                        Rect::from_center_size(pos2(bx, draft_box.center().y), vec2(3.0, amp)),
+                        CornerRadius::same(1),
+                        p.accent,
+                    );
+                }
+                let enter_t = (anim_t / 0.45).clamp(0.0, 1.0);
+                let ease_out = 1.0 - (1.0 - enter_t).powi(3);
+                let txt_x = draft_box.left() + 42.0 + (1.0 - ease_out) * 14.0;
+                painter.text(
+                    pos2(txt_x, draft_box.center().y),
+                    Align2::LEFT_CENTER,
+                    "Voice -> Draft automatically",
+                    FontId::new(11.2, semibold.clone()),
+                    p.fg,
+                );
+
+                // Bottom row: Recovery "Load into draft" + Undo banner appearance
+                let rec_r = Rect::from_min_max(pos2(inner.left(), draft_box.bottom() + 10.0), inner.max);
+                painter.rect_filled(rec_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(rec_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+
+                let load_r = Rect::from_min_size(pos2(rec_r.left() + 8.0, rec_r.center().y - 11.0), vec2(106.0, 22.0));
+                let click_phase = (0.45..=0.82).contains(&anim_t);
+                painter.rect_filled(load_r, CornerRadius::same(6), if click_phase { p.accent } else { p.surface2 });
+                painter.rect_stroke(load_r, CornerRadius::same(6), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                painter.text(
+                    load_r.center(),
+                    Align2::CENTER_CENTER,
+                    "Load into draft",
+                    FontId::new(10.5, semibold.clone()),
+                    if click_phase { p.accent_fg } else { p.fg },
+                );
+
+                let (u_fg, u_fill, u_stroke) = ui::widgets::badge_colors(
+                    p,
+                    Some(if click_phase { p.amber } else { p.green }),
+                    false,
+                );
+                let u_lbl = if click_phase { "1-step Undo" } else { "Recovery safe" };
+                let u_font = FontId::new(10.0, semibold);
+                let uw = (ui.fonts(|f| f.layout_no_wrap(u_lbl.into(), u_font.clone(), u_fg).size().x) + 14.0)
+                    .min((rec_r.right() - load_r.right() - 14.0).max(40.0));
+                if uw >= 52.0 {
+                    let ur = Rect::from_min_size(pos2(rec_r.right() - uw - 8.0, rec_r.center().y - 10.0), vec2(uw, 20.0));
+                    painter.rect_filled(ur, CornerRadius::same(9), u_fill);
+                    painter.rect_stroke(ur, CornerRadius::same(9), u_stroke, StrokeKind::Inside);
+                    painter.text(ur.center(), Align2::CENTER_CENTER, u_lbl, u_font, u_fg);
+                }
+            }
+            HighlightVisual::PromptLabFocusAndSafety => {
+                // Top row: Esc cancels active pass cleanly
+                let esc_pressed = (0.40..=0.78).contains(&anim_t);
+                let pass_r = Rect::from_min_size(inner.left_top(), vec2(inner.width(), 44.0));
+                painter.rect_filled(pass_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(pass_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+
+                let key_y = pass_r.center().y - 11.0 + if esc_pressed { 1.5 } else { 0.0 };
+                let esc_r = Rect::from_min_size(pos2(pass_r.left() + 8.0, key_y), vec2(34.0, 22.0));
+                painter.rect_filled(esc_r, CornerRadius::same(5), if esc_pressed { p.accent } else { p.surface });
+                painter.rect_stroke(esc_r, CornerRadius::same(5), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                painter.text(
+                    esc_r.center(),
+                    Align2::CENTER_CENTER,
+                    "Esc",
+                    FontId::monospace(10.5),
+                    if esc_pressed { p.accent_fg } else { p.fg },
+                );
+
+                let (s_col, s_txt) = if esc_pressed {
+                    (p.green, "Canceled cleanly")
+                } else {
+                    (p.amber, "Working · shortcuts safe")
+                };
+                painter.text(
+                    pos2(esc_r.right() + 10.0, pass_r.center().y),
+                    Align2::LEFT_CENTER,
+                    s_txt,
+                    FontId::new(11.0, semibold.clone()),
+                    Palette::ensure_text_aa(s_col, p.surface2, p.fg),
+                );
+
+                // Bottom row: folder & secret redaction badges
+                let sec_r = Rect::from_min_max(pos2(inner.left(), pass_r.bottom() + 10.0), inner.max);
+                painter.rect_filled(sec_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(sec_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                let mut bx = sec_r.left() + 8.0;
+                for (lbl, tint) in [("[REDACTED]", p.accent), ("No symlinks", p.green), ("No UNC", p.amber)] {
+                    let b_font = FontId::new(10.0, semibold.clone());
+                    let (fg, f, st) = ui::widgets::badge_colors(p, Some(tint), false);
+                    let bw = ui.fonts(|ft| ft.layout_no_wrap(lbl.into(), b_font.clone(), fg).size().x) + 14.0;
+                    if bx + bw > sec_r.right() - 6.0 {
+                        break;
+                    }
+                    let br = Rect::from_min_size(pos2(bx, sec_r.center().y - 10.0), vec2(bw, 20.0));
+                    painter.rect_filled(br, CornerRadius::same(9), f);
+                    painter.rect_stroke(br, CornerRadius::same(9), st, StrokeKind::Inside);
+                    painter.text(br.center(), Align2::CENTER_CENTER, lbl, b_font, fg);
+                    bx += bw + 6.0;
+                }
+            }
         }
     }
 
@@ -9490,13 +9710,21 @@ impl DraftrApp {
                 }
             });
 
+        let show_walkthrough = !self.settings.dictation_only
+            && crate::release_notes::has_release_walkthrough(entry.version);
         let win_w = (screen.width() - 32.0).clamp(280.0, 520.0);
-        let scroll_max_h = (screen.height() - 165.0).clamp(150.0, 390.0);
+        let footer_reserve = if show_walkthrough && win_w < 460.0 {
+            212.0
+        } else {
+            165.0
+        };
+        let scroll_max_h = (screen.height() - footer_reserve).clamp(115.0, 390.0);
         let spotlight = crate::release_notes::spotlight_for(entry.version, self.whats_new_slide);
         let item = &entry.highlights[self.whats_new_slide];
         let cta_label_opt: Option<&str> = match spotlight.target {
             crate::release_notes::HighlightTarget::None => None,
             crate::release_notes::HighlightTarget::InsightsOverview if self.settings.dictation_only => None,
+            crate::release_notes::HighlightTarget::PromptLab if self.settings.dictation_only => None,
             crate::release_notes::HighlightTarget::InsightsVocabulary if self.settings.dictation_only => {
                 Some("Open Dictionary")
             }
@@ -9674,6 +9902,9 @@ impl DraftrApp {
                                         crate::release_notes::HighlightTarget::SettingsVoiceAi => {
                                             actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
                                         }
+                                        crate::release_notes::HighlightTarget::PromptLab => {
+                                            actions.push(UiAction::GoPage(Page::Lab));
+                                        }
                                         crate::release_notes::HighlightTarget::None => {}
                                     }
                                     dismiss = true;
@@ -9687,15 +9918,43 @@ impl DraftrApp {
                 ui.add_space(8.0);
 
                 // Pinned bottom footer row
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     if ui::widgets::ghost_btn(ui, p, "Full notes on GitHub", true).clicked() {
                         actions.push(UiAction::OpenReleaseNotesUrl(entry.version.to_owned()));
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui::widgets::primary_btn(ui, p, "Got it", true).clicked() {
+                    if inner_w >= 430.0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if show_walkthrough {
+                                if ui::widgets::primary_btn(ui, p, "Walk me through it", true).clicked() {
+                                    actions.push(UiAction::WhatsNewStartWalkthrough);
+                                    dismiss = true;
+                                }
+                                if ui::widgets::secondary_btn(ui, p, "Got it", true).clicked() {
+                                    dismiss = true;
+                                }
+                            } else if ui::widgets::primary_btn(ui, p, "Got it", true).clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    } else {
+                        if show_walkthrough
+                            && ui::widgets::primary_btn(ui, p, "Walk me through it", true).clicked()
+                        {
+                            actions.push(UiAction::WhatsNewStartWalkthrough);
                             dismiss = true;
                         }
-                    });
+                        if if show_walkthrough {
+                            ui::widgets::secondary_btn(ui, p, "Got it", true)
+                        } else {
+                            ui::widgets::primary_btn(ui, p, "Got it", true)
+                        }
+                        .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    }
                 });
             });
 
@@ -10828,12 +11087,16 @@ impl DraftrApp {
         }
 
         if self.tour_state.active {
+            let can_load_lab_sample = !self.settings.dictation_only
+                && self.lab_ui.draft.trim().is_empty()
+                && !self.workspace.is_read_only();
             ui::tour_overlay::render_tour_overlay(
                 ctx,
                 p,
                 &self.tour_state,
                 &self.tour_registry,
                 self.lantern_animation,
+                can_load_lab_sample,
                 actions,
             );
         }
@@ -19590,6 +19853,7 @@ mod close_policy_tests {
                 &format!("v{}", entry.version),
                 entry.highlights[0].title,
                 "Full notes on GitHub",
+                "Walk me through it",
                 "Got it",
             ] {
                 let pos = texts
@@ -19677,15 +19941,17 @@ mod close_policy_tests {
         for c in &out_s1.shapes {
             gather_texts(&c.shape, &mut texts_s1);
         }
+        let s1_spot = crate::release_notes::spotlight_for(entry.version, 1);
         assert!(texts_s1.iter().any(|(_, t)| t.contains(entry.highlights[1].title)));
-        assert!(texts_s1.iter().any(|(_, t)| t == "Review words now"));
+        assert!(texts_s1.iter().any(|(_, t)| t == s1_spot.cta_label));
+        assert!(texts_s1.iter().any(|(_, t)| t == "Walk me through it"));
 
-        // Jump via "Review words now" dismisses & navigates to Insights
-        let jump_pos = click_pos(&texts_s1, "Review words now");
+        // Jump via Slide 1 CTA dismisses & navigates to its target page
+        let jump_pos = click_pos(&texts_s1, s1_spot.cta_label);
         let jump_actions = click_at(&mut app, jump_pos);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert!(jump_actions.iter().any(|a| matches!(a, UiAction::GoPage(super::Page::Insights))));
+        assert!(jump_actions.iter().any(|a| matches!(a, UiAction::GoPage(super::Page::Lab))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -19710,8 +19976,8 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
 
-        // 3. Reopening via UiAction::OpenWhatsNew works anytime; Dictation Only hides Insights CTA and
-        // routes Slide 1 to Dictionary while blocking Page::Insights in switch_page.
+        // 3. Reopening via UiAction::OpenWhatsNew works anytime; Dictation Only hides Prompt Lab CTAs and
+        // walkthrough button while blocking Page::Insights/Page::Lab in switch_page.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
         assert!(app.show_whats_new);
         app.set_dictation_only(true);
@@ -19733,29 +19999,8 @@ mod close_policy_tests {
             gather_texts(&c.shape, &mut texts_do_s0);
         }
         assert!(
-            !texts_do_s0.iter().any(|(_, t)| t == "Try it in Insights"),
-            "Dictation Only must hide InsightsOverview CTA"
-        );
-
-        app.whats_new_slide = 1;
-        let mut texts_do_s1 = Vec::new();
-        let out_do_s1 = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
-        for c in &out_do_s1.shapes {
-            gather_texts(&c.shape, &mut texts_do_s1);
-        }
-        let open_dict = click_pos(&texts_do_s1, "Open Dictionary");
-        let do_actions = click_at(&mut app, open_dict);
-        assert!(
-            do_actions.iter().any(|a| matches!(a, UiAction::GoDictionaryTab(crate::ui::DictionaryTab::Dictionary))),
-            "Dictation Only Slide 1 must route to Dictionary, got {do_actions:?}"
+            !texts_do_s0.iter().any(|(_, t)| t == "Open Prompt Lab" || t == "Walk me through it"),
+            "Dictation Only must hide Prompt Lab CTAs and walkthrough button"
         );
 
         // Mode Picker Esc defaults to Full Workspace and ChecklistReset clears all milestones atomically.
@@ -19785,6 +20030,51 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::ChecklistReset]);
         assert!(!app.checklist.dismissed);
         assert_eq!(app.checklist.completed_count(), 0);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn whats_new_walkthrough_and_tour_sample_prompt_never_clobber_existing_draft() {
+        use crate::ui::UiAction;
+
+        let path = test_profile("whats-new-walkthrough");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.show_whats_new = true;
+        app.page = super::Page::Dictate;
+
+        app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
+        assert!(!app.show_whats_new);
+        assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Lab);
+        assert!(app.tour_state.active);
+        assert_eq!(
+            app.tour_state.active_card().unwrap().target_id,
+            "lab.models"
+        );
+
+        // Opt-in sample prompt loads into empty Draft cleanly without dismissing the tour.
+        assert!(app.lab_ui.draft.is_empty());
+        app.handle_actions(&ctx, vec![UiAction::TourLoadLabSample]);
+        assert_eq!(app.lab_ui.draft, crate::ui::dictate_lab::LAB_SAMPLE_PROMPT);
+        assert_eq!(
+            app.workspace.call("get_lab", &[]).unwrap()["text"],
+            crate::ui::dictate_lab::LAB_SAMPLE_PROMPT
+        );
+        assert!(app.tour_state.active);
+
+        // Existing user draft is never overwritten.
+        app.handle_actions(
+            &ctx,
+            vec![
+                UiAction::LabDraftChanged("My real production prompt".into()),
+                UiAction::LabDraftBlurred,
+            ],
+        );
+        app.flush_lab_edits();
+        app.handle_actions(&ctx, vec![UiAction::TourLoadLabSample]);
+        assert_eq!(app.lab_ui.draft, "My real production prompt");
 
         remove_test_profile(&path);
     }

@@ -129,6 +129,11 @@ impl TourRegistry {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TourSampleAction {
+    LoadLabSamplePrompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TourStep {
     pub id: &'static str,
     pub target_id: &'static str,
@@ -136,6 +141,7 @@ pub struct TourStep {
     pub settings_section: Option<SettingsSection>,
     pub title: &'static str,
     pub body: &'static str,
+    pub sample_action: Option<TourSampleAction>,
 }
 
 pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
@@ -146,6 +152,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Home Dictate",
         body: "Hold your dictation hotkey anywhere — or click the puck — to transcribe locally on CPU (0 MB VRAM) and paste straight into your active app.",
+        sample_action: None,
     },
     TourStep {
         id: "quiet-info-cards",
@@ -154,6 +161,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Quiet Mode & Info Cards",
         body: "Late-night whisper capture, audio file drop-to-transcribe, and quick tip cards live right on Home. Dismiss any tip once you know it.",
+        sample_action: None,
     },
     TourStep {
         id: "prompt-lab",
@@ -162,6 +170,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Prompt Lab",
         body: "Switch between Rewrite text and Prompt Lab in Writing. In Prompt Lab, dictate rough ideas, annotate phrases, and check your draft before refining it.",
+        sample_action: None,
     },
     TourStep {
         id: "meetings",
@@ -170,6 +179,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Bot-Free Meetings",
         body: "Capture your mic plus system audio locally with automatic speaker clustering, summary templates, post-meeting skills, and cited Q&A.",
+        sample_action: None,
     },
     TourStep {
         id: "scratchpad-tasks",
@@ -178,6 +188,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Scratchpad & My Tasks",
         body: "Keep quick voice notes organized in folders, and track every meeting action item and Markdown checklist together in Tasks.",
+        sample_action: None,
     },
     TourStep {
         id: "insights-voice-profile",
@@ -186,6 +197,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Insights & Voice Profile",
         body: "See words dictated, typing time saved, streaks, your 16-week activity heatmap, Voice Profile archetype, and full searchable History.",
+        sample_action: None,
     },
     TourStep {
         id: "transforms-style",
@@ -194,6 +206,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Rewrite text",
         body: "Select a passage and choose Edit selection to use a recipe. Open Manage recipes to edit a recipe or add your own.",
+        sample_action: None,
     },
     TourStep {
         id: "dictionary-snippets",
@@ -202,6 +215,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Dictionary & Snippets",
         body: "Fix recurring names or jargon deterministically before cleanup, review auto-learned edit suggestions, and expand dynamic voice snippets.",
+        sample_action: None,
     },
     TourStep {
         id: "local-ai-mcp",
@@ -210,8 +224,64 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: Some(SettingsSection::Integrations),
         title: "Local AI & MCP Integrations",
         body: "Run built-in local AI that auto-unloads to 0 MB VRAM when idle, connect Claude/Cursor/Antigravity via MCP, and enable Vibe Coding or screen-share hiding.",
+        sample_action: None,
     },
 ];
+
+pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1143-models",
+        target_id: "lab.models",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Honest Built-in AI status",
+        body: "Click Models anytime to verify your exact Built-in AI model (no false Ollama warnings) or switch between on-device and cloud.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1143-draft",
+        target_id: "lab.draft",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Dictate straight into Draft",
+        body: "While Prompt Lab is open, press your dictation hotkey to speak right into Draft — or load a sample prompt below to try the flow.",
+        sample_action: Some(TourSampleAction::LoadLabSamplePrompt),
+    },
+    TourStep {
+        id: "v1143-engineer",
+        target_id: "lab.engineer",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Pinned Engineer bar & Esc cancel",
+        body: "In Sidebar and Compact layouts, Engineer stays pinned at the bottom without clipping. Press Esc anytime to cancel a running pass.",
+        sample_action: Some(TourSampleAction::LoadLabSamplePrompt),
+    },
+    TourStep {
+        id: "v1143-more",
+        target_id: "lab.more",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Recovery Load & 1-step Undo",
+        body: "Open this menu for Library, Archived, and Recovery. Recovery items can load straight into Draft, and deleted archives or dismissed items offer 1-step Undo.",
+        sample_action: None,
+    },
+];
+
+pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
+    let clean = version.trim().trim_start_matches('v');
+    match clean {
+        "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
+        _ => None,
+    }
+}
+
+fn canonical_release_version(version: &str) -> Option<&'static str> {
+    let clean = version.trim().trim_start_matches('v');
+    match clean {
+        "1.14.3" => Some("1.14.3"),
+        _ => None,
+    }
+}
 
 /// Navigation instruction returned whenever a tour step starts or changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,11 +303,13 @@ pub struct AdHocSpotlight {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveTourCard {
     pub target_id: String,
+    pub badge_label: String,
     pub title: String,
     pub body: String,
     pub step_num: usize,
     pub total_steps: usize,
     pub is_ad_hoc: bool,
+    pub sample_action: Option<TourSampleAction>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -246,19 +318,42 @@ pub struct TourState {
     pub step_index: usize,
     pub ad_hoc: Option<AdHocSpotlight>,
     pub completed_once: bool,
+    pub release_version: Option<&'static str>,
 }
 
 impl TourState {
+    fn current_steps(&self) -> &'static [TourStep] {
+        self.release_version
+            .and_then(release_tour_steps)
+            .unwrap_or(BUILT_IN_TOUR_STEPS)
+    }
+
     pub fn start_guided(&mut self) -> TourNavigation {
         self.active = true;
         self.step_index = 0;
         self.ad_hoc = None;
+        self.release_version = None;
         let step = BUILT_IN_TOUR_STEPS[0];
         TourNavigation {
             page: Some(step.page),
             settings_section: step.settings_section,
             reveal_target: Some(step.target_id),
         }
+    }
+
+    pub fn start_release_tour(&mut self, version: &str) -> Option<TourNavigation> {
+        let canon = canonical_release_version(version)?;
+        let steps = release_tour_steps(canon)?;
+        let step = steps.first()?;
+        self.active = true;
+        self.step_index = 0;
+        self.ad_hoc = None;
+        self.release_version = Some(canon);
+        Some(TourNavigation {
+            page: Some(step.page),
+            settings_section: step.settings_section,
+            reveal_target: Some(step.target_id),
+        })
     }
 
     /// Start a single-target spotlight for a known or custom `target_id`.
@@ -278,6 +373,7 @@ impl TourState {
             .find(|s| s.target_id.eq_ignore_ascii_case(built_in_target) || s.id.eq_ignore_ascii_case(built_in_target))
         {
             self.active = true;
+            self.release_version = None;
             self.ad_hoc = Some(AdHocSpotlight {
                 target_id: step.target_id.to_owned(),
                 title: step.title.to_owned(),
@@ -371,6 +467,7 @@ impl TourState {
         };
 
         self.active = true;
+        self.release_version = None;
         self.ad_hoc = Some(AdHocSpotlight {
             target_id: canonical_target.unwrap_or(trimmed).to_owned(),
             title: title.to_owned(),
@@ -392,12 +489,13 @@ impl TourState {
             self.finish();
             return None;
         }
-        if self.step_index + 1 >= BUILT_IN_TOUR_STEPS.len() {
+        let steps = self.current_steps();
+        if self.step_index + 1 >= steps.len() {
             self.finish();
             return None;
         }
         self.step_index += 1;
-        let step = BUILT_IN_TOUR_STEPS[self.step_index];
+        let step = steps[self.step_index];
         Some(TourNavigation {
             page: Some(step.page),
             settings_section: step.settings_section,
@@ -410,8 +508,9 @@ impl TourState {
         if !self.active || self.ad_hoc.is_some() || self.step_index == 0 {
             return None;
         }
+        let steps = self.current_steps();
         self.step_index -= 1;
-        let step = BUILT_IN_TOUR_STEPS[self.step_index];
+        let step = steps[self.step_index];
         Some(TourNavigation {
             page: Some(step.page),
             settings_section: step.settings_section,
@@ -422,12 +521,17 @@ impl TourState {
     pub fn skip(&mut self) {
         self.active = false;
         self.ad_hoc = None;
+        self.release_version = None;
     }
 
     pub fn finish(&mut self) {
+        let was_release = self.release_version.is_some();
         self.active = false;
         self.ad_hoc = None;
-        self.completed_once = true;
+        self.release_version = None;
+        if !was_release {
+            self.completed_once = true;
+        }
     }
 
     pub fn active_card(&self) -> Option<ActiveTourCard> {
@@ -437,21 +541,33 @@ impl TourState {
         if let Some(ref ad_hoc) = self.ad_hoc {
             return Some(ActiveTourCard {
                 target_id: ad_hoc.target_id.clone(),
+                badge_label: "Spotlight".to_owned(),
                 title: ad_hoc.title.clone(),
                 body: ad_hoc.body.clone(),
                 step_num: 1,
                 total_steps: 1,
                 is_ad_hoc: true,
+                sample_action: None,
             });
         }
-        let step = BUILT_IN_TOUR_STEPS.get(self.step_index)?;
+        let steps = self.current_steps();
+        let step = steps.get(self.step_index)?;
+        let step_num = self.step_index + 1;
+        let total_steps = steps.len();
+        let badge_label = if self.release_version.is_some() {
+            format!("What's new · {step_num} of {total_steps}")
+        } else {
+            format!("Step {step_num} of {total_steps}")
+        };
         Some(ActiveTourCard {
             target_id: step.target_id.to_owned(),
+            badge_label,
             title: step.title.to_owned(),
             body: step.body.to_owned(),
-            step_num: self.step_index + 1,
-            total_steps: BUILT_IN_TOUR_STEPS.len(),
+            step_num,
+            total_steps,
             is_ad_hoc: false,
+            sample_action: step.sample_action,
         })
     }
 }
@@ -1031,5 +1147,54 @@ mod tests {
         quiz.finish_whisper_test();
         assert!(!quiz.recommended_quiet_mode);
         assert!(quiz.recommendation_summary.contains("Clean voice signal"));
+    }
+
+    #[test]
+    fn release_walkthrough_steps_navigate_offer_sample_and_preserve_onboarding_flag() {
+        let ver = crate::release_notes::current().version;
+        assert_eq!(
+            release_tour_steps(ver).is_some(),
+            crate::release_notes::has_release_walkthrough(ver)
+        );
+        let steps = release_tour_steps("1.14.3").expect("v1.14.3 release tour steps");
+        assert_eq!(steps.len(), 4);
+
+        let mut tour = TourState::default();
+        let nav = tour
+            .start_release_tour("v1.14.3")
+            .expect("v1.14.3 walkthrough must start");
+        assert!(tour.active);
+        assert_eq!(nav.page, Some(Page::Lab));
+        assert_eq!(nav.reveal_target, Some("lab.models"));
+
+        let c1 = tour.active_card().unwrap();
+        assert_eq!(c1.badge_label, "What's new · 1 of 4");
+        assert_eq!(c1.target_id, "lab.models");
+        assert_eq!(c1.sample_action, None);
+
+        let nav2 = tour.next().unwrap();
+        assert_eq!(nav2.reveal_target, Some("lab.draft"));
+        let c2 = tour.active_card().unwrap();
+        assert_eq!(c2.badge_label, "What's new · 2 of 4");
+        assert_eq!(c2.sample_action, Some(TourSampleAction::LoadLabSamplePrompt));
+
+        let nav3 = tour.next().unwrap();
+        assert_eq!(nav3.reveal_target, Some("lab.engineer"));
+        assert_eq!(
+            tour.active_card().unwrap().sample_action,
+            Some(TourSampleAction::LoadLabSamplePrompt)
+        );
+
+        let back2 = tour.prev().unwrap();
+        assert_eq!(back2.reveal_target, Some("lab.draft"));
+        tour.next().unwrap();
+        let nav4 = tour.next().unwrap();
+        assert_eq!(nav4.reveal_target, Some("lab.more"));
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(
+            !tour.completed_once,
+            "completing a What's New walkthrough must not mark onboarding completed_once"
+        );
     }
 }
