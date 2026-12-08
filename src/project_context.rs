@@ -41,13 +41,15 @@ const QUERY_STOPWORDS: &[&str] = &[
 ];
 
 static PRIVATE_KEY_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-        .unwrap()
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)",
+    )
+    .unwrap()
 });
 
 static INLINE_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b",
+        r"\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-svcacct-[A-Za-z0-9_-]{12,}|sk-admin-[A-Za-z0-9_-]{12,}|sk-or-v1-[A-Za-z0-9_-]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b|(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@",
     )
     .unwrap()
 });
@@ -115,6 +117,45 @@ pub fn normalize_display_path(path: &Path) -> String {
     }
 }
 
+/// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\\?\UNC\...`)
+/// and raw device paths (`\\.\...`) so local-only scanners never trigger SMB probes or hangs.
+pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.starts_with("//") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix(r"\\") {
+        if let Some(after_q) = rest.strip_prefix(r"?\") {
+            if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
+                return true;
+            }
+            let bytes = after_q.as_bytes();
+            return !(bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\');
+        }
+        return true;
+    }
+    false
+}
+
+/// Returns `true` for symlinks and Windows reparse points (e.g. NTFS directory junctions).
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `rel_path` or `file_name` matches a sensitive credential, env, key, or DB file
 /// that must NEVER be indexed or read into Prompt Lab context.
 pub fn is_sensitive_path(rel_path: &str, file_name: &str) -> bool {
@@ -123,22 +164,52 @@ pub fn is_sensitive_path(rel_path: &str, file_name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if name == ".env" || name.starts_with(".env.") {
+    if name == ".env" || name.starts_with(".env.") || name == ".envrc" || name.ends_with(".env") {
         return true;
     }
     if matches!(
         name.as_str(),
-        ".npmrc" | ".netrc" | ".pypirc" | ".htpasswd" | "credentials.json" | "secrets.json"
+        ".npmrc"
+            | ".netrc"
+            | ".pypirc"
+            | ".htpasswd"
+            | ".dev.vars"
+            | ".pgpass"
+            | "kubeconfig"
+            | "credentials.json"
+            | "secrets.json"
     ) {
         return true;
     }
-    if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_dsa") {
+    if rel == ".kube/config"
+        || rel.ends_with("/.kube/config")
+        || rel == ".docker/config.json"
+        || rel.ends_with("/.docker/config.json")
+    {
+        return true;
+    }
+    if name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_dsa")
+        || name.starts_with("id_ecdsa")
+    {
         return true;
     }
     if let Some((_, ext)) = name.rsplit_once('.') {
         if matches!(
             ext,
-            "pem" | "key" | "p12" | "pfx" | "jks" | "kdbx" | "sqlite" | "sqlite3" | "db"
+            "pem"
+                | "key"
+                | "p12"
+                | "pfx"
+                | "jks"
+                | "kdbx"
+                | "ppk"
+                | "tfvars"
+                | "tfstate"
+                | "sqlite"
+                | "sqlite3"
+                | "db"
         ) {
             return true;
         }
@@ -180,7 +251,7 @@ fn is_code_extension(ext: &str) -> bool {
 
 fn read_text_bounded(path: &Path, canonical_root: &Path, max_bytes: u64) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
         return None;
     }
     let canon_file = fs::canonicalize(path).ok()?;
@@ -195,7 +266,7 @@ fn load_gitignore_rules_confined(dir: &Path, canonical_root: &Path) -> Vec<vibe_
     let Ok(meta) = fs::symlink_metadata(&gitignore_path) else {
         return Vec::new();
     };
-    if meta.file_type().is_symlink()
+    if is_reparse_or_symlink(&meta)
         || !meta.is_file()
         || meta.len() > vibe_code::MAX_SOURCE_FILE_BYTES
     {
@@ -240,7 +311,7 @@ pub(crate) fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
     }
     let mut out: String = text.chars().take(max_chars - 1).collect();
     if let Some(last_nl) = out.rfind('\n') {
-        if last_nl >= (max_chars / 2) {
+        if last_nl >= (out.len() / 2) {
             out.truncate(last_nl);
         }
     }
@@ -566,8 +637,9 @@ fn build_docs_summary(
         let Some(raw) = read_text_bounded(&canonical_root.join(rel), canonical_root, MAX_MANIFEST_BYTES) else {
             continue;
         };
+        let scrubbed_raw = scrub_inline_secrets(&raw);
         let mut lines = Vec::new();
-        for line in raw.lines() {
+        for line in scrubbed_raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty()
                 || trimmed.starts_with("[![")
@@ -636,6 +708,9 @@ fn build_structure_summary(files: &[IndexedFile]) -> String {
 impl ProjectFolderIndex {
     /// Scans `root` within strict bounds (`5,000` files, depth `12`, skipping secrets/binaries/symlinks).
     pub fn scan_folder(root: &Path) -> Result<Self, String> {
+        if is_disallowed_network_or_device_path(&root.to_string_lossy()) {
+            return Err("Network and device paths are not supported for project folders.".to_owned());
+        }
         if !root.exists() {
             return Err("That folder could not be found.".to_owned());
         }
@@ -644,6 +719,9 @@ impl ProjectFolderIndex {
         }
         let canonical_root = fs::canonicalize(root)
             .map_err(|e| format!("Could not open that folder ({e})."))?;
+        if is_disallowed_network_or_device_path(&canonical_root.to_string_lossy()) {
+            return Err("Network and device paths are not supported for project folders.".to_owned());
+        }
         let root_path = normalize_display_path(&canonical_root);
         let requested_path = normalize_display_path(root);
         let project_name = canonical_root
@@ -657,6 +735,7 @@ impl ProjectFolderIndex {
         type RuleGroup = Rc<(String, Vec<vibe_code::IgnoreRule>)>;
         let mut files = Vec::new();
         let mut seen_rel = HashSet::new();
+        let mut visited_dirs = HashSet::from([canonical_root.clone()]);
         let mut truncated = false;
         let mut stack: Vec<(PathBuf, String, usize, Vec<RuleGroup>)> =
             vec![(canonical_root.clone(), String::new(), 0, Vec::new())];
@@ -676,7 +755,12 @@ impl ProjectFolderIndex {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut children: Vec<fs::DirEntry> = entries.flatten().collect();
+            let mut raw_iter = entries.flatten();
+            let mut children: Vec<fs::DirEntry> =
+                raw_iter.by_ref().take(MAX_SCAN_FILES.saturating_add(512)).collect();
+            if raw_iter.next().is_some() {
+                truncated = true;
+            }
             children.sort_by_key(|e| e.file_name());
 
             for entry in children {
@@ -687,7 +771,7 @@ impl ProjectFolderIndex {
                 let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
+                if is_reparse_or_symlink(&meta) {
                     continue;
                 }
                 let name_os = entry.file_name();
@@ -708,10 +792,10 @@ impl ProjectFolderIndex {
                     {
                         continue;
                     }
-                    if fs::canonicalize(entry.path())
-                        .is_ok_and(|canon| canon.starts_with(&canonical_root))
-                    {
-                        stack.push((entry.path(), rel_path, depth + 1, active_rules.clone()));
+                    if let Ok(canon) = fs::canonicalize(entry.path()) {
+                        if canon.starts_with(&canonical_root) && visited_dirs.insert(canon.clone()) {
+                            stack.push((canon, rel_path, depth + 1, active_rules.clone()));
+                        }
                     }
                 } else if meta.is_file() {
                     if matches_scoped_gitignore(&active_rules, &rel_path, &name, false) {
@@ -956,7 +1040,8 @@ impl ProjectFolderIndex {
     ) -> Option<String> {
         let full_path = join_rel_path(&self.canonical_root, rel_path)?;
         let raw = read_text_bounded(&full_path, &self.canonical_root, MAX_EXCERPT_FILE_BYTES)?;
-        let lines: Vec<&str> = raw.lines().collect();
+        let scrubbed_raw = scrub_inline_secrets(&raw);
+        let lines: Vec<&str> = scrubbed_raw.lines().collect();
         if lines.is_empty() {
             return None;
         }
@@ -1264,5 +1349,115 @@ mod tests {
         fs::write(&file, "hi").unwrap();
         assert!(ProjectFolderIndex::scan_folder(&file).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_pem_private_key_in_docs_and_excerpts_is_redacted() {
+        let dir = temp_project_dir("pem_truncated");
+        let key_lines: String = (1..=26)
+            .map(|i| format!("SECRET_KEY_LINE_{i:02}_MIIEowIBAAKCAQEA\n"))
+            .collect();
+        let pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{key_lines}-----END RSA PRIVATE KEY-----\n"
+        );
+        fs::write(
+            dir.join("README.md"),
+            format!("# Key Docs\nIntro line\n{pem}After key docs\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/auth.rs"),
+            format!("// {pem}pub fn verify_pem_fixture() {{}}\n"),
+        )
+        .unwrap();
+
+        let idx = ProjectFolderIndex::scan_folder(&dir).expect("scan succeeds");
+        assert!(
+            !idx.docs_summary.contains("SECRET_KEY_LINE_"),
+            "docs_summary leaked truncated PEM key:\n{}",
+            idx.docs_summary
+        );
+        assert!(idx.docs_summary.contains("[REDACTED_PRIVATE_KEY]"));
+
+        let render = idx.build_for_draft("Update verify_pem_fixture in src/auth.rs", &[], "", 3_500, true);
+        assert!(
+            !render.body.contains("SECRET_KEY_LINE_"),
+            "excerpt leaked truncated PEM key:\n{}",
+            render.body
+        );
+        assert!(render.body.contains("[REDACTED_PRIVATE_KEY]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_folder_rejects_unc_and_device_paths() {
+        for bad in [
+            r"\\server\share\repo",
+            "//server/share/repo",
+            r"\\.\pipe\draftr_test",
+            r"\\?\UNC\server\share\repo",
+        ] {
+            assert!(
+                is_disallowed_network_or_device_path(bad),
+                "expected {bad} to be rejected"
+            );
+            assert!(
+                ProjectFolderIndex::scan_folder(Path::new(bad)).is_err(),
+                "expected scan_folder({bad}) to error"
+            );
+        }
+        assert!(!is_disallowed_network_or_device_path(r"G:\Apps\Listen"));
+    }
+
+    #[test]
+    fn expanded_sensitive_paths_and_inline_secrets_are_blocked() {
+        for sensitive in [
+            ".envrc",
+            "prod.env",
+            ".dev.vars",
+            "keys/id_ecdsa",
+            "keys/deploy.ppk",
+            "infra/prod.tfvars",
+            "infra/terraform.tfstate",
+            "kubeconfig",
+            ".kube/config",
+            ".docker/config.json",
+            ".pgpass",
+        ] {
+            let fname = sensitive.rsplit('/').next().unwrap();
+            assert!(
+                is_sensitive_path(sensitive, fname),
+                "expected {sensitive} to be blocked"
+            );
+        }
+
+        let dirty = "\
+            SVC=sk-svcacct-1234567890abcdef\n\
+            ADM=sk-admin-1234567890abcdef\n\
+            OR=sk-or-v1-1234567890abcdef\n\
+            SL=sk_live_1234567890abcdef\n\
+            RL=rk_live_1234567890abcdef\n\
+            GHO=gho_1234567890abcdefghij\n\
+            GL=glpat-1234567890abcdefghij\n\
+            AWS=ASIAIOSFODNN7EXAMPLE\n\
+            DB=postgres://alice:s3cr3tpass@db.internal:5432/prod\n";
+        let scrubbed = scrub_inline_secrets(dirty);
+        for leaked in [
+            "sk-svcacct-",
+            "sk-admin-",
+            "sk-or-v1-",
+            "sk_live_",
+            "rk_live_",
+            "gho_",
+            "glpat-",
+            "ASIAIOSFODNN7EXAMPLE",
+            "s3cr3tpass",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "expected {leaked} to be redacted in:\n{scrubbed}"
+            );
+        }
     }
 }

@@ -203,7 +203,7 @@ impl ToolboxIndex {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return error_index("Toolbox file could not be found.");
         };
-        if meta.file_type().is_symlink() {
+        if project_context::is_reparse_or_symlink(&meta) {
             return error_index("Refusing symlink toolbox file.");
         }
         if !meta.is_file() {
@@ -788,6 +788,30 @@ mod tests {
         assert!(!write_starter_toolbox_if_missing(&path).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "custom user toolbox");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_pem_private_key_past_32kib_is_redacted() {
+        let dir = make_temp_dir("pem_32k");
+        let path = dir.join("toolbox.md");
+        let mut body = String::from("# Tools\n- `/deploy` - Deploy service\n");
+        while body.len() < 32_500 {
+            body.push_str("Notes padding line for toolbox budget testing.\n");
+        }
+        body.push_str("-----BEGIN PRIVATE KEY-----\n");
+        for i in 1..=20 {
+            body.push_str(&format!("TRUNCATED_TOOLBOX_SECRET_{i:02}_ABCDEF\n"));
+        }
+        body.push_str("-----END PRIVATE KEY-----\n");
+        fs::write(&path, body).unwrap();
+
+        let idx = ToolboxIndex::load_from_path(&path);
+        let ctx = idx.build_for_draft("deploy service", &[], "", 4_000);
+        assert!(
+            !ctx.contains("TRUNCATED_TOOLBOX_SECRET_"),
+            "toolbox context leaked truncated PEM key:\n{ctx}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

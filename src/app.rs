@@ -1706,6 +1706,14 @@ impl DraftrApp {
         if trimmed.is_empty() {
             return;
         }
+        if project_context::is_disallowed_network_or_device_path(trimmed) {
+            self.lab_project_index = None;
+            self.lab_ui.project_preview = None;
+            self.lab_ui.project_scanning = false;
+            self.lab_ui.project_error =
+                Some("Network and device paths are not supported for project folders.".into());
+            return;
+        }
         self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
         let gen = self.lab_project_scan_gen;
         let p_buf = PathBuf::from(trimmed);
@@ -4457,16 +4465,30 @@ impl DraftrApp {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
                     if let Some(ref raw_path) = clean {
+                        if project_context::is_disallowed_network_or_device_path(raw_path) {
+                            self.lab_ui.project_error = Some(
+                                "Network and device paths are not supported for project folders."
+                                    .into(),
+                            );
+                            continue;
+                        }
                         let p = Path::new(raw_path);
                         if !p.is_dir() {
                             self.lab_ui.project_error =
                                 Some("Folder not found on this computer.".into());
                             continue;
                         }
-                        self.cancel_lab_job_if_busy();
                         let display_path = std::fs::canonicalize(p)
                             .map(|c| project_context::normalize_display_path(&c))
                             .unwrap_or_else(|_| raw_path.clone());
+                        if project_context::is_disallowed_network_or_device_path(&display_path) {
+                            self.lab_ui.project_error = Some(
+                                "Network and device paths are not supported for project folders."
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        self.cancel_lab_job_if_busy();
                         if self.workspace.call("set_project_folder", &[json!(display_path)])
                             == Some(json!(true))
                         {

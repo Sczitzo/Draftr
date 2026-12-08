@@ -18,54 +18,50 @@ fn sanitize_xml_tag(tag: &str) -> String {
     }
 }
 
+const BOUNDARY_TAG_LIST: &[&str] = &[
+    "draft",
+    "edit_request",
+    "annotations_to_apply",
+    "resolved_annotations",
+    "project_context",
+    "toolbox_context",
+    "transcript",
+    "feedback",
+    "segment_summaries",
+    "question",
+    "writing_style_examples",
+    "my_notes",
+    "selected_text",
+    "voice_command",
+    "user_text",
+];
+
+fn neutralize_with_regex(re: &Regex, content: &str) -> String {
+    re.replace_all(content, |caps: &regex::Captures| {
+        let inner = &caps[1];
+        if &caps[2] == ">" {
+            format!("[{inner}]")
+        } else {
+            format!("[{inner}")
+        }
+    })
+    .into_owned()
+}
+
 /// Neutralize XML boundary tags inside untrusted content using bracket notation (without HTML-entity
 /// mangling) and wrap in `<tag>\n...\n</tag>` so user/dictation text cannot break out of its delimiter.
 pub fn wrap_untrusted_xml(tag: &str, content: &str) -> String {
     static BOUNDARY_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)<\s*(/?\s*(?:draft|edit_request|annotations_to_apply|resolved_annotations|project_context|toolbox_context|transcript|feedback|segment_summaries|question|writing_style_examples|my_notes|selected_text|voice_command|user_text)\b[^>\n]*)(>?)")
-            .unwrap()
+        let joined = BOUNDARY_TAG_LIST.join("|");
+        Regex::new(&format!(r"(?i)<\s*(/?\s*(?:{joined})\b[^>\n]*)(>?)")).unwrap()
     });
     let tag = sanitize_xml_tag(tag);
-    let mut neutralized = BOUNDARY_TAGS
-        .replace_all(content, |caps: &regex::Captures| {
-            let inner = &caps[1];
-            if &caps[2] == ">" {
-                format!("[{inner}]")
-            } else {
-                format!("[{inner}")
-            }
-        })
-        .into_owned();
-    if !matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "draft"
-            | "edit_request"
-            | "annotations_to_apply"
-            | "resolved_annotations"
-            | "project_context"
-            | "toolbox_context"
-            | "transcript"
-            | "feedback"
-            | "segment_summaries"
-            | "question"
-            | "writing_style_examples"
-            | "my_notes"
-            | "selected_text"
-            | "voice_command"
-            | "user_text"
-    ) {
+    let mut neutralized = neutralize_with_regex(&BOUNDARY_TAGS, content);
+    let lower = tag.to_ascii_lowercase();
+    if !BOUNDARY_TAG_LIST.contains(&lower.as_str()) {
         let pattern = format!(r"(?i)<\s*(/?\s*{}\b[^>\n]*)(>?)", regex::escape(&tag));
         if let Ok(re) = Regex::new(&pattern) {
-            neutralized = re
-                .replace_all(&neutralized, |caps: &regex::Captures| {
-                    let inner = &caps[1];
-                    if &caps[2] == ">" {
-                        format!("[{inner}]")
-                    } else {
-                        format!("[{inner}")
-                    }
-                })
-                .into_owned();
+            neutralized = neutralize_with_regex(&re, &neutralized);
         }
     }
     format!("<{tag}>\n{neutralized}\n</{tag}>")
