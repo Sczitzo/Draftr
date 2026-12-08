@@ -1242,16 +1242,6 @@ pub struct MeetingRecorder {
 }
 
 impl MeetingRecorder {
-    #[cfg(test)]
-    pub fn spawn(level: Arc<AtomicU32>) -> Self {
-        Self::spawn_with_channels(
-            level,
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicBool::new(false)),
-        )
-    }
-
     pub fn spawn_with_channels(
         level: Arc<AtomicU32>,
         mic_level: Arc<AtomicU32>,

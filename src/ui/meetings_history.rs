@@ -7,8 +7,8 @@ use crate::storage::HistoryEntry;
 use crate::theme::{blend, Palette};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{
-    HistoryGrouping, HistoryUiState, MeetingUiState, UiAction, UiView, MEETING_ASK_INPUT_ID,
-    MEETING_TEMPLATE_INSTR_ID,
+    HistoryGrouping, HistoryUiState, MeetingUiState, SettingsSection, UiAction, UiView,
+    MEETING_ASK_INPUT_ID, MEETING_LIVE_NOTES_ID, MEETING_TEMPLATE_INSTR_ID,
 };
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame,
@@ -23,16 +23,22 @@ const LONG_ENTRY_PREVIEW_CHARS: usize = 380;
 pub const HISTORY_SEARCH_ID: &str = "history_search_input";
 pub const MEETINGS_SEARCH_ID: &str = "meetings_search_input";
 
+const MEETINGS_SPLIT_MIN_W: f32 = 720.0;
+const MEETINGS_LIST_PANE_W: f32 = 248.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MeetingDetailTab {
     Summary,
     MyNotes,
-    Tasks,
     Transcript,
 }
 
 impl MeetingDetailTab {
-    const ALL: [Self; 4] = [Self::Summary, Self::MyNotes, Self::Tasks, Self::Transcript];
+    const ALL: [Self; 3] = [Self::Summary, Self::MyNotes, Self::Transcript];
+}
+
+pub(crate) fn meetings_uses_split_view(avail_w: f32, hide_list: bool) -> bool {
+    avail_w >= MEETINGS_SPLIT_MIN_W && !hide_list
 }
 
 /// Find the transcript turn index best matching a cited timestamp (in seconds):
@@ -102,6 +108,7 @@ fn trigger_citation_jump(
     target_secs: u64,
 ) {
     state.selected_meeting_id = Some(meeting_id);
+    state.compact_detail_open = true;
     state.jump_to_timestamp_secs = Some(target_secs);
     state.expanded_transcripts.insert(meeting_id.to_string());
     // Clear folder filter if the target meeting belongs to a different folder so it is visible.
@@ -119,17 +126,151 @@ fn trigger_citation_jump(
 }
 
 pub(crate) fn matches_all_tokens(haystack: &str, query: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    let tokens = crate::ui::query_tokens(query);
+    if tokens.is_empty() {
         return true;
     }
-    let hay = haystack.to_ascii_lowercase();
-    trimmed
-        .split_whitespace()
-        .all(|tok| hay.contains(&tok.to_ascii_lowercase()))
+    let hay = haystack.to_lowercase();
+    tokens.iter().all(|tok| hay.contains(tok))
 }
 
-/// Render the local-first Meeting Notetaker screen.
+fn paint_timer_pill(ui: &mut Ui, p: &Palette, timer_text: &str, active: bool) {
+    let fill = if active {
+        blend(p.surface, p.rec, 0.16)
+    } else {
+        p.bg
+    };
+    let stroke = if active {
+        p.rec.gamma_multiply(0.55)
+    } else {
+        p.line_soft()
+    };
+    let fg = if active { p.rec } else { p.fg };
+    let galley = ui.fonts(|f| {
+        f.layout_no_wrap(timer_text.to_owned(), FontId::monospace(13.0), fg)
+    });
+    let size = vec2(galley.size().x + 18.0, 28.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+}
+
+fn paint_back_arrow(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.6_f32, color);
+    painter.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x + 4.5, c.y)], s);
+    painter.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 0.5, c.y - 3.5)], s);
+    painter.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 0.5, c.y + 3.5)], s);
+}
+
+fn paint_sidebar_pane_icon(painter: &egui::Painter, rect: Rect, color: Color32, list_visible: bool) {
+    let r = Rect::from_center_size(rect.center(), vec2(13.0, 11.0));
+    let s = Stroke::new(1.3_f32, color);
+    painter.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
+    let split_x = r.left() + 4.5;
+    painter.line_segment([pos2(split_x, r.top() + 1.0), pos2(split_x, r.bottom() - 1.0)], s);
+    if list_visible {
+        let left_fill = Rect::from_min_max(pos2(r.left() + 1.5, r.top() + 1.5), pos2(split_x - 0.5, r.bottom() - 1.5));
+        painter.rect_filled(left_fill, CornerRadius::same(1), color.gamma_multiply(0.45));
+    }
+}
+
+fn paint_chevron(painter: &egui::Painter, rect: Rect, color: Color32, expanded: bool) {
+    let c = rect.center();
+    let s = Stroke::new(1.5_f32, color);
+    if expanded {
+        painter.line_segment([pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0)], s);
+        painter.line_segment([pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], s);
+    } else {
+        painter.line_segment([pos2(c.x - 1.5, c.y - 3.5), pos2(c.x + 2.0, c.y)], s);
+        painter.line_segment([pos2(c.x + 2.0, c.y), pos2(c.x - 1.5, c.y + 3.5)], s);
+    }
+}
+
+fn paint_three_dots(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    for dx in [-4.5_f32, 0.0, 4.5] {
+        painter.circle_filled(pos2(c.x + dx, c.y), 1.4, color);
+    }
+}
+
+fn icon_text_ghost_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    paint_lead: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> Response {
+    let font = FontId::new(12.5, FontFamily::Name("semibold".into()));
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, p.muted));
+    let w = 22.0 + galley.size().x + 14.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let fg = if resp.hovered() { p.fg } else { p.muted };
+    let fill = if resp.hovered() {
+        p.surface2
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
+    let icon_rect = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - 7.0), vec2(14.0, 14.0));
+    paint_lead(ui.painter(), icon_rect, fg);
+    ui.painter().galley(
+        pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_level_meter_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    level: f32,
+    active_col: Color32,
+    muted_badge: Option<&str>,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(label).size(11.8).strong().color(p.muted));
+            if let Some(badge_txt) = muted_badge {
+                widgets::badge(ui, p, badge_txt, Some(p.amber));
+            }
+        });
+        let bar_w = ui.available_width().max(90.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.surface2);
+        let norm = (level * 4.2).clamp(0.0, 1.0);
+        if norm > 0.01 {
+            let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * norm, rect.height()));
+            ui.painter()
+                .rect_filled(fill_rect, CornerRadius::same(4), active_col);
+        }
+    });
+}
+
+/// Render the local-first Meeting Notetaker screen (Adaptive Option 2A: Precision Capture Bar,
+/// Full-Canvas Live Notepad Studio during recording, and 2-pane Split / 1-pane Drill-Down Reader).
 pub fn render_meetings(
     ui: &mut Ui,
     p: &Palette,
@@ -145,187 +286,405 @@ pub fn render_meetings(
         state.selected_template_id = "general-sync".to_owned();
     }
 
-    // Meeting archive header + single crisp hero capture deck
-    ui.horizontal(|ui| {
-        widgets::page_title(ui, p, "Meeting archive");
-        if !state.notes.is_empty() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ask_lbl = if state.ask_drawer_open {
-                    "Hide ask drawer"
+    let is_live = state.active || state.summarizing;
+    let avail_w = ui.available_width().max(260.0);
+
+    // 1. Top Precision Capture Bar (idle) or Live Studio return strip
+    if !is_live || state.browse_archive_during_live {
+        render_meetings_top_bar(ui, p, view, state, is_live, actions);
+    }
+
+    // 2. Inline status banners: Ready banner + 1-step Delete Undo banner
+    if let Some(ready_id) = state.ready_banner_note_id {
+        if state.notes.iter().any(|n| n.id == ready_id) {
+            ui.add_space(6.0);
+            Frame::default()
+                .fill(p.info_banner_fill())
+                .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.green, 0.55)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        ui.label(
+                            RichText::new("New meeting summary ready")
+                                .size(12.6)
+                                .strong()
+                                .color(p.fg),
+                        );
+                        if widgets::primary_btn(ui, p, "View", true).clicked() {
+                            state.selected_meeting_id = Some(ready_id);
+                            state.compact_detail_open = true;
+                            state.ready_banner_note_id = None;
+                        }
+                        if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                            state.ready_banner_note_id = None;
+                        }
+                    });
+                });
+        } else {
+            state.ready_banner_note_id = None;
+        }
+    }
+
+    if let Some(ref deleted) = state.last_deleted_note {
+        let deleted_title = if deleted.title.trim().is_empty() {
+            "Untitled meeting".to_owned()
+        } else {
+            deleted.title.trim().to_owned()
+        };
+        ui.add_space(6.0);
+        let mut dismiss_undo = false;
+        Frame::default()
+            .fill(blend(p.surface, p.amber, if p.dark { 0.14 } else { 0.10 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.amber, 0.55)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    ui.label(
+                        RichText::new(format!("Deleted \"{deleted_title}\""))
+                            .size(12.6)
+                            .strong()
+                            .color(p.fg),
+                    );
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::MeetingUndoDelete);
+                    }
+                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        dismiss_undo = true;
+                    }
+                });
+            });
+        if dismiss_undo {
+            state.last_deleted_note = None;
+        }
+    }
+
+    // 3. Full-Canvas Live Notepad Studio when actively recording/summarizing
+    if is_live && !state.browse_archive_during_live {
+        render_live_notepad_studio(ui, p, view, state, actions);
+        return;
+    }
+
+    // 4. Optional Ask-a-Meeting drawer (when opened or active)
+    let show_ask = state.ask_drawer_open
+        || view.meeting_qa.running
+        || !view.meeting_qa.answer.is_empty()
+        || view.meeting_qa.error.is_some();
+    if show_ask && !state.notes.is_empty() {
+        ui.add_space(8.0);
+        render_ask_meeting_drawer(ui, p, view, state, actions);
+    }
+
+    ui.add_space(8.0);
+
+    // 5. Empty archive onboarding state
+    if state.notes.is_empty() {
+        widgets::elevated_card(ui, p, false, Margin::symmetric(20, 22), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                widgets::draw_icon(ui.painter(), icon_rect, Icon::Meetings, p.accent);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Bot-free local meeting notes")
+                        .size(16.0)
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Capture your microphone and system audio with zero meeting bots. Jot notes live while talking, and Draftr turns them into a private local summary, action checklist, and searchable transcript.",
+                        )
+                        .size(13.0)
+                        .line_height(Some(19.5))
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                if widgets::primary_btn(ui, p, "Start first meeting", !is_live).clicked() {
+                    actions.push(UiAction::MeetingStart);
+                }
+                ui.add_space(8.0);
+            });
+        });
+        return;
+    }
+
+    // 6. Compute filtered meeting indices & keep selection valid
+    let filter = state.filter.trim().to_owned();
+    let folder_filter = state.selected_folder_id.clone();
+    let matched_indices: Vec<usize> = state
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| {
+            let folder_ok = match folder_filter.as_deref() {
+                None => true,
+                Some(fid) => note.folder_id.as_deref() == Some(fid),
+            };
+            folder_ok && meeting_matches_query(note, &filter)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let selected_idx = state
+        .selected_meeting_id
+        .and_then(|sel_id| matched_indices.iter().copied().find(|&i| state.notes[i].id == sel_id))
+        .or_else(|| matched_indices.first().copied());
+    if let Some(sel_i) = selected_idx {
+        state.selected_meeting_id = Some(state.notes[sel_i].id);
+    }
+
+    let use_split = meetings_uses_split_view(avail_w, state.hide_list);
+    let can_resummarize = !state.active && !state.summarizing;
+    let body_h = ui.available_height().max(260.0);
+
+    if use_split {
+        let gap = 12.0_f32;
+        let list_w = MEETINGS_LIST_PANE_W.min((avail_w * 0.34).max(210.0));
+        let reader_w = (avail_w - list_w - gap).max(360.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(list_w, body_h), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(list_w);
+                ui.set_max_width(list_w);
+                render_meetings_list_pane(
+                    ui,
+                    p,
+                    view,
+                    state,
+                    &matched_indices,
+                    body_h,
+                    is_live,
+                    actions,
+                );
+            });
+            ui.allocate_ui_with_layout(vec2(reader_w, body_h), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(reader_w);
+                ui.set_max_width(reader_w);
+                if let Some(sel_i) = selected_idx {
+                    render_meeting_detail_reader(
+                        ui,
+                        p,
+                        view,
+                        state,
+                        sel_i,
+                        can_resummarize,
+                        true,
+                        matched_indices.len(),
+                        body_h,
+                        actions,
+                    );
                 } else {
-                    "Ask a meeting"
-                };
-                if widgets::secondary_btn(ui, p, ask_lbl, true).clicked() {
-                    state.ask_drawer_open = !state.ask_drawer_open;
+                    render_meetings_no_match_card(ui, p, state, &filter, folder_filter.is_some());
                 }
             });
+        });
+    } else {
+        // Narrow (< 720 px) or focused Reader (`hide_list` on wide view): clean 1-pane Drill-Down
+        let show_reader = (state.hide_list && avail_w >= MEETINGS_SPLIT_MIN_W)
+            || state.compact_detail_open
+            || state.jump_to_timestamp_secs.is_some();
+        if show_reader {
+            if let Some(sel_i) = selected_idx {
+                render_meeting_detail_reader(
+                    ui,
+                    p,
+                    view,
+                    state,
+                    sel_i,
+                    can_resummarize,
+                    avail_w >= MEETINGS_SPLIT_MIN_W,
+                    matched_indices.len(),
+                    body_h,
+                    actions,
+                );
+            } else {
+                state.compact_detail_open = false;
+                render_meetings_list_pane(
+                    ui,
+                    p,
+                    view,
+                    state,
+                    &matched_indices,
+                    body_h,
+                    is_live,
+                    actions,
+                );
+            }
+        } else {
+            render_meetings_list_pane(
+                ui,
+                p,
+                view,
+                state,
+                &matched_indices,
+                body_h,
+                is_live,
+                actions,
+            );
         }
-    });
-    ui.add_space(10.0);
+    }
+}
 
-    let dot_color = if state.active {
-        p.rec
-    } else if state.summarizing {
-        p.amber
-    } else {
-        p.green
-    };
-    let dot_pulse = if state.active || state.summarizing {
-        Some(((view.time_secs * 3.6).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0))
-    } else {
-        None
-    };
-
+fn render_meetings_top_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut MeetingUiState,
+    is_live: bool,
+    actions: &mut Vec<UiAction>,
+) {
     let deck_rect = widgets::machined_bezel_frame(
         ui,
         p,
         state.active,
         true,
-        Margin::symmetric(16, 14),
+        Margin::symmetric(12, 10),
         |ui| {
-            let timer_text = format_timer(state.elapsed_secs);
-            let timer_fill = if state.active {
-                blend(p.surface, p.rec, 0.16)
-            } else {
-                p.bg
-            };
-            let timer_stroke = if state.active {
-                p.rec.gamma_multiply(0.55)
-            } else {
-                p.line_soft()
-            };
-            let timer_fg = if state.active { p.rec } else { p.fg };
-            let can_toggle = !state.active && !state.summarizing;
-            let source_label = if state.include_system_audio {
-                "Mic + system audio"
-            } else {
-                "Mic only"
-            };
-            let desc = "Capture your mic and system audio locally, then generate a summary and action items.";
-
-            let wide_header = ui.available_width() >= 520.0;
-            let mut render_capture_meta = |ui: &mut Ui| {
-                Frame::default()
-                    .fill(timer_fill)
-                    .stroke(Stroke::new(1.0_f32, timer_stroke))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(&timer_text)
-                                .font(FontId::monospace(13.5))
-                                .strong()
-                                .color(timer_fg),
-                        );
-                    });
-
-                let pill_resp =
-                    audio_source_pill(ui, p, source_label, state.include_system_audio, can_toggle);
-                if pill_resp.clicked() && can_toggle {
-                    let next = !state.include_system_audio;
-                    state.include_system_audio = next;
-                    actions.push(UiAction::MeetingToggleSystemAudio(next));
-                }
-            };
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (dot_r, _) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
-                let center = dot_r.center();
-                if let Some(pulse) = dot_pulse {
-                    ui.painter().circle_filled(
-                        center,
-                        4.5 + pulse * 2.0,
-                        dot_color.gamma_multiply(0.28),
-                    );
-                }
-                ui.painter().circle_filled(center, 4.0, dot_color);
-                ui.label(
-                    RichText::new("Local meeting capture")
-                        .size(15.0)
-                        .strong()
-                        .color(p.fg),
-                );
-                widgets::help_tip_icon(ui, p, desc);
-
-                if wide_header {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_capture_meta(ui);
-                    });
-                }
-            });
-
-            if !wide_header {
-                ui.add_space(6.0);
+            if is_live {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                    render_capture_meta(ui);
-                });
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if state.summarizing {
-                    ui.add(egui::Spinner::new().size(15.0).color(p.amber));
-                    widgets::secondary_btn(ui, p, "Transcribing & summarizing locally…", false);
-                    if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
-                        actions.push(UiAction::MeetingCancel);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    let dot_col = if state.active { p.rec } else { p.amber };
+                    let (dot_r, _) = ui.allocate_exact_size(vec2(12.0, 28.0), Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 4.2, dot_col);
+                    let lbl = if state.active {
+                        "Recording in progress"
+                    } else {
+                        "Summarizing meeting..."
+                    };
+                    ui.label(RichText::new(lbl).size(13.2).strong().color(p.fg));
+                    paint_timer_pill(ui, p, &format_timer(state.elapsed_secs), state.active);
+                    if widgets::primary_btn(ui, p, "Return to Live Studio", true).clicked() {
+                        state.browse_archive_during_live = false;
                     }
-                } else if state.active {
-                    if widgets::primary_btn(ui, p, "Stop & summarize", true).clicked() {
+                    if state.active && widgets::secondary_btn(ui, p, "Stop & summarize", true).clicked() {
+                        state.browse_archive_during_live = false;
                         actions.push(UiAction::MeetingStopAndSummarize);
                     }
-                    if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
-                        actions.push(UiAction::MeetingCancel);
-                    }
-                } else if widgets::primary_btn(ui, p, "Start meeting", true).clicked() {
+                });
+                return;
+            }
+
+            let timer_text = format_timer(state.elapsed_secs);
+            let source_label = if state.include_system_audio {
+                "System audio: On"
+            } else {
+                "System audio: Off"
+            };
+            let current_tmpl_name = view
+                .meeting_templates
+                .iter()
+                .find(|t| t.id == state.selected_template_id)
+                .map(|t| t.name.as_str())
+                .unwrap_or("General Sync");
+            let tmpl_text = format!("Template: {current_tmpl_name}");
+            let combo_w = (ui.available_width() - 24.0).clamp(180.0, 224.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::primary_btn(ui, p, "Start meeting", true).clicked() {
+                    state.browsed_other_during_live = false;
                     actions.push(UiAction::MeetingStart);
                 }
 
-                // Summary Template Selector dropdown right on the capture deck
-                let current_tmpl_name = view
-                    .meeting_templates
-                    .iter()
-                    .find(|t| t.id == state.selected_template_id)
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("General Sync");
-                let tmpl_text = format!("Template: {current_tmpl_name}");
                 widgets::bounded_combo(
                     ui,
                     "meeting_capture_template",
                     &tmpl_text,
                     Some(&tmpl_text),
-                    168.0,
+                    combo_w,
                     |ui| {
                         for tmpl in view.meeting_templates {
                             let selected = state.selected_template_id == tmpl.id;
-                            let resp = ui
-                                .selectable_label(selected, &tmpl.name)
-                                .on_hover_text(&tmpl.description);
-                            if resp.clicked() {
-                                state.selected_template_id = tmpl.id.clone();
-                                if let Some(sel_id) = state.selected_meeting_id {
-                                    actions.push(UiAction::MeetingSetTemplate {
-                                        note_id: sel_id,
-                                        template_id: tmpl.id.clone(),
-                                    });
+                            ui.horizontal(|ui| {
+                                let resp = ui
+                                    .selectable_label(selected, &tmpl.name)
+                                    .on_hover_text(&tmpl.description);
+                                if resp.clicked() {
+                                    state.selected_template_id = tmpl.id.clone();
+                                    if let Some(sel_id) = state.selected_meeting_id {
+                                        state.template_changed_note_id = Some(sel_id);
+                                        actions.push(UiAction::MeetingSetTemplate {
+                                            note_id: sel_id,
+                                            template_id: tmpl.id.clone(),
+                                        });
+                                    }
                                 }
-                            }
+                                if !tmpl.builtin {
+                                    let (xr, xresp) =
+                                        ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                    widgets::draw_close_x(
+                                        ui.painter(),
+                                        xr,
+                                        if xresp.hovered() { p.rec } else { p.muted },
+                                    );
+                                    if xresp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Delete custom template")
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::MeetingDeleteCustomTemplate(
+                                            tmpl.id.clone(),
+                                        ));
+                                    }
+                                }
+                            });
                         }
                         ui.separator();
-                        if ui.button("+ Custom template…").clicked() {
+                        if ui.button("+ Custom template...").clicked() {
                             state.custom_template_open = true;
                         }
-                    });
+                    },
+                );
 
-                let status = state.status_text.trim();
-                if !status.is_empty() {
-                    ui.label(RichText::new(status).size(12.5).color(p.muted));
+                let pill_resp =
+                    audio_source_pill(ui, p, source_label, state.include_system_audio, true);
+                if pill_resp.clicked() {
+                    let next = !state.include_system_audio;
+                    state.include_system_audio = next;
+                    actions.push(UiAction::MeetingToggleSystemAudio(next));
+                }
+
+                paint_timer_pill(ui, p, &timer_text, false);
+
+                if !state.notes.is_empty() {
+                    let ask_lbl = if state.ask_drawer_open {
+                        "Hide Ask"
+                    } else {
+                        "Ask all meetings"
+                    };
+                    if widgets::secondary_btn(ui, p, ask_lbl, true).clicked() {
+                        state.ask_drawer_open = !state.ask_drawer_open;
+                        if state.ask_drawer_open {
+                            state.ask_all_meetings = true;
+                        }
+                    }
                 }
             });
 
-            // Optional inline Custom Template creator
+            let status = state.status_text.trim();
+            if !status.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(status).size(12.2).color(p.muted));
+                    let lower = status.to_ascii_lowercase();
+                    if lower.contains("local ai") || lower.contains("ollama") {
+                        if widgets::ghost_btn(ui, p, "Open Voice & AI Settings", true).clicked() {
+                            actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
+                        }
+                    }
+                });
+            }
+
             if state.custom_template_open {
                 ui.add_space(10.0);
                 render_custom_template_creator(ui, p, state, actions);
@@ -337,62 +696,278 @@ pub fn render_meetings(
         view.tour_registry.clear_reveal();
         ui.scroll_to_rect(deck_rect, Some(Align::Center));
     }
+}
 
-    ui.add_space(10.0);
+fn render_live_notepad_studio(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut MeetingUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let dot_color = if state.active { p.rec } else { p.amber };
+    let dot_pulse = ((view.time_secs * 3.6).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+    let deck_rect = widgets::machined_bezel_frame(
+        ui,
+        p,
+        state.active,
+        true,
+        Margin::symmetric(14, 12),
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if state.summarizing {
+                    ui.add(egui::Spinner::new().size(15.0).color(p.amber));
+                } else {
+                    let (dot_r, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_r.center(),
+                        4.5 + dot_pulse * 2.0,
+                        dot_color.gamma_multiply(0.28),
+                    );
+                    ui.painter().circle_filled(dot_r.center(), 4.0, dot_color);
+                }
+                let heading = if state.active {
+                    "Live Meeting Studio"
+                } else {
+                    "Finalizing & Summarizing..."
+                };
+                ui.label(RichText::new(heading).size(15.0).strong().color(p.fg));
+                paint_timer_pill(ui, p, &format_timer(state.elapsed_secs), state.active);
 
-    // Folders Bar (All Meetings + user folders with Palette::folder_dot + inline New Folder creator)
-    render_meetings_folders_bar(ui, p, view, state, actions);
-
-    // Ask-a-Meeting Chat Drawer (open on demand or when an active answer/run is present)
-    let show_ask = state.ask_drawer_open
-        || view.meeting_qa.running
-        || !view.meeting_qa.answer.is_empty()
-        || view.meeting_qa.error.is_some();
-    if show_ask && !state.notes.is_empty() {
-        ui.add_space(8.0);
-        render_ask_meeting_drawer(ui, p, view, state, actions);
-    }
-
-    ui.add_space(10.0);
-    let count = state.notes.len();
-    let count_lbl = if count == 1 {
-        "1 note".to_owned()
-    } else {
-        format!("{count} notes")
-    };
-
-    // Empty state or saved notes archive
-    if state.notes.is_empty() {
-        widgets::elevated_card(ui, p, false, Margin::symmetric(16, 16), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(10.0);
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), icon_rect, Icon::Meetings, p.faint);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("No saved meeting notes yet")
-                        .size(15.0)
-                        .strong()
-                        .color(p.fg),
-                );
-                ui.add_space(4.0);
-                ui.add(
-                    Label::new(
-                        RichText::new(
-                            "Completed meetings appear here with private local summaries, action items, and transcripts.",
-                        )
-                        .size(13.0)
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(10.0);
+                if state.active {
+                    if widgets::primary_btn(ui, p, "Stop & summarize", true).clicked() {
+                        actions.push(UiAction::MeetingStopAndSummarize);
+                    }
+                }
+                if widgets::danger_btn(ui, p, "Cancel", true).clicked() {
+                    actions.push(UiAction::MeetingCancel);
+                }
+                if !state.notes.is_empty() {
+                    let browse_lbl = format!("Browse past meetings ({})", state.notes.len());
+                    if widgets::ghost_btn(ui, p, &browse_lbl, true).clicked() {
+                        state.browse_archive_during_live = true;
+                        state.browsed_other_during_live = true;
+                    }
+                }
             });
-        });
-        return;
-    }
 
-    // Search bar for saved meeting notes (Ctrl+F focuses)
+            let status = state.status_text.trim();
+            if !status.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(status).size(12.3).color(p.muted));
+            }
+
+            if state.active {
+                ui.add_space(10.0);
+                let meters_w = ui.available_width();
+                let mic_muted_badge = state
+                    .mic_muted_for_dictation
+                    .then_some("Muted in meeting while dictating");
+                if meters_w >= 460.0 {
+                    let half = (meters_w - 14.0) * 0.5;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        ui.allocate_ui_with_layout(
+                            vec2(half, 34.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                render_level_meter_bar(
+                                    ui,
+                                    p,
+                                    "Microphone",
+                                    state.mic_level,
+                                    p.green,
+                                    mic_muted_badge,
+                                );
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(half, 34.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                let sys_badge = (!state.include_system_audio).then_some("Off");
+                                render_level_meter_bar(
+                                    ui,
+                                    p,
+                                    "System audio",
+                                    if state.include_system_audio {
+                                        state.system_level
+                                    } else {
+                                        0.0
+                                    },
+                                    p.accent,
+                                    sys_badge,
+                                );
+                            },
+                        );
+                    });
+                } else {
+                    render_level_meter_bar(
+                        ui,
+                        p,
+                        "Microphone",
+                        state.mic_level,
+                        p.green,
+                        mic_muted_badge,
+                    );
+                    ui.add_space(6.0);
+                    let sys_badge = (!state.include_system_audio).then_some("Off");
+                    render_level_meter_bar(
+                        ui,
+                        p,
+                        "System audio",
+                        if state.include_system_audio {
+                            state.system_level
+                        } else {
+                            0.0
+                        },
+                        p.accent,
+                        sys_badge,
+                    );
+                }
+            }
+        },
+    );
+    view.tour_registry.register("meetings.record", deck_rect);
+
+    ui.add_space(10.0);
+
+    // Granola-style Live Notepad filling the canvas
+    let transcript_reserve = if state.live_transcript_open { 176.0 } else { 44.0 };
+    let pad_h = (ui.available_height() - transcript_reserve - 16.0).clamp(140.0, 520.0);
+    widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Live Notepad").size(13.8).strong().color(p.fg));
+            ui.label(
+                RichText::new("Woven into your AI summary when you stop")
+                    .size(11.8)
+                    .color(p.faint),
+            );
+        });
+        ui.add_space(6.0);
+        let rows = ((pad_h - 46.0) / 20.0).floor().clamp(5.0, 22.0) as usize;
+        let resp = ui.add(
+            TextEdit::multiline(&mut state.live_notes)
+                .id(Id::new(MEETING_LIVE_NOTES_ID))
+                .desired_rows(rows)
+                .desired_width(ui.available_width())
+                .hint_text("Jot key decisions, names, or follow-ups while the meeting runs..."),
+        );
+        if resp.changed() {
+            actions.push(UiAction::MeetingSetLiveNotes(state.live_notes.clone()));
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Collapsible Live Transcript peek
+    Frame::default()
+        .fill(p.card_fill())
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let chunks = state.live_segments.len();
+            let lbl = if chunks == 0 {
+                "Live transcript (chunks appear every ~25s)".to_owned()
+            } else if chunks == 1 {
+                "Live transcript (1 segment captured)".to_owned()
+            } else {
+                format!("Live transcript ({chunks} segments captured)")
+            };
+            let expanded = state.live_transcript_open;
+            if icon_text_ghost_btn(ui, p, &lbl, |painter, rect, col| {
+                paint_chevron(painter, rect, col, expanded);
+            })
+            .clicked()
+            {
+                state.live_transcript_open = !state.live_transcript_open;
+            }
+            if state.live_transcript_open {
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("meeting_live_transcript_scroll")
+                    .max_height(120.0)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if state.live_segments.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Listening... First live transcript chunk appears after ~25 seconds of speech.",
+                                )
+                                .size(12.2)
+                                .italics()
+                                .color(p.muted),
+                            );
+                        } else {
+                            for seg in &state.live_segments {
+                                let who = match (seg.speaker, seg.speaker_id) {
+                                    (Speaker::Microphone, _) => "You".to_owned(),
+                                    (Speaker::SystemAudio, None) => "System".to_owned(),
+                                    (Speaker::SystemAudio, Some(n)) => format!("Speaker {n}"),
+                                };
+                                let ts = format_segment_ts(seg.start_ms);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!("[{ts}] {who}: {}", seg.text.trim()))
+                                            .size(12.4)
+                                            .color(p.fg),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(3.0);
+                            }
+                        }
+                    });
+            }
+        });
+}
+
+fn render_meetings_no_match_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut MeetingUiState,
+    filter: &str,
+    has_folder: bool,
+) {
+    widgets::elevated_card(ui, p, false, Margin::symmetric(16, 16), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            let msg = if !filter.is_empty() {
+                format!("No meetings match \"{filter}\"")
+            } else {
+                "No meetings in this folder yet".to_owned()
+            };
+            ui.label(RichText::new(msg).size(14.0).strong().color(p.fg));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if !filter.is_empty() && widgets::secondary_btn(ui, p, "Clear search", true).clicked() {
+                    state.filter.clear();
+                }
+                if has_folder && widgets::secondary_btn(ui, p, "Show all meetings", true).clicked() {
+                    state.selected_folder_id = None;
+                }
+            });
+            ui.add_space(8.0);
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_meetings_list_pane(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut MeetingUiState,
+    matched_indices: &[usize],
+    pane_h: f32,
+    is_live: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    // Search box (Ctrl+F focuses)
     Frame::default()
         .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -409,12 +984,12 @@ pub fn render_meetings(
                 ui.add(
                     TextEdit::singleline(&mut state.filter)
                         .id(Id::new(MEETINGS_SEARCH_ID))
-                        .hint_text("Search meetings… (Ctrl+F)")
+                        .hint_text("Search meetings... (Ctrl+F)")
                         .frame(false)
                         .desired_width(input_w),
                 );
                 if !state.filter.is_empty() {
-                    let (xr, xresp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                    let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     widgets::draw_close_x(
                         ui.painter(),
                         xr,
@@ -430,76 +1005,165 @@ pub fn render_meetings(
                 }
             });
         });
-    ui.add_space(10.0);
 
-    let filter = state.filter.trim().to_owned();
-    let folder_filter = state.selected_folder_id.clone();
-    let matched_indices: Vec<usize> = state
-        .notes
-        .iter()
-        .enumerate()
-        .filter(|(_, note)| {
-            let folder_ok = match folder_filter.as_deref() {
-                None => true,
-                Some(fid) => note.folder_id.as_deref() == Some(fid),
-            };
-            folder_ok && meeting_matches_query(note, &filter)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let matched_count = matched_indices.len();
-    let list_lbl = if filter.is_empty() && folder_filter.is_none() {
-        count_lbl
-    } else if matched_count == 1 {
-        format!("1 of {count} notes")
-    } else {
-        format!("{matched_count} of {count} notes")
-    };
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Saved notes").size(13.0).strong().color(p.muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(&list_lbl).size(12.0).color(p.faint));
-        });
-    });
+    ui.add_space(6.0);
+    render_meetings_folders_bar(ui, p, view, state, actions);
     ui.add_space(6.0);
 
+    let total = state.notes.len();
+    let shown = matched_indices.len();
+    let count_lbl = if shown == total {
+        if total == 1 {
+            "1 meeting".to_owned()
+        } else {
+            format!("{total} meetings")
+        }
+    } else {
+        format!("{shown} of {total} meetings")
+    };
+    ui.label(RichText::new(count_lbl).size(11.6).color(p.faint));
+    ui.add_space(4.0);
+
     if matched_indices.is_empty() {
-        widgets::elevated_card(ui, p, false, Margin::symmetric(16, 14), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(8.0);
-                let msg = if !filter.is_empty() {
-                    format!("No meetings match \"{filter}\"")
-                } else {
-                    "No meetings in this folder yet".to_owned()
-                };
-                ui.label(RichText::new(msg).size(14.0).strong().color(p.fg));
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if !filter.is_empty() && widgets::secondary_btn(ui, p, "Clear search", true).clicked() {
-                        state.filter.clear();
-                    }
-                    if folder_filter.is_some()
-                        && widgets::secondary_btn(ui, p, "Show all meetings", true).clicked()
-                    {
-                        state.selected_folder_id = None;
-                    }
-                });
-                ui.add_space(8.0);
-            });
-        });
+        let filter = state.filter.trim().to_owned();
+        let has_folder = state.selected_folder_id.is_some();
+        render_meetings_no_match_card(ui, p, state, &filter, has_folder);
         return;
     }
 
-    let can_resummarize = !state.active && !state.summarizing;
-    for idx in matched_indices {
-        let note_id = state.notes[idx].id;
-        ui.push_id(note_id, |ui| {
-            render_meeting_note_card(ui, p, view, state, idx, can_resummarize, actions);
+    let list_scroll_h = (pane_h - 104.0).max(160.0);
+    let meeting_folders = view.folders.folders_for_scope(FolderScope::Meetings);
+    ScrollArea::vertical()
+        .id_salt("meetings_list_scroll")
+        .max_height(list_scroll_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let row_w = ui.available_width().max(160.0);
+            for &idx in matched_indices {
+                let note = &state.notes[idx];
+                let note_id = note.id;
+                let selected = state.selected_meeting_id == Some(note_id);
+                let title = if note.title.trim().is_empty() {
+                    "Untitled meeting"
+                } else {
+                    note.title.trim()
+                };
+                let dur = format_duration_secs(note.duration_secs);
+                let when = format_meeting_ts(&note.ts);
+                let open_tasks = note
+                    .action_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, s)| !s.trim().is_empty() && !note.is_action_item_completed(*i))
+                    .count();
+                let folder_dot = note
+                    .folder_id
+                    .as_deref()
+                    .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
+                    .map(|f| p.folder_dot(f.color_slot));
+
+                let mut meta = if when.is_empty() {
+                    dur
+                } else {
+                    format!("{when} · {dur}")
+                };
+                if open_tasks > 0 {
+                    meta.push_str(&format!(" · {open_tasks} open"));
+                }
+
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
+                });
+                let fill = if selected {
+                    blend(p.surface, p.accent, if p.dark { 0.18 } else { 0.11 })
+                } else if resp.hovered() {
+                    p.surface2
+                } else {
+                    p.card_fill()
+                };
+                let stroke = if resp.has_focus() {
+                    Stroke::new(2.0_f32, p.accent)
+                } else if selected {
+                    Stroke::new(1.0_f32, blend(p.line_soft(), p.accent, 0.55))
+                } else {
+                    Stroke::new(1.0_f32, p.line_soft())
+                };
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(9), fill);
+                painter.rect_stroke(rect, CornerRadius::same(9), stroke, StrokeKind::Inside);
+                if selected {
+                    let bar = Rect::from_min_size(
+                        pos2(rect.left() + 1.0, rect.top() + 8.0),
+                        vec2(3.0, rect.height() - 16.0),
+                    );
+                    painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+                }
+
+                let text_left = rect.left() + 12.0;
+                let text_w = (rect.width() - 22.0).max(80.0);
+                let title_galley = ui.fonts(|f| {
+                    let mut job = egui::text::LayoutJob::single_section(
+                        title.to_owned(),
+                        egui::TextFormat {
+                            font_id: FontId::new(13.2, FontFamily::Name("semibold".into())),
+                            color: p.fg,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: text_w,
+                        max_rows: 1,
+                        break_anywhere: false,
+                        overflow_character: Some('…'),
+                    };
+                    f.layout_job(job)
+                });
+                painter.galley(pos2(text_left, rect.top() + 9.0), title_galley, p.fg);
+
+                let mut meta_x = text_left;
+                if let Some(dot_col) = folder_dot {
+                    painter.circle_filled(pos2(meta_x + 3.5, rect.bottom() - 16.5), 3.3, dot_col);
+                    meta_x += 11.0;
+                }
+                let meta_galley = ui.fonts(|f| {
+                    let mut job = egui::text::LayoutJob::single_section(
+                        meta,
+                        egui::TextFormat {
+                            font_id: FontId::proportional(11.4),
+                            color: if selected { p.muted } else { p.faint },
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: (rect.right() - meta_x - 10.0).max(60.0),
+                        max_rows: 1,
+                        break_anywhere: false,
+                        overflow_character: Some('…'),
+                    };
+                    f.layout_job(job)
+                });
+                painter.galley(
+                    pos2(meta_x, rect.bottom() - 23.0),
+                    meta_galley,
+                    if selected { p.muted } else { p.faint },
+                );
+
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(title)
+                    .clicked()
+                {
+                    state.selected_meeting_id = Some(note_id);
+                    state.compact_detail_open = true;
+                    state.jump_to_timestamp_secs = None;
+                    if is_live {
+                        state.browsed_other_during_live = true;
+                    }
+                }
+                ui.add_space(5.0);
+            }
         });
-        ui.add_space(6.0);
-    }
-    ui.add_space(16.0);
 }
 
 fn render_custom_template_creator(
@@ -551,12 +1215,25 @@ fn render_custom_template_creator(
                 TextEdit::multiline(&mut state.custom_template_instructions)
                     .id(Id::new(MEETING_TEMPLATE_INSTR_ID))
                     .desired_rows(2)
-                    .hint_text("Optional instructions for the summary model…")
+                    .hint_text("Optional instructions for the summary model...")
                     .desired_width(ui.available_width()),
             );
-            ui.add_space(8.0);
+            let instr_chars = state.custom_template_instructions.chars().count();
+            let over_limit = instr_chars > meeting_qa::MAX_TEMPLATE_INSTRUCTIONS_CHARS
+                || state.custom_template_name.trim().chars().count()
+                    > meeting_qa::MAX_TEMPLATE_NAME_CHARS;
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{instr_chars} / {} characters",
+                    meeting_qa::MAX_TEMPLATE_INSTRUCTIONS_CHARS
+                ))
+                .size(11.4)
+                .color(if over_limit { p.rec } else { p.faint }),
+            );
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let can_save = !state.custom_template_name.trim().is_empty();
+                let can_save = !state.custom_template_name.trim().is_empty() && !over_limit;
                 if widgets::primary_btn(ui, p, "Save template", can_save).clicked() {
                     let sections: Vec<String> = state
                         .custom_template_sections
@@ -702,8 +1379,11 @@ fn folder_filter_chip(
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, text_col));
     let dot_space = if dot_color.is_some() { 14.0 } else { 0.0 };
     let w = galley.size().x + dot_space + 18.0;
-    let h = 25.0_f32;
+    let h = 28.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
     let fill = if active {
         blend(p.surface, p.accent, if p.dark { 0.20 } else { 0.12 })
     } else if resp.hovered() {
@@ -711,7 +1391,9 @@ fn folder_filter_chip(
     } else {
         p.surface
     };
-    let border = if active {
+    let border = if resp.has_focus() {
+        Stroke::new(2.0_f32, p.accent)
+    } else if active {
         Stroke::new(1.2_f32, p.accent)
     } else {
         Stroke::new(1.0_f32, p.line_soft())
@@ -832,13 +1514,16 @@ fn render_ask_meeting_drawer(
 
         if qa.running {
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(egui::Spinner::new().size(14.0).color(p.accent));
                 ui.label(
-                    RichText::new("Retrieving passages and answering locally…")
+                    RichText::new("Retrieving passages and answering locally...")
                         .size(12.4)
                         .color(p.muted),
                 );
+                if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                    actions.push(UiAction::MeetingCancelAsk);
+                }
             });
         }
 
@@ -860,7 +1545,7 @@ fn render_ask_meeting_drawer(
                         let mode_lbl = if qa.used_llm {
                             "Local AI answer"
                         } else {
-                            "Offline BM25 excerpts"
+                            "Keyword matches (offline)"
                         };
                         widgets::badge(ui, p, mode_lbl, Some(p.accent));
                         if !qa.question.trim().is_empty() {
@@ -934,13 +1619,17 @@ fn citation_pill_btn(ui: &mut Ui, p: &Palette, label: &str) -> Response {
         .on_hover_text("Jump to this timestamp in the meeting transcript")
 }
 
-fn render_meeting_note_card(
+#[allow(clippy::too_many_arguments)]
+fn render_meeting_detail_reader(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     state: &mut MeetingUiState,
     idx: usize,
     can_resummarize: bool,
+    wide_layout: bool,
+    matched_count: usize,
+    pane_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     let note_id = state.notes[idx].id;
@@ -966,330 +1655,518 @@ fn render_meeting_note_card(
         .clone()
         .unwrap_or_else(|| "general-sync".to_owned());
 
-    // Determine active sub-tab per note (respecting expanded_transcripts & citation jumps)
+    // Determine active sub-tab per note (3 non-redundant tabs: Summary & Tasks, My Notes, Transcript)
     let tab_mem_id = Id::new(("meeting_card_tab", note_id));
-    let mut active_tab = ui.ctx().data(|d| d.get_temp::<MeetingDetailTab>(tab_mem_id)).unwrap_or_else(|| {
-        if state.expanded_transcripts.contains(&key) {
-            MeetingDetailTab::Transcript
-        } else {
-            MeetingDetailTab::Summary
-        }
-    });
+    let mut active_tab = ui
+        .ctx()
+        .data(|d| d.get_temp::<MeetingDetailTab>(tab_mem_id))
+        .unwrap_or_else(|| {
+            if state.expanded_transcripts.contains(&key) {
+                MeetingDetailTab::Transcript
+            } else {
+                MeetingDetailTab::Summary
+            }
+        });
     if state.selected_meeting_id == Some(note_id) && state.jump_to_timestamp_secs.is_some() {
         active_tab = MeetingDetailTab::Transcript;
         state.expanded_transcripts.insert(key.clone());
         ui.ctx().data_mut(|d| d.insert_temp(tab_mem_id, active_tab));
     }
 
-    widgets::hline_soft(ui, p);
-    ui.add_space(10.0);
+    let meeting_folders = view.folders.folders_for_scope(FolderScope::Meetings);
+    let cur_folder = current_folder_id
+        .as_deref()
+        .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
+        .cloned();
 
-    // Header row
-    let compact_header = ui.available_width() < 560.0;
-    if !compact_header {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-            ui.label(
-                RichText::new(&title)
-                    .font(widgets::serif_font(ui, 18.0))
-                    .color(p.fg),
-            );
-            widgets::badge(ui, p, &dur_lbl, None);
-            widgets::badge(ui, p, src_lbl, src_tint);
-            if !formatted_ts.is_empty() && ui.available_width() >= 110.0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&formatted_ts).size(12.0).color(p.faint));
-                });
-            }
-        });
-    } else {
-        ui.add(
-            Label::new(
-                RichText::new(&title)
-                    .font(widgets::serif_font(ui, 18.0))
-                    .color(p.fg),
-            )
-            .wrap(),
-        );
-        ui.add_space(4.0);
+    widgets::elevated_card(ui, p, false, Margin::symmetric(16, 12), |ui| {
+        ui.set_width(ui.available_width());
+
+        // Top reader navigation & metadata row
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            if !wide_layout {
+                let back_lbl = format!("All meetings ({matched_count})");
+                if icon_text_ghost_btn(ui, p, &back_lbl, paint_back_arrow).clicked() {
+                    state.compact_detail_open = false;
+                    state.jump_to_timestamp_secs = None;
+                }
+            } else {
+                let list_visible = !state.hide_list;
+                let toggle_lbl = if list_visible { "Hide list" } else { "Show list" };
+                if icon_text_ghost_btn(ui, p, toggle_lbl, |painter, rect, col| {
+                    paint_sidebar_pane_icon(painter, rect, col, list_visible);
+                })
+                .clicked()
+                {
+                    state.hide_list = !state.hide_list;
+                }
+            }
+
             widgets::badge(ui, p, &dur_lbl, None);
             widgets::badge(ui, p, src_lbl, src_tint);
+            if let Some(ref f) = cur_folder {
+                widgets::badge(ui, p, &f.name, Some(p.folder_dot(f.color_slot)));
+            }
             if !formatted_ts.is_empty() {
                 ui.label(RichText::new(&formatted_ts).size(12.0).color(p.faint));
             }
         });
-    }
 
-    // Sub-tabs row + per-meeting Folder & Template pickers
-    ui.add_space(8.0);
-    let tasks_total = state.notes[idx]
-        .action_items
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .count();
-    let tasks_done = (0..state.notes[idx].action_items.len())
-        .filter(|&i| {
-            !state.notes[idx].action_items[i].trim().is_empty()
-                && state.notes[idx].is_action_item_completed(i)
-        })
-        .count();
-    let word_count = state.notes[idx].transcript.split_whitespace().count();
+        ui.add_space(6.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-        for tab in MeetingDetailTab::ALL {
-            let lbl = match tab {
-                MeetingDetailTab::Summary => "Summary".to_owned(),
-                MeetingDetailTab::MyNotes => {
-                    if state.notes[idx].my_notes.trim().is_empty() {
-                        "My Notes".to_owned()
-                    } else {
-                        "My Notes *".to_owned()
-                    }
+        // Click-to-rename meeting title
+        if state.renaming_title_id == Some(note_id) {
+            let mut commit = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                let edit_w = (ui.available_width() - 126.0).max(140.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut state.rename_title_buf)
+                        .id(Id::new(("meeting_rename_title", note_id)))
+                        .desired_width(edit_w)
+                        .hint_text("Meeting title"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
                 }
-                MeetingDetailTab::Tasks => {
-                    if tasks_total > 0 {
-                        format!("Tasks ({tasks_done}/{tasks_total})")
-                    } else {
-                        "Tasks".to_owned()
-                    }
-                }
-                MeetingDetailTab::Transcript => {
-                    if word_count > 0 {
-                        format!("Transcript ({word_count}w)")
-                    } else {
-                        "Transcript".to_owned()
-                    }
-                }
-            };
-            if segment_btn(ui, p, &lbl, active_tab == tab).clicked() {
-                active_tab = tab;
-                state.selected_meeting_id = Some(note_id);
-                if tab == MeetingDetailTab::Transcript {
-                    state.expanded_transcripts.insert(key.clone());
-                } else {
-                    state.expanded_transcripts.remove(&key);
-                }
-                ui.ctx().data_mut(|d| d.insert_temp(tab_mem_id, active_tab));
-            }
-        }
-    });
-
-    ui.add_space(5.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-        // Per-meeting Folder dropdown
-        let meeting_folders = view.folders.folders_for_scope(FolderScope::Meetings);
-        let cur_folder_name = current_folder_id
-            .as_deref()
-            .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
-            .map(|f| f.name.as_str())
-            .unwrap_or("No folder");
-        widgets::bounded_combo(
-            ui,
-            ("meeting_folder", note_id),
-            cur_folder_name,
-            Some(cur_folder_name),
-            108.0,
-            |ui| {
-                if ui
-                    .selectable_label(current_folder_id.is_none(), "No folder")
+                if widgets::primary_btn(ui, p, "Save", !state.rename_title_buf.trim().is_empty())
                     .clicked()
                 {
-                    state.notes[idx].folder_id = None;
-                    actions.push(UiAction::MeetingSetFolder {
-                        note_id,
-                        folder_id: None,
-                    });
+                    commit = true;
                 }
-                for folder in &meeting_folders {
-                    let is_cur = current_folder_id.as_deref() == Some(folder.id.as_str());
-                    ui.horizontal(|ui| {
-                        let (dr, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dr.center(), 3.5, p.folder_dot(folder.color_slot));
-                        if ui.selectable_label(is_cur, &folder.name).clicked() {
-                            state.notes[idx].folder_id = Some(folder.id.clone());
+                if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                    cancel = true;
+                }
+            });
+            if commit && !state.rename_title_buf.trim().is_empty() {
+                let clean = state.rename_title_buf.trim().to_owned();
+                state.notes[idx].title = clean.clone();
+                state.renaming_title_id = None;
+                actions.push(UiAction::MeetingRenameTitle {
+                    note_id,
+                    title: clean,
+                });
+            } else if cancel {
+                state.renaming_title_id = None;
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                let title_resp = ui
+                    .add(
+                        Label::new(
+                            RichText::new(&title)
+                                .font(widgets::serif_font(ui, 18.5))
+                                .color(p.fg),
+                        )
+                        .wrap()
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Text)
+                    .on_hover_text("Click to rename meeting title");
+                let (er, eresp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                eresp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Rename meeting title")
+                });
+                if eresp.hovered() {
+                    ui.painter()
+                        .rect_filled(er, CornerRadius::same(6), p.surface2);
+                }
+                if eresp.has_focus() {
+                    ui.painter().rect_stroke(
+                        er,
+                        CornerRadius::same(6),
+                        Stroke::new(2.0_f32, p.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+                widgets::draw_icon(
+                    ui.painter(),
+                    er.shrink(7.0),
+                    Icon::Edit,
+                    if eresp.hovered() { p.fg } else { p.faint },
+                );
+                if title_resp.clicked()
+                    || eresp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Rename meeting title")
+                        .clicked()
+                {
+                    state.renaming_title_id = Some(note_id);
+                    state.rename_title_buf = title.clone();
+                }
+            });
+        }
+
+        // Subtle template-changed prompt so changing template is never a silent no-op
+        if state.template_changed_note_id == Some(note_id) {
+            ui.add_space(6.0);
+            let tmpl_name = view
+                .meeting_templates
+                .iter()
+                .find(|t| t.id == current_template_id)
+                .map(|t| t.name.as_str())
+                .unwrap_or("selected template");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new(format!("Template set to {tmpl_name}."))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                if widgets::secondary_btn(
+                    ui,
+                    p,
+                    "Re-summarize to apply",
+                    can_resummarize && !state.notes[idx].effective_transcript().trim().is_empty(),
+                )
+                .clicked()
+                {
+                    state.template_changed_note_id = None;
+                    actions.push(UiAction::MeetingResummarize(note_id));
+                }
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    state.template_changed_note_id = None;
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+
+        // 3 Non-Redundant Sub-Tabs: Summary & Tasks | My Notes | Transcript
+        let tasks_total = state.notes[idx]
+            .action_items
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        let tasks_done = (0..state.notes[idx].action_items.len())
+            .filter(|&i| {
+                !state.notes[idx].action_items[i].trim().is_empty()
+                    && state.notes[idx].is_action_item_completed(i)
+            })
+            .count();
+        let word_count = state.notes[idx].transcript.split_whitespace().count();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            for tab in MeetingDetailTab::ALL {
+                let lbl = match tab {
+                    MeetingDetailTab::Summary => {
+                        if tasks_total > 0 {
+                            format!("Summary & Tasks ({tasks_done}/{tasks_total})")
+                        } else {
+                            "Summary & Tasks".to_owned()
+                        }
+                    }
+                    MeetingDetailTab::MyNotes => {
+                        if state.notes[idx].my_notes.trim().is_empty() {
+                            "My Notes".to_owned()
+                        } else {
+                            "My Notes *".to_owned()
+                        }
+                    }
+                    MeetingDetailTab::Transcript => {
+                        if word_count > 0 {
+                            format!("Transcript ({word_count}w)")
+                        } else {
+                            "Transcript".to_owned()
+                        }
+                    }
+                };
+                if segment_btn(ui, p, &lbl, active_tab == tab).clicked() {
+                    active_tab = tab;
+                    state.selected_meeting_id = Some(note_id);
+                    if tab == MeetingDetailTab::Transcript {
+                        state.expanded_transcripts.insert(key.clone());
+                    } else {
+                        state.expanded_transcripts.remove(&key);
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(tab_mem_id, active_tab));
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        // Independent scrollable Reader body
+        let reader_scroll_h = (pane_h - 196.0).max(160.0);
+        ScrollArea::vertical()
+            .id_salt(("meetings_reader_scroll", note_id))
+            .max_height(reader_scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match active_tab {
+                    MeetingDetailTab::Summary => {
+                        let note = &state.notes[idx];
+                        if note.summary.trim().is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("No summary generated yet.")
+                                        .size(13.5)
+                                        .italics()
+                                        .color(p.muted),
+                                );
+                                if !note.effective_transcript().trim().is_empty()
+                                    && widgets::secondary_btn(
+                                        ui,
+                                        p,
+                                        "Generate summary",
+                                        can_resummarize,
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::MeetingResummarize(note_id));
+                                }
+                            });
+                        } else {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(note.summary.trim())
+                                        .size(14.0)
+                                        .line_height(Some(21.5))
+                                        .color(p.fg),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+
+                        if tasks_total > 0 {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!("Action items ({tasks_done}/{tasks_total})"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.muted),
+                            );
+                            ui.add_space(6.0);
+                            render_meeting_tasks_list(ui, p, note, actions);
+                        }
+                    }
+                    MeetingDetailTab::MyNotes => {
+                        ui.label(
+                            RichText::new(
+                                "Personal notes for this meeting (included in summaries and Ask search)",
+                            )
+                            .size(11.8)
+                            .color(p.faint),
+                        );
+                        ui.add_space(6.0);
+                        let notes_resp = ui.add(
+                            TextEdit::multiline(&mut state.notes[idx].my_notes)
+                                .id(Id::new(("meeting_my_notes", note_id)))
+                                .desired_rows(8)
+                                .desired_width(ui.available_width())
+                                .hint_text("Jot down takeaways, private follow-ups, or questions..."),
+                        );
+                        ui.add_space(6.0);
+                        let mut save_notes = notes_resp.lost_focus();
+                        ui.horizontal(|ui| {
+                            if widgets::secondary_btn(ui, p, "Save notes", true).clicked() {
+                                save_notes = true;
+                            }
+                            ui.label(
+                                RichText::new("Saved locally in meetings.json")
+                                    .size(11.5)
+                                    .color(p.faint),
+                            );
+                        });
+                        if save_notes {
+                            actions.push(UiAction::MeetingSetMyNotes {
+                                note_id,
+                                my_notes: state.notes[idx].my_notes.clone(),
+                            });
+                        }
+                    }
+                    MeetingDetailTab::Transcript => {
+                        render_meeting_transcript_panel(ui, p, state, idx, actions);
+                    }
+                }
+
+                // Inline Skill status / error / output card inside the Reader
+                render_meeting_skill_result_card(ui, p, state, note_id, actions);
+            });
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        // 4-Control Progressive-Disclosure Footer Bar
+        let (summary_copy, action_items_copy, effective_transcript, resummarize_lbl) = {
+            let note = &state.notes[idx];
+            (
+                format_meeting_summary_copy(note),
+                format_meeting_action_items_copy(note),
+                note.effective_transcript(),
+                resummarize_label(&note.summary),
+            )
+        };
+        let has_transcript = !effective_transcript.trim().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+
+            // 1. Copy summary
+            if widgets::secondary_btn(ui, p, "Copy summary", true).clicked() {
+                actions.push(UiAction::CopyText(summary_copy.clone(), "Copied summary"));
+            }
+
+            // 2. Run skill popup menu (all 12 skills)
+            let skill_menu_id = ui.make_persistent_id(Id::new(("meeting_skill_menu", note_id)));
+            let skill_btn = icon_text_ghost_btn(ui, p, "Run skill", |painter, rect, col| {
+                widgets::draw_icon(painter, rect, Icon::Sparkle, if state.skill_running { p.faint } else { col });
+            })
+            .on_hover_text("Run any of the 12 post-meeting AI skills");
+            if skill_btn.clicked() && !state.skill_running {
+                ui.memory_mut(|m| m.toggle_popup(skill_menu_id));
+            }
+            egui::popup_above_or_below_widget(
+                ui,
+                skill_menu_id,
+                &skill_btn,
+                egui::AboveOrBelow::Above,
+                egui::PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    ui.set_min_width(240.0);
+                    ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for skill in view.meeting_skills {
+                                let label = if skill.multi_meeting {
+                                    format!("{} (recent meetings)", skill.name)
+                                } else {
+                                    skill.name.clone()
+                                };
+                                if ui
+                                    .button(RichText::new(label).size(12.6).color(p.fg))
+                                    .on_hover_text(&skill.description)
+                                    .clicked()
+                                {
+                                    state.selected_meeting_id = Some(note_id);
+                                    actions.push(UiAction::MeetingRunSkill {
+                                        note_id,
+                                        skill_id: skill.id.clone(),
+                                    });
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
+                },
+            );
+
+            // 3. Ask...
+            if widgets::ghost_btn(ui, p, "Ask...", true).clicked() {
+                state.selected_meeting_id = Some(note_id);
+                state.ask_all_meetings = false;
+                state.ask_drawer_open = true;
+            }
+
+            // 4. More menu (Folder, Template, Copy action items, Copy transcript, Re-summarize, Delete)
+            let more_menu_id = ui.make_persistent_id(Id::new(("meeting_more_menu", note_id)));
+            let more_btn = icon_text_ghost_btn(ui, p, "More", paint_three_dots)
+                .on_hover_text("Folder, template, export, re-summarize, or delete");
+            if more_btn.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(more_menu_id));
+            }
+            egui::popup_above_or_below_widget(
+                ui,
+                more_menu_id,
+                &more_btn,
+                egui::AboveOrBelow::Above,
+                egui::PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    ui.set_min_width(210.0);
+                    ui.menu_button("Folder", |ui| {
+                        if ui
+                            .selectable_label(current_folder_id.is_none(), "No folder")
+                            .clicked()
+                        {
+                            state.notes[idx].folder_id = None;
                             actions.push(UiAction::MeetingSetFolder {
                                 note_id,
-                                folder_id: Some(folder.id.clone()),
+                                folder_id: None,
+                            });
+                            ui.close_menu();
+                        }
+                        for folder in &meeting_folders {
+                            let is_cur = current_folder_id.as_deref() == Some(folder.id.as_str());
+                            ui.horizontal(|ui| {
+                                let (dr, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    dr.center(),
+                                    3.5,
+                                    p.folder_dot(folder.color_slot),
+                                );
+                                if ui.selectable_label(is_cur, &folder.name).clicked() {
+                                    state.notes[idx].folder_id = Some(folder.id.clone());
+                                    actions.push(UiAction::MeetingSetFolder {
+                                        note_id,
+                                        folder_id: Some(folder.id.clone()),
+                                    });
+                                    ui.close_menu();
+                                }
                             });
                         }
                     });
-                }
-            },
-        );
-
-        // Per-meeting Template dropdown
-        let cur_tmpl_name = view
-            .meeting_templates
-            .iter()
-            .find(|t| t.id == current_template_id)
-            .map(|t| t.name.as_str())
-            .unwrap_or("General Sync");
-        widgets::bounded_combo(
-            ui,
-            ("meeting_tmpl", note_id),
-            cur_tmpl_name,
-            Some(cur_tmpl_name),
-            124.0,
-            |ui| {
-                for tmpl in view.meeting_templates {
-                    let is_cur = current_template_id == tmpl.id;
-                    if ui.selectable_label(is_cur, &tmpl.name).clicked() {
-                        state.notes[idx].template_id = Some(tmpl.id.clone());
-                        actions.push(UiAction::MeetingSetTemplate {
-                            note_id,
-                            template_id: tmpl.id.clone(),
-                        });
+                    ui.menu_button("Summary template", |ui| {
+                        for tmpl in view.meeting_templates {
+                            let is_cur = current_template_id == tmpl.id;
+                            if ui.selectable_label(is_cur, &tmpl.name).clicked() {
+                                state.notes[idx].template_id = Some(tmpl.id.clone());
+                                state.template_changed_note_id = Some(note_id);
+                                actions.push(UiAction::MeetingSetTemplate {
+                                    note_id,
+                                    template_id: tmpl.id.clone(),
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if !action_items_copy.is_empty() && ui.button("Copy action items").clicked() {
+                        actions.push(UiAction::CopyText(
+                            action_items_copy.clone(),
+                            "Copied action items",
+                        ));
+                        ui.memory_mut(|m| m.close_popup());
                     }
-                }
-            },
-        );
-    });
-
-    ui.add_space(8.0);
-
-    // Tab body
-    match active_tab {
-        MeetingDetailTab::Summary => {
-            let note = &state.notes[idx];
-            if note.summary.trim().is_empty() {
-                ui.label(
-                    RichText::new("No summary generated.")
-                        .size(13.5)
-                        .italics()
-                        .color(p.muted),
-                );
-            } else {
-                ui.add(
-                    Label::new(
-                        RichText::new(note.summary.trim())
-                            .size(14.0)
-                            .line_height(Some(21.0))
-                            .color(p.fg),
-                    )
-                    .wrap()
-                    .selectable(true),
-                );
-            }
-
-            if tasks_total > 0 {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Action items")
-                        .size(12.5)
-                        .strong()
-                        .color(p.muted),
-                );
-                ui.add_space(4.0);
-                render_meeting_tasks_list(ui, p, note, actions);
-            }
-        }
-        MeetingDetailTab::MyNotes => {
-            ui.label(
-                RichText::new("Personal scratchpad for this meeting (included in Ask-a-Meeting search)")
-                    .size(11.8)
-                    .color(p.faint),
+                    if ui
+                        .add_enabled(has_transcript, egui::Button::new("Copy transcript"))
+                        .clicked()
+                    {
+                        actions.push(UiAction::CopyText(
+                            effective_transcript.clone(),
+                            "Copied transcript",
+                        ));
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ui
+                        .add_enabled(
+                            can_resummarize && has_transcript,
+                            egui::Button::new(resummarize_lbl),
+                        )
+                        .clicked()
+                    {
+                        state.template_changed_note_id = None;
+                        actions.push(UiAction::MeetingResummarize(note_id));
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    ui.separator();
+                    if ui
+                        .button(RichText::new("Delete meeting").color(p.rec))
+                        .clicked()
+                    {
+                        actions.push(UiAction::MeetingDelete(key.clone()));
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                },
             );
-            ui.add_space(4.0);
-            let notes_resp = ui.add(
-                TextEdit::multiline(&mut state.notes[idx].my_notes)
-                    .id(Id::new(("meeting_my_notes", note_id)))
-                    .desired_rows(4)
-                    .desired_width(ui.available_width())
-                    .hint_text("Jot down takeaways, private follow-ups, or questions…"),
-            );
-            ui.add_space(6.0);
-            let mut save_notes = notes_resp.lost_focus();
-            ui.horizontal(|ui| {
-                if widgets::secondary_btn(ui, p, "Save notes", true).clicked() {
-                    save_notes = true;
-                }
-                ui.label(
-                    RichText::new("Stored locally in meetings.json")
-                        .size(11.5)
-                        .color(p.faint),
-                );
-            });
-            if save_notes {
-                actions.push(UiAction::MeetingSetMyNotes {
-                    note_id,
-                    my_notes: state.notes[idx].my_notes.clone(),
-                });
-            }
-        }
-        MeetingDetailTab::Tasks => {
-            if tasks_total == 0 {
-                ui.label(
-                    RichText::new("No action items extracted for this meeting.")
-                        .size(13.0)
-                        .italics()
-                        .color(p.muted),
-                );
-            } else {
-                render_meeting_tasks_list(ui, p, &state.notes[idx], actions);
-            }
-        }
-        MeetingDetailTab::Transcript => {
-            render_meeting_transcript_panel(ui, p, state, idx, actions);
-        }
-    }
-
-    // One-Click Meeting Skills Bar
-    ui.add_space(10.0);
-    render_meeting_skills_bar(ui, p, view, state, note_id, actions);
-
-    // Footer actions row
-    ui.add_space(8.0);
-    let note = &state.notes[idx];
-    ui.horizontal_wrapped(|ui| {
-        if widgets::secondary_btn(ui, p, "Copy summary", true).clicked() {
-            actions.push(UiAction::CopyText(
-                format_meeting_summary_copy(note),
-                "Copied summary",
-            ));
-        }
-        let action_items_copy = format_meeting_action_items_copy(note);
-        if !action_items_copy.is_empty()
-            && widgets::ghost_btn(ui, p, "Copy action items", true).clicked()
-        {
-            actions.push(UiAction::CopyText(
-                action_items_copy,
-                "Copied action items",
-            ));
-        }
-        let has_transcript = !note.transcript.trim().is_empty();
-        if widgets::ghost_btn(ui, p, "Copy transcript", has_transcript).clicked() {
-            actions.push(UiAction::CopyText(
-                note.transcript.clone(),
-                "Copied transcript",
-            ));
-        }
-        if widgets::ghost_btn(
-            ui,
-            p,
-            resummarize_label(&note.summary),
-            can_resummarize && has_transcript,
-        )
-        .clicked()
-        {
-            actions.push(UiAction::MeetingResummarize(note.id));
-        }
-
-        if ui.available_width() >= 70.0 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_ghost_btn(ui, p, "Delete", true).clicked() {
-                    actions.push(UiAction::MeetingDelete(key.clone()));
-                }
-            });
-        } else if danger_ghost_btn(ui, p, "Delete", true).clicked() {
-            actions.push(UiAction::MeetingDelete(key));
-        }
+        });
     });
-    ui.add_space(8.0);
 }
 
 fn render_meeting_tasks_list(
@@ -1306,8 +2183,11 @@ fn render_meeting_tasks_list(
         let done = note.is_action_item_completed(item_idx);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (cb_rect, cb_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-            let box_r = Rect::from_center_size(cb_rect.center(), vec2(15.0, 15.0));
+            let (cb_rect, cb_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            cb_resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, done, clean)
+            });
+            let box_r = Rect::from_center_size(cb_rect.center(), vec2(16.0, 16.0));
             let fill = if done {
                 p.accent
             } else if cb_resp.hovered() {
@@ -1315,7 +2195,9 @@ fn render_meeting_tasks_list(
             } else {
                 p.surface
             };
-            let stroke = if done {
+            let stroke = if cb_resp.has_focus() {
+                Stroke::new(2.0_f32, p.accent)
+            } else if done {
                 Stroke::new(1.2_f32, p.accent)
             } else {
                 Stroke::new(1.2_f32, p.line)
@@ -1698,96 +2580,61 @@ fn render_meeting_transcript_panel(
         });
 }
 
-fn render_meeting_skills_bar(
+fn render_meeting_skill_result_card(
     ui: &mut Ui,
     p: &Palette,
-    view: &UiView<'_>,
     state: &mut MeetingUiState,
     note_id: u64,
     actions: &mut Vec<UiAction>,
 ) {
-    if view.meeting_skills.is_empty() {
-        return;
-    }
-    let more_id = Id::new(("meeting_skills_more", note_id));
-    let mut show_all = ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
-    let visible_limit = if show_all {
-        view.meeting_skills.len()
-    } else {
-        6.min(view.meeting_skills.len())
-    };
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-        widgets::draw_icon(ui.painter(), ir, Icon::Sparkle, p.accent);
-        ui.label(RichText::new("Skills:").size(11.6).strong().color(p.muted));
-
-        for skill in view.meeting_skills.iter().take(visible_limit) {
-            let short = match skill.id.as_str() {
-                "action-items" => "Action items",
-                "decision-log" => "Decision log",
-                "follow-up-email" => "Follow-up email",
-                "executive-readout" => "Executive readout",
-                "draft-tickets" => "Draft tickets",
-                "coaching-feedback" => "Coach me",
-                _ => skill.name.as_str(),
-            };
-            let enabled = !state.skill_running;
-            let (fg, fill) = if enabled {
-                (p.fg, p.surface2)
-            } else {
-                (p.disabled_btn_fg(), p.disabled_btn_fill())
-            };
-            let btn = egui::Button::new(RichText::new(short).size(11.6).color(fg))
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                .corner_radius(CornerRadius::same(99))
-                .min_size(vec2(0.0, 23.0));
-            let resp = if enabled {
-                ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
-            } else {
-                widgets::add_disabled_btn(ui, btn)
-            };
-            if resp.on_hover_text(&skill.description).clicked() {
-                state.selected_meeting_id = Some(note_id);
-                actions.push(UiAction::MeetingRunSkill {
-                    note_id,
-                    skill_id: skill.id.clone(),
-                });
-            }
-        }
-
-        if view.meeting_skills.len() > 6 {
-            let toggle_lbl = if show_all { "Less" } else { "More…" };
-            if widgets::ghost_btn(ui, p, toggle_lbl, true).clicked() {
-                show_all = !show_all;
-                ui.ctx().data_mut(|d| d.insert_temp(more_id, show_all));
-            }
-        }
-    });
-
-    let is_owner = state.selected_meeting_id == Some(note_id)
-        || (state.selected_meeting_id.is_none()
-            && state.notes.first().is_some_and(|n| n.id == note_id));
+    let is_owner = state.skill_note_id.is_none_or(|id| id == note_id);
     if !is_owner {
         return;
     }
 
     if state.skill_running {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
             ui.add(egui::Spinner::new().size(14.0).color(p.accent));
             ui.label(
-                RichText::new("Running meeting skill locally…")
+                RichText::new("Running meeting skill locally...")
                     .size(12.2)
                     .color(p.muted),
             );
+            if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                actions.push(UiAction::MeetingCancelSkill);
+            }
         });
     }
 
+    if let Some(err) = state.skill_error.clone() {
+        ui.add_space(10.0);
+        let mut dismiss_err = false;
+        Frame::default()
+            .fill(blend(p.surface, p.rec, if p.dark { 0.14 } else { 0.09 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.rec, 0.55)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(Label::new(RichText::new(&err).size(12.6).color(p.fg)).wrap());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_btn(ui, p, "Open Voice & AI Settings", true).clicked() {
+                        actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
+                    }
+                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        dismiss_err = true;
+                    }
+                });
+            });
+        if dismiss_err {
+            state.skill_error = None;
+        }
+    }
+
     if let Some((skill_name, output)) = state.skill_output.clone() {
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         let mut clear_output = false;
         Frame::default()
             .fill(p.info_banner_fill())
@@ -1799,7 +2646,7 @@ fn render_meeting_skills_bar(
                 ui.horizontal(|ui| {
                     widgets::badge(ui, p, &skill_name, Some(p.accent));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (xr, xresp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                        let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                         widgets::draw_close_x(
                             ui.painter(),
                             xr,
@@ -2893,8 +3740,19 @@ fn audio_source_pill(
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, stroke_col))
         .corner_radius(CornerRadius::same(99))
-        .min_size(vec2(0.0, 26.0));
+        .min_size(vec2(0.0, 28.0));
     let resp = ui.add_enabled(enabled, btn);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, system_on, label)
+    });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(99),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Click to toggle system audio loopback capture")
@@ -3038,13 +3896,14 @@ fn meeting_matches_query(note: &MeetingNote, query: &str) -> bool {
         return true;
     }
     let hay = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
         note.title,
         note.ts,
         note.summary,
         note.my_notes,
         note.action_items.join(" "),
-        note.transcript
+        note.transcript,
+        note.effective_transcript()
     );
     matches_all_tokens(&hay, query)
 }
@@ -3379,6 +4238,7 @@ mod tests {
         let mut state = MeetingUiState {
             include_system_audio: true,
             notes: vec![dual_note],
+            compact_detail_open: true,
             expanded_transcripts: ["101".to_string()].into_iter().collect(),
             ..Default::default()
         };
@@ -3515,7 +4375,8 @@ mod tests {
             rendered_texts.iter().any(|(t, _)| t.contains("Let me run tests.")),
             "Missing Speaker 2 body text in rendered_texts: {rendered_texts:?}"
         );
-        assert!(rendered_texts.iter().any(|(t, _)| t == "Copy action items"));
+        assert!(rendered_texts.iter().any(|(t, _)| t == "Copy summary"));
+        assert!(rendered_texts.iter().any(|(t, _)| t == "More"));
         for (txt, _) in &rendered_texts {
             assert!(!txt.contains('✓') && !txt.contains('▾'), "missing-glyph char in UI: {txt:?}");
         }
@@ -3576,6 +4437,7 @@ mod tests {
         let mut legacy_state = MeetingUiState {
             include_system_audio: true,
             notes: vec![legacy_note],
+            compact_detail_open: true,
             expanded_transcripts: ["102".to_string()].into_iter().collect(),
             ..Default::default()
         };
@@ -4191,17 +5053,15 @@ mod tests {
             "meetings.record TourRegistry anchor must be registered"
         );
 
-        // Full-height compact 480x1400 pass so scrolled bottom cards (Skills output) paint unclipped.
+        // Full-height wide 900x1100 pass verifies Split List + Reader (Folders, Ask drawer, Transcript, Skills output).
         let out = ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1400.0))),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1100.0))),
                 ..Default::default()
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        render_meetings(ui, &p, &view, &mut state, &mut actions);
-                    });
+                    render_meetings(ui, &p, &view, &mut state, &mut actions);
                 });
             },
         );
@@ -4222,7 +5082,13 @@ mod tests {
         }
         for txt in &texts {
             assert!(
-                !txt.contains('✓') && !txt.contains('▾') && !txt.contains('▪'),
+                !txt.contains('✓')
+                    && !txt.contains('▾')
+                    && !txt.contains('▸')
+                    && !txt.contains('▪')
+                    && !txt.contains('✕')
+                    && !txt.contains('◧')
+                    && !txt.contains('⋯'),
                 "missing-glyph char in Meetings UI: {txt:?}"
             );
         }
@@ -4231,5 +5097,150 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Alex"));
         assert!(texts.iter().any(|t| t == "Send to Lab"));
         assert!(texts.iter().any(|t| t.contains("Jumped to [02:05]")));
+    }
+
+    #[test]
+    fn meetings_adaptive_split_breakpoint_and_live_studio_render() {
+        assert!(meetings_uses_split_view(720.0, false));
+        assert!(!meetings_uses_split_view(719.0, false));
+        assert!(!meetings_uses_split_view(960.0, true));
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = crate::theme::ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        let stores = crate::ui::test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let view = UiView {
+            page: crate::app::Page::Meetings,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: true,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 1.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+
+        let mut state = MeetingUiState {
+            active: true,
+            include_system_audio: true,
+            elapsed_secs: 65.0,
+            mic_level: 0.0,
+            system_level: 0.45,
+            mic_muted_for_dictation: true,
+            live_notes: "Key launch item".into(),
+            live_transcript_open: true,
+            live_segments: vec![crate::meeting::TranscriptSegment {
+                speaker: Speaker::SystemAudio,
+                speaker_id: Some(1),
+                start_ms: 15_000,
+                end_ms: 20_000,
+                text: "Let's ship Friday.".into(),
+            }],
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_meetings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Live Meeting Studio"));
+        assert!(texts.iter().any(|t| t == "Muted in meeting while dictating"));
+        assert!(texts.iter().any(|t| t.contains("Live Notepad")));
+        assert!(texts.iter().any(|t| t.contains("Let's ship Friday.")));
     }
 }

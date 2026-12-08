@@ -373,6 +373,10 @@ enum FocusedDraftrField {
     TransformRecipePrompt(u64),
     HistorySearch,
     MeetingsSearch,
+    MeetingLiveNotes,
+    MeetingMyNotes(u64),
+    MeetingAskInput,
+    MeetingTemplateInstructions,
 }
 
 struct ScratchpadTransform {
@@ -434,9 +438,30 @@ struct CallDetectShared {
 const SIDEBAR_EXPANDED_W: f32 = 216.0;
 const SIDEBAR_COLLAPSED_W: f32 = 60.0;
 const SIDEBAR_AUTOCOLLAPSE_MIN_W: f32 = 906.0;
+const MEETINGS_SIDEBAR_SLIM_MAX_W: f32 = 1120.0;
 
 pub(crate) fn effective_sidebar_collapsed(saved_collapsed: bool, viewport_width: f32) -> bool {
     saved_collapsed || viewport_width < SIDEBAR_AUTOCOLLAPSE_MIN_W
+}
+
+pub(crate) fn effective_sidebar_collapsed_for_page(
+    saved_collapsed: bool,
+    page: Page,
+    meetings_override: Option<bool>,
+    viewport_width: f32,
+) -> bool {
+    if viewport_width < SIDEBAR_AUTOCOLLAPSE_MIN_W {
+        return true;
+    }
+    if page == Page::Meetings {
+        if let Some(ov) = meetings_override {
+            return ov;
+        }
+        if viewport_width < MEETINGS_SIDEBAR_SLIM_MAX_W {
+            return true;
+        }
+    }
+    saved_collapsed
 }
 
 pub(crate) fn effective_min_inner_size(
@@ -653,6 +678,7 @@ pub struct DraftrApp {
     last_frame_time: Option<f64>,
     skill_rx: Option<(u64, u64, Arc<AtomicBool>, Receiver<(u64, u64, String, Result<String, String>)>)>,
     skill_run_seq: u64,
+    meetings_sidebar_override: Option<bool>,
     narrative_rx: Option<Receiver<Result<String, String>>>,
     call_detect_shared: Arc<Mutex<CallDetectShared>>,
     call_detect_stop: Arc<AtomicBool>,
@@ -1197,6 +1223,7 @@ impl DraftrApp {
             last_frame_time: None,
             skill_rx: None,
             skill_run_seq: 0,
+            meetings_sidebar_override: None,
             narrative_rx: None,
             call_detect_shared,
             call_detect_stop,
@@ -5734,7 +5761,9 @@ impl DraftrApp {
                     timestamp_secs,
                 } => {
                     self.meeting_ui.filter.clear();
+                    self.meeting_ui.selected_folder_id = None;
                     self.meeting_ui.selected_meeting_id = Some(meeting_id);
+                    self.meeting_ui.compact_detail_open = true;
                     self.meeting_ui.expanded_transcripts.insert(meeting_id.to_string());
                     self.meeting_ui.jump_to_timestamp_secs = timestamp_secs;
                     self.switch_page(Page::Meetings);
@@ -7957,7 +7986,7 @@ impl DraftrApp {
         }
     }
 
-    fn is_non_draft_multiline_focused(ctx: &egui::Context) -> bool {
+    fn is_non_draft_multiline_focused(ctx: &egui::Context, selected_meeting_id: Option<u64>) -> bool {
         ctx.memory(|m| {
             m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID))
@@ -7970,12 +7999,14 @@ impl DraftrApp {
                 || m.has_focus(egui::Id::new(crate::ui::TONE_COMPARISON_INPUT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_ASK_INPUT_ID))
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_TEMPLATE_INSTR_ID))
+                || m.has_focus(egui::Id::new(crate::ui::MEETING_LIVE_NOTES_ID))
+                || selected_meeting_id.is_some_and(|id| m.has_focus(egui::Id::new(("meeting_my_notes", id))))
                 || m.has_focus(egui::Id::new(crate::ui::DICT_SNIPPET_EXPANSION_ID))
         })
     }
 
-    fn is_any_multiline_focused(ctx: &egui::Context) -> bool {
-        Self::is_non_draft_multiline_focused(ctx)
+    fn is_any_multiline_focused(ctx: &egui::Context, selected_meeting_id: Option<u64>) -> bool {
+        Self::is_non_draft_multiline_focused(ctx, selected_meeting_id)
             || ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_DRAFT_ID)))
     }
 
@@ -7983,10 +8014,21 @@ impl DraftrApp {
         let size = ctx.screen_rect().size();
         if self.settings.layout == LayoutId::Sidebar && size.x < SIDEBAR_AUTOCOLLAPSE_MIN_W {
             self.settings.sidebar_collapsed = false;
+            if self.page == Page::Meetings {
+                self.meetings_sidebar_override = Some(false);
+            }
             // Round up at fractional display scales to stay above the collapse threshold.
             let scale = ctx.pixels_per_point();
             let width = (SIDEBAR_AUTOCOLLAPSE_MIN_W * scale).ceil() / scale;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(width, size.y)));
+        } else if self.settings.layout == LayoutId::Sidebar && self.page == Page::Meetings {
+            let cur = effective_sidebar_collapsed_for_page(
+                self.settings.sidebar_collapsed,
+                self.page,
+                self.meetings_sidebar_override,
+                size.x,
+            );
+            self.meetings_sidebar_override = Some(!cur);
         } else {
             self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
         }
@@ -8030,6 +8072,17 @@ impl DraftrApp {
             };
         let compact_settings_nav_open =
             self.page == Page::Settings && self.settings_ui.compact_nav_open;
+        let meetings_esc_active = full_ws
+            && self.page == Page::Meetings
+            && !popup_open
+            && (self.meeting_ui.skill_running
+                || self.meeting_qa.running
+                || self.meeting_ui.custom_template_open
+                || self.meeting_ui.renaming_title_id.is_some()
+                || self.meeting_ui.renaming_speaker.is_some()
+                || self.meeting_ui.ask_drawer_open
+                || self.meeting_ui.compact_detail_open
+                || !self.meeting_ui.filter.is_empty());
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
@@ -8047,9 +8100,12 @@ impl DraftrApp {
                 && self.page == Page::Lab
                 && !popup_open
                 && !self.lab_ui.busy_label.is_empty())
-            || dict_overlay_open;
-        let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
-        let any_multiline_focused = Self::is_any_multiline_focused(ctx);
+            || dict_overlay_open
+            || meetings_esc_active;
+        let non_draft_multiline_focused =
+            Self::is_non_draft_multiline_focused(ctx, self.meeting_ui.selected_meeting_id);
+        let any_multiline_focused =
+            Self::is_any_multiline_focused(ctx, self.meeting_ui.selected_meeting_id);
         let lab_singleline_focused = ctx.memory(|m| {
             m.has_focus(egui::Id::new(ui::dictate_lab::LAB_PROJECT_PATH_ID))
                 || m.has_focus(egui::Id::new(ui::dictate_lab::LAB_SAVE_FAV_NAME_ID))
@@ -8308,6 +8364,28 @@ impl DraftrApp {
                 self.core.cancel_file_import();
                 if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
                     self.file_import = fi;
+                }
+            } else if meetings_esc_active {
+                if self.meeting_ui.skill_running {
+                    if let Some((_, _, cancel, _)) = self.skill_rx.take() {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    self.meeting_ui.skill_running = false;
+                } else if self.meeting_qa.running {
+                    self.core.cancel_meeting_qa();
+                    self.meeting_qa = self.core.meeting_qa_snapshot();
+                } else if self.meeting_ui.custom_template_open {
+                    self.meeting_ui.custom_template_open = false;
+                } else if self.meeting_ui.renaming_title_id.is_some() {
+                    self.meeting_ui.renaming_title_id = None;
+                } else if self.meeting_ui.renaming_speaker.is_some() {
+                    self.meeting_ui.renaming_speaker = None;
+                } else if self.meeting_ui.ask_drawer_open {
+                    self.meeting_ui.ask_drawer_open = false;
+                } else if self.meeting_ui.compact_detail_open {
+                    self.meeting_ui.compact_detail_open = false;
+                } else if !self.meeting_ui.filter.is_empty() {
+                    self.meeting_ui.filter.clear();
                 }
             } else if dict_overlay_open {
                 match self.dictionary_ui.tab {
@@ -10536,12 +10614,17 @@ impl DraftrApp {
                         });
                 }
 
-                self.render_central(ctx, p, 920.0, Margin::symmetric(28, 20), &mut actions);
+                let central_max_w = if self.page == Page::Meetings { 1180.0 } else { 920.0 };
+                self.render_central(ctx, p, central_max_w, Margin::symmetric(28, 20), &mut actions);
             }
             LayoutId::Sidebar => {
                 let win_w = ctx.screen_rect().width();
-                let effective_collapsed =
-                    effective_sidebar_collapsed(self.settings.sidebar_collapsed, win_w);
+                let effective_collapsed = effective_sidebar_collapsed_for_page(
+                    self.settings.sidebar_collapsed,
+                    self.page,
+                    self.meetings_sidebar_override,
+                    win_w,
+                );
                 let target_w = if effective_collapsed {
                     SIDEBAR_COLLAPSED_W
                 } else {
@@ -10796,7 +10879,8 @@ impl DraftrApp {
                         });
                     });
 
-                self.render_central(ctx, p, 920.0, Margin::symmetric(28, 22), &mut actions);
+                let central_max_w = if self.page == Page::Meetings { 1180.0 } else { 920.0 };
+                self.render_central(ctx, p, central_max_w, Margin::symmetric(28, 22), &mut actions);
             }
             LayoutId::Compact => {
                 egui::TopBottomPanel::top("compact-rail")
@@ -11153,7 +11237,12 @@ impl DraftrApp {
 
         let lab_content_w = if self.settings.layout == LayoutId::Sidebar {
             let w = ctx.screen_rect().width();
-            let rail_w = if effective_sidebar_collapsed(self.settings.sidebar_collapsed, w) {
+            let rail_w = if effective_sidebar_collapsed_for_page(
+                self.settings.sidebar_collapsed,
+                self.page,
+                self.meetings_sidebar_override,
+                w,
+            ) {
                 SIDEBAR_COLLAPSED_W
             } else {
                 SIDEBAR_EXPANDED_W
@@ -11226,6 +11315,56 @@ impl DraftrApp {
                     grid_rect,
                     p,
                 );
+                if self.page == Page::Meetings {
+                    let inner_avail = ui.available_width().max(220.0);
+                    let w = inner_avail.min(max_w);
+                    let pad = ((inner_avail - w) * 0.5).max(0.0);
+                    let avail_h = ui.available_height().max(240.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if pad > 0.0 {
+                            ui.add_space(pad);
+                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(w, avail_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(w);
+                                ui.set_max_width(w);
+                                ui.set_min_height(avail_h);
+                                if show_update_banner {
+                                    render_update_banner(ui, p, &update_status, actions);
+                                    if let Some(crash) = self.pending_crash.as_ref() {
+                                        render_crash_recovery_banner(ui, p, crash, actions);
+                                    }
+                                }
+                                if !self.storage_warnings.is_empty() {
+                                    render_storage_warning_banners(
+                                        ui,
+                                        p,
+                                        &self.storage_warnings,
+                                        actions,
+                                    );
+                                }
+                                if !self.settings.dictation_only {
+                                    if let Some(call) = self.call_banner.detected.as_ref() {
+                                        ui::dictate_lab::render_active_call_banner(
+                                            ui, p, call, actions,
+                                        );
+                                    }
+                                }
+                                ui::meetings_history::render_meetings(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.meeting_ui,
+                                    actions,
+                                );
+                            },
+                        );
+                    });
+                    return;
+                }
                 let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if self.page.is_writing_tool() {
                     let inner_avail = (ui.available_width() - 14.0).max(220.0);
@@ -11563,6 +11702,19 @@ impl DraftrApp {
             FocusedDraftrField::HistorySearch
         } else if fid == egui::Id::new(ui::meetings_history::MEETINGS_SEARCH_ID) {
             FocusedDraftrField::MeetingsSearch
+        } else if self.page == Page::Meetings && fid == egui::Id::new(ui::MEETING_LIVE_NOTES_ID) {
+            FocusedDraftrField::MeetingLiveNotes
+        } else if self.page == Page::Meetings && fid == egui::Id::new(ui::MEETING_ASK_INPUT_ID) {
+            FocusedDraftrField::MeetingAskInput
+        } else if self.page == Page::Meetings && fid == egui::Id::new(ui::MEETING_TEMPLATE_INSTR_ID) {
+            FocusedDraftrField::MeetingTemplateInstructions
+        } else if self.page == Page::Meetings
+            && self
+                .meeting_ui
+                .selected_meeting_id
+                .is_some_and(|id| fid == egui::Id::new(("meeting_my_notes", id)))
+        {
+            FocusedDraftrField::MeetingMyNotes(self.meeting_ui.selected_meeting_id.unwrap())
         } else {
             FocusedDraftrField::None
         };
@@ -11670,6 +11822,38 @@ impl DraftrApp {
             }
             FocusedDraftrField::MeetingsSearch => {
                 append_inline_text(&mut self.meeting_ui.filter, trimmed);
+                return true;
+            }
+            FocusedDraftrField::MeetingLiveNotes => {
+                append_block_text(&mut self.meeting_ui.live_notes, trimmed);
+                if !self.preview() {
+                    self.core.set_meeting_live_notes(self.meeting_ui.live_notes.clone());
+                }
+                return true;
+            }
+            FocusedDraftrField::MeetingMyNotes(note_id) => {
+                if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                    append_block_text(&mut note.my_notes, trimmed);
+                    let updated = note.my_notes.clone();
+                    if !self.preview() {
+                        let _ = self
+                            .core
+                            .update_meeting_metadata(note_id, None, Some(updated), None);
+                    }
+                    return true;
+                }
+                self.retained.push((
+                    trimmed.to_owned(),
+                    "Meeting note closed before dictation finished.".into(),
+                ));
+                return true;
+            }
+            FocusedDraftrField::MeetingAskInput => {
+                append_inline_text(&mut self.meeting_ui.ask_input, trimmed);
+                return true;
+            }
+            FocusedDraftrField::MeetingTemplateInstructions => {
+                append_block_text(&mut self.meeting_ui.custom_template_instructions, trimmed);
                 return true;
             }
             FocusedDraftrField::LabDraft => return false,
@@ -14578,6 +14762,7 @@ mod close_policy_tests {
             last_frame_time: None,
             skill_rx: None,
             skill_run_seq: 0,
+            meetings_sidebar_override: None,
             narrative_rx: None,
             call_detect_shared: std::sync::Arc::new(std::sync::Mutex::new(
                 super::CallDetectShared::default(),
@@ -22339,6 +22524,67 @@ mod close_policy_tests {
                 );
             }
         }
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn meetings_sidebar_auto_slims_under_1120_and_routes_in_app_dictation() {
+        assert!(super::effective_sidebar_collapsed_for_page(
+            false,
+            super::Page::Meetings,
+            None,
+            960.0
+        ));
+        assert!(!super::effective_sidebar_collapsed_for_page(
+            false,
+            super::Page::Meetings,
+            Some(false),
+            960.0
+        ));
+        assert!(!super::effective_sidebar_collapsed_for_page(
+            false,
+            super::Page::Meetings,
+            None,
+            1180.0
+        ));
+        assert!(!super::effective_sidebar_collapsed_for_page(
+            false,
+            super::Page::Dictate,
+            None,
+            960.0
+        ));
+
+        let path = test_profile("meetings_sidebar_dictation");
+        let mut app = make_test_app_on_page(&path, super::Page::Meetings);
+        app.meeting_ui.active = true;
+        app.meeting_ui.notes = vec![crate::meeting::MeetingNote {
+            id: 42,
+            title: "Sync".into(),
+            ..Default::default()
+        }];
+        app.meeting_ui.selected_meeting_id = Some(42);
+        app.meeting_ui.ask_drawer_open = true;
+        app.meeting_ui.custom_template_open = true;
+
+        app.focused_draftr_field = super::FocusedDraftrField::MeetingLiveNotes;
+        assert!(app.route_focused_in_app_dictation("Ship on Friday"));
+        assert_eq!(app.meeting_ui.live_notes, "Ship on Friday");
+
+        app.focused_draftr_field = super::FocusedDraftrField::MeetingMyNotes(42);
+        assert!(app.route_focused_in_app_dictation("Follow up with Alex"));
+        assert_eq!(app.meeting_ui.notes[0].my_notes, "Follow up with Alex");
+
+        app.focused_draftr_field = super::FocusedDraftrField::MeetingAskInput;
+        assert!(app.route_focused_in_app_dictation("What was decided?"));
+        assert_eq!(app.meeting_ui.ask_input, "What was decided?");
+
+        app.focused_draftr_field = super::FocusedDraftrField::MeetingTemplateInstructions;
+        assert!(app.route_focused_in_app_dictation("Keep bullets under 10 words"));
+        assert_eq!(
+            app.meeting_ui.custom_template_instructions,
+            "Keep bullets under 10 words"
+        );
 
         remove_test_profile(&path);
     }

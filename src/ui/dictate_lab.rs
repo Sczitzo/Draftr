@@ -381,12 +381,19 @@ pub fn render_active_call_banner(
         "Active call detected in {} — Start bot-free recording?",
         call.app_name
     );
-    let subline = call
+    let raw_subline = call
         .window_title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Captures mic + system audio locally with zero meeting bots.");
+    let subline_owned: String = if raw_subline.chars().count() > 56 {
+        let clipped: String = raw_subline.chars().take(55).collect();
+        format!("{}…", clipped.trim_end())
+    } else {
+        raw_subline.to_owned()
+    };
+    let subline = subline_owned.as_str();
     let fill = p.info_banner_fill();
     let border = blend(p.line_soft(), p.accent, if p.dark { 0.65 } else { 0.55 });
     Frame::default()
