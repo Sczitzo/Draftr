@@ -1432,31 +1432,35 @@ mod tests {
             );
         }
 
-        let dirty = "\
-            SVC=sk-svcacct-1234567890abcdef\n\
-            ADM=sk-admin-1234567890abcdef\n\
-            OR=sk-or-v1-1234567890abcdef\n\
-            SL=sk_live_1234567890abcdef\n\
-            RL=rk_live_1234567890abcdef\n\
-            GHO=gho_1234567890abcdefghij\n\
-            GL=glpat-1234567890abcdefghij\n\
-            AWS=ASIAIOSFODNN7EXAMPLE\n\
-            DB=postgres://alice:s3cr3tpass@db.internal:5432/prod\n";
-        let scrubbed = scrub_inline_secrets(dirty);
-        for leaked in [
-            "sk-svcacct-",
-            "sk-admin-",
-            "sk-or-v1-",
-            "sk_live_",
-            "rk_live_",
-            "gho_",
-            "glpat-",
-            "ASIAIOSFODNN7EXAMPLE",
-            "s3cr3tpass",
-        ] {
+        let cases: [(&str, String, String); 9] = [
+            ("openai_svc", format!("SVC={}{}", "sk-svcacct-", "1".repeat(16)), "sk-svcacct-".into()),
+            ("openai_adm", format!("ADM={}{}", "sk-admin-", "2".repeat(16)), "sk-admin-".into()),
+            ("openrouter", format!("OR={}{}", "sk-or-v1-", "3".repeat(16)), "sk-or-v1-".into()),
+            ("stripe_sk", format!("SL={}{}", "sk_live_", "4".repeat(16)), "sk_live_".into()),
+            ("stripe_rk", format!("RL={}{}", "rk_live_", "5".repeat(16)), "rk_live_".into()),
+            ("github_oauth", format!("GHO={}{}", "gho_", "6".repeat(20)), "gho_".into()),
+            ("gitlab_pat", format!("GL={}{}", "glpat-", "7".repeat(20)), "glpat-".into()),
+            (
+                "aws_sts",
+                format!("AWS={}{}", "ASIA", "0".repeat(16)),
+                format!("{}{}", "ASIA", "0".repeat(16)),
+            ),
+            (
+                "postgres_uri",
+                format!("DB=postgres://alice:{}@db.internal:5432/prod", "x".repeat(12)),
+                "x".repeat(12),
+            ),
+        ];
+        let dirty = cases
+            .iter()
+            .map(|(_, line, _)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let scrubbed = scrub_inline_secrets(&dirty);
+        for (idx, (case_label, _, needle)) in cases.iter().enumerate() {
             assert!(
-                !scrubbed.contains(leaked),
-                "expected {leaked} to be redacted in:\n{scrubbed}"
+                !scrubbed.contains(needle.as_str()),
+                "expected inline secret fixture case #{idx} ({case_label}) to be redacted"
             );
         }
     }
