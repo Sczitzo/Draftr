@@ -1298,6 +1298,8 @@ impl DraftrApp {
             if !SettingsSection::DICTATION_ONLY.contains(&self.settings_ui.section) {
                 self.settings_ui.section = SettingsSection::General;
             }
+            self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.compact_nav_open = false;
         }
         if self.page == Page::Style {
             self.open_writing_preferences();
@@ -3432,6 +3434,8 @@ impl DraftrApp {
             }
             self.scratchpad_transform = None;
             self.settings_ui.voice_modal = 0;
+            self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.compact_nav_open = false;
             self.settings_ui.style_ui.exception_error = None;
             self.settings_ui.style_ui.exception_app_input.clear();
             self.history_ui.confirm_clear = false;
@@ -3513,6 +3517,8 @@ impl DraftrApp {
             if !SettingsSection::DICTATION_ONLY.contains(&self.settings_ui.section) {
                 self.settings_ui.section = SettingsSection::General;
             }
+            self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.compact_nav_open = false;
             self.settings_ui.style_ui.exception_error = None;
             self.settings_ui.style_ui.exception_app_input.clear();
         } else if let Ok(mut g) = self.call_detect_shared.try_lock() {
@@ -7839,8 +7845,11 @@ impl DraftrApp {
                 || self.lab_ui.score_breakdown_pinned
                 || self.lab_ui.show_diff);
         let voice_modal_open = self.page == Page::Settings
-            && self.settings_ui.section == SettingsSection::VoiceAi
-            && self.settings_ui.voice_modal != 0;
+            && ((self.settings_ui.section == SettingsSection::VoiceAi
+                && self.settings_ui.voice_modal != 0)
+                || (self.settings_ui.section == SettingsSection::General
+                    && self.settings_ui.screen_assistant_open
+                    && !self.settings.dictation_only));
         let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
         let dict_overlay_open = self.page == Page::Dictionary
             && !popup_open
@@ -8121,6 +8130,7 @@ impl DraftrApp {
                 self.history_ui.confirm_clear = false;
             } else if voice_modal_open && !popup_open {
                 self.settings_ui.voice_modal = 0;
+                self.settings_ui.screen_assistant_open = false;
             } else if self.file_import.active && !popup_open {
                 self.core.cancel_file_import();
                 if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
@@ -16697,7 +16707,7 @@ mod close_policy_tests {
         assert!(!app.settings.auto_pause_media);
         assert!(app.settings.auto_resume_media);
 
-        // Render Settings -> General at 920x960 Desk first (filter by "media" switches section).
+        // Render Settings with filter "media" -> 1-click Jump-to result opens General Behavior at 920x960 Desk.
         app.settings.layout = crate::theme::LayoutId::Desk;
         app.page = super::Page::Settings;
         app.settings_ui.section = crate::ui::SettingsSection::Appearance;
@@ -16721,8 +16731,57 @@ mod close_policy_tests {
         }
         assert_eq!(
             app.settings_ui.section,
+            crate::ui::SettingsSection::Appearance,
+            "typing 'media' shows jump-to results without yanking tabs before clicking"
+        );
+        let mut pre_texts = Vec::new();
+        for clipped in &desk_out.shapes {
+            collect_texts(&clipped.shape, &mut pre_texts);
+        }
+        let jump_pos = pre_texts
+            .iter()
+            .find(|(_, txt)| txt == "App mode, startup & behavior")
+            .map(|(pos, _)| *pos + eframe::egui::vec2(12.0, 6.0))
+            .expect("Search jump-to list must show 'App mode, startup & behavior' for 'media'");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(920.0, 960.0),
+                    )),
+                    events: vec![
+                        eframe::egui::Event::PointerMoved(jump_pos),
+                        eframe::egui::Event::PointerButton {
+                            pos: jump_pos,
+                            button: eframe::egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: eframe::egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
+        desk_out = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(920.0, 960.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        assert_eq!(
+            app.settings_ui.section,
             crate::ui::SettingsSection::General,
-            "filter 'media' must switch to SettingsSection::General"
+            "1-click jump on 'media' result must switch to SettingsSection::General"
         );
         let mut desk_texts = Vec::new();
         for clipped in &desk_out.shapes {
@@ -16759,7 +16818,7 @@ mod close_policy_tests {
                         eframe::egui::Pos2::ZERO,
                         eframe::egui::vec2(480.0, 760.0),
                     )),
-                    time: Some(frame_idx as f64 * 0.1),
+                    time: Some(1.0 + frame_idx as f64 * 0.1),
                     events,
                     ..Default::default()
                 },

@@ -20,7 +20,7 @@ use crate::ui::{
 use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Frame, Id,
-    Key, Layout, Margin, Modifiers, Order, ProgressBar, RichText, Sense, Slider, Stroke,
+    Key, Layout, Margin, Modifiers, Order, ProgressBar, Rect, RichText, Sense, Slider, Stroke,
     StrokeKind, TextEdit, Ui,
 };
 
@@ -44,6 +44,716 @@ const CLI_EXAMPLE_COMMANDS: &[(&str, &str)] = &[
     ("Export Insights & Voice Profile", "draftr-cli insights --profile --json"),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsSearchTarget {
+    Tab,
+    ScreenAssistant,
+    VoiceModal { kind: u8, ai_tab: Option<u8> },
+    FineTune,
+    WritingSamples,
+    McpPreview,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingsSearchEntry {
+    section: SettingsSection,
+    title: &'static str,
+    location: &'static str,
+    keywords: &'static str,
+    dictation_only_ok: bool,
+    target: SettingsSearchTarget,
+    target_key: &'static str,
+}
+
+const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Dictation & clean hotkeys",
+        location: "General · Dictation",
+        keywords: "general hotkey dictation clean paste mouse button right ctrl controller command mode microphone after dictation destination",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.dictation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "App mode, startup & behavior",
+        location: "General · Behavior",
+        keywords: "app mode dictation only full workspace start minimized tray quiet whisper mode media pause resume audio playback music duck stacked messages preview floating card sound cues clipboard auto learn edits",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.behavior",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Screen Assistant · Capture, AI & Voice",
+        location: "General > Screen Assistant",
+        keywords: "screen assistant capture scope vision gemini live zonos elevenlabs tts speak voice speed tone audio active window monitor",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::ScreenAssistant,
+        target_key: "screen_assistant.tts",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Voice recognition models & benchmarks",
+        location: "Voice & AI > Speech models",
+        keywords: "voice recognition speech engine parakeet whisper local cpu download accuracy benchmark",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::VoiceModal { kind: 1, ai_tab: None },
+        target_key: "voice_ai.speech_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "AI cleanup, GPU memory & rewording",
+        location: "Voice & AI",
+        keywords: "in-app dictate ai cleanup gpu memory vram unload idle rewording keep words tighten",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.ai_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "AI writing models, Ollama & benchmarks",
+        location: "Voice & AI > AI models",
+        keywords: "ai writing model built-in local llm llama server qwen ollama benchmark vram",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::VoiceModal { kind: 2, ai_tab: Some(0) },
+        target_key: "voice_ai.ai_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Download more AI models",
+        location: "Voice & AI > AI models",
+        keywords: "download more install ai model gguf qwen builtin ollama",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::VoiceModal { kind: 2, ai_tab: Some(1) },
+        target_key: "voice_ai.ai_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Writing preferences & dictation tone",
+        location: "Voice & AI · Writing preferences",
+        keywords: "writing preferences tone style dictation tone very casual casual neutral formal excited polished technical compare presets",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.writing_tone",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Fine-tune formatting switches",
+        location: "Voice & AI > Fine-tune",
+        keywords: "fine-tune lowercase first letter drop final period keep contractions filler words auto cleanup level",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::FineTune,
+        target_key: "voice_ai.fine_tune",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Writing samples",
+        location: "Voice & AI > Writing samples",
+        keywords: "writing samples saved samples formatting rules context personal work email code",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::WritingSamples,
+        target_key: "voice_ai.writing_samples",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "App exceptions",
+        location: "Voice & AI · App exceptions",
+        keywords: "app exceptions auto-match by app app tone",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.app_exceptions",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Dictionary & voice snippets",
+        location: "Voice & AI",
+        keywords: "dictionary voice snippets expansion triggers",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.dictionary",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Color scheme (18 Shader Jewels)",
+        location: "Appearance · Color scheme",
+        keywords: "appearance theme color scheme palette dark light shuffle shader jewel warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom blueprint cad",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.theme",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Window layout & Display privacy",
+        location: "Appearance · Layout & Privacy",
+        keywords: "layout desk writer sidebar compact zoom text size screen share exclude capture creator mode",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.layout",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Lantern style & animation",
+        location: "Appearance · Lantern",
+        keywords: "lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.lantern",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::PromptLab,
+        title: "Prompt targets & cloud AI providers",
+        location: "Prompt Lab",
+        keywords: "prompt lab target auto coding general writing checking provider claude openai gemini local api key",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "prompt_lab.main",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::System,
+        title: "Updates, shortcuts & diagnostics",
+        location: "System",
+        keywords: "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "system.main",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Local MCP server & write tools",
+        location: "Integrations · MCP",
+        keywords: "integrations mcp model context protocol claude desktop cursor antigravity vscode handshake write tools",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.mcp",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "MCP JSON config preview",
+        location: "Integrations > JSON preview",
+        keywords: "mcp json config preview snippet",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::McpPreview,
+        target_key: "integrations.mcp",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Local CLI, Deep Links, Calls, Vibe Coding & Toolbox",
+        location: "Integrations",
+        keywords: "cli command line deep links protocol hkcu call auto detect zoom teams discord slack vibe coding workspace symbols toolbox plugins skills commands",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.tools",
+    },
+];
+
+fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<SettingsSearchEntry> {
+    let tokens = crate::ui::query_tokens(query_lower);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    SETTINGS_SEARCH_INDEX
+        .iter()
+        .copied()
+        .filter(|entry| {
+            if dictation_only && !entry.dictation_only_ok {
+                return false;
+            }
+            let title_l = entry.title.to_ascii_lowercase();
+            let loc_l = entry.location.to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                title_l.contains(tok) || loc_l.contains(tok) || entry.keywords.contains(tok)
+            })
+        })
+        .collect()
+}
+
+fn apply_settings_search_jump(
+    ctx: &egui::Context,
+    state: &mut SettingsUiState,
+    entry: &SettingsSearchEntry,
+) {
+    state.section = entry.section;
+    state.compact_nav_open = false;
+    state.compact_search_open = false;
+    state.filter.clear();
+    state.screen_assistant_open = false;
+    state.voice_modal = 0;
+
+    match entry.target {
+        SettingsSearchTarget::Tab => {}
+        SettingsSearchTarget::ScreenAssistant => {
+            state.screen_assistant_open = true;
+        }
+        SettingsSearchTarget::VoiceModal { kind, ai_tab } => {
+            state.voice_modal = kind;
+            if let Some(tab) = ai_tab {
+                state.voice_ai_tab = tab;
+            }
+        }
+        SettingsSearchTarget::FineTune => {
+            state.style_ui.fine_tune_open = true;
+        }
+        SettingsSearchTarget::WritingSamples => {
+            state.style_ui.samples_open = true;
+        }
+        SettingsSearchTarget::McpPreview => {
+            ctx.data_mut(|d| d.insert_temp(Id::new("settings_mcp_json_preview_open"), true));
+        }
+    }
+
+    state.search_highlight_key = Some(entry.target_key.to_owned());
+    state.search_highlight_until = ctx.input(|i| i.time) + 2.2;
+    state.search_scroll_to_key = Some(entry.target_key.to_owned());
+}
+
+fn maybe_highlight_search_target(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut SettingsUiState,
+    key: &str,
+    rect: egui::Rect,
+) {
+    if state.search_scroll_to_key.as_deref() == Some(key) {
+        ui.scroll_to_rect(rect.expand(12.0), Some(Align::Center));
+        state.search_scroll_to_key = None;
+    }
+    if state.search_highlight_key.as_deref() == Some(key) {
+        let now = ui.input(|i| i.time);
+        if state.search_highlight_until == 0.0 || now <= state.search_highlight_until {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(12),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+            ui.ctx().request_repaint();
+        } else {
+            state.search_highlight_key = None;
+        }
+    }
+}
+
+fn is_compact_settings_chrome(view: &UiView<'_>, avail_w: f32) -> bool {
+    view.settings.layout == LayoutId::Compact || avail_w < 520.0
+}
+
+fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>) -> String {
+    match sec {
+        SettingsSection::General => {
+            if view.hotkey_display.is_empty() {
+                "Right Ctrl".to_owned()
+            } else {
+                view.hotkey_display.to_owned()
+            }
+        }
+        SettingsSection::VoiceAi => {
+            let speech_val = active_speech_short_label(view);
+            let cleanup_val = if !view.settings.cleanup {
+                "Off".to_owned()
+            } else {
+                resolve_active_ai_summary(view).strip_label
+            };
+            format!("{speech_val} · {cleanup_val}")
+        }
+        SettingsSection::Appearance => view.settings.theme.label().to_owned(),
+        SettingsSection::PromptLab => view.settings.prompt_engine.label().to_owned(),
+        SettingsSection::System => format!("v{}", crate::updater::CURRENT_VERSION),
+        SettingsSection::Integrations => {
+            if view.settings.mcp_allow_writes {
+                "MCP Read/Write".to_owned()
+            } else {
+                "MCP Read-only".to_owned()
+            }
+        }
+    }
+}
+
+fn active_drilldown_header(
+    view: &UiView<'_>,
+    state: &SettingsUiState,
+) -> Option<(&'static str, &'static str)> {
+    if state.section == SettingsSection::General
+        && state.screen_assistant_open
+        && !view.settings.dictation_only
+    {
+        Some(("General", "Screen Assistant"))
+    } else if state.section == SettingsSection::VoiceAi && state.voice_modal == 1 {
+        Some(("Voice & AI", "Voice recognition model"))
+    } else if state.section == SettingsSection::VoiceAi && state.voice_modal == 2 {
+        Some(("Voice & AI", "AI writing model & benchmarks"))
+    } else {
+        None
+    }
+}
+
+fn close_active_drilldown(ctx: &egui::Context, state: &mut SettingsUiState) {
+    if state.screen_assistant_open {
+        state.screen_assistant_open = false;
+        let opener = ctx.data_mut(|d| {
+            let id = d.get_temp::<Id>(Id::new("screen_assistant_opener_id"));
+            d.remove::<Id>(Id::new("screen_assistant_opener_id"));
+            id
+        });
+        if let Some(id) = opener {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    if state.voice_modal != 0 {
+        state.voice_modal = 0;
+        let opener = ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            let id = d.get_temp::<Id>(Id::new("voice_modal_opener_id"));
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+            id
+        });
+        if let Some(id) = opener {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+}
+
+fn render_compact_top_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    visible_sections: &[SettingsSection],
+    query: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    let avail_w = ui.available_width().max(220.0);
+    let drill = active_drilldown_header(view, state);
+
+    Frame::default()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            let inner_w = (avail_w - 10.0).max(200.0);
+            ui.set_width(inner_w);
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 36.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some((parent_lbl, title_lbl)) = drill {
+                        let back_w = 104.0_f32;
+                        let (back_r, back_resp) =
+                            ui.allocate_exact_size(vec2(back_w, 34.0), Sense::click());
+                        back_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Back to {parent_lbl}"),
+                            )
+                        });
+                        let fill = if back_resp.hovered() {
+                            p.surface2
+                        } else {
+                            p.surface
+                        };
+                        ui.painter().rect_filled(back_r, CornerRadius::same(7), fill);
+                        ui.painter().rect_stroke(
+                            back_r,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0_f32, if back_resp.hovered() { p.accent } else { p.line_soft() }),
+                            StrokeKind::Inside,
+                        );
+                        let ico_r = Rect::from_min_size(pos2(back_r.left() + 8.0, back_r.center().y - 7.0), vec2(14.0, 14.0));
+                        widgets::draw_icon(ui.painter(), ico_r, widgets::Icon::ArrowLeft, p.fg);
+                        let p_gal = widgets::layout_clipped_legend(
+                            ui.painter(),
+                            parent_lbl,
+                            FontId::new(12.5, FontFamily::Name("semibold".into())),
+                            p.fg,
+                            back_w - 28.0,
+                        );
+                        ui.painter().galley(
+                            pos2(back_r.left() + 26.0, back_r.center().y - p_gal.size().y * 0.5),
+                            p_gal,
+                            p.fg,
+                        );
+                        if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            close_active_drilldown(ui.ctx(), state);
+                        }
+
+                        let title_w = (inner_w - back_w - 10.0).max(80.0);
+                        let t_gal = widgets::layout_clipped_legend(
+                            ui.painter(),
+                            title_lbl,
+                            FontId::new(13.0, FontFamily::Name("semibold".into())),
+                            p.muted,
+                            title_w,
+                        );
+                        let (t_r, _) = ui.allocate_exact_size(vec2(title_w, 34.0), Sense::hover());
+                        ui.painter().galley(
+                            pos2(t_r.left() + 2.0, t_r.center().y - t_gal.size().y * 0.5),
+                            t_gal,
+                            p.muted,
+                        );
+                    } else {
+                        let search_btn_w = 36.0_f32;
+                        let drop_w = (inner_w - search_btn_w - 6.0).max(140.0);
+                        let (drop_r, drop_resp) =
+                            ui.allocate_exact_size(vec2(drop_w, 34.0), Sense::click());
+                        drop_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Settings section: {}", state.section.label()),
+                            )
+                        });
+                        let fill = if state.compact_nav_open || drop_resp.hovered() {
+                            p.surface2
+                        } else {
+                            p.surface
+                        };
+                        let stroke = if state.compact_nav_open || drop_resp.hovered() {
+                            Stroke::new(1.0_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.line_soft())
+                        };
+                        ui.painter().rect_filled(drop_r, CornerRadius::same(7), fill);
+                        ui.painter().rect_stroke(drop_r, CornerRadius::same(7), stroke, StrokeKind::Inside);
+
+                        let menu_r = Rect::from_min_size(
+                            pos2(drop_r.left() + 10.0, drop_r.center().y - 7.0),
+                            vec2(14.0, 14.0),
+                        );
+                        widgets::draw_icon(ui.painter(), menu_r, widgets::Icon::Menu, p.fg);
+
+                        let sec_gal = widgets::layout_clipped_legend(
+                            ui.painter(),
+                            state.section.label(),
+                            FontId::new(13.5, FontFamily::Name("semibold".into())),
+                            p.fg,
+                            (drop_w - 58.0).max(60.0),
+                        );
+                        ui.painter().galley(
+                            pos2(drop_r.left() + 32.0, drop_r.center().y - sec_gal.size().y * 0.5),
+                            sec_gal,
+                            p.fg,
+                        );
+
+                        let chev_r = Rect::from_min_size(
+                            pos2(drop_r.right() - 22.0, drop_r.center().y - 7.0),
+                            vec2(14.0, 14.0),
+                        );
+                        let chev_icon = if state.compact_nav_open {
+                            widgets::Icon::ChevronUp
+                        } else {
+                            widgets::Icon::ChevronDown
+                        };
+                        widgets::draw_icon(ui.painter(), chev_r, chev_icon, p.muted);
+
+                        if drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            state.compact_nav_open = !state.compact_nav_open;
+                        }
+
+                        let search_selected = state.compact_search_open || !query.is_empty();
+                        if widgets::icon_toggle_btn(
+                            ui,
+                            p,
+                            widgets::Icon::Search,
+                            "Search settings",
+                            search_selected,
+                            vec2(search_btn_w, 34.0),
+                        )
+                        .clicked()
+                        {
+                            state.compact_search_open = !state.compact_search_open;
+                            if !state.compact_search_open {
+                                state.filter.clear();
+                            }
+                        }
+                    }
+                },
+            );
+        });
+
+    if drill.is_none() && state.compact_nav_open {
+        ui.add_space(6.0);
+        Frame::default()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0_f32, p.line))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                let list_w = (avail_w - 14.0).max(180.0);
+                ui.set_width(list_w);
+                for (idx, &sec) in visible_sections.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(2.0);
+                    }
+                    let selected = state.section == sec;
+                    let summary = settings_section_summary(sec, view);
+                    let (row_r, row_resp) =
+                        ui.allocate_exact_size(vec2(list_w, 34.0), Sense::click());
+                    row_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("{}: {summary}", sec.label()),
+                        )
+                    });
+                    let row_fill = if selected {
+                        blend(p.surface, p.accent, if p.dark { 0.2 } else { 0.12 })
+                    } else if row_resp.hovered() {
+                        p.surface2
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(row_r, CornerRadius::same(7), row_fill);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            row_r,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let sum_gal = widgets::layout_clipped_legend(
+                        ui.painter(),
+                        &summary,
+                        FontId::proportional(11.5),
+                        if selected { p.fg } else { p.muted },
+                        (list_w * 0.52).max(60.0),
+                    );
+                    let sum_w = sum_gal.size().x;
+                    let lbl_gal = widgets::layout_clipped_legend(
+                        ui.painter(),
+                        sec.label(),
+                        FontId::new(13.0, FontFamily::Name("semibold".into())),
+                        p.fg,
+                        (list_w - sum_w - 28.0).max(60.0),
+                    );
+                    ui.painter().galley(
+                        pos2(row_r.left() + 10.0, row_r.center().y - lbl_gal.size().y * 0.5),
+                        lbl_gal,
+                        p.fg,
+                    );
+                    ui.painter().galley(
+                        pos2(row_r.right() - 10.0 - sum_w, row_r.center().y - sum_gal.size().y * 0.5),
+                        sum_gal,
+                        if selected { p.fg } else { p.muted },
+                    );
+                    if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if state.section != sec {
+                            state.voice_preview_error = None;
+                            if state.voice_preview_active.is_some() {
+                                actions.push(UiAction::StopVoicePreview);
+                            }
+                        }
+                        state.section = sec;
+                        state.screen_assistant_open = false;
+                        state.voice_modal = 0;
+                        state.compact_nav_open = false;
+                    }
+                }
+            });
+    }
+}
+
+fn render_search_jump_results(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut SettingsUiState,
+    matches: &[SettingsSearchEntry],
+) {
+    let avail_w = ui.available_width().max(200.0);
+    if matches.is_empty() {
+        widgets::frame_titled(ui, p, "No matching settings", None, false, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Try a different search term or clear the filter.")
+                        .size(13.0)
+                        .color(p.muted),
+                );
+                ui.add_space(8.0);
+                if widgets::secondary_btn(ui, p, "Clear filter", true).clicked() {
+                    state.filter.clear();
+                    state.compact_search_open = false;
+                }
+                ui.add_space(8.0);
+            });
+        });
+        return;
+    }
+
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        apply_settings_search_jump(ui.ctx(), state, &matches[0]);
+        return;
+    }
+
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            let inner_w = (avail_w - 14.0).max(180.0);
+            ui.set_width(inner_w);
+            for (idx, entry) in matches.iter().take(7).enumerate() {
+                if idx > 0 {
+                    ui.add_space(2.0);
+                }
+                let (row_r, row_resp) =
+                    ui.allocate_exact_size(vec2(inner_w, 34.0), Sense::click());
+                row_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{} ({})", entry.title, entry.location),
+                    )
+                });
+                let row_fill = if row_resp.hovered() {
+                    p.surface2
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(row_r, CornerRadius::same(7), row_fill);
+
+                let loc_gal = widgets::layout_clipped_legend(
+                    ui.painter(),
+                    entry.location,
+                    FontId::proportional(11.5),
+                    p.muted,
+                    (inner_w * 0.44).max(70.0),
+                );
+                let loc_w = loc_gal.size().x;
+                let title_gal = widgets::layout_clipped_legend(
+                    ui.painter(),
+                    entry.title,
+                    FontId::new(12.8, FontFamily::Name("semibold".into())),
+                    p.fg,
+                    (inner_w - loc_w - 38.0).max(70.0),
+                );
+                ui.painter().galley(
+                    pos2(row_r.left() + 10.0, row_r.center().y - title_gal.size().y * 0.5),
+                    title_gal,
+                    p.fg,
+                );
+                ui.painter().galley(
+                    pos2(row_r.right() - 26.0 - loc_w, row_r.center().y - loc_gal.size().y * 0.5),
+                    loc_gal,
+                    p.muted,
+                );
+                let chev_r = Rect::from_min_size(
+                    pos2(row_r.right() - 20.0, row_r.center().y - 6.0),
+                    vec2(12.0, 12.0),
+                );
+                widgets::draw_icon(ui.painter(), chev_r, widgets::Icon::ChevronRight, p.muted);
+                if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    apply_settings_search_jump(ui.ctx(), state, entry);
+                }
+            }
+        });
+}
+
 /// Render the Power Workbench Settings screen with border-inline titled cards.
 pub fn render_settings(
     ui: &mut Ui,
@@ -56,21 +766,44 @@ pub fn render_settings(
     if !visible_sections.contains(&state.section) {
         state.section = visible_sections[0];
     }
-    let query = state.filter.trim().to_ascii_lowercase();
-    let matching: Vec<SettingsSection> = visible_sections
-        .iter()
-        .copied()
-        .filter(|&sec| section_matches(sec, &query, view.settings.dictation_only))
-        .collect();
-
-    if !query.is_empty() && !matching.is_empty() && !matching.contains(&state.section) {
-        state.section = matching[0];
+    if state.section != SettingsSection::General || view.settings.dictation_only {
+        state.screen_assistant_open = false;
+    }
+    if state.section != SettingsSection::VoiceAi {
+        state.voice_modal = 0;
+        state.style_ui.exception_app_input.clear();
+        state.style_ui.exception_error = None;
     }
 
+    let query = state.filter.trim().to_ascii_lowercase();
+    let search_matches = search_settings_entries(&query, view.settings.dictation_only);
     let avail_w = ui.available_width().max(220.0);
+    let compact_chrome = is_compact_settings_chrome(view, avail_w);
 
-    // Row 1: Settings title + search filter (skip duplicate heading in Compact top bar)
-    if avail_w >= 520.0 {
+    if compact_chrome {
+        render_compact_top_bar(ui, p, view, state, visible_sections, &query, actions);
+        ui.add_space(8.0);
+        if state.compact_search_open || !query.is_empty() {
+            widgets::search_box(
+                ui,
+                p,
+                &mut state.filter,
+                "Search settings…",
+                None,
+                "Clear filter",
+                Some(avail_w),
+            );
+            ui.add_space(6.0);
+            if !query.is_empty() {
+                render_search_jump_results(ui, p, state, &search_matches);
+                ui.add_space(8.0);
+                if search_matches.is_empty() {
+                    return;
+                }
+            }
+        }
+    } else {
+        // Row 1: Settings title + search filter
         ui.horizontal(|ui| {
             widgets::page_title(ui, p, "Settings");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -81,92 +814,82 @@ pub fn render_settings(
                     "Filter settings…",
                     None,
                     "Clear filter",
-                    Some(236.0),
+                    Some(248.0),
                 );
             });
         });
-    } else {
-        if view.settings.layout != crate::theme::LayoutId::Compact {
-            widgets::page_title(ui, p, "Settings");
-            ui.add_space(6.0);
-        }
-        widgets::search_box(
-            ui,
-            p,
-            &mut state.filter,
-            "Filter settings…",
-            None,
-            "Clear filter",
-            Some(avail_w),
-        );
-    }
 
-    ui.add_space(10.0);
-
-    // Row 2: 7-tab switcher (horizontal hardware rocker on >= 620px, framed grid on narrower/Compact)
-    Frame::default()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(4))
-        .show(ui, |ui| {
-            let inner_w = (avail_w - 10.0).max(200.0);
-            ui.set_width(inner_w);
-            let gap = 4.0_f32;
-            let cols = if avail_w >= 620.0 {
-                visible_sections.len()
-            } else if view.settings.dictation_only {
-                2
-            } else {
-                3
-            };
-            for (r_idx, row) in visible_sections.chunks(cols).enumerate() {
-                if r_idx > 0 {
-                    ui.add_space(gap);
-                }
-                let row_cols = row.len().max(1) as f32;
-                let col_w = ((inner_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for &sec in row {
-                        let is_match = query.is_empty() || matching.contains(&sec);
-                        let is_active = state.section == sec && !matching.is_empty();
-                        if render_workbench_tab(
-                            ui,
-                            p,
-                            sec,
-                            col_w,
-                            is_active,
-                            is_match,
-                            !query.is_empty(),
-                        ) {
-                            if state.section != sec {
-                                state.voice_preview_error = None;
-                                if state.voice_preview_active.is_some() {
-                                    actions.push(UiAction::StopVoicePreview);
-                                }
-                            }
-                            state.section = sec;
-                        }
-                    }
-                });
+        if !query.is_empty() {
+            ui.add_space(8.0);
+            render_search_jump_results(ui, p, state, &search_matches);
+            if search_matches.is_empty() {
+                ui.add_space(16.0);
+                return;
             }
-        });
+        }
 
-    ui.add_space(10.0);
+        ui.add_space(10.0);
 
-    // Row 3: Clickable 4-chip Active Setup Strip
-    render_setup_strip(ui, p, view, state, avail_w);
+        // Row 2: Tab switcher (hardware rocker)
+        Frame::default()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_soft()))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                let inner_w = (avail_w - 10.0).max(200.0);
+                ui.set_width(inner_w);
+                let gap = 4.0_f32;
+                let cols = if avail_w >= 620.0 {
+                    visible_sections.len()
+                } else if view.settings.dictation_only {
+                    2
+                } else {
+                    3
+                };
+                for (r_idx, row) in visible_sections.chunks(cols).enumerate() {
+                    if r_idx > 0 {
+                        ui.add_space(gap);
+                    }
+                    let row_cols = row.len().max(1) as f32;
+                    let col_w = ((inner_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &sec in row {
+                            let is_active = state.section == sec;
+                            if render_workbench_tab(
+                                ui,
+                                p,
+                                sec,
+                                col_w,
+                                is_active,
+                                true,
+                                false,
+                            ) {
+                                if state.section != sec {
+                                    state.voice_preview_error = None;
+                                    if state.voice_preview_active.is_some() {
+                                        actions.push(UiAction::StopVoicePreview);
+                                    }
+                                }
+                                state.section = sec;
+                                state.screen_assistant_open = false;
+                                state.voice_modal = 0;
+                            }
+                        }
+                    });
+                }
+            });
 
-    ui.add_space(10.0);
+        ui.add_space(10.0);
 
-    if state.section != SettingsSection::VoiceAi {
-        state.voice_modal = 0;
-        state.style_ui.exception_app_input.clear();
-        state.style_ui.exception_error = None;
+        // Row 3: Clickable 4-chip Active Setup Strip
+        render_setup_strip(ui, p, view, state, avail_w);
+
+        ui.add_space(10.0);
     }
 
-    render_section_content(ui, p, view, state, &query, &matching, actions);
+    render_section_content(ui, p, view, state, actions);
     ui.add_space(16.0);
 }
 
@@ -462,29 +1185,8 @@ fn render_section_content(
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
-    query: &str,
-    matching: &[SettingsSection],
     actions: &mut Vec<UiAction>,
 ) {
-    if !query.is_empty() && matching.is_empty() {
-        widgets::frame_titled(ui, p, "No matching settings", None, false, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("Try a different search term or clear the filter.")
-                        .size(13.0)
-                        .color(p.muted),
-                );
-                ui.add_space(10.0);
-                if widgets::secondary_btn(ui, p, "Clear filter", true).clicked() {
-                    state.filter.clear();
-                }
-                ui.add_space(12.0);
-            });
-        });
-        return;
-    }
-
     match state.section {
         SettingsSection::General => render_general(ui, p, view, state, actions),
         SettingsSection::VoiceAi => render_voice_ai(ui, p, view, state, actions),
@@ -527,9 +1229,15 @@ fn render_integrations(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_integrations_mcp_card(ui, p, view, state, actions);
+                let mcp_sc = ui.scope(|ui| {
+                    render_integrations_mcp_card(ui, p, view, state, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
                 ui.add_space(12.0);
-                render_integrations_cli_card(ui, p, actions);
+                let cli_sc = ui.scope(|ui| {
+                    render_integrations_cli_card(ui, p, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
@@ -544,9 +1252,15 @@ fn render_integrations(
             });
         });
     } else {
-        render_integrations_mcp_card(ui, p, view, state, actions);
+        let mcp_sc = ui.scope(|ui| {
+            render_integrations_mcp_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
         ui.add_space(12.0);
-        render_integrations_cli_card(ui, p, actions);
+        let cli_sc = ui.scope(|ui| {
+            render_integrations_cli_card(ui, p, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
         ui.add_space(12.0);
         render_integrations_deeplink_card(ui, p, view, actions);
         ui.add_space(12.0);
@@ -1454,6 +2168,100 @@ fn render_zoom_preview_strip(ui: &mut Ui, p: &Palette, preview: f32, applied_zoo
 // Section 1: General
 // ---------------------------------------------------------------------------
 
+fn render_desktop_breadcrumb(
+    ui: &mut Ui,
+    p: &Palette,
+    parent_lbl: &str,
+    title_lbl: &str,
+) -> bool {
+    let mut back_clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let back_w = (parent_lbl.len() as f32 * 7.2 + 72.0).clamp(112.0, 180.0);
+        let (back_r, back_resp) = ui.allocate_exact_size(vec2(back_w, 30.0), Sense::click());
+        let label = format!("Back to {parent_lbl}");
+        back_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
+        });
+        let hovered = back_resp.hovered();
+        let fill = if hovered { p.surface2 } else { p.surface };
+        let stroke = Stroke::new(1.0_f32, if hovered { p.accent } else { p.line });
+        ui.painter().rect_filled(back_r, CornerRadius::same(7), fill);
+        ui.painter().rect_stroke(back_r, CornerRadius::same(7), stroke, StrokeKind::Inside);
+        let ico_r = Rect::from_min_size(
+            pos2(back_r.left() + 9.0, back_r.center().y - 6.5),
+            vec2(13.0, 13.0),
+        );
+        widgets::draw_icon(ui.painter(), ico_r, widgets::Icon::ArrowLeft, p.fg);
+        let gal = widgets::layout_clipped_legend(
+            ui.painter(),
+            &label,
+            FontId::new(12.5, FontFamily::Name("semibold".into())),
+            p.fg,
+            back_w - 30.0,
+        );
+        ui.painter().galley(
+            pos2(back_r.left() + 26.0, back_r.center().y - gal.size().y * 0.5),
+            gal,
+            p.fg,
+        );
+        if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            back_clicked = true;
+        }
+
+        ui.label(RichText::new(title_lbl).size(15.5).strong().color(p.fg));
+    });
+    ui.add_space(6.0);
+    widgets::hline_soft(ui, p);
+    ui.add_space(10.0);
+    back_clicked
+}
+
+fn render_screen_assistant_summary_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+) {
+    let hk = view.settings.assistant_hotkey.map_or("Off (not set)", Hotkey::label);
+    let scope = if view.settings.assistant_capture_full_screen {
+        "Full monitor"
+    } else {
+        "Active window"
+    };
+    let engine = if view.settings.assistant_provider == PromptProvider::Gemini
+        && view.settings.assistant_live_mode
+    {
+        "Gemini Live".to_owned()
+    } else {
+        view.settings.assistant_provider.label().to_owned()
+    };
+    let summary = format!("{hk} · {scope} · {engine}");
+    let sc = ui.scope(|ui| {
+        widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
+            setting_row(
+                ui,
+                p,
+                "Configure vision, engine & voice",
+                Some(&summary),
+                |ui| {
+                    let btn = widgets::secondary_btn(ui, p, "Configure", true);
+                    let btn_id = btn.id;
+                    if btn
+                        .on_hover_text("Open Screen Assistant hotkey, capture scope, AI engine, and voice controls")
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(Id::new("screen_assistant_opener_id"), btn_id));
+                        state.screen_assistant_open = true;
+                    }
+                },
+            );
+        });
+    });
+    maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sc.response.rect);
+}
+
 fn render_general(
     ui: &mut Ui,
     p: &Palette,
@@ -1462,6 +2270,30 @@ fn render_general(
     actions: &mut Vec<UiAction>,
 ) {
     let avail_w = ui.available_width();
+    if !view.settings.dictation_only && state.screen_assistant_open {
+        let mut esc_closed = false;
+        if !ui.ctx().memory(|m| m.any_popup_open())
+            && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            esc_closed = true;
+        }
+        if esc_closed {
+            close_active_drilldown(ui.ctx(), state);
+            return;
+        }
+        if !is_compact_settings_chrome(view, avail_w)
+            && render_desktop_breadcrumb(ui, p, "General", "Screen Assistant")
+        {
+            close_active_drilldown(ui.ctx(), state);
+            return;
+        }
+        let sa_scope = ui.scope(|ui| {
+            render_general_screen_assistant_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sa_scope.response.rect);
+        return;
+    }
+
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
         let gap = 14.0_f32;
         let col_w = ((avail_w - gap) * 0.5).max(260.0);
@@ -1470,25 +2302,37 @@ fn render_general(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_general_dictation_card(ui, p, view, actions);
+                let dict_sc = ui.scope(|ui| {
+                    render_general_dictation_card(ui, p, view, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
                 if !view.settings.dictation_only {
                     ui.add_space(12.0);
-                    render_general_screen_assistant_card(ui, p, view, state, actions);
+                    render_screen_assistant_summary_card(ui, p, view, state);
                 }
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_general_behavior_card(ui, p, view, actions);
+                let beh_sc = ui.scope(|ui| {
+                    render_general_behavior_card(ui, p, view, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
             });
         });
     } else {
-        render_general_dictation_card(ui, p, view, actions);
+        let dict_sc = ui.scope(|ui| {
+            render_general_dictation_card(ui, p, view, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
         ui.add_space(12.0);
-        render_general_behavior_card(ui, p, view, actions);
+        let beh_sc = ui.scope(|ui| {
+            render_general_behavior_card(ui, p, view, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
         if !view.settings.dictation_only {
             ui.add_space(12.0);
-            render_general_screen_assistant_card(ui, p, view, state, actions);
+            render_screen_assistant_summary_card(ui, p, view, state);
         }
     }
 }
@@ -1556,16 +2400,17 @@ fn render_general_dictation_card(
                     view.hotkey_display
                 };
                 let max_w = ui.available_width().max(120.0);
-                if widgets::shortcut_well(
+                let well_resp = widgets::shortcut_well(
                     ui,
                     p,
                     label,
                     widgets::KeycapStyle::STANDARD,
                     Some(max_w),
                 )
-                .on_hover_text(format!("Click to change Dictate & Paste hotkey ({label})"))
-                .clicked()
-                {
+                .on_hover_text(format!("Click to change Dictate & Paste hotkey ({label})"));
+                if well_resp.clicked() {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(Id::new("hotkey_modal_opener_id"), well_resp.id));
                     actions.push(UiAction::OpenHotkeyPicker);
                 }
             },
@@ -1594,16 +2439,18 @@ fn render_general_dictation_card(
                     "Click to set Dictate, Clean & Paste hotkey".to_owned()
                 };
                 let max_w = ui.available_width().max(120.0);
-                if widgets::shortcut_well(
+                let clean_well_resp = widgets::shortcut_well(
                     ui,
                     p,
                     &label,
                     widgets::KeycapStyle::STANDARD,
                     Some(max_w),
                 )
-                .on_hover_text(tip)
-                .clicked()
-                {
+                .on_hover_text(tip);
+                if clean_well_resp.clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new("hotkey_modal_opener_id"), clean_well_resp.id);
+                    });
                     actions.push(UiAction::OpenCleanHotkeyPicker);
                 }
             },
@@ -3808,12 +4655,39 @@ fn render_voice_ai(
             ui.set_width(col_w);
             ui.set_max_width(col_w);
 
+            if state.voice_modal != 0 {
+                let opener_id = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
+                    .unwrap_or(if state.voice_modal == 1 {
+                        change_speech_id
+                    } else {
+                        change_ai_id
+                    });
+                render_voice_drilldown(ui, p, view, state, actions, prev_modal, opener_id);
+                return;
+            } else if prev_modal != 0 {
+                let fallback = if prev_modal == 1 {
+                    change_speech_id
+                } else {
+                    change_ai_id
+                };
+                let opener_id = ui.ctx().data_mut(|d| {
+                    d.insert_temp(prev_modal_key, 0u8);
+                    let id = d.get_temp::<Id>(Id::new("voice_modal_opener_id"));
+                    d.remove::<Id>(Id::new("voice_modal_opener_id"));
+                    id
+                }).unwrap_or(fallback);
+                ui.ctx().memory_mut(|m| m.request_focus(opener_id));
+            }
+
             // ===============================================================
-            // Section 1: Voice & AI (Calm grouped rows + Change sheets)
+            // Section 1: Voice & AI (Calm grouped rows + In-page drill-downs)
             // ===============================================================
             ui.label(RichText::new("Voice & AI").size(16.0).strong().color(p.fg));
             ui.add_space(8.0);
 
+            let main_sc = ui.scope(|ui| {
             grouped_sheet_card(ui, p, |ui| {
                 // Row 1: Voice recognition
                 let speech_name = active_speech_short_label(view);
@@ -4086,47 +4960,42 @@ fn render_voice_ai(
                     );
                 }
             });
+            });
+            maybe_highlight_search_target(ui, p, state, "voice_ai.ai_models", main_sc.response.rect);
 
             if !view.settings.dictation_only {
                 ui.add_space(18.0);
-                render_writing_settings(ui, p, view, state, actions);
+                let wr_sc = ui.scope(|ui| {
+                    render_writing_settings(ui, p, view, state, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "voice_ai.writing_tone", wr_sc.response.rect);
+                maybe_highlight_search_target(ui, p, state, "voice_ai.fine_tune", wr_sc.response.rect);
+                maybe_highlight_search_target(ui, p, state, "voice_ai.writing_samples", wr_sc.response.rect);
 
                 ui.add_space(18.0);
 
                 // ===============================================================
                 // Section 2: App exceptions (custom app tone overrides)
                 // ===============================================================
-                personalize::render_app_exceptions_card(
-                    ui,
-                    p,
-                    view,
-                    &mut state.style_ui,
-                    actions,
-                );
+                let ex_sc = ui.scope(|ui| {
+                    personalize::render_app_exceptions_card(
+                        ui,
+                        p,
+                        view,
+                        &mut state.style_ui,
+                        actions,
+                    );
+                });
+                maybe_highlight_search_target(ui, p, state, "voice_ai.app_exceptions", ex_sc.response.rect);
             }
 
             ui.add_space(14.0);
-            render_dictionary_link(ui, p, view, actions);
+            let dict_sc = ui.scope(|ui| {
+                render_dictionary_link(ui, p, view, actions);
+            });
+            maybe_highlight_search_target(ui, p, state, "voice_ai.dictionary", dict_sc.response.rect);
         });
     });
-
-    let opener_id = ui
-        .ctx()
-        .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
-        .unwrap_or(if state.voice_modal == 1 || (state.voice_modal == 0 && prev_modal == 1) {
-            change_speech_id
-        } else {
-            change_ai_id
-        });
-    if state.voice_modal != 0 {
-        render_voice_modals(ui.ctx(), p, view, state, actions, prev_modal, opener_id);
-    } else if prev_modal != 0 {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(prev_modal_key, 0u8);
-            d.remove::<Id>(Id::new("voice_modal_opener_id"));
-        });
-        ui.ctx().memory_mut(|m| m.request_focus(opener_id));
-    }
 }
 
 fn render_dictionary_link(ui: &mut Ui, p: &Palette, view: &UiView<'_>, actions: &mut Vec<UiAction>) {
@@ -4275,8 +5144,8 @@ fn render_download_model_row(
     ui.add_space(4.0);
 }
 
-fn render_voice_modals(
-    ctx: &egui::Context,
+fn render_voice_drilldown(
+    ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
@@ -4284,31 +5153,11 @@ fn render_voice_modals(
     prev_modal: u8,
     opener_id: Id,
 ) {
+    let ctx = ui.ctx().clone();
     if !ctx.memory(|m| m.any_popup_open())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         state.voice_modal = 0;
-        ctx.data_mut(|d| {
-            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
-            d.remove::<Id>(Id::new("voice_modal_opener_id"));
-        });
-        ctx.memory_mut(|m| m.request_focus(opener_id));
-        return;
-    }
-
-    let screen = ctx.screen_rect();
-    egui::Area::new(Id::new("voice_modal_scrim"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
-            if resp.clicked() {
-                state.voice_modal = 0;
-            }
-        });
-    if state.voice_modal == 0 {
         ctx.data_mut(|d| {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
             d.remove::<Id>(Id::new("voice_modal_opener_id"));
@@ -4327,38 +5176,32 @@ fn render_voice_modals(
         r
     };
 
-    let max_w = match modal_kind {
-        1 => 600.0_f32,
-        _ => 640.0_f32,
-    };
-    let modal_w = (screen.width() - 72.0).clamp(260.0, max_w);
-    let modal_scroll_h = (screen.height() - 140.0).clamp(180.0, 560.0);
     let title = match modal_kind {
         1 => "Voice recognition model",
         _ => "AI writing model & benchmarks",
     };
+    if !is_compact_settings_chrome(view, ui.available_width())
+        && render_desktop_breadcrumb(ui, p, "Voice & AI", title)
+    {
+        state.voice_modal = 0;
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        });
+        ctx.memory_mut(|m| m.request_focus(opener_id));
+        return;
+    }
+
     let ms = view.model_status;
     let ai = resolve_active_ai_summary(view);
 
-    let win_resp = egui::Window::new(title)
-        .id(Id::new(("voice_picker_modal", modal_kind)))
-        .order(Order::Foreground)
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .default_height(modal_scroll_h + 72.0)
-        .max_height((screen.height() - 32.0).max(240.0))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .frame(
-            Frame::default()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.line))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(18, 16)),
-        )
-        .show(ctx, |ui| {
-            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-            ui.set_width(modal_w);
+    let card_resp = Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(16.0).strong().color(p.fg));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4376,12 +5219,9 @@ fn render_voice_modals(
             ui.add_space(10.0);
 
             match modal_kind {
-                // Modal 1: Speech Recognition Model Picker + Per-Model Speech Benchmarks
+                // Drill-down 1: Speech Recognition Model Picker + Per-Model Speech Benchmarks
                 1 => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("voice_modal_scroll", 1u8))
-                        .max_height(modal_scroll_h)
-                        .show(ui, |ui| {
+                    ui.scope(|ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -4644,12 +5484,9 @@ fn render_voice_modals(
                         });
                 }
 
-                // Modal 2: AI Writing Models, Grouped Routing, Per-Model Benchmarks & Downloads
+                // Drill-down 2: AI Writing Models, Grouped Routing, Per-Model Benchmarks & Downloads
                 _ => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("voice_modal_scroll", 2u8))
-                        .max_height(modal_scroll_h)
-                        .show(ui, |ui| {
+                    ui.scope(|ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -5447,11 +6284,16 @@ fn render_voice_modals(
             }
         });
 
+    let target_key = if modal_kind == 1 {
+        "voice_ai.speech_models"
+    } else {
+        "voice_ai.ai_models"
+    };
+    maybe_highlight_search_target(ui, p, state, target_key, card_resp.response.rect);
+
     let ids_vec = focus_ids.into_inner();
     ctx.data_mut(|d| {
-        if let Some(wr) = win_resp {
-            d.insert_temp(Id::new("voice_modal_layer_id"), wr.response.layer_id);
-        }
+        d.remove::<egui::LayerId>(Id::new("voice_modal_layer_id"));
         d.insert_temp(focus_ids_key, ids_vec);
         if state.voice_modal == 0 {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
@@ -5469,6 +6311,36 @@ fn render_voice_modals(
 // Section 3: Appearance
 // ---------------------------------------------------------------------------
 
+fn filtered_themes(filter: crate::ui::ThemeFilter) -> Vec<ThemeId> {
+    ThemeId::ALL
+        .iter()
+        .copied()
+        .filter(|t| {
+            let is_dark = t.palette().dark;
+            match filter {
+                crate::ui::ThemeFilter::All => true,
+                crate::ui::ThemeFilter::Dark => is_dark,
+                crate::ui::ThemeFilter::Light => !is_dark,
+            }
+        })
+        .collect()
+}
+
+fn next_shuffled_theme(current: ThemeId, pool: &[ThemeId], seed: usize) -> ThemeId {
+    if pool.is_empty() {
+        return current;
+    }
+    if pool.len() == 1 {
+        return pool[0];
+    }
+    if let Some(cur_pos) = pool.iter().position(|&t| t == current) {
+        let step = 1 + (seed % (pool.len() - 1));
+        pool[(cur_pos + step) % pool.len()]
+    } else {
+        pool[seed % pool.len()]
+    }
+}
+
 fn render_appearance(
     ui: &mut Ui,
     p: &Palette,
@@ -5476,78 +6348,245 @@ fn render_appearance(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Color scheme card
-    let themes = ThemeId::ALL;
-    let total = themes.len();
-    let cur_idx = themes
+    // Color scheme card (Symbol-first Compact Deck + 18 Shader Jewels)
+    let all_themes = ThemeId::ALL;
+    let total = all_themes.len();
+    let cur_idx = all_themes
         .iter()
         .position(|&t| t == view.settings.theme)
         .unwrap_or(0);
+    let pool = filtered_themes(state.theme_filter);
+    let pool_idx = pool.iter().position(|&t| t == view.settings.theme);
     let theme_badge = format!("{} · {}/{}", view.settings.theme.label(), cur_idx + 1, total);
-    widgets::frame_titled_help(
-        ui,
-        p,
-        "Color scheme",
-        Some(&theme_badge),
-        Some("Pick any WCAG AA palette. Previews update instantly across Draftr."),
-        false,
-        |ui| {
-            // Right-aligned quick prev/next cycler
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let next_btn = egui::Button::new(RichText::new("›").size(15.0).color(p.fg))
-                        .fill(p.surface2)
-                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(30.0, 30.0));
-                    if ui
-                        .add(next_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Next color scheme")
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetTheme(themes[(cur_idx + 1) % total]));
+    let theme_sc = ui.scope(|ui| {
+        widgets::frame_titled_help(
+            ui,
+            p,
+            "Color scheme",
+            Some(&theme_badge),
+            Some("Destiny Shader Jewels show each palette's canvas, sidebar, card, accent, and status tones live."),
+            false,
+            |ui| {
+                // Filter symbol row: All (HalfCircle) / Dark (Moon) / Light (Sun)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (flt, icon, label) in [
+                        (crate::ui::ThemeFilter::All, widgets::Icon::HalfCircle, "All themes (18)"),
+                        (crate::ui::ThemeFilter::Dark, widgets::Icon::Moon, "Dark themes (12)"),
+                        (crate::ui::ThemeFilter::Light, widgets::Icon::Sun, "Light themes (6)"),
+                    ] {
+                        let sel = state.theme_filter == flt;
+                        if widgets::icon_toggle_btn(ui, p, icon, label, sel, vec2(28.0, 28.0)).clicked() {
+                            state.theme_filter = flt;
+                        }
                     }
-
-                    let prev_btn = egui::Button::new(RichText::new("‹").size(15.0).color(p.fg))
-                        .fill(p.surface2)
-                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(30.0, 30.0));
-                    if ui
-                        .add(prev_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Previous color scheme")
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetTheme(themes[(cur_idx + total - 1) % total]));
-                    }
+                    ui.add_space(4.0);
+                    let pool_lbl = match state.theme_filter {
+                        crate::ui::ThemeFilter::All => "18 themes",
+                        crate::ui::ThemeFilter::Dark => "12 dark",
+                        crate::ui::ThemeFilter::Light => "6 light",
+                    };
+                    ui.label(RichText::new(pool_lbl).size(11.5).color(p.muted));
                 });
-            });
 
-        ui.add_space(10.0);
+                ui.add_space(8.0);
 
-        // Compact 6x2 grid (3x4 on narrow < 560px)
-        let avail = ui.available_width();
-        let cols: usize = if avail >= 560.0 { 6 } else { 3 };
-        let gap = 8.0;
-        let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .floor()
-            .max(76.0);
+                // Slim Active Compact Deck bar
+                let cur_pal = view.settings.theme.palette();
+                let mode_tag = if cur_pal.dark { "Dark" } else { "Light" };
+                let grid_tag = if view.settings.theme.grid_style().is_some() {
+                    " · Blueprint grid"
+                } else {
+                    ""
+                };
+                let meta_line = format!("{mode_tag} · {}/{total}{grid_tag}", cur_idx + 1);
 
-        for row in themes.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &theme in row {
-                    let selected = theme == view.settings.theme;
-                    if widgets::theme_tile_3band(ui, p, theme, selected, tile_w).clicked() {
-                        actions.push(UiAction::SetTheme(theme));
+                Frame::default()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width().max(180.0);
+                        ui.set_width(inner_w);
+                        let btns_w = 4.0 * 30.0 + 3.0 * 6.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (j_rect, j_resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+                            widgets::paint_shader_jewel(
+                                ui.painter(),
+                                j_rect,
+                                view.settings.theme,
+                                true,
+                                j_resp.hovered(),
+                                p,
+                            );
+                            if j_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{} · Toggle all Shader Jewels", view.settings.theme.label()))
+                                .clicked()
+                            {
+                                state.theme_deck_expanded = !state.theme_deck_expanded;
+                            }
+
+                            let info_w = (inner_w - 42.0 - btns_w - 18.0).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(info_w, 42.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(view.settings.theme.label())
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta_line).size(11.5).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if widgets::icon_action_btn(
+                                ui,
+                                p,
+                                widgets::Icon::ChevronLeft,
+                                "Previous color scheme",
+                                !pool.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                let next_t = match pool_idx {
+                                    Some(i) => pool[(i + pool.len() - 1) % pool.len()],
+                                    None => pool[pool.len() - 1],
+                                };
+                                actions.push(UiAction::SetTheme(next_t));
+                            }
+                            if widgets::icon_action_btn(
+                                ui,
+                                p,
+                                widgets::Icon::ChevronRight,
+                                "Next color scheme",
+                                !pool.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                let next_t = match pool_idx {
+                                    Some(i) => pool[(i + 1) % pool.len()],
+                                    None => pool[0],
+                                };
+                                actions.push(UiAction::SetTheme(next_t));
+                            }
+                            if widgets::icon_action_btn(
+                                ui,
+                                p,
+                                widgets::Icon::Shuffle,
+                                "Shuffle color scheme",
+                                pool.len() > 1,
+                            )
+                            .clicked()
+                            {
+                                let seed_key = Id::new("theme_shuffle_seq");
+                                let seq = ui.ctx().data_mut(|d| {
+                                    let n = d.get_temp::<usize>(seed_key).unwrap_or(0);
+                                    d.insert_temp(seed_key, n.wrapping_add(1));
+                                    n
+                                });
+                                let picked = next_shuffled_theme(
+                                    view.settings.theme,
+                                    &pool,
+                                    seq.wrapping_add(cur_idx * 5 + 3),
+                                );
+                                actions.push(UiAction::SetTheme(picked));
+                            }
+                            let grid_lbl = if state.theme_deck_expanded {
+                                "Hide all 18 Shader Jewels"
+                            } else {
+                                "Show all 18 Shader Jewels"
+                            };
+                            if widgets::icon_toggle_btn(
+                                ui,
+                                p,
+                                widgets::Icon::Grid,
+                                grid_lbl,
+                                state.theme_deck_expanded,
+                                vec2(28.0, 28.0),
+                            )
+                            .clicked()
+                            {
+                                state.theme_deck_expanded = !state.theme_deck_expanded;
+                            }
+                        });
+                    });
+
+                // Expandable 6x3 pure-icon Shader Jewel drawer
+                if state.theme_deck_expanded {
+                    ui.add_space(10.0);
+                    let avail = ui.available_width();
+                    let cols: usize = 6;
+                    let gap = 6.0_f32;
+                    let tile_size = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+                        .floor()
+                        .clamp(38.0, 56.0);
+                    for row in pool.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &theme in row {
+                                let selected = theme == view.settings.theme;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(tile_size, tile_size), Sense::click());
+                                let mode = if theme.palette().dark { "Dark" } else { "Light" };
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{} ({mode})", theme.label()),
+                                    )
+                                });
+                                widgets::paint_shader_jewel(
+                                    ui.painter(),
+                                    rect,
+                                    theme,
+                                    selected,
+                                    resp.hovered(),
+                                    p,
+                                );
+                                if resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        rect.expand(2.0),
+                                        CornerRadius::same(9),
+                                        Stroke::new(2.0_f32, p.accent),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                let tip = if theme.grid_style().is_some() {
+                                    format!("{}\n{mode} · Blueprint grid", theme.label())
+                                } else {
+                                    format!("{}\n{mode}", theme.label())
+                                };
+                                if resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SetTheme(theme));
+                                }
+                            }
+                        });
+                        ui.add_space(gap);
                     }
                 }
-            });
-            ui.add_space(gap);
-        }
+            },
+        );
     });
+    maybe_highlight_search_target(ui, p, state, "appearance.theme", theme_sc.response.rect);
 
     ui.add_space(12.0);
 
@@ -5557,6 +6596,7 @@ fn render_appearance(
     } else {
         view.settings.layout.label()
     };
+    let layout_sc = ui.scope(|ui| {
     widgets::frame_titled(
         ui,
         p,
@@ -5603,6 +6643,8 @@ fn render_appearance(
             }
         }
     });
+    });
+    maybe_highlight_search_target(ui, p, state, "appearance.layout", layout_sc.response.rect);
 
     ui.add_space(12.0);
 
@@ -6085,26 +7127,29 @@ fn render_prompt_lab(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let avail_w = ui.available_width();
-    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_prompt_lab_targets_card(ui, p, view, actions);
+    let sc = ui.scope(|ui| {
+        let avail_w = ui.available_width();
+        if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+            let gap = 14.0_f32;
+            let col_w = ((avail_w - gap) * 0.5).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    render_prompt_lab_targets_card(ui, p, view, actions);
+                });
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    render_prompt_lab_cloud_card(ui, p, view, state, actions);
+                });
             });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_prompt_lab_cloud_card(ui, p, view, state, actions);
-            });
-        });
-    } else {
-        render_prompt_lab_targets_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_prompt_lab_cloud_card(ui, p, view, state, actions);
-    }
+        } else {
+            render_prompt_lab_targets_card(ui, p, view, actions);
+            ui.add_space(12.0);
+            render_prompt_lab_cloud_card(ui, p, view, state, actions);
+        }
+    });
+    maybe_highlight_search_target(ui, p, state, "prompt_lab.main", sc.response.rect);
 }
 
 fn render_prompt_lab_targets_card(
@@ -6621,36 +7666,39 @@ fn render_system(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let avail_w = ui.available_width();
-    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_system_updates_card(ui, p, view, actions);
-                ui.add_space(12.0);
-                render_system_maintenance_card(ui, p, state, actions);
+    let sc = ui.scope(|ui| {
+        let avail_w = ui.available_width();
+        if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+            let gap = 14.0_f32;
+            let col_w = ((avail_w - gap) * 0.5).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    render_system_updates_card(ui, p, view, actions);
+                    ui.add_space(12.0);
+                    render_system_maintenance_card(ui, p, state, actions);
+                });
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    render_system_shortcuts_card(ui, p, view);
+                    ui.add_space(12.0);
+                    render_system_diagnostics_card(ui, p, state, actions);
+                });
             });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_system_shortcuts_card(ui, p, view);
-                ui.add_space(12.0);
-                render_system_diagnostics_card(ui, p, state, actions);
-            });
-        });
-    } else {
-        render_system_updates_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_system_shortcuts_card(ui, p, view);
-        ui.add_space(12.0);
-        render_system_maintenance_card(ui, p, state, actions);
-        ui.add_space(12.0);
-        render_system_diagnostics_card(ui, p, state, actions);
-    }
+        } else {
+            render_system_updates_card(ui, p, view, actions);
+            ui.add_space(12.0);
+            render_system_shortcuts_card(ui, p, view);
+            ui.add_space(12.0);
+            render_system_maintenance_card(ui, p, state, actions);
+            ui.add_space(12.0);
+            render_system_diagnostics_card(ui, p, state, actions);
+        }
+    });
+    maybe_highlight_search_target(ui, p, state, "system.main", sc.response.rect);
 }
 
 fn render_system_updates_card(
@@ -6984,8 +8032,21 @@ pub fn render_hotkey_modal(
     actions: &mut Vec<UiAction>,
 ) {
     if !state.open {
+        let was_open = ctx.data(|d| d.get_temp::<bool>(Id::new("hotkey_modal_was_open")).unwrap_or(false));
+        if was_open {
+            let opener = ctx.data_mut(|d| {
+                d.insert_temp(Id::new("hotkey_modal_was_open"), false);
+                let id = d.get_temp::<Id>(Id::new("hotkey_modal_opener_id"));
+                d.remove::<Id>(Id::new("hotkey_modal_opener_id"));
+                id
+            });
+            if let Some(id) = opener {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
         return;
     }
+    ctx.data_mut(|d| d.insert_temp(Id::new("hotkey_modal_was_open"), true));
 
     // Live keyboard combo capture while listening
     let mut esc_pressed = false;
@@ -7037,6 +8098,8 @@ pub fn render_hotkey_modal(
         });
 
     let modal_w = (screen.width() - 48.0).clamp(320.0, 440.0);
+    let modal_max_h = (screen.height() - 24.0).max(240.0);
+    let modal_scroll_h = (screen.height() - 280.0).clamp(130.0, 320.0);
     let modal_title = match state.target {
         crate::settings_bridge::HotkeySlot::CleanDictation => "Change Dictate, Clean & Paste hotkey",
         _ => "Change Dictate & Paste hotkey",
@@ -7046,6 +8109,8 @@ pub fn render_hotkey_modal(
         .order(Order::Foreground)
         .collapsible(false)
         .resizable(false)
+        .default_height((screen.height() - 48.0).clamp(260.0, 560.0))
+        .max_height(modal_max_h)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(
             Frame::default()
@@ -7055,6 +8120,7 @@ pub fn render_hotkey_modal(
                 .inner_margin(Margin::symmetric(18, 16)),
         )
         .show(ctx, |ui| {
+            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             ui.set_width(modal_w);
 
             ui.label(
@@ -7138,7 +8204,11 @@ pub fn render_hotkey_modal(
                     });
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical()
+                .id_salt("hotkey_modal_scroll")
+                .max_height(modal_scroll_h)
+                .show(ui, |ui| {
             section_overline(ui, p, "Quick presets");
             ui.add_space(6.0);
 
@@ -7234,6 +8304,7 @@ pub fn render_hotkey_modal(
                 if widgets::secondary_btn(ui, p, ctrl_label, !state.controller_mode).clicked() {
                     actions.push(UiAction::HotkeyModalBeginController);
                 }
+            });
             });
 
             ui.add_space(12.0);
@@ -7662,7 +8733,32 @@ mod tests {
             }
         }
         let mut ui_state = SettingsUiState::default();
+        // Summary card shows Screen Assistant & Configure when collapsed; drill-down shows full controls.
         for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
+            ui_state.screen_assistant_open = false;
+            let mut sum_actions = Vec::new();
+            let sum_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general(ui, &p, &view, &mut ui_state, &mut sum_actions);
+                        });
+                    });
+                },
+            );
+            let mut sum_texts = Vec::new();
+            for c in &sum_out.shapes {
+                collect(&c.shape, &mut sum_texts);
+            }
+            let sum_joined = sum_texts.join("\n");
+            assert!(sum_joined.contains("Screen Assistant"));
+            assert!(sum_joined.contains("Configure"));
+
+            ui_state.screen_assistant_open = true;
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -7737,6 +8833,7 @@ mod tests {
             ..view
         };
         let mut zonos_state = SettingsUiState {
+            screen_assistant_open: true,
             zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus {
                 runtime_installed: true,
                 models_installed: true,
@@ -7891,6 +8988,7 @@ mod tests {
             ..view
         };
         let mut missing_voice_state = SettingsUiState {
+            screen_assistant_open: true,
             zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus {
                 runtime_installed: true,
                 models_installed: true,
@@ -8900,37 +9998,13 @@ mod tests {
         });
         assert!(modal_ids.len() >= 3, "Modal 1 should record interactive widgets: {modal_ids:?}");
         let done_id = modal_ids[0];
-        let modal_layer = kb_ctx
-            .data(|d| d.get_temp::<egui::LayerId>(Id::new("voice_modal_layer_id")))
-            .expect("Modal layer ID must be recorded");
-        assert_eq!(kb_ctx.memory(|m| m.focused()), Some(done_id), "Modal open must focus Done");
-
-        // Shift+Tab from Done stays on the modal layer (wraps inside egui modal layer).
-        let _ = run_kb_voice(
-            &kb_ctx,
-            &mut kb_state,
-            vec![Event::Key {
-                key: egui::Key::Tab,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::SHIFT,
-            }],
+        assert!(
+            kb_ctx.data(|d| d.get_temp::<egui::LayerId>(Id::new("voice_modal_layer_id"))).is_none(),
+            "In-page drill-down must not register a floating voice_modal_layer_id"
         );
-        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
-        let shift_fid = kb_ctx
-            .memory(|m| m.focused())
-            .expect("Shift+Tab from Done must keep a widget focused");
-        let shift_layer = kb_ctx
-            .read_response(shift_fid)
-            .map(|r| r.layer_id)
-            .expect("Focused widget must have response");
-        assert_eq!(
-            shift_layer, modal_layer,
-            "Shift+Tab from Done must stay on modal layer {modal_layer:?}, got {shift_fid:?} on {shift_layer:?}"
-        );
+        assert_eq!(kb_ctx.memory(|m| m.focused()), Some(done_id), "Drill-down open must focus Done");
 
-        // Repeated Tab cycles through modal controls and wraps back inside modal (never escapes behind scrim).
+        // Tab advances across drill-down controls inside the page.
         let mut visited = std::collections::HashSet::new();
         for _ in 0..8 {
             let _ = run_kb_voice(
@@ -8947,23 +10021,15 @@ mod tests {
             let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
             let cur = kb_ctx
                 .memory(|m| m.focused())
-                .expect("Tab inside modal must keep a widget focused");
-            let cur_layer = kb_ctx
-                .read_response(cur)
-                .map(|r| r.layer_id)
-                .expect("Focused widget must have response");
-            assert_eq!(
-                cur_layer, modal_layer,
-                "Tab inside modal must stay on modal layer {modal_layer:?}, got {cur:?} on {cur_layer:?}"
-            );
+                .expect("Tab inside drill-down must keep a widget focused");
             visited.insert(cur);
         }
         assert!(
             visited.len() >= 2,
-            "Tab inside modal must advance across controls, only visited {visited:?}"
+            "Tab inside drill-down must advance across controls, only visited {visited:?}"
         );
 
-        // Esc closes modal and restores focus to the triggering Change button.
+        // Esc closes drill-down and restores focus to the triggering Change button.
         let _ = run_kb_voice(
             &kb_ctx,
             &mut kb_state,
@@ -8975,7 +10041,7 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }],
         );
-        assert_eq!(kb_state.voice_modal, 0, "Esc must close Voice modal");
+        assert_eq!(kb_state.voice_modal, 0, "Esc must close Voice drill-down");
         assert_eq!(
             kb_ctx.memory(|m| m.focused()),
             Some(opener_id),
@@ -8983,6 +10049,7 @@ mod tests {
         );
 
         // Re-opening Modal 1 and clicking Done also restores focus to the triggering Change button.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
         for pressed in [true, false] {
             run_kb_voice(
                 &kb_ctx,
@@ -9006,7 +10073,7 @@ mod tests {
             .iter()
             .find(|(t, _)| t == "Done")
             .map(|(_, r)| r.center())
-            .expect("Done button must render in Modal 1");
+            .expect("Done button must render in drill-down 1");
         for pressed in [true, false] {
             run_kb_voice(
                 &kb_ctx,
@@ -9022,76 +10089,14 @@ mod tests {
                 ],
             );
         }
-        assert_eq!(kb_state.voice_modal, 0, "Clicking Done must close Voice modal");
+        assert_eq!(kb_state.voice_modal, 0, "Clicking Done must close Voice drill-down");
         assert_eq!(
             kb_ctx.memory(|m| m.focused()),
             Some(opener_id),
             "Done close must restore focus to triggering Change button"
         );
 
-        // Re-open Modal 1: clicking the dimmed scrim must NOT flash Modal 2 on the dismiss frame,
-        // and Esc with an open ComboBox popup closes only the popup first.
-        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
-        for pressed in [true, false] {
-            run_kb_voice(
-                &kb_ctx,
-                &mut kb_state,
-                vec![
-                    Event::PointerMoved(change_pos),
-                    Event::PointerButton {
-                        pos: change_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-        assert_eq!(kb_state.voice_modal, 1);
-        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
-
-        // Click on the top-left corner of the scrim outside Modal 1.
-        let scrim_pos = egui::pos2(6.0, 6.0);
-        let _ = run_kb_voice(
-            &kb_ctx,
-            &mut kb_state,
-            vec![
-                Event::PointerMoved(scrim_pos),
-                Event::PointerButton {
-                    pos: scrim_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-        );
-        let (scrim_release_out, _) = run_kb_voice(
-            &kb_ctx,
-            &mut kb_state,
-            vec![Event::PointerButton {
-                pos: scrim_pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            }],
-        );
-        let mut scrim_texts = Vec::new();
-        scrim_release_out
-            .shapes
-            .iter()
-            .for_each(|c| collect_t(&c.shape, &mut scrim_texts));
-        assert!(
-            !scrim_texts.iter().any(|(t, _)| t == "AI writing model & benchmarks"),
-            "Scrim dismiss of Modal 1 must return early without flashing Modal 2"
-        );
-        assert_eq!(kb_state.voice_modal, 0);
-        assert_eq!(
-            kb_ctx.memory(|m| m.focused()),
-            Some(opener_id),
-            "Scrim dismiss must restore focus to opener"
-        );
-
-        // Open Modal 1 and open its Speech engine / language popup; Esc must close popup without closing Modal 1.
+        // Open drill-down 1 and open its Speech engine / language popup; Esc must close popup without closing drill-down 1.
         let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
         for pressed in [true, false] {
             run_kb_voice(
@@ -10163,17 +11168,66 @@ mod tests {
                     assert!(!joined.contains(forbidden), "{label} ({sec:?}): forbidden glyph {forbidden}");
                 }
 
-                // Rocker shows only the 4 Dictation Only tabs (Prompt Lab & Integrations tabs absent)
-                for tab_lbl in ["General", "Voice & AI", "Appearance", "System"] {
+                // Desktop rocker shows only the 4 Dictation Only tabs; Compact shows dropdown items when opened
+                if content_w >= 520.0 {
+                    for tab_lbl in ["General", "Voice & AI", "Appearance", "System"] {
+                        assert!(
+                            texts.iter().any(|(t, _)| t == tab_lbl),
+                            "{label} ({sec:?}): missing tab '{tab_lbl}'"
+                        );
+                    }
                     assert!(
-                        texts.iter().any(|(t, _)| t == tab_lbl),
-                        "{label} ({sec:?}): missing tab '{tab_lbl}'"
+                        texts.iter().all(|(t, _)| t != "Prompt Lab" && t != "Integrations"),
+                        "{label} ({sec:?}): hidden section tab leaked into rocker"
+                    );
+                } else {
+                    assert!(
+                        texts.iter().any(|(t, _)| t == sec.label()),
+                        "{label} ({sec:?}): missing active compact section '{}'",
+                        sec.label()
+                    );
+                    let mut nav_state = SettingsUiState {
+                        section: sec,
+                        compact_nav_open: true,
+                        ..Default::default()
+                    };
+                    let mut nav_actions = Vec::new();
+                    let nav_out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, 2000.0))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(Frame::default().inner_margin(Margin::ZERO))
+                                .show(ctx, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(content_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(content_w);
+                                            render_settings(ui, &p, &view, &mut nav_state, &mut nav_actions);
+                                        },
+                                    );
+                                });
+                        },
+                    );
+                    let mut nav_rects = Vec::new();
+                    let mut nav_texts = Vec::new();
+                    for c in &nav_out.shapes {
+                        walk_shapes(&c.shape, &mut nav_rects, &mut nav_texts);
+                    }
+                    for tab_lbl in ["General", "Voice & AI", "Appearance", "System"] {
+                        assert!(
+                            nav_texts.iter().any(|(t, _)| t == tab_lbl),
+                            "{label} ({sec:?}): compact dropdown missing '{tab_lbl}'"
+                        );
+                    }
+                    assert!(
+                        nav_texts.iter().all(|(t, _)| t != "Prompt Lab" && t != "Integrations"),
+                        "{label} ({sec:?}): hidden section leaked into compact dropdown"
                     );
                 }
-                assert!(
-                    texts.iter().all(|(t, _)| t != "Prompt Lab" && t != "Integrations"),
-                    "{label} ({sec:?}): hidden section tab leaked into rocker"
-                );
 
                 match sec {
                     SettingsSection::General => {
@@ -10464,7 +11518,7 @@ mod tests {
 
         for (label, layout, content_w, expect_two_rows) in [
             ("Desk 860px (4-col)", LayoutId::Desk, 860.0_f32, false),
-            ("Compact 448px (2x2)", LayoutId::Compact, 448.0_f32, true),
+            ("Desk 540px (2x2)", LayoutId::Desk, 540.0_f32, true),
         ] {
             let settings = Settings {
                 theme: ThemeId::CadSlate,
@@ -11390,7 +12444,11 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_voice_ai(ui, p, view, ui_state, &mut actions);
+                    egui::ScrollArea::vertical()
+                        .id_salt("test_modal2_scroll")
+                        .show(ui, |ui| {
+                            render_voice_ai(ui, p, view, ui_state, &mut actions);
+                        });
                 });
             },
         );
@@ -11402,7 +12460,7 @@ mod tests {
             .iter()
             .position(|(t, _)| t == "AI writing model & benchmarks")
             .map(|i| texts.split_off(i))
-            .unwrap_or_default();
+            .unwrap_or_else(|| if ui_state.voice_modal == 2 { texts } else { Vec::new() });
         (modal_texts, actions)
     }
 
@@ -12286,7 +13344,11 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_voice_ai(ui, &p, &view_missing_builtin, &mut m2_state, &mut actions);
+                        egui::ScrollArea::vertical()
+                            .id_salt("test_modal2_scroll")
+                            .show(ui, |ui| {
+                                render_voice_ai(ui, &p, &view_missing_builtin, &mut m2_state, &mut actions);
+                            });
                     });
                 },
             );
@@ -12385,5 +13447,385 @@ mod tests {
                 assert!(ratio >= 4.5, "{}: icon_action_btn contrast = {ratio:.2}", theme.label());
             }
         }
+    }
+
+    #[test]
+    fn compact_header_replaces_tab_grid_and_setup_strip_with_dropdown_and_search() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = crate::storage::Settings {
+            layout: LayoutId::Compact,
+            ..Default::default()
+        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut ui_state = SettingsUiState::default();
+        let mut actions = Vec::new();
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        // 4-chip Active Setup Strip bottom-notched titles must NOT appear on Compact main view
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Hotkey") && !texts.iter().any(|(t, _)| t == "Cleanup"),
+            "Compact header must omit stacked 4-chip Active Setup Strip: {texts:?}"
+        );
+        // Compact chrome must place the first General card ("App mode" or "Dictation") high above the fold (y <= 105)
+        let first_card_y = texts
+            .iter()
+            .filter(|(t, _)| t == "App mode" || t == "Dictation")
+            .map(|(_, r)| r.top())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            first_card_y <= 105.0,
+            "Compact header must keep first card starting <= 105px, got {first_card_y:.1}"
+        );
+
+        // Opening compact_nav_open shows all 6 sections with live summary subtitles
+        ui_state.compact_nav_open = true;
+        let out_nav = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut nav_texts = Vec::new();
+        out_nav.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut nav_texts));
+        for sec_lbl in ["General", "Voice & AI", "Appearance", "Prompt Lab", "System", "Integrations"] {
+            assert!(
+                nav_texts.iter().any(|(t, _)| t == sec_lbl),
+                "Compact nav dropdown missing section {sec_lbl}"
+            );
+        }
+
+        // Inside a drill-down on Compact, top bar switches to <- Parent + Title (no duplicate breadcrumb card)
+        ui_state.compact_nav_open = false;
+        ui_state.screen_assistant_open = true;
+        let out_drill = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut drill_texts = Vec::new();
+        out_drill.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut drill_texts));
+        let back_count = drill_texts.iter().filter(|(t, _)| t == "General").count();
+        assert_eq!(back_count, 1, "Compact drill-down top bar must show a single Back button to General: {drill_texts:?}");
+    }
+
+    #[test]
+    fn drilldowns_render_in_page_for_screen_assistant_and_voice_models() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = crate::storage::Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+
+        // 1. General shows Screen Assistant summary card with Configure button (full controls hidden until clicked)
+        let mut state = SettingsUiState::default();
+        let mut actions = Vec::new();
+        let out_closed = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut closed_texts = Vec::new();
+        out_closed.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut closed_texts));
+        assert!(closed_texts.iter().any(|(t, _)| t == "Screen Assistant"));
+        assert!(closed_texts.iter().any(|(t, _)| t == "Configure"));
+        assert!(!closed_texts.iter().any(|(t, _)| t == "Capture scope"));
+
+        // Click Configure -> opens Screen Assistant drill-down inline
+        let cfg_pos = closed_texts
+            .iter()
+            .find(|(t, _)| t == "Configure")
+            .map(|(_, r)| r.center())
+            .expect("Configure button");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    events: vec![
+                        Event::PointerMoved(cfg_pos),
+                        Event::PointerButton {
+                            pos: cfg_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_settings(ui, &p, &view, &mut state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(state.screen_assistant_open, "Configure must open Screen Assistant drill-down");
+        let out_open = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut open_texts = Vec::new();
+        out_open.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut open_texts));
+        assert!(open_texts.iter().any(|(t, _)| t == "Capture scope"));
+        assert!(open_texts.iter().any(|(t, _)| t == "Back to General"));
+
+        // 2. Voice & AI drill-down renders inline (zero floating window/scrim layers)
+        state.screen_assistant_open = false;
+        state.section = SettingsSection::VoiceAi;
+        state.voice_modal = 2;
+        let out_m2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut m2_texts = Vec::new();
+        out_m2.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut m2_texts));
+        assert!(m2_texts.iter().any(|(t, _)| t == "AI writing model & benchmarks"));
+        assert!(m2_texts.iter().any(|(t, _)| t == "Back to Voice & AI"));
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::LayerId>(Id::new("voice_modal_layer_id"))).is_none(),
+            "In-page drill-down must not spawn a floating voice_modal_layer_id window"
+        );
+    }
+
+    #[test]
+    fn hotkey_modal_has_compact_bounds_modal_layer_and_focus_return_without_breaking_capture() {
+        let (ctx, p) = init_modal_test_ctx();
+        let opener_id = Id::new("test_hotkey_opener_btn");
+        ctx.data_mut(|d| d.insert_temp(Id::new("hotkey_modal_opener_id"), opener_id));
+
+        let mut hk_state = HotkeyModalState {
+            open: true,
+            listening: true,
+            captured_value: "ctrl_r".into(),
+            captured_label: "Right Ctrl".into(),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.allocate_response(vec2(80.0, 28.0), Sense::click());
+                    });
+                    render_hotkey_modal(ctx, &p, &mut hk_state, &mut actions);
+                },
+            );
+        }
+        assert!(ctx.memory(|m| m.top_modal_layer().is_some()), "Hotkey modal must set egui modal_layer");
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        for (_, r) in &texts {
+            assert!(r.bottom() <= 756.0 && r.top() >= 4.0, "Hotkey modal content must stay inside 480x760: {r:?}");
+        }
+        assert!(texts.iter().any(|(t, _)| t == "Use hotkey"));
+
+        // Raw key capture still works while listening = true
+        actions.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                events: vec![Event::Key {
+                    key: Key::F9,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                render_hotkey_modal(ctx, &p, &mut hk_state, &mut actions);
+            },
+        );
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::HotkeyModalCaptureKey(_))),
+            "Listening hotkey modal must still capture raw Ctrl+F9: {actions:?}"
+        );
+
+        // Closing restores focus to opener_id
+        hk_state.open = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                render_hotkey_modal(ctx, &p, &mut hk_state, &mut actions);
+            },
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(opener_id));
+    }
+
+    #[test]
+    fn appearance_compact_deck_filters_shuffles_expands_6x3_jewels_and_meets_wcag() {
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 18);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 12);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 6);
+
+        let dark_pool = filtered_themes(crate::ui::ThemeFilter::Dark);
+        let picked = next_shuffled_theme(dark_pool[0], &dark_pool, 0);
+        assert_ne!(picked, dark_pool[0]);
+        assert!(dark_pool.contains(&picked));
+
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let settings = crate::storage::Settings {
+            layout: LayoutId::Compact,
+            ..Default::default()
+        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut state = SettingsUiState {
+            section: SettingsSection::Appearance,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out_collapsed = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_appearance(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd = out_collapsed.platform_output.accesskit_update.expect("accesskit update");
+        let btn_labels: Vec<&str> = upd
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        for expected in ["All themes (18)", "Dark themes (12)", "Light themes (6)", "Previous color scheme", "Next color scheme", "Shuffle color scheme", "Show all 18 Shader Jewels"] {
+            assert!(
+                btn_labels.iter().any(|l| *l == expected),
+                "Missing symbol button accessible label {expected:?}; got {btn_labels:?}"
+            );
+        }
+        assert!(
+            !btn_labels.iter().any(|l| l.starts_with("Blossom")),
+            "Collapsed Compact Deck must not render all 18 jewel buttons yet"
+        );
+
+        state.theme_deck_expanded = true;
+        let out_expanded = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_appearance(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd_exp = out_expanded.platform_output.accesskit_update.expect("accesskit update");
+        let jewel_count = ThemeId::ALL
+            .iter()
+            .filter(|th| {
+                upd_exp
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label().is_some_and(|l| l.starts_with(th.label())))
+            })
+            .count();
+        assert_eq!(jewel_count, 18, "Expanded 6x3 Compact Deck must expose all 18 Shader Jewels");
+
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for (sel, hov) in [(false, false), (false, true), (true, false)] {
+                let (fg, fill, _) = widgets::icon_toggle_btn_colors(&tp, sel, hov);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{}: icon_toggle_btn contrast = {ratio:.2}", theme.label());
+            }
+        }
+    }
+
+    #[test]
+    fn settings_search_1click_jump_reaches_tabs_drilldowns_and_collapsed_drawers() {
+        let ctx = egui::Context::default();
+
+        let zonos = search_settings_entries("zonos", false);
+        assert!(
+            zonos.iter().any(|e| e.section == SettingsSection::General && e.target_key == "screen_assistant.tts"),
+            "Expected Zonos match in Screen Assistant: {zonos:?}"
+        );
+        let mut state = SettingsUiState::default();
+        apply_settings_search_jump(&ctx, &mut state, &zonos[0]);
+        assert_eq!(state.section, SettingsSection::General);
+        assert!(state.screen_assistant_open);
+
+        let vram = search_settings_entries("vram", false);
+        assert!(
+            vram.iter().any(|e| e.section == SettingsSection::VoiceAi && e.target_key == "voice_ai.ai_models"),
+            "Expected VRAM match in Voice & AI: {vram:?}"
+        );
+
+        let lc = search_settings_entries("lowercase", false);
+        assert!(!lc.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &lc[0]);
+        assert_eq!(state.section, SettingsSection::VoiceAi);
+        assert_eq!(state.voice_modal, 0);
+        assert!(state.style_ui.fine_tune_open);
+
+        let ws = search_settings_entries("writing samples", false);
+        assert!(!ws.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &ws[0]);
+        assert!(state.style_ui.samples_open);
+
+        let mcp = search_settings_entries("mcp json", false);
+        assert!(!mcp.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &mcp[0]);
+        assert_eq!(state.section, SettingsSection::Integrations);
+        assert!(ctx.data(|d| d.get_temp::<bool>(Id::new("settings_mcp_json_preview_open")).unwrap_or(false)));
+
+        // Dictation Only hides full-workspace-only entries like Integrations and Screen Assistant
+        assert!(search_settings_entries("mcp json", true).is_empty());
+        assert!(search_settings_entries("zonos", true).is_empty());
     }
 }

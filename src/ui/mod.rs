@@ -656,6 +656,14 @@ impl Default for HotkeyModalState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ThemeFilter {
+    #[default]
+    All,
+    Dark,
+    Light,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SettingsUiState {
@@ -721,6 +729,14 @@ pub struct SettingsUiState {
     pub voice_ai_tab: u8,
     pub models_refreshing: bool,
     pub style_ui: StyleUiState,
+    pub screen_assistant_open: bool,
+    pub compact_nav_open: bool,
+    pub compact_search_open: bool,
+    pub theme_filter: ThemeFilter,
+    pub theme_deck_expanded: bool,
+    pub search_highlight_key: Option<String>,
+    pub search_highlight_until: f64,
+    pub search_scroll_to_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

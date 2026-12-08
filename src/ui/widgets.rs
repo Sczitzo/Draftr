@@ -55,6 +55,14 @@ pub enum Icon {
     Screen,
     AudioFile,
     ChevronUp,
+    Menu,
+    ChevronLeft,
+    ChevronRight,
+    ArrowLeft,
+    Sun,
+    HalfCircle,
+    Shuffle,
+    Grid,
 }
 
 #[allow(dead_code)]
@@ -490,6 +498,107 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 ],
                 st,
             ));
+        }
+        Icon::Menu => {
+            for dy in [-3.6 * s, 0.0, 3.6 * s] {
+                painter.line_segment([pos2(c.x - 5.2 * s, c.y + dy), pos2(c.x + 5.2 * s, c.y + dy)], st);
+            }
+        }
+        Icon::ChevronLeft => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x + 2.2 * s, c.y - 4.2 * s),
+                    pos2(c.x - 2.2 * s, c.y),
+                    pos2(c.x + 2.2 * s, c.y + 4.2 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::ChevronRight => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 2.2 * s, c.y - 4.2 * s),
+                    pos2(c.x + 2.2 * s, c.y),
+                    pos2(c.x - 2.2 * s, c.y + 4.2 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::ArrowLeft => {
+            painter.line_segment([pos2(c.x - 4.8 * s, c.y), pos2(c.x + 5.2 * s, c.y)], st);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 1.2 * s, c.y - 3.6 * s),
+                    pos2(c.x - 4.8 * s, c.y),
+                    pos2(c.x - 1.2 * s, c.y + 3.6 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::Sun => {
+            painter.circle_stroke(c, 2.7 * s, st);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                painter.line_segment(
+                    [pos2(c.x + cs * 4.4 * s, c.y + sn * 4.4 * s), pos2(c.x + cs * 6.0 * s, c.y + sn * 6.0 * s)],
+                    st,
+                );
+            }
+        }
+        Icon::HalfCircle => {
+            let r = 5.2 * s;
+            let mut left_semi = Vec::with_capacity(13);
+            for i in 0..=12 {
+                let a = std::f32::consts::FRAC_PI_2 + (i as f32 / 12.0) * std::f32::consts::PI;
+                left_semi.push(pos2(c.x + a.cos() * r, c.y + a.sin() * r));
+            }
+            painter.add(Shape::convex_polygon(left_semi, color, Stroke::NONE));
+            painter.circle_stroke(c, r, st);
+        }
+        Icon::Shuffle => {
+            // Two crossed directional arrows
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 5.2 * s, c.y + 3.2 * s),
+                    pos2(c.x - 1.6 * s, c.y + 3.2 * s),
+                    pos2(c.x + 1.8 * s, c.y - 3.2 * s),
+                    pos2(c.x + 5.0 * s, c.y - 3.2 * s),
+                ],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 5.2 * s, c.y - 3.2 * s),
+                    pos2(c.x - 1.6 * s, c.y - 3.2 * s),
+                    pos2(c.x + 1.8 * s, c.y + 3.2 * s),
+                    pos2(c.x + 5.0 * s, c.y + 3.2 * s),
+                ],
+                st,
+            ));
+            for tip_y in [-3.2 * s, 3.2 * s] {
+                painter.add(Shape::line(
+                    vec![
+                        pos2(c.x + 3.0 * s, c.y + tip_y - 2.0 * s),
+                        pos2(c.x + 5.2 * s, c.y + tip_y),
+                        pos2(c.x + 3.0 * s, c.y + tip_y + 2.0 * s),
+                    ],
+                    st,
+                ));
+            }
+        }
+        Icon::Grid => {
+            let sq = (2.1 * s).max(1.6);
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    let center = pos2(c.x + (col as f32) * 3.8 * s, c.y + (row as f32) * 3.8 * s);
+                    painter.rect_filled(
+                        Rect::from_center_size(center, vec2(sq, sq)),
+                        CornerRadius::same(1),
+                        color,
+                    );
+                }
+            }
         }
     }
 }
@@ -1254,6 +1363,59 @@ pub(crate) fn icon_action_btn_colors(
     let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
     let stroke = Stroke::new(1.0_f32, if hovered { p.accent } else { p.line });
     (fg, fill, stroke)
+}
+
+pub(crate) fn icon_toggle_btn_colors(
+    p: &Palette,
+    selected: bool,
+    hovered: bool,
+) -> (Color32, Color32, Stroke) {
+    let fill = if selected {
+        blend(p.surface, p.accent, if p.dark { 0.24 } else { 0.16 })
+    } else if hovered {
+        p.surface2
+    } else {
+        p.surface
+    };
+    let fg_cand = if selected { p.fg } else if hovered { p.fg } else { p.muted };
+    let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
+    let stroke = if selected {
+        Stroke::new(1.4_f32, p.accent)
+    } else if hovered {
+        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0_f32, p.line)
+    };
+    (fg, fill, stroke)
+}
+
+/// Square vector-icon button supporting active/selected state, tooltip, and accessible label.
+pub fn icon_toggle_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    size: Vec2,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hovered = resp.hovered();
+    let (fg, fill, stroke) = icon_toggle_btn_colors(p, selected, hovered);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    draw_icon(painter, rect.shrink((size.x.min(size.y) * 0.2).max(4.5)), icon, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
 }
 
 /// Compact square vector-icon action button with tooltip and accessible label.
@@ -2637,6 +2799,7 @@ pub fn hero_bars(ui: &mut Ui, p: &Palette, levels: &VecDeque<f32>, active: bool,
 }
 
 /// Compact bold 3-band color swatch tile for the Appearance theme grid.
+#[allow(dead_code)]
 pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bool, width: f32) -> Response {
     let pal = theme.palette();
     let h = 64.0;
@@ -2705,6 +2868,120 @@ pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bo
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Destiny-inspired pure-vector Shader Jewel showing a theme's canvas (+ optional grid),
+/// sidebar nav, card surface, secondary chip, line dividers, accent diamond, and status strip.
+pub fn paint_shader_jewel(
+    painter: &egui::Painter,
+    rect: Rect,
+    theme: ThemeId,
+    active: bool,
+    hovered: bool,
+    cur: &Palette,
+) {
+    let tp = theme.palette();
+    let radius = if rect.width() >= 42.0 { 8 } else { 6 };
+    let cr = CornerRadius::same(radius);
+    let clipped = painter.with_clip_rect(rect);
+
+    clipped.rect_filled(rect, cr, tp.bg);
+
+    let tl = rect.left_top();
+    let tr = rect.right_top();
+    let br = rect.right_bottom();
+    let bl = rect.left_bottom();
+    let c = rect.center();
+
+    // Four diagonal surface wedges meeting at center:
+    // Top: bg (+ optional faint drafting grid), Left: nav, Right: surface, Bottom: surface2
+    clipped.add(Shape::convex_polygon(vec![tl, tr, c], tp.bg, Stroke::NONE));
+    if let Some((grid_rgb, _, major_w)) = theme.grid_style() {
+        let grid_col = blend(tp.bg, grid_rgb, (f32::from(major_w) / 255.0).max(0.18));
+        let gst = Stroke::new(0.8_f32, grid_col);
+        let top_h = (c.y - rect.top()).max(1.0);
+        let rows = 3usize;
+        for r in 1..rows {
+            let t = r as f32 / rows as f32;
+            let y = rect.top() + top_h * t;
+            let inset = (rect.width() * 0.5) * t;
+            clipped.line_segment([pos2(rect.left() + inset, y), pos2(rect.right() - inset, y)], gst);
+        }
+        let cols = 4usize;
+        for i in 1..cols {
+            let x = rect.left() + rect.width() * (i as f32 / cols as f32);
+            let dx_frac = ((x - c.x).abs() / (rect.width() * 0.5).max(1.0)).clamp(0.0, 1.0);
+            let max_y = rect.top() + top_h * (1.0 - dx_frac);
+            if max_y > rect.top() + 3.0 {
+                clipped.line_segment([pos2(x, rect.top()), pos2(x, max_y)], gst);
+            }
+        }
+    }
+    clipped.add(Shape::convex_polygon(vec![tl, c, bl], tp.nav, Stroke::NONE));
+    clipped.add(Shape::convex_polygon(vec![tr, br, c], tp.surface, Stroke::NONE));
+    clipped.add(Shape::convex_polygon(vec![bl, c, br], tp.surface2, Stroke::NONE));
+
+    // Hairline wedge dividers using tp.line
+    let hair = Stroke::new(0.9_f32, tp.line.gamma_multiply(0.55));
+    clipped.line_segment([tl, br], hair);
+    clipped.line_segment([tr, bl], hair);
+
+    // Top accent strip
+    let accent_h = (rect.height() * 0.095).clamp(2.5, 4.5);
+    clipped.rect_filled(
+        Rect::from_min_size(rect.min, vec2(rect.width(), accent_h)),
+        CornerRadius::ZERO,
+        tp.accent,
+    );
+
+    // Bottom 3-segment semantic status strip (green | amber | rec)
+    let strip_h = (rect.height() * 0.115).clamp(3.0, 5.0);
+    let strip_y = rect.bottom() - strip_h;
+    let seg_w = rect.width() / 3.0;
+    for (idx, col) in [tp.green, tp.amber, tp.rec].iter().enumerate() {
+        let sx = rect.left() + idx as f32 * seg_w;
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(sx, strip_y), vec2(seg_w + 0.5, strip_h)),
+            CornerRadius::ZERO,
+            *col,
+        );
+    }
+
+    // Central nested accent diamond
+    let r_outer = rect.width().min(rect.height()) * 0.25;
+    let diamond = |rad: f32| {
+        vec![
+            pos2(c.x, c.y - rad),
+            pos2(c.x + rad, c.y),
+            pos2(c.x, c.y + rad),
+            pos2(c.x - rad, c.y),
+        ]
+    };
+    clipped.add(Shape::convex_polygon(
+        diamond(r_outer),
+        tp.bg,
+        Stroke::new(1.2_f32, tp.fg),
+    ));
+    clipped.add(Shape::convex_polygon(
+        diamond(r_outer * 0.72),
+        tp.accent,
+        Stroke::NONE,
+    ));
+    clipped.add(Shape::convex_polygon(
+        diamond(r_outer * 0.36),
+        tp.accent_fg,
+        Stroke::NONE,
+    ));
+
+    // Outer border (2px cur.accent active, 1.4px hovered, 1px soft idle)
+    let border = if active {
+        Stroke::new(2.0_f32, cur.accent)
+    } else if hovered {
+        Stroke::new(1.4_f32, cur.accent.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0_f32, cur.line_soft())
+    };
+    painter.rect_stroke(rect, cr, border, StrokeKind::Inside);
 }
 
 /// Miniature layout schematic thumbnail tile (`Writer's desk`, `Sidebar`, `Compact`).
@@ -4138,6 +4415,14 @@ mod tests {
             Icon::Screen,
             Icon::AudioFile,
             Icon::ChevronUp,
+            Icon::Menu,
+            Icon::ChevronLeft,
+            Icon::ChevronRight,
+            Icon::ArrowLeft,
+            Icon::Sun,
+            Icon::HalfCircle,
+            Icon::Shuffle,
+            Icon::Grid,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;
