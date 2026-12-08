@@ -27,6 +27,7 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
 ## Porting & Dependency Guardrails
 
 - **100% Pure-Rust UI & Runtime:** Keep `draftr` pure Rust with zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies (preserving the existing bundled native speech runtime and Windows APIs).
+- **Zero-Delay Capture & Motion Hygiene:** Keep global hotkey triggers, capture/overlay open-close, and Command Mode transitions instant (zero entrance/exit animation delay). Keep any subtle visual feedback (`egui` hover/active states, Lantern pulse) non-blocking and under `150ms`, and never apply web/CSS/React UI skills or MCPs to this repo.
 - **Permissive Licenses & Attribution:** Only add dependencies or adapt logic under permissive licenses (`MIT`, `Apache-2.0`, `BSD` only — never `GPL`/`AGPL`/`MPL-2.0`). Record exact upstream repo URL, commit/version, and license in `NOTICE.md`, and never reuse third-party branding.
 - **Untracked Reference Repos:** Keep `/_refs/` listed in `.gitignore` and never commit cloned reference trees.
 - **UI Smoke & Contrast Verification:** When UI changes, run `Start-Process -Wait -PassThru -FilePath .\target\release\draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"` (remove the temp folder afterward) AND verify new controls across all 18 themes (extending `theme::tests::all_themes_meet_wcag_aa_contrast` for any new badge/status color), keyboard navigation, and the `480×760` Compact layout.
