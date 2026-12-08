@@ -51,6 +51,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.14.3",
+        date: "December 2026",
+        summary: "Prompt Lab polish: pinned Sidebar/Compact footer, Built-in AI status honesty, Recovery Load & Undo, unfocused Draft dictation, and path hardening",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Clean Sidebar & Compact footer and honest Built-in AI",
+                detail: "Pinned Prompt Lab's action footer when Draft and Annotations stack, anchored Compact drawers cleanly, and matched Built-in AI model status without false Ollama warnings.",
+            },
+            ReleaseHighlight {
+                title: "Zero-loss Recovery Load, 1-step Undo, & Draft dictation",
+                detail: "Added Load into draft on recovery items, 1-step Undo for deleted archives or dismissed recovery, atomic Step 2 retention, and unfocused hotkey dictation straight into Draft.",
+            },
+            ReleaseHighlight {
+                title: "Keyboard ergonomics & folder safety hardening",
+                detail: "Wired Esc to close diffs or cancel busy passes, shielded folder/name inputs from shortcuts, and blocked symlinks, mixed-slash network paths, and truncated private keys.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.14.2",
         date: "December 2026",
         summary: "Redesigned Precision Instrument Home screen with inline drawers & open Recent rows, plus dual local-only dictation shortcuts and honest local AI status",
@@ -484,17 +503,17 @@ pub fn current() -> &'static ReleaseEntry {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
+        ("1.14.3" | "1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::Generic,
             cta_label: "Open Settings",
             target: HighlightTarget::SettingsGeneral,
         },
-        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
+        ("1.14.3" | "1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::VocabTriage,
             cta_label: "Review words now",
             target: HighlightTarget::InsightsVocabulary,
         },
-        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
+        ("1.14.3" | "1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
             cta_label: "Open Voice & AI",
             target: HighlightTarget::SettingsVoiceAi,
