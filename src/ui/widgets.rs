@@ -736,8 +736,9 @@ pub fn search_box(
     id: Option<&str>,
     clear_tip: &str,
     width: Option<f32>,
-) {
+) -> bool {
     let has_text = !query.is_empty();
+    let mut enter_submitted = false;
     Frame::default()
         .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -765,7 +766,9 @@ pub fn search_box(
                     if let Some(id_str) = id {
                         edit = edit.id(Id::new(id_str));
                     }
-                    ui.add(edit);
+                    let edit_resp = ui.add(edit);
+                    enter_submitted =
+                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if has_text {
                         let (x_r, x_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                         let enabled = ui.is_enabled();
@@ -807,6 +810,7 @@ pub fn search_box(
                 },
             );
         });
+    enter_submitted
 }
 
 /// Shared Blueprint-styled dismissible info / tutorial banner card.
@@ -1377,7 +1381,7 @@ pub(crate) fn icon_toggle_btn_colors(
     } else {
         p.surface
     };
-    let fg_cand = if selected { p.fg } else if hovered { p.fg } else { p.muted };
+    let fg_cand = if selected || hovered { p.fg } else { p.muted };
     let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
     let stroke = if selected {
         Stroke::new(1.4_f32, p.accent)
@@ -2798,78 +2802,6 @@ pub fn hero_bars(ui: &mut Ui, p: &Palette, levels: &VecDeque<f32>, active: bool,
     }
 }
 
-/// Compact bold 3-band color swatch tile for the Appearance theme grid.
-#[allow(dead_code)]
-pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bool, width: f32) -> Response {
-    let pal = theme.palette();
-    let h = 64.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-    let painter = ui.painter();
-    let fill = if selected {
-        blend(cur.surface, cur.accent, 0.14)
-    } else if resp.hovered() {
-        cur.surface2
-    } else {
-        cur.bg
-    };
-    let border = if selected {
-        Stroke::new(1.8_f32, cur.accent)
-    } else if resp.hovered() {
-        Stroke::new(1.0_f32, cur.accent.gamma_multiply(0.7))
-    } else {
-        Stroke::new(1.0_f32, cur.line_soft())
-    };
-    painter.rect_filled(rect, CornerRadius::same(10), fill);
-    painter.rect_stroke(rect, CornerRadius::same(10), border, StrokeKind::Inside);
-
-    // 3 bold horizontal swatch segments (bg, accent, fg)
-    let pad = 8.0;
-    let gap = 4.0;
-    let sw_w = ((width - pad * 2.0 - gap * 2.0) / 3.0).max(12.0);
-    let sw_h = 24.0;
-    for (i, col) in [pal.bg, pal.accent, pal.fg].iter().enumerate() {
-        let sx = rect.left() + pad + i as f32 * (sw_w + gap);
-        let sr = Rect::from_min_size(pos2(sx, rect.top() + pad), vec2(sw_w, sw_h));
-        painter.rect_filled(sr, CornerRadius::same(5), *col);
-        if i == 0 {
-            if let Some((base, _, _)) = theme.grid_style() {
-                let grid_col = blend(pal.bg, base, if pal.dark { 0.16 } else { 0.18 });
-                let gst = Stroke::new(1.0_f32, grid_col);
-                let step = 8.0_f32;
-                let mut gx = sr.left() + step;
-                while gx < sr.right() - 2.0 {
-                    painter.line_segment([pos2(gx, sr.top() + 2.0), pos2(gx, sr.bottom() - 2.0)], gst);
-                    gx += step;
-                }
-                let mut gy = sr.top() + step;
-                while gy < sr.bottom() - 2.0 {
-                    painter.line_segment([pos2(sr.left() + 2.0, gy), pos2(sr.right() - 2.0, gy)], gst);
-                    gy += step;
-                }
-            }
-        }
-        painter.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.0_f32, cur.line_soft()), StrokeKind::Inside);
-    }
-
-    let lbl_col = if selected { cur.fg } else { cur.muted };
-    painter.with_clip_rect(rect.shrink2(vec2(pad * 0.75, 2.0))).text(
-        pos2(rect.left() + pad, rect.bottom() - 14.0),
-        Align2::LEFT_CENTER,
-        theme.label(),
-        FontId::proportional(11.5),
-        lbl_col,
-    );
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.5),
-            CornerRadius::same(12),
-            Stroke::new(2.0_f32, cur.accent),
-            StrokeKind::Outside,
-        );
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// Destiny-inspired pure-vector Shader Jewel showing a theme's canvas (+ optional grid),
 /// sidebar nav, card surface, secondary chip, line dividers, accent diamond, and status strip.
 pub fn paint_shader_jewel(
@@ -2880,71 +2812,118 @@ pub fn paint_shader_jewel(
     hovered: bool,
     cur: &Palette,
 ) {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
     let tp = theme.palette();
     let radius = if rect.width() >= 42.0 { 8 } else { 6 };
+    let r = f32::from(radius).min(rect.width() * 0.4).min(rect.height() * 0.4);
     let cr = CornerRadius::same(radius);
     let clipped = painter.with_clip_rect(rect);
 
     clipped.rect_filled(rect, cr, tp.bg);
 
-    let tl = rect.left_top();
-    let tr = rect.right_top();
-    let br = rect.right_bottom();
-    let bl = rect.left_bottom();
     let c = rect.center();
+    let ctl = pos2(rect.left() + r, rect.top() + r);
+    let ctr = pos2(rect.right() - r, rect.top() + r);
+    let cbr = pos2(rect.right() - r, rect.bottom() - r);
+    let cbl = pos2(rect.left() + r, rect.bottom() - r);
+    let arc_pt = |center: Pos2, angle: f32| pos2(center.x + r * angle.cos(), center.y + r * angle.sin());
+    let push_arc = |pts: &mut Vec<Pos2>, center: Pos2, a0: f32, a1: f32| {
+        for i in 0..=3 {
+            let t = i as f32 / 3.0;
+            pts.push(arc_pt(center, a0 + (a1 - a0) * t));
+        }
+    };
 
-    // Four diagonal surface wedges meeting at center:
-    // Top: bg (+ optional faint drafting grid), Left: nav, Right: surface, Bottom: surface2
-    clipped.add(Shape::convex_polygon(vec![tl, tr, c], tp.bg, Stroke::NONE));
+    // Subtle blueprint grid in top triangle on drafting-grid themes
     if let Some((grid_rgb, _, major_w)) = theme.grid_style() {
         let grid_col = blend(tp.bg, grid_rgb, (f32::from(major_w) / 255.0).max(0.18));
         let gst = Stroke::new(0.8_f32, grid_col);
         let top_h = (c.y - rect.top()).max(1.0);
-        let rows = 3usize;
-        for r in 1..rows {
-            let t = r as f32 / rows as f32;
+        for row in 1..3usize {
+            let t = row as f32 / 3.0;
             let y = rect.top() + top_h * t;
-            let inset = (rect.width() * 0.5) * t;
+            let inset = ((rect.width() * 0.5) * t).max(r * 0.4);
             clipped.line_segment([pos2(rect.left() + inset, y), pos2(rect.right() - inset, y)], gst);
         }
-        let cols = 4usize;
-        for i in 1..cols {
-            let x = rect.left() + rect.width() * (i as f32 / cols as f32);
+        for i in 1..4usize {
+            let x = rect.left() + rect.width() * (i as f32 / 4.0);
             let dx_frac = ((x - c.x).abs() / (rect.width() * 0.5).max(1.0)).clamp(0.0, 1.0);
             let max_y = rect.top() + top_h * (1.0 - dx_frac);
             if max_y > rect.top() + 3.0 {
-                clipped.line_segment([pos2(x, rect.top()), pos2(x, max_y)], gst);
+                clipped.line_segment([pos2(x, rect.top() + 2.0), pos2(x, max_y)], gst);
             }
         }
     }
-    clipped.add(Shape::convex_polygon(vec![tl, c, bl], tp.nav, Stroke::NONE));
-    clipped.add(Shape::convex_polygon(vec![tr, br, c], tp.surface, Stroke::NONE));
-    clipped.add(Shape::convex_polygon(vec![bl, c, br], tp.surface2, Stroke::NONE));
 
-    // Hairline wedge dividers using tp.line
+    // Left wedge (tp.nav): strictly bounded by rounded left corners
+    let mut left_pts = Vec::with_capacity(9);
+    push_arc(&mut left_pts, cbl, FRAC_PI_2 + FRAC_PI_4, PI);
+    push_arc(&mut left_pts, ctl, PI, PI + FRAC_PI_4);
+    left_pts.push(c);
+    clipped.add(Shape::convex_polygon(left_pts, tp.nav, Stroke::NONE));
+
+    // Right wedge (tp.surface): strictly bounded by rounded right corners
+    let mut right_pts = Vec::with_capacity(9);
+    push_arc(&mut right_pts, ctr, -FRAC_PI_4, 0.0);
+    push_arc(&mut right_pts, cbr, 0.0, FRAC_PI_4);
+    right_pts.push(c);
+    clipped.add(Shape::convex_polygon(right_pts, tp.surface, Stroke::NONE));
+
+    // Bottom wedge (tp.surface2): strictly bounded by rounded bottom corners
+    let mut bot_pts = Vec::with_capacity(9);
+    push_arc(&mut bot_pts, cbr, FRAC_PI_4, FRAC_PI_2);
+    push_arc(&mut bot_pts, cbl, FRAC_PI_2, FRAC_PI_2 + FRAC_PI_4);
+    bot_pts.push(c);
+    clipped.add(Shape::convex_polygon(bot_pts, tp.surface2, Stroke::NONE));
+
+    // Hairline wedge dividers clipped to rounded diagonal vertices
     let hair = Stroke::new(0.9_f32, tp.line.gamma_multiply(0.55));
-    clipped.line_segment([tl, br], hair);
-    clipped.line_segment([tr, bl], hair);
-
-    // Top accent strip
-    let accent_h = (rect.height() * 0.095).clamp(2.5, 4.5);
-    clipped.rect_filled(
-        Rect::from_min_size(rect.min, vec2(rect.width(), accent_h)),
-        CornerRadius::ZERO,
-        tp.accent,
+    clipped.line_segment(
+        [arc_pt(ctl, PI + FRAC_PI_4), arc_pt(cbr, FRAC_PI_4)],
+        hair,
+    );
+    clipped.line_segment(
+        [arc_pt(ctr, -FRAC_PI_4), arc_pt(cbl, FRAC_PI_2 + FRAC_PI_4)],
+        hair,
     );
 
-    // Bottom 3-segment semantic status strip (green | amber | rec)
+    // Top accent strip inset inside top rounded corners
+    let accent_h = (rect.height() * 0.095).clamp(2.5, 4.5);
+    let top_inset = (r - (r * r - (r - accent_h).max(0.0).powi(2)).max(0.0).sqrt()).clamp(1.0, r * 0.75);
+    clipped.add(Shape::convex_polygon(
+        vec![
+            pos2(rect.left() + r * 0.65, rect.top() + 0.5),
+            pos2(rect.right() - r * 0.65, rect.top() + 0.5),
+            pos2(rect.right() - top_inset * 0.45, rect.top() + accent_h),
+            pos2(rect.left() + top_inset * 0.45, rect.top() + accent_h),
+        ],
+        tp.accent,
+        Stroke::NONE,
+    ));
+
+    // Bottom 3-segment semantic status strip (green | amber | rec) inset inside bottom rounded corners
     let strip_h = (rect.height() * 0.115).clamp(3.0, 5.0);
     let strip_y = rect.bottom() - strip_h;
+    let bot_inset = (r - (r * r - (r - strip_h).max(0.0).powi(2)).max(0.0).sqrt()).clamp(1.0, r * 0.75);
     let seg_w = rect.width() / 3.0;
     for (idx, col) in [tp.green, tp.amber, tp.rec].iter().enumerate() {
-        let sx = rect.left() + idx as f32 * seg_w;
-        clipped.rect_filled(
-            Rect::from_min_size(pos2(sx, strip_y), vec2(seg_w + 0.5, strip_h)),
-            CornerRadius::ZERO,
+        let sx0 = rect.left() + idx as f32 * seg_w;
+        let sx1 = if idx == 2 { rect.right() } else { sx0 + seg_w + 0.3 };
+        let top_l = if idx == 0 { sx0 + bot_inset * 0.45 } else { sx0 };
+        let top_r = if idx == 2 { sx1 - bot_inset * 0.45 } else { sx1 };
+        let bot_l = if idx == 0 { sx0 + r * 0.65 } else { sx0 };
+        let bot_r = if idx == 2 { sx1 - r * 0.65 } else { sx1 };
+        clipped.add(Shape::convex_polygon(
+            vec![
+                pos2(top_l, strip_y),
+                pos2(top_r, strip_y),
+                pos2(bot_r, rect.bottom() - 0.5),
+                pos2(bot_l, rect.bottom() - 0.5),
+            ],
             *col,
-        );
+            Stroke::NONE,
+        ));
     }
 
     // Central nested accent diamond

@@ -70,8 +70,17 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "Dictation & clean hotkeys",
         location: "General · Dictation",
-        keywords: "general hotkey dictation clean paste mouse button right ctrl controller command mode microphone after dictation destination",
+        keywords: "general hotkey dictation clean paste mouse button right ctrl controller microphone",
         dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.dictation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Command Mode & dictation delivery",
+        location: "General · Dictation",
+        keywords: "command mode hotkey right alt after dictation destination workspace last app",
+        dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "general.dictation",
     },
@@ -79,7 +88,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "App mode, startup & behavior",
         location: "General · Behavior",
-        keywords: "app mode dictation only full workspace start minimized tray quiet whisper mode media pause resume audio playback music duck stacked messages preview floating card sound cues clipboard auto learn edits",
+        keywords: "app mode dictation only full workspace start minimized tray quiet whisper mode media pause resume audio playback music duck stacked messages preview floating card sound cues sound pack chime clipboard auto learn edits",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "general.behavior",
@@ -88,7 +97,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "Screen Assistant · Capture, AI & Voice",
         location: "General > Screen Assistant",
-        keywords: "screen assistant capture scope vision gemini live zonos elevenlabs tts speak voice speed tone audio active window monitor",
+        keywords: "screen assistant capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
         dictation_only_ok: false,
         target: SettingsSearchTarget::ScreenAssistant,
         target_key: "screen_assistant.tts",
@@ -97,7 +106,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::VoiceAi,
         title: "Voice recognition models & benchmarks",
         location: "Voice & AI > Speech models",
-        keywords: "voice recognition speech engine parakeet whisper local cpu download accuracy benchmark",
+        keywords: "voice recognition speech engine speech language language parakeet whisper local cpu download accuracy benchmark",
         dictation_only_ok: true,
         target: SettingsSearchTarget::VoiceModal { kind: 1, ai_tab: None },
         target_key: "voice_ai.speech_models",
@@ -185,18 +194,27 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
-        title: "Window layout & Display privacy",
-        location: "Appearance · Layout & Privacy",
-        keywords: "layout desk writer sidebar compact zoom text size screen share exclude capture creator mode",
+        title: "Window layout",
+        location: "Appearance · Layout",
+        keywords: "layout desk writer sidebar compact",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.layout",
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
+        title: "Display, zoom & privacy",
+        location: "Appearance · Display & Privacy",
+        keywords: "zoom text size screen share exclude capture creator mode sidebar collapsed",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.privacy",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
         title: "Lantern style & animation",
         location: "Appearance · Lantern",
-        keywords: "lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
+        keywords: "lantern animation lissajous chladni spirograph lorenz phyllotaxis fourier ring waveform orb",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.lantern",
@@ -239,12 +257,30 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Integrations,
-        title: "Local CLI, Deep Links, Calls, Vibe Coding & Toolbox",
-        location: "Integrations",
-        keywords: "cli command line deep links protocol hkcu call auto detect zoom teams discord slack vibe coding workspace symbols toolbox plugins skills commands",
+        title: "Local CLI (draftr-cli)",
+        location: "Integrations · CLI",
+        keywords: "cli command line draftr-cli json meetings tasks",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "integrations.tools",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Deep Links & Call Auto-Detect",
+        location: "Integrations",
+        keywords: "deep links protocol hkcu call auto detect zoom teams discord slack",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.calls",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Vibe Coding & My Tools (Toolbox)",
+        location: "Integrations",
+        keywords: "vibe coding workspace symbols @file toolbox plugins skills commands",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.vibe",
     },
 ];
 
@@ -392,6 +428,7 @@ fn close_active_drilldown(ctx: &egui::Context, state: &mut SettingsUiState) {
     if state.screen_assistant_open {
         state.screen_assistant_open = false;
         let opener = ctx.data_mut(|d| {
+            d.insert_temp(Id::new("screen_assistant_was_open"), false);
             let id = d.get_temp::<Id>(Id::new("screen_assistant_opener_id"));
             d.remove::<Id>(Id::new("screen_assistant_opener_id"));
             id
@@ -412,6 +449,38 @@ fn close_active_drilldown(ctx: &egui::Context, state: &mut SettingsUiState) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }
+}
+
+fn clear_drilldown_temp_state(ctx: &egui::Context, clear_voice: bool, clear_assistant: bool) {
+    ctx.data_mut(|d| {
+        if clear_voice {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        }
+        if clear_assistant {
+            d.insert_temp(Id::new("screen_assistant_was_open"), false);
+            d.remove::<Id>(Id::new("screen_assistant_opener_id"));
+        }
+    });
+}
+
+fn switch_settings_section(
+    ctx: &egui::Context,
+    state: &mut SettingsUiState,
+    next: SettingsSection,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.section != next {
+        state.voice_preview_error = None;
+        if state.voice_preview_active.is_some() {
+            actions.push(UiAction::StopVoicePreview);
+        }
+    }
+    state.section = next;
+    state.screen_assistant_open = false;
+    state.voice_modal = 0;
+    state.compact_nav_open = false;
+    clear_drilldown_temp_state(ctx, true, true);
 }
 
 fn render_compact_top_bar(
@@ -476,6 +545,14 @@ fn render_compact_top_bar(
                             p_gal,
                             p.fg,
                         );
+                        if back_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                back_r.expand(1.5),
+                                CornerRadius::same(8),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
                         if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             close_active_drilldown(ui.ctx(), state);
                         }
@@ -548,7 +625,14 @@ fn render_compact_top_bar(
                             widgets::Icon::ChevronDown
                         };
                         widgets::draw_icon(ui.painter(), chev_r, chev_icon, p.muted);
-
+                        if drop_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                drop_r.expand(1.5),
+                                CornerRadius::same(8),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
                         if drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             state.compact_nav_open = !state.compact_nav_open;
                         }
@@ -575,6 +659,12 @@ fn render_compact_top_bar(
         });
 
     if drill.is_none() && state.compact_nav_open {
+        if !ui.ctx().memory(|m| m.any_popup_open())
+            && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            state.compact_nav_open = false;
+            return;
+        }
         ui.add_space(6.0);
         Frame::default()
             .fill(p.surface)
@@ -640,17 +730,16 @@ fn render_compact_top_bar(
                         sum_gal,
                         if selected { p.fg } else { p.muted },
                     );
+                    if row_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            row_r.expand(1.5),
+                            CornerRadius::same(8),
+                            Stroke::new(2.0_f32, p.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
                     if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        if state.section != sec {
-                            state.voice_preview_error = None;
-                            if state.voice_preview_active.is_some() {
-                                actions.push(UiAction::StopVoicePreview);
-                            }
-                        }
-                        state.section = sec;
-                        state.screen_assistant_open = false;
-                        state.voice_modal = 0;
-                        state.compact_nav_open = false;
+                        switch_settings_section(ui.ctx(), state, sec, actions);
                     }
                 }
             });
@@ -662,6 +751,7 @@ fn render_search_jump_results(
     p: &Palette,
     state: &mut SettingsUiState,
     matches: &[SettingsSearchEntry],
+    enter_submitted: bool,
 ) {
     let avail_w = ui.available_width().max(200.0);
     if matches.is_empty() {
@@ -684,7 +774,7 @@ fn render_search_jump_results(
         return;
     }
 
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+    if enter_submitted {
         apply_settings_search_jump(ui.ctx(), state, &matches[0]);
         return;
     }
@@ -747,6 +837,14 @@ fn render_search_jump_results(
                     vec2(12.0, 12.0),
                 );
                 widgets::draw_icon(ui.painter(), chev_r, widgets::Icon::ChevronRight, p.muted);
+                if row_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        row_r.expand(1.5),
+                        CornerRadius::same(8),
+                        Stroke::new(2.0_f32, p.accent),
+                        StrokeKind::Outside,
+                    );
+                }
                 if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     apply_settings_search_jump(ui.ctx(), state, entry);
                 }
@@ -768,9 +866,11 @@ pub fn render_settings(
     }
     if state.section != SettingsSection::General || view.settings.dictation_only {
         state.screen_assistant_open = false;
+        clear_drilldown_temp_state(ui.ctx(), false, true);
     }
     if state.section != SettingsSection::VoiceAi {
         state.voice_modal = 0;
+        clear_drilldown_temp_state(ui.ctx(), true, false);
         state.style_ui.exception_app_input.clear();
         state.style_ui.exception_error = None;
     }
@@ -784,18 +884,18 @@ pub fn render_settings(
         render_compact_top_bar(ui, p, view, state, visible_sections, &query, actions);
         ui.add_space(8.0);
         if state.compact_search_open || !query.is_empty() {
-            widgets::search_box(
+            let enter_submitted = widgets::search_box(
                 ui,
                 p,
                 &mut state.filter,
                 "Search settings…",
-                None,
+                Some("draftr-settings-search"),
                 "Clear filter",
                 Some(avail_w),
             );
             ui.add_space(6.0);
             if !query.is_empty() {
-                render_search_jump_results(ui, p, state, &search_matches);
+                render_search_jump_results(ui, p, state, &search_matches, enter_submitted);
                 ui.add_space(8.0);
                 if search_matches.is_empty() {
                     return;
@@ -803,25 +903,30 @@ pub fn render_settings(
             }
         }
     } else {
-        // Row 1: Settings title + search filter
+        // Row 1: Settings title + search filter (explicit slot without Frame in right_to_left)
+        let mut enter_submitted = false;
+        let search_w = 248.0_f32;
+        let left_w = (avail_w - search_w - 8.0).max(120.0);
         ui.horizontal(|ui| {
-            widgets::page_title(ui, p, "Settings");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::search_box(
+            ui.allocate_ui_with_layout(vec2(left_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
+                widgets::page_title(ui, p, "Settings");
+            });
+            ui.allocate_ui_with_layout(vec2(search_w, 34.0), Layout::top_down(Align::Min), |ui| {
+                enter_submitted = widgets::search_box(
                     ui,
                     p,
                     &mut state.filter,
                     "Filter settings…",
-                    None,
+                    Some("draftr-settings-search"),
                     "Clear filter",
-                    Some(248.0),
+                    Some(search_w),
                 );
             });
         });
 
         if !query.is_empty() {
             ui.add_space(8.0);
-            render_search_jump_results(ui, p, state, &search_matches);
+            render_search_jump_results(ui, p, state, &search_matches, enter_submitted);
             if search_matches.is_empty() {
                 ui.add_space(16.0);
                 return;
@@ -866,15 +971,7 @@ pub fn render_settings(
                                 true,
                                 false,
                             ) {
-                                if state.section != sec {
-                                    state.voice_preview_error = None;
-                                    if state.voice_preview_active.is_some() {
-                                        actions.push(UiAction::StopVoicePreview);
-                                    }
-                                }
-                                state.section = sec;
-                                state.screen_assistant_open = false;
-                                state.voice_modal = 0;
+                                switch_settings_section(ui.ctx(), state, sec, actions);
                             }
                         }
                     });
@@ -884,7 +981,7 @@ pub fn render_settings(
         ui.add_space(10.0);
 
         // Row 3: Clickable 4-chip Active Setup Strip
-        render_setup_strip(ui, p, view, state, avail_w);
+        render_setup_strip(ui, p, view, state, actions, avail_w);
 
         ui.add_space(10.0);
     }
@@ -893,10 +990,17 @@ pub fn render_settings(
     ui.add_space(16.0);
 }
 
-pub(crate) fn writing_settings_visible(section: SettingsSection, dictation_only: bool, query_lower: &str) -> bool {
+pub(crate) fn writing_settings_visible(
+    section: SettingsSection,
+    voice_modal: u8,
+    dictation_only: bool,
+    query_lower: &str,
+) -> bool {
     section == SettingsSection::VoiceAi
+        && voice_modal == 0
         && !dictation_only
-        && section_matches(section, query_lower, dictation_only)
+        && (query_lower.trim().is_empty()
+            || !search_settings_entries(query_lower, dictation_only).is_empty())
 }
 
 fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: bool) -> bool {
@@ -1044,6 +1148,7 @@ fn render_setup_strip(
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
     avail_w: f32,
 ) {
     let hotkey_val = if view.hotkey_display.is_empty() {
@@ -1082,6 +1187,13 @@ fn render_setup_strip(
                 let is_cur_sec = state.section == target;
                 // Reserve 8px below the 46px card box for 11pt segoeui.ttf descenders on the bottom-border title.
                 let (slot_rect, resp) = ui.allocate_exact_size(vec2(chip_w, 54.0), Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{k}: {v}"),
+                    )
+                });
                 let painter = ui.painter();
                 let card_rect = egui::emath::GuiRounding::round_to_pixels(
                     egui::Rect::from_min_size(slot_rect.min, vec2(chip_w, 46.0)),
@@ -1173,7 +1285,7 @@ fn render_setup_strip(
                 };
                 if resp.clicked() {
                     state.filter.clear();
-                    state.section = target;
+                    switch_settings_section(ui.ctx(), state, target, actions);
                 }
             }
         });
@@ -1242,13 +1354,25 @@ fn render_integrations(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
-                render_integrations_deeplink_card(ui, p, view, actions);
+                let dl_sc = ui.scope(|ui| {
+                    render_integrations_deeplink_card(ui, p, view, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "integrations.calls", dl_sc.response.rect);
                 ui.add_space(12.0);
-                render_integrations_call_detect_card(ui, p, view, actions);
+                let cd_sc = ui.scope(|ui| {
+                    render_integrations_call_detect_card(ui, p, view, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
                 ui.add_space(12.0);
-                render_integrations_vibe_coding_card(ui, p, view, state, actions);
+                let vibe_sc = ui.scope(|ui| {
+                    render_integrations_vibe_coding_card(ui, p, view, state, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "integrations.vibe", vibe_sc.response.rect);
                 ui.add_space(12.0);
-                render_integrations_toolbox_card(ui, p, view, state, actions);
+                let tb_sc = ui.scope(|ui| {
+                    render_integrations_toolbox_card(ui, p, view, state, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "integrations.vibe", tb_sc.response.rect);
             });
         });
     } else {
@@ -1262,13 +1386,25 @@ fn render_integrations(
         });
         maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
         ui.add_space(12.0);
-        render_integrations_deeplink_card(ui, p, view, actions);
+        let dl_sc = ui.scope(|ui| {
+            render_integrations_deeplink_card(ui, p, view, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.calls", dl_sc.response.rect);
         ui.add_space(12.0);
-        render_integrations_call_detect_card(ui, p, view, actions);
+        let cd_sc = ui.scope(|ui| {
+            render_integrations_call_detect_card(ui, p, view, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
         ui.add_space(12.0);
-        render_integrations_vibe_coding_card(ui, p, view, state, actions);
+        let vibe_sc = ui.scope(|ui| {
+            render_integrations_vibe_coding_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.vibe", vibe_sc.response.rect);
         ui.add_space(12.0);
-        render_integrations_toolbox_card(ui, p, view, state, actions);
+        let tb_sc = ui.scope(|ui| {
+            render_integrations_toolbox_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.vibe", tb_sc.response.rect);
     }
 }
 
@@ -2205,6 +2341,14 @@ fn render_desktop_breadcrumb(
             gal,
             p.fg,
         );
+        if back_resp.has_focus() {
+            ui.painter().rect_stroke(
+                back_r.expand(1.5),
+                CornerRadius::same(8),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+        }
         if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             back_clicked = true;
         }
@@ -2270,7 +2414,9 @@ fn render_general(
     actions: &mut Vec<UiAction>,
 ) {
     let avail_w = ui.available_width();
+    let was_open_key = Id::new("screen_assistant_was_open");
     if !view.settings.dictation_only && state.screen_assistant_open {
+        ui.ctx().data_mut(|d| d.insert_temp(was_open_key, true));
         let mut esc_closed = false;
         if !ui.ctx().memory(|m| m.any_popup_open())
             && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -2292,6 +2438,19 @@ fn render_general(
         });
         maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sa_scope.response.rect);
         return;
+    }
+
+    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(was_open_key).unwrap_or(false));
+    if was_open {
+        let opener = ui.ctx().data_mut(|d| {
+            d.insert_temp(was_open_key, false);
+            let id = d.get_temp::<Id>(Id::new("screen_assistant_opener_id"));
+            d.remove::<Id>(Id::new("screen_assistant_opener_id"));
+            id
+        });
+        if let Some(id) = opener {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+        }
     }
 
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
@@ -4969,8 +5128,12 @@ fn render_voice_ai(
                     render_writing_settings(ui, p, view, state, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "voice_ai.writing_tone", wr_sc.response.rect);
-                maybe_highlight_search_target(ui, p, state, "voice_ai.fine_tune", wr_sc.response.rect);
-                maybe_highlight_search_target(ui, p, state, "voice_ai.writing_samples", wr_sc.response.rect);
+                if let Some(ft_r) = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("style_fine_tune_rect"))) {
+                    maybe_highlight_search_target(ui, p, state, "voice_ai.fine_tune", ft_r);
+                }
+                if let Some(ws_r) = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("style_writing_samples_rect"))) {
+                    maybe_highlight_search_target(ui, p, state, "voice_ai.writing_samples", ws_r);
+                }
 
                 ui.add_space(18.0);
 
@@ -6293,7 +6456,6 @@ fn render_voice_drilldown(
 
     let ids_vec = focus_ids.into_inner();
     ctx.data_mut(|d| {
-        d.remove::<egui::LayerId>(Id::new("voice_modal_layer_id"));
         d.insert_temp(focus_ids_key, ids_vec);
         if state.voice_modal == 0 {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
@@ -6413,6 +6575,13 @@ fn render_appearance(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let (j_rect, j_resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+                            j_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("{} · Toggle all Shader Jewels", view.settings.theme.label()),
+                                )
+                            });
                             widgets::paint_shader_jewel(
                                 ui.painter(),
                                 j_rect,
@@ -6421,6 +6590,14 @@ fn render_appearance(
                                 j_resp.hovered(),
                                 p,
                             );
+                            if j_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    j_rect.expand(2.0),
+                                    CornerRadius::same(9),
+                                    Stroke::new(2.0_f32, p.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
                             if j_resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(format!("{} · Toggle all Shader Jewels", view.settings.theme.label()))
@@ -6649,6 +6826,7 @@ fn render_appearance(
     ui.add_space(12.0);
 
     // Text size / Zoom + Screen-share privacy, Creator Mode & Sidebar default
+    let priv_sc = ui.scope(|ui| {
     widgets::frame_titled(ui, p, "Display & Privacy", None, false, |ui| {
         let applied_zoom = view.settings.zoom.clamp(0.85, 1.60);
         setting_row(
@@ -6736,6 +6914,8 @@ fn render_appearance(
             }
         }
     });
+    });
+    maybe_highlight_search_target(ui, p, state, "appearance.privacy", priv_sc.response.rect);
 
     ui.add_space(12.0);
 
@@ -6747,6 +6927,7 @@ fn render_appearance(
         cur_style.index() + 1,
         LanternStyle::ALL.len()
     );
+    let lantern_sc = ui.scope(|ui| {
     widgets::frame_titled(
         ui,
         p,
@@ -6969,6 +7150,8 @@ fn render_appearance(
             }
         },
     );
+    });
+    maybe_highlight_search_target(ui, p, state, "appearance.lantern", lantern_sc.response.rect);
 }
 
 fn paint_stepper_chevron(painter: &egui::Painter, rect: egui::Rect, next: bool, color: Color32) {
@@ -11688,10 +11871,11 @@ mod tests {
                             ..Default::default()
                         },
                         |ctx| {
+                            let mut f_actions = Vec::new();
                             egui::CentralPanel::default()
                                 .frame(Frame::default().inner_margin(Margin::ZERO))
                                 .show(ctx, |ui| {
-                                    render_setup_strip(ui, &p, &view, &mut f_state, content_w);
+                                    render_setup_strip(ui, &p, &view, &mut f_state, &mut f_actions, content_w);
                                 });
                         },
                     );
@@ -12602,12 +12786,12 @@ mod tests {
                 .map(|(_, r)| *r)
                 .expect("Inline Cancel button must appear");
             assert!(
-                stage_r.min.y > mimo_y && qwen_y.map_or(true, |qy| stage_r.min.y > qy),
+                stage_r.min.y > mimo_y && qwen_y.is_none_or(|qy| stage_r.min.y > qy),
                 "Stage text y={} must be inline below mimo-v2.6 ({mimo_y}) and qwen3.5 ({qwen_y:?})",
                 stage_r.min.y
             );
             assert!(
-                (cancel_r.min.y - mimo_y).abs() < 80.0 && qwen_y.map_or(true, |qy| cancel_r.min.y > qy),
+                (cancel_r.min.y - mimo_y).abs() < 80.0 && qwen_y.is_none_or(|qy| cancel_r.min.y > qy),
                 "Cancel y={} must align with mimo-v2.6 ({mimo_y}) below qwen3.5 ({qwen_y:?})",
                 cancel_r.min.y
             );
@@ -13743,7 +13927,7 @@ mod tests {
             .collect();
         for expected in ["All themes (18)", "Dark themes (12)", "Light themes (6)", "Previous color scheme", "Next color scheme", "Shuffle color scheme", "Show all 18 Shader Jewels"] {
             assert!(
-                btn_labels.iter().any(|l| *l == expected),
+                btn_labels.contains(&expected),
                 "Missing symbol button accessible label {expected:?}; got {btn_labels:?}"
             );
         }
@@ -13824,8 +14008,53 @@ mod tests {
         assert_eq!(state.section, SettingsSection::Integrations);
         assert!(ctx.data(|d| d.get_temp::<bool>(Id::new("settings_mcp_json_preview_open")).unwrap_or(false)));
 
-        // Dictation Only hides full-workspace-only entries like Integrations and Screen Assistant
+        // Dictation Only hides full-workspace-only entries like Integrations, Screen Assistant, and Command Mode
         assert!(search_settings_entries("mcp json", true).is_empty());
         assert!(search_settings_entries("zonos", true).is_empty());
+        assert!(search_settings_entries("command mode", true).is_empty());
+        assert!(!search_settings_entries("sound pack", true).is_empty());
+        assert!(!search_settings_entries("speech language", true).is_empty());
+
+        // Writing preferences stays visible when searching other sections, hides when AI drill-down opens
+        assert!(writing_settings_visible(SettingsSection::VoiceAi, 0, false, "theme"));
+        assert!(!writing_settings_visible(SettingsSection::VoiceAi, 2, false, ""));
+
+        // External close (simulating app.shortcuts() Esc) restores focus to screen_assistant_opener_id
+        let (sa_ctx, _) = init_modal_test_ctx();
+        let sa_p = ThemeId::CadSlate.palette();
+        let sa_settings = crate::storage::Settings::default();
+        let sa_view = crate::ui::make_test_view(Page::Settings, &sa_settings);
+        let sa_opener = Id::new("test_sa_opener_btn");
+        sa_ctx.data_mut(|d| d.insert_temp(Id::new("screen_assistant_opener_id"), sa_opener));
+        let mut sa_state = SettingsUiState {
+            section: SettingsSection::General,
+            screen_assistant_open: true,
+            ..Default::default()
+        };
+        let mut sa_actions = Vec::new();
+        let _ = sa_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &sa_p, &sa_view, &mut sa_state, &mut sa_actions);
+                });
+            },
+        );
+        sa_state.screen_assistant_open = false;
+        let _ = sa_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &sa_p, &sa_view, &mut sa_state, &mut sa_actions);
+                });
+            },
+        );
+        assert_eq!(sa_ctx.memory(|m| m.focused()), Some(sa_opener));
     }
 }

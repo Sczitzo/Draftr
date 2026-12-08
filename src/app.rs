@@ -3691,6 +3691,7 @@ impl DraftrApp {
         self.page == Page::Settings
             && ui::settings::writing_settings_visible(
                 self.settings_ui.section,
+                self.settings_ui.voice_modal,
                 self.settings.dictation_only,
                 &self.settings_ui.filter.trim().to_ascii_lowercase(),
             )
@@ -3827,6 +3828,9 @@ impl DraftrApp {
                 UiAction::OpenWritingPreferences => self.open_writing_preferences(),
                 UiAction::OpenSettingsSection(section) => {
                     self.settings_ui.section = section;
+                    self.settings_ui.voice_modal = 0;
+                    self.settings_ui.screen_assistant_open = false;
+                    self.settings_ui.compact_nav_open = false;
                     self.settings_ui.filter.clear();
                     self.switch_page(Page::Settings);
                 }
@@ -5630,6 +5634,9 @@ impl DraftrApp {
                 }
                 UiAction::GoSettingsSection(section) => {
                     self.settings_ui.section = section;
+                    self.settings_ui.voice_modal = 0;
+                    self.settings_ui.screen_assistant_open = false;
+                    self.settings_ui.compact_nav_open = false;
                     self.settings_ui.filter.clear();
                     self.switch_page(Page::Settings);
                 }
@@ -7860,9 +7867,12 @@ impl DraftrApp {
                         || self.dictionary_ui.snippet_composer_open
                 }
             };
+        let compact_settings_nav_open =
+            self.page == Page::Settings && self.settings_ui.compact_nav_open;
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
+            || (compact_settings_nav_open && !popup_open)
             || self.desk_more_open
             || self.compact_more_open
             || self.palette_open
@@ -8131,6 +8141,8 @@ impl DraftrApp {
             } else if voice_modal_open && !popup_open {
                 self.settings_ui.voice_modal = 0;
                 self.settings_ui.screen_assistant_open = false;
+            } else if compact_settings_nav_open && !popup_open {
+                self.settings_ui.compact_nav_open = false;
             } else if self.file_import.active && !popup_open {
                 self.core.cancel_file_import();
                 if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
@@ -11088,9 +11100,8 @@ impl DraftrApp {
                 });
             });
 
-        if self.hotkey_modal.open {
-            ui::settings::render_hotkey_modal(ctx, p, &mut self.hotkey_modal, actions);
-        }
+        // Always call render_hotkey_modal so closing restores focus to hotkey_modal_opener_id.
+        ui::settings::render_hotkey_modal(ctx, p, &mut self.hotkey_modal, actions);
 
         if self.mic_quiz.open {
             ui::dictate_lab::render_mic_quiz_modal(ctx, p, &view, actions);

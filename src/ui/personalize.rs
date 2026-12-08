@@ -2626,14 +2626,15 @@ pub(super) fn render_style_tone_and_preferences(
 
     // 3. Fine-tune disclosure (D4, D5)
     let mut fine_tune_body_toggled = false;
-    widgets::frame_titled_disclosure(
-        ui,
-        p,
-        "style_fine_tune",
-        "Fine-tune",
-        (!state.fine_tune_open && switches_custom).then_some("Customized"),
-        &mut state.fine_tune_open,
-        |ui, open| {
+    let ft_sc = ui.scope(|ui| {
+        widgets::frame_titled_disclosure(
+            ui,
+            p,
+            "style_fine_tune",
+            "Fine-tune",
+            (!state.fine_tune_open && switches_custom).then_some("Customized"),
+            &mut state.fine_tune_open,
+            |ui, open| {
             if !open {
                 let summary_resp = ui
                     .add(
@@ -2783,7 +2784,9 @@ pub(super) fn render_style_tone_and_preferences(
                 },
             );
         },
-    );
+        );
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("style_fine_tune_rect"), ft_sc.response.rect));
     if fine_tune_body_toggled {
         state.fine_tune_open = !state.fine_tune_open;
     }
@@ -2795,14 +2798,15 @@ pub(super) fn render_style_tone_and_preferences(
     let samples_badge = format!("{} of {}", samples.len(), MAX_SAMPLES_PER_CATEGORY);
     let mut samples_body_toggled = false;
 
-    widgets::frame_titled_disclosure(
-        ui,
-        p,
-        "style_writing_samples",
-        "Writing samples",
-        Some(&samples_badge),
-        &mut state.samples_open,
-        |ui, open| {
+    let ws_sc = ui.scope(|ui| {
+        widgets::frame_titled_disclosure(
+            ui,
+            p,
+            "style_writing_samples",
+            "Writing samples",
+            Some(&samples_badge),
+            &mut state.samples_open,
+            |ui, open| {
             if !open {
                 let summary = match samples.len() {
                     0 => "Add short examples of how you write in this context".to_owned(),
@@ -2980,7 +2984,9 @@ pub(super) fn render_style_tone_and_preferences(
                 );
             }
         },
-    );
+        );
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("style_writing_samples_rect"), ws_sc.response.rect));
     if samples_body_toggled {
         state.samples_open = !state.samples_open;
     }
