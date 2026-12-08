@@ -4190,18 +4190,29 @@ where
         Ok(res)
     };
 
-    if trimmed.chars().count() <= MEETING_SINGLE_SHOT_MAX_CHARS {
+    let bounded_notes = truncate_to_chars(my_notes.trim(), 4_000);
+    let template_overhead = template
+        .map(|t| {
+            t.instructions.trim().chars().count()
+                + t.sections.iter().map(|s| s.len() + 2).sum::<usize>()
+        })
+        .unwrap_or(0);
+    let single_shot_limit = MEETING_SINGLE_SHOT_MAX_CHARS
+        .saturating_sub(bounded_notes.chars().count())
+        .saturating_sub(template_overhead)
+        .max(3_000);
+
+    if trimmed.chars().count() <= single_shot_limit {
         let (system, prompt) = if let Some(tmpl) = template {
             (
                 crate::meeting_qa::build_template_summary_system_prompt(tmpl),
-                crate::meeting_qa::build_template_summary_user_prompt(tmpl, trimmed, my_notes),
+                crate::meeting_qa::build_template_summary_user_prompt(tmpl, trimmed, &bounded_notes),
             )
         } else {
             let mut user = crate::meeting::build_meeting_summary_prompt(trimmed);
-            let notes_trimmed = my_notes.trim();
-            if !notes_trimmed.is_empty() {
+            if !bounded_notes.is_empty() {
                 user.push('\n');
-                user.push_str(&wrap_untrusted_xml("my_notes", notes_trimmed));
+                user.push_str(&wrap_untrusted_xml("my_notes", &bounded_notes));
             }
             (crate::meeting::meeting_summary_system_prompt().to_owned(), user)
         };
@@ -4229,7 +4240,7 @@ where
     let mut combined = format_segment_summaries(&mapped);
     let mut depth = 0usize;
 
-    while combined.chars().count() > MEETING_SINGLE_SHOT_MAX_CHARS
+    while combined.chars().count() > single_shot_limit
         && depth < MEETING_MAX_REDUCE_DEPTH
     {
         depth += 1;
@@ -4252,8 +4263,8 @@ where
         combined = format_segment_summaries(&reduced);
     }
 
-    if combined.chars().count() > MEETING_SINGLE_SHOT_MAX_CHARS {
-        combined = truncate_to_chars(&combined, MEETING_SINGLE_SHOT_MAX_CHARS);
+    if combined.chars().count() > single_shot_limit {
+        combined = truncate_to_chars(&combined, single_shot_limit);
     }
 
     let (final_system, mut final_prompt) = if let Some(tmpl) = template {
@@ -4286,10 +4297,9 @@ where
             wrap_untrusted_xml("segment_summaries", &combined),
         )
     };
-    let notes_trimmed = my_notes.trim();
-    if !notes_trimmed.is_empty() {
+    if !bounded_notes.is_empty() {
         final_prompt.push('\n');
-        final_prompt.push_str(&wrap_untrusted_xml("my_notes", notes_trimmed));
+        final_prompt.push_str(&wrap_untrusted_xml("my_notes", &bounded_notes));
     }
     let raw = invoke(&mut run_llm, &final_system, &final_prompt, true)?;
     parse_final_meeting_summary(&raw)
@@ -4364,8 +4374,14 @@ pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
             let custom = crate::meeting_qa::load_custom_templates();
             crate::meeting_qa::find_template(id, &custom)
         });
-    let mut cached_endpoint: Option<ResolvedLocalEndpoint> = None;
-    let uses_builtin = crate::engine::uses_builtin_local_ai(s);
+    let resolved = resolve_local_endpoint_for_settings(s, None);
+    let uses_builtin = match &resolved {
+        ResolvedLocalEndpoint::BuiltIn(_) => true,
+        ResolvedLocalEndpoint::Ollama { .. } => false,
+        ResolvedLocalEndpoint::DeterministicFallback { .. } => {
+            crate::engine::uses_builtin_local_ai(s)
+        }
+    };
     summarize_meeting_with_template_runner_for_backend(
         transcript,
         template.as_ref(),
@@ -4373,16 +4389,14 @@ pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
         uses_builtin,
         is_cancelled,
         |system, prompt, json_output| {
-            let resolved = cached_endpoint
-                .get_or_insert_with(|| resolve_local_endpoint_for_settings(s, None));
             run_resolved_local_chat(
-                resolved,
+                &resolved,
                 system,
                 prompt,
                 LAB_TIMEOUT,
                 if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS },
                 json_output.then(meeting_summary_json_schema),
-                false,
+                true,
                 cancel,
                 None,
             )

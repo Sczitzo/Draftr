@@ -2229,9 +2229,32 @@ impl DraftrApp {
         }
     }
 
+    fn flush_meeting_my_notes(&mut self) {
+        let Some((note_id, my_notes, edited_at)) = self.meeting_ui.dirty_my_notes.take() else {
+            return;
+        };
+        if self.preview() {
+            if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                note.my_notes = my_notes;
+            }
+        } else {
+            match self
+                .core
+                .update_meeting_metadata(note_id, None, Some(my_notes.clone()), None)
+            {
+                Ok(_) => self.sync_meetings_ui(),
+                Err(e) => {
+                    self.meeting_ui.dirty_my_notes = Some((note_id, my_notes, edited_at));
+                    self.push_storage_warning(format!("Could not save meeting notes: {e}"));
+                }
+            }
+        }
+    }
+
     fn flush_all_debounced(&mut self) {
         self.flush_lab_edits();
         self.flush_claude_model();
+        self.flush_meeting_my_notes();
     }
 
     fn maybe_flush_debounced(&mut self, ctx: &egui::Context) {
@@ -2247,7 +2270,17 @@ impl DraftrApp {
         {
             self.flush_claude_model();
         }
-        if self.lab_draft_dirty.is_some() || self.pending_claude_model.is_some() {
+        if let Some((dirty_id, _, edited_at)) = self.meeting_ui.dirty_my_notes.as_ref() {
+            let my_notes_focused =
+                ctx.memory(|m| m.has_focus(egui::Id::new(("meeting_my_notes", *dirty_id))));
+            if !my_notes_focused || now.duration_since(*edited_at) >= Duration::from_millis(600) {
+                self.flush_meeting_my_notes();
+            }
+        }
+        if self.lab_draft_dirty.is_some()
+            || self.pending_claude_model.is_some()
+            || self.meeting_ui.dirty_my_notes.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -3289,7 +3322,24 @@ impl DraftrApp {
                 }
                 self.meeting_ui.filter.clear();
                 if let Ok(id) = id_str.parse::<u64>() {
+                    if let Some(active_folder) = self.meeting_ui.selected_folder_id.as_deref() {
+                        let in_folder = self
+                            .meeting_ui
+                            .notes
+                            .iter()
+                            .find(|n| n.id == id)
+                            .and_then(|n| n.folder_id.as_deref())
+                            == Some(active_folder);
+                        if !in_folder {
+                            self.meeting_ui.selected_folder_id = None;
+                        }
+                    }
                     self.meeting_ui.selected_meeting_id = Some(id);
+                    self.meeting_ui.compact_detail_open = true;
+                    if self.meeting_ui.active || self.meeting_ui.summarizing {
+                        self.meeting_ui.browse_archive_during_live = true;
+                        self.meeting_ui.browsed_other_during_live = true;
+                    }
                     self.meeting_ui.expanded_transcripts.insert(id.to_string());
                 } else {
                     self.meeting_ui.filter = id_str;
@@ -4119,14 +4169,20 @@ impl DraftrApp {
                 }
                 UiAction::SaveAudioImportToMeetings => {
                     let text = self.file_import.transcript.trim().to_owned();
-                    if !text.is_empty() {
+                    if !self.settings.dictation_only && !text.is_empty() {
                         let title = self.file_import.file_name.trim().to_owned();
                         let duration = self.file_import.duration_secs;
                         match self.core.save_transcript_as_meeting(title, text, duration) {
                             Ok(new_id) => {
                                 self.sync_meetings_ui();
+                                self.meeting_ui.selected_folder_id = None;
+                                self.meeting_ui.filter.clear();
                                 self.meeting_ui.selected_meeting_id = Some(new_id);
                                 self.meeting_ui.compact_detail_open = true;
+                                if self.meeting_ui.active || self.meeting_ui.summarizing {
+                                    self.meeting_ui.browse_archive_during_live = true;
+                                    self.meeting_ui.browsed_other_during_live = true;
+                                }
                                 self.switch_page(Page::Meetings);
                                 self.core
                                     .benchmark_active
@@ -4742,13 +4798,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::MeetingResummarize(id) => {
-                    if let Some(note) = self.meeting_ui.notes.iter().find(|n| n.id == id) {
-                        self.core.sync_meeting_note_meta(
-                            id,
-                            note.template_id.clone(),
-                            Some(note.my_notes.clone()),
-                        );
-                    }
+                    self.flush_meeting_my_notes();
                     self.core
                         .benchmark_active
                         .store(self.benchmarker.is_active(), Ordering::Relaxed);
@@ -4772,10 +4822,37 @@ impl DraftrApp {
                 }
                 UiAction::MeetingDelete(id) => {
                     if let Ok(num) = id.parse::<u64>() {
+                        let clear_deleted_refs = |app: &mut Self| {
+                            if app.meeting_ui.dirty_my_notes.as_ref().is_some_and(|(nid, _, _)| *nid == num) {
+                                app.meeting_ui.dirty_my_notes = None;
+                            }
+                            if app.meeting_ui.renaming_title_id == Some(num) {
+                                app.meeting_ui.renaming_title_id = None;
+                            }
+                            if app.meeting_ui.renaming_speaker.as_ref().is_some_and(|(nid, _, _)| *nid == num) {
+                                app.meeting_ui.renaming_speaker = None;
+                            }
+                            if app.meeting_ui.template_changed_note_id == Some(num) {
+                                app.meeting_ui.template_changed_note_id = None;
+                            }
+                            if app.meeting_ui.ready_banner_note_id == Some(num) {
+                                app.meeting_ui.ready_banner_note_id = None;
+                            }
+                            if app.meeting_ui.skill_note_id == Some(num) {
+                                if let Some((_, _, cancel_flag, _)) = app.skill_rx.take() {
+                                    cancel_flag.store(true, Ordering::Release);
+                                }
+                                app.meeting_ui.skill_running = false;
+                                app.meeting_ui.skill_note_id = None;
+                                app.meeting_ui.skill_output = None;
+                                app.meeting_ui.skill_error = None;
+                            }
+                        };
                         if self.preview() {
                             if let Some(pos) = self.meeting_ui.notes.iter().position(|n| n.id == num) {
                                 let removed = self.meeting_ui.notes.remove(pos);
                                 self.meeting_ui.last_deleted_note = Some(removed);
+                                clear_deleted_refs(self);
                                 self.insights_dirty = true;
                                 self.refresh_unified_tasks();
                             }
@@ -4783,6 +4860,7 @@ impl DraftrApp {
                             match self.core.delete_meeting_returning_note(num) {
                                 Ok(Some(removed)) => {
                                     self.meeting_ui.last_deleted_note = Some(removed);
+                                    clear_deleted_refs(self);
                                     self.sync_meetings_ui();
                                     self.refresh_unified_tasks();
                                     self.toast("Deleted meeting note (Undo available)");
@@ -4839,14 +4917,29 @@ impl DraftrApp {
                     }
                 }
                 UiAction::MeetingSetMyNotes { note_id, my_notes } => {
+                    if self
+                        .meeting_ui
+                        .dirty_my_notes
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == note_id)
+                    {
+                        self.meeting_ui.dirty_my_notes = None;
+                    }
                     if self.preview() {
                         if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
                             note.my_notes = my_notes;
                         }
                     } else {
-                        match self.core.update_meeting_metadata(note_id, None, Some(my_notes), None) {
+                        match self
+                            .core
+                            .update_meeting_metadata(note_id, None, Some(my_notes.clone()), None)
+                        {
                             Ok(_) => self.sync_meetings_ui(),
-                            Err(e) => self.push_storage_warning(format!("Could not save meeting notes: {e}")),
+                            Err(e) => {
+                                self.meeting_ui.dirty_my_notes =
+                                    Some((note_id, my_notes, Instant::now()));
+                                self.push_storage_warning(format!("Could not save meeting notes: {e}"));
+                            }
                         }
                     }
                 }
@@ -6230,6 +6323,11 @@ impl DraftrApp {
                         }
                         if self.meeting_ui.selected_folder_id.as_deref() == Some(id.as_str()) {
                             self.meeting_ui.selected_folder_id = None;
+                        }
+                        if let Some(ref mut deleted) = self.meeting_ui.last_deleted_note {
+                            if deleted.folder_id.as_deref() == Some(id.as_str()) {
+                                deleted.folder_id = None;
+                            }
                         }
                         if self.preview() {
                             for note in &mut self.meeting_ui.notes {
@@ -11527,9 +11625,8 @@ impl DraftrApp {
                                     pin_lab_footer,
                                     actions,
                                 ),
-                                Page::Meetings => ui::meetings_history::render_meetings(
-                                    ui, p, &view, &mut self.meeting_ui, actions,
-                                ),
+                                // Page::Meetings renders above without the outer ScrollArea.
+                                Page::Meetings => {}
                                 Page::Scratchpad => ui::scratchpad_tasks::render_scratchpad(
                                     ui,
                                     p,
@@ -11836,10 +11933,23 @@ impl DraftrApp {
                 if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
                     append_block_text(&mut note.my_notes, trimmed);
                     let updated = note.my_notes.clone();
+                    if self
+                        .meeting_ui
+                        .dirty_my_notes
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == note_id)
+                    {
+                        self.meeting_ui.dirty_my_notes = None;
+                    }
                     if !self.preview() {
-                        let _ = self
+                        if self
                             .core
-                            .update_meeting_metadata(note_id, None, Some(updated), None);
+                            .update_meeting_metadata(note_id, None, Some(updated.clone()), None)
+                            .is_err()
+                        {
+                            self.meeting_ui.dirty_my_notes =
+                                Some((note_id, updated, Instant::now()));
+                        }
                     }
                     return true;
                 }
@@ -12266,6 +12376,24 @@ impl DraftrApp {
                 }
                 PCmd::JumpMeeting(id) => {
                     self.meeting_ui.filter.clear();
+                    if let Some(active_folder) = self.meeting_ui.selected_folder_id.as_deref() {
+                        let in_folder = self
+                            .meeting_ui
+                            .notes
+                            .iter()
+                            .find(|n| n.id == id)
+                            .and_then(|n| n.folder_id.as_deref())
+                            == Some(active_folder);
+                        if !in_folder {
+                            self.meeting_ui.selected_folder_id = None;
+                        }
+                    }
+                    self.meeting_ui.selected_meeting_id = Some(id);
+                    self.meeting_ui.compact_detail_open = true;
+                    if self.meeting_ui.active || self.meeting_ui.summarizing {
+                        self.meeting_ui.browse_archive_during_live = true;
+                        self.meeting_ui.browsed_other_during_live = true;
+                    }
                     self.meeting_ui.expanded_transcripts.insert(id.to_string());
                     self.switch_page(Page::Meetings);
                 }
@@ -13337,7 +13465,7 @@ fn run_local_text_prompt_cancellable(
         timeout,
         max_tokens,
         None,
-        false,
+        true,
         cancel,
         None,
     )
@@ -13372,7 +13500,9 @@ fn spawn_call_detect_thread(
                 if detected != last_emitted {
                     last_emitted = detected.clone();
                     if let Ok(mut g) = shared.lock() {
-                        g.active_call = detected;
+                        if !g.dismiss_requested && !g.snooze_requested {
+                            g.active_call = detected;
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -14284,7 +14414,12 @@ fn sync_meeting_ui_from_core(
     } else if !meeting_ui.active && !meeting_ui.summarizing {
         meeting_ui.status_text.clear();
     }
-    if let Some(notes) = snap.notes {
+    if let Some(mut notes) = snap.notes {
+        if let Some((dirty_id, ref dirty_text, _)) = meeting_ui.dirty_my_notes {
+            if let Some(n) = notes.iter_mut().find(|n| n.id == dirty_id) {
+                n.my_notes = dirty_text.clone();
+            }
+        }
         meeting_ui.notes = notes;
         *last_notes_ver = Some(snap.notes_ver);
     }
@@ -22609,6 +22744,31 @@ mod close_policy_tests {
             app.meeting_ui.custom_template_instructions,
             "Keep bullets under 10 words"
         );
+
+        // Regression: dirty My Notes survives async Core note sync and flushes on flush_all_debounced().
+        app.core
+            .restore_meeting_note(crate::meeting::MeetingNote {
+                id: 42,
+                title: "Sync".into(),
+                my_notes: "Stale disk note".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        app.meeting_ui.notes[0].my_notes = "Unsaved draft note".into();
+        app.meeting_ui.dirty_my_notes =
+            Some((42, "Unsaved draft note".into(), std::time::Instant::now()));
+        app.last_meeting_notes_ver = None;
+        app.sync_meetings_ui();
+        assert_eq!(
+            app.meeting_ui.notes[0].my_notes, "Unsaved draft note",
+            "async Core sync must not clobber dirty My Notes buffer"
+        );
+        app.flush_all_debounced();
+        assert!(
+            app.meeting_ui.dirty_my_notes.is_none(),
+            "flush_all_debounced must flush dirty My Notes"
+        );
+        assert_eq!(app.meeting_ui.notes[0].my_notes, "Unsaved draft note");
 
         remove_test_profile(&path);
     }

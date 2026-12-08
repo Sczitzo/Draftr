@@ -584,6 +584,7 @@ pub struct MeetingUiState {
     pub hide_list: bool,
     pub ready_banner_note_id: Option<u64>,
     pub last_seen_completed_note_id: Option<u64>,
+    pub dirty_my_notes: Option<(u64, String, std::time::Instant)>,
     pub renaming_title_id: Option<u64>,
     pub rename_title_buf: String,
     pub template_changed_note_id: Option<u64>,

@@ -611,13 +611,6 @@ fn render_meetings_top_bar(
                                     .on_hover_text(&tmpl.description);
                                 if resp.clicked() {
                                     state.selected_template_id = tmpl.id.clone();
-                                    if let Some(sel_id) = state.selected_meeting_id {
-                                        state.template_changed_note_id = Some(sel_id);
-                                        actions.push(UiAction::MeetingSetTemplate {
-                                            note_id: sel_id,
-                                            template_id: tmpl.id.clone(),
-                                        });
-                                    }
                                 }
                                 if !tmpl.builtin {
                                     let (xr, xresp) =
@@ -1968,19 +1961,38 @@ fn render_meeting_detail_reader(
                                 .desired_width(ui.available_width())
                                 .hint_text("Jot down takeaways, private follow-ups, or questions..."),
                         );
+                        if notes_resp.changed() {
+                            state.dirty_my_notes = Some((
+                                note_id,
+                                state.notes[idx].my_notes.clone(),
+                                std::time::Instant::now(),
+                            ));
+                        }
                         ui.add_space(6.0);
-                        let mut save_notes = notes_resp.lost_focus();
+                        let is_dirty = state
+                            .dirty_my_notes
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == note_id);
+                        let mut save_notes = notes_resp.lost_focus() && is_dirty;
                         ui.horizontal(|ui| {
                             if widgets::secondary_btn(ui, p, "Save notes", true).clicked() {
                                 save_notes = true;
                             }
+                            let status_lbl = if is_dirty {
+                                "Unsaved changes · autosaving…"
+                            } else {
+                                "Saved locally in meetings.json"
+                            };
                             ui.label(
-                                RichText::new("Saved locally in meetings.json")
+                                RichText::new(status_lbl)
                                     .size(11.5)
-                                    .color(p.faint),
+                                    .color(if is_dirty { p.amber } else { p.faint }),
                             );
                         });
                         if save_notes {
+                            if is_dirty {
+                                state.dirty_my_notes = None;
+                            }
                             actions.push(UiAction::MeetingSetMyNotes {
                                 note_id,
                                 my_notes: state.notes[idx].my_notes.clone(),

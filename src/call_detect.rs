@@ -177,15 +177,16 @@ pub fn classify_audio_session_with_signals(
 }
 
 /// Resolve the strongest live conferencing call across aggregated candidate audio processes,
-/// sharing visible top-level window titles across same-executable browser processes so
-/// Chromium/Firefox audio child PIDs match their main browser window title.
+/// sharing visible top-level window titles across same-executable browser and Teams processes so
+/// multi-process audio child PIDs match their main window title.
 pub fn resolve_candidate_sessions(candidates: &[CandidateAudioProcess]) -> Option<DetectedCall> {
-    let mut browser_titles: std::collections::HashMap<String, Vec<String>> =
+    let mut sibling_titles: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for c in candidates {
         let norm = c.process_name.trim().to_ascii_lowercase();
-        if is_browser_process(&norm) && !c.window_titles.is_empty() {
-            browser_titles
+        let stem = norm.strip_suffix(".exe").unwrap_or(&norm);
+        if (is_browser_process(&norm) || is_teams_stem(stem)) && !c.window_titles.is_empty() {
+            sibling_titles
                 .entry(norm)
                 .or_default()
                 .extend(c.window_titles.iter().cloned());
@@ -202,8 +203,11 @@ pub fn resolve_candidate_sessions(candidates: &[CandidateAudioProcess]) -> Optio
                 continue;
             }
             let norm = c.process_name.trim().to_ascii_lowercase();
-            let fallback_titles = if is_browser_process(&norm) && c.window_titles.is_empty() {
-                browser_titles.get(&norm).map(Vec::as_slice).unwrap_or(&[])
+            let stem = norm.strip_suffix(".exe").unwrap_or(&norm);
+            let fallback_titles = if (is_browser_process(&norm) || is_teams_stem(stem))
+                && c.window_titles.is_empty()
+            {
+                sibling_titles.get(&norm).map(Vec::as_slice).unwrap_or(&[])
             } else {
                 c.window_titles.as_slice()
             };
@@ -369,7 +373,8 @@ mod win {
         IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::{
@@ -450,6 +455,18 @@ mod win {
         titles_by_pid
     }
 
+    fn endpoint_id(
+        enumerator: &IMMDeviceEnumerator,
+        flow: windows::Win32::Media::Audio::EDataFlow,
+        role: windows::Win32::Media::Audio::ERole,
+    ) -> Option<String> {
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }.ok()?;
+        let raw_id = unsafe { device.GetId() }.ok()?;
+        let text = unsafe { raw_id.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(raw_id.0 as *const _)) };
+        text
+    }
+
     fn record_active_session_pids(
         enumerator: &IMMDeviceEnumerator,
         flow: windows::Win32::Media::Audio::EDataFlow,
@@ -515,12 +532,27 @@ mod win {
         let mut signals_by_pid: HashMap<u32, AudioSessionSignals> = HashMap::new();
         let mut pid_order: Vec<u32> = Vec::new();
 
-        for (flow, role) in [
-            (eCapture, eCommunications),
-            (eCapture, eConsole),
-            (eRender, eCommunications),
-            (eRender, eConsole),
-        ] {
+        // Only treat `eRender / eCommunications` as a dedicated communications signal when it
+        // resolves to a distinct audio endpoint from default playback (`eConsole`); when both
+        // point to the same shared speaker/headset, every desktop chime or media stream appears
+        // on `eCommunications` and would cause false call popups.
+        let comm_render_distinct = match (
+            endpoint_id(&enumerator, eRender, eCommunications),
+            endpoint_id(&enumerator, eRender, eConsole),
+        ) {
+            (Some(comm_id), Some(console_id)) => comm_id != console_id,
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        let mut endpoints: Vec<(
+            windows::Win32::Media::Audio::EDataFlow,
+            windows::Win32::Media::Audio::ERole,
+        )> = vec![(eCapture, eCommunications), (eCapture, eConsole), (eRender, eConsole)];
+        if comm_render_distinct {
+            endpoints.insert(2, (eRender, eCommunications));
+        }
+        for (flow, role) in endpoints {
             record_active_session_pids(
                 &enumerator,
                 flow,
@@ -535,17 +567,16 @@ mod win {
         }
 
         let mut proc_by_pid: HashMap<u32, String> = HashMap::new();
-        let mut active_capture_browsers: HashSet<String> = HashSet::new();
+        let mut sibling_title_procs: HashSet<String> = HashSet::new();
         let mut needs_windows = false;
 
         for &pid in &pid_order {
             if let Some(proc_name) = process_image_basename(pid) {
                 let sig = signals_by_pid.get(&pid).copied().unwrap_or_default();
                 let stem = proc_name.strip_suffix(".exe").unwrap_or(&proc_name);
-                if is_browser_process(&proc_name) && sig.has_active_capture {
-                    active_capture_browsers.insert(proc_name.clone());
-                    needs_windows = true;
-                } else if is_teams_stem(stem) {
+                if (is_browser_process(&proc_name) && sig.has_active_capture) || is_teams_stem(stem)
+                {
+                    sibling_title_procs.insert(proc_name.clone());
                     needs_windows = true;
                 }
                 proc_by_pid.insert(pid, proc_name);
@@ -573,12 +604,12 @@ mod win {
             });
         }
 
-        // Attach visible top-level windows from main browser processes when an audio child PID
-        // holds the active mic capture stream (standard Chromium/Firefox multi-process model).
-        if !active_capture_browsers.is_empty() {
+        // Attach visible top-level windows from sibling processes for multi-process browsers
+        // (Chromium/Firefox audio child PIDs) and Microsoft Teams (WebView2/Electron).
+        if !sibling_title_procs.is_empty() {
             for (win_pid, titles) in titles_by_pid {
                 if let Some(proc_name) = process_image_basename(win_pid) {
-                    if active_capture_browsers.contains(&proc_name) {
+                    if sibling_title_procs.contains(&proc_name) {
                         candidates.push(CandidateAudioProcess {
                             pid: win_pid,
                             process_name: proc_name,
@@ -880,5 +911,42 @@ mod tests {
         ]);
         let detected = resolved.expect("child-PID browser mic capture should match main browser HWND");
         assert_eq!(detected.app_name, "Google Meet");
+
+        // Multi-process Teams: audio child PID with comm render + sibling main window "Chat | Microsoft Teams" must NOT fire!
+        let idle_teams_multi = resolve_candidate_sessions(&[
+            CandidateAudioProcess {
+                pid: 5001,
+                process_name: "ms-teams.exe".into(),
+                signals: comm_render_only,
+                window_titles: vec![],
+            },
+            CandidateAudioProcess {
+                pid: 5000,
+                process_name: "ms-teams.exe".into(),
+                signals: AudioSessionSignals::default(),
+                window_titles: vec!["Chat | Microsoft Teams".into()],
+            },
+        ]);
+        assert_eq!(idle_teams_multi, None);
+
+        // Multi-process Teams with real meeting sibling window + comm render DOES detect.
+        let active_teams_multi = resolve_candidate_sessions(&[
+            CandidateAudioProcess {
+                pid: 5002,
+                process_name: "ms-teams.exe".into(),
+                signals: comm_render_only,
+                window_titles: vec![],
+            },
+            CandidateAudioProcess {
+                pid: 5000,
+                process_name: "ms-teams.exe".into(),
+                signals: AudioSessionSignals::default(),
+                window_titles: vec!["Weekly Sync | Microsoft Teams".into()],
+            },
+        ]);
+        assert_eq!(
+            active_teams_multi.map(|c| c.app_name),
+            Some("Microsoft Teams".into())
+        );
     }
 }

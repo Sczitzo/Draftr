@@ -989,12 +989,21 @@ impl Core {
             .filter(|id| !id.is_empty());
     }
 
-    fn save_meeting_notes_for_mode(&self, notes: &[crate::meeting::MeetingNote]) -> std::io::Result<()> {
+    fn mutate_meeting_notes<M>(&self, mutate: M) -> Result<bool, String>
+    where
+        M: FnMut(&mut Vec<crate::meeting::MeetingNote>) -> bool,
+    {
         if self.preview {
-            Ok(())
-        } else {
-            crate::meeting::save_meetings(notes)
+            return persist_meeting_notes_unconditional(self, mutate, |_| Ok(()));
         }
+        let _io = self.meetings_io.lock().unwrap();
+        let (changed, updated) = crate::meeting::mutate_meetings_locked(mutate)?;
+        if changed {
+            let mut m = self.meeting.lock().unwrap();
+            m.notes = updated;
+            m.notes_ver = m.notes_ver.wrapping_add(1);
+        }
+        Ok(changed)
     }
 
     pub fn update_meeting_title(&self, note_id: u64, title: String) -> Result<bool, String> {
@@ -1002,20 +1011,16 @@ impl Core {
         if clean.is_empty() {
             return Err("Meeting title cannot be empty.".into());
         }
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-                    return false;
-                };
-                if note.title == clean {
-                    return false;
-                }
-                note.title = clean.clone();
-                true
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+        let changed = self.mutate_meeting_notes(|notes| {
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return false;
+            };
+            if note.title == clean {
+                return false;
+            }
+            note.title = clean.clone();
+            true
+        })?;
         if changed {
             self.repaint();
         }
@@ -1029,40 +1034,36 @@ impl Core {
         my_notes: Option<String>,
         template_id: Option<Option<String>>,
     ) -> Result<bool, String> {
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-                    return false;
-                };
-                let mut mutated = false;
-                if let Some(ref fid) = folder_id {
-                    if &note.folder_id != fid {
-                        note.folder_id = fid.clone();
-                        mutated = true;
-                    }
+        let changed = self.mutate_meeting_notes(|notes| {
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return false;
+            };
+            let mut mutated = false;
+            if let Some(ref fid) = folder_id {
+                if &note.folder_id != fid {
+                    note.folder_id = fid.clone();
+                    mutated = true;
                 }
-                if let Some(ref txt) = my_notes {
-                    if &note.my_notes != txt {
-                        note.my_notes = txt.clone();
-                        mutated = true;
-                    }
+            }
+            if let Some(ref txt) = my_notes {
+                if &note.my_notes != txt {
+                    note.my_notes = txt.clone();
+                    mutated = true;
                 }
-                if let Some(ref tid) = template_id {
-                    let norm = tid
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    if note.template_id != norm {
-                        note.template_id = norm;
-                        mutated = true;
-                    }
+            }
+            if let Some(ref tid) = template_id {
+                let norm = tid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if note.template_id != norm {
+                    note.template_id = norm;
+                    mutated = true;
                 }
-                mutated
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+            }
+            mutated
+        })?;
         if changed {
             self.repaint();
         }
@@ -1070,20 +1071,16 @@ impl Core {
     }
 
     pub fn toggle_meeting_action_item(&self, note_id: u64, item_idx: usize) -> Result<bool, String> {
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-                    return false;
-                };
-                if item_idx >= note.action_items.len() {
-                    return false;
-                }
-                let _ = note.toggle_action_item(item_idx);
-                true
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+        let changed = self.mutate_meeting_notes(|notes| {
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return false;
+            };
+            if item_idx >= note.action_items.len() {
+                return false;
+            }
+            let _ = note.toggle_action_item(item_idx);
+            true
+        })?;
         if changed {
             self.repaint();
         }
@@ -1096,16 +1093,12 @@ impl Core {
         item_idx: usize,
         done: bool,
     ) -> Result<bool, String> {
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-                    return false;
-                };
-                note.set_action_item_completed(item_idx, done)
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+        let changed = self.mutate_meeting_notes(|notes| {
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return false;
+            };
+            note.set_action_item_completed(item_idx, done)
+        })?;
         if changed {
             self.repaint();
         }
@@ -1119,25 +1112,21 @@ impl Core {
         display_name: String,
     ) -> Result<bool, String> {
         let clean = display_name.trim().to_owned();
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-                    return false;
-                };
-                if clean.is_empty() {
-                    note.speaker_names.remove(&default_label).is_some()
-                } else if note.speaker_names.get(&default_label).map(String::as_str)
-                    == Some(clean.as_str())
-                {
-                    false
-                } else {
-                    note.speaker_names.insert(default_label.clone(), clean.clone());
-                    true
-                }
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+        let changed = self.mutate_meeting_notes(|notes| {
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return false;
+            };
+            if clean.is_empty() {
+                note.speaker_names.remove(&default_label).is_some()
+            } else if note.speaker_names.get(&default_label).map(String::as_str)
+                == Some(clean.as_str())
+            {
+                false
+            } else {
+                note.speaker_names.insert(default_label.clone(), clean.clone());
+                true
+            }
+        })?;
         if changed {
             self.repaint();
         }
@@ -1146,20 +1135,16 @@ impl Core {
 
     pub fn clear_deleted_folder_from_meetings(&self, folder_id: &str) -> Result<usize, String> {
         let mut count = 0usize;
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                count = 0;
-                for note in notes.iter_mut() {
-                    if note.folder_id.as_deref() == Some(folder_id) {
-                        note.folder_id = None;
-                        count += 1;
-                    }
+        let changed = self.mutate_meeting_notes(|notes| {
+            count = 0;
+            for note in notes.iter_mut() {
+                if note.folder_id.as_deref() == Some(folder_id) {
+                    note.folder_id = None;
+                    count += 1;
                 }
-                count > 0
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+            }
+            count > 0
+        })?;
         if changed {
             self.repaint();
         }
@@ -1171,19 +1156,15 @@ impl Core {
         note_id: u64,
     ) -> Result<Option<crate::meeting::MeetingNote>, String> {
         let mut removed: Option<crate::meeting::MeetingNote> = None;
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                removed = None;
-                if let Some(pos) = notes.iter().position(|n| n.id == note_id) {
-                    removed = Some(notes.remove(pos));
-                    true
-                } else {
-                    false
-                }
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+        let changed = self.mutate_meeting_notes(|notes| {
+            removed = None;
+            if let Some(pos) = notes.iter().position(|n| n.id == note_id) {
+                removed = Some(notes.remove(pos));
+                true
+            } else {
+                false
+            }
+        })?;
         if changed {
             self.repaint();
             Ok(removed)
@@ -1193,18 +1174,14 @@ impl Core {
     }
 
     pub fn restore_meeting_note(&self, note: crate::meeting::MeetingNote) -> Result<(), String> {
-        let changed = persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                if notes.iter().any(|n| n.id == note.id) {
-                    return false;
-                }
-                notes.push(note.clone());
-                notes.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
-                true
-            },
-            |candidate| self.save_meeting_notes_for_mode(candidate),
-        )?;
+        let changed = self.mutate_meeting_notes(|notes| {
+            if notes.iter().any(|n| n.id == note.id) {
+                return false;
+            }
+            notes.push(note.clone());
+            notes.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+            true
+        })?;
         if changed {
             self.repaint();
         }
@@ -1224,34 +1201,6 @@ impl Core {
         }
         self.repaint();
         Ok(loaded)
-    }
-
-    pub fn sync_meeting_note_meta(
-        &self,
-        note_id: u64,
-        template_id: Option<String>,
-        my_notes: Option<String>,
-    ) {
-        let mut m = self.meeting.lock().unwrap();
-        if let Some(note) = m.notes.iter_mut().find(|n| n.id == note_id) {
-            let mut changed = false;
-            if let Some(tid) = template_id {
-                let norm = (!tid.trim().is_empty()).then_some(tid);
-                if note.template_id != norm {
-                    note.template_id = norm;
-                    changed = true;
-                }
-            }
-            if let Some(notes) = my_notes {
-                if note.my_notes != notes {
-                    note.my_notes = notes;
-                    changed = true;
-                }
-            }
-            if changed {
-                m.notes_ver = m.notes_ver.wrapping_add(1);
-            }
-        }
     }
 
     pub fn resummarize_meeting(&self, id: u64) -> Result<(), String> {
@@ -1547,32 +1496,31 @@ impl Core {
             title.trim().to_owned()
         };
         let mut created_id = 0u64;
-        persist_meeting_notes_unconditional(
-            self,
-            |notes| {
-                let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
-                let id = unix.max(max_existing.saturating_add(1));
-                created_id = id;
-                notes.insert(
-                    0,
-                    crate::meeting::MeetingNote {
-                        id,
-                        ts: ts.clone(),
-                        title: note_title.clone(),
-                        duration_secs,
-                        loopback_used: false,
-                        transcript: cleaned_transcript.clone(),
-                        segments: Vec::new(),
-                        summary: String::new(),
-                        action_items: Vec::new(),
-                        ..Default::default()
-                    },
-                );
-                true
-            },
-            crate::meeting::save_meetings,
-        )
-        .map(|_| created_id)
+        self.mutate_meeting_notes(|notes| {
+            let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
+            let id = unix.max(max_existing.saturating_add(1));
+            created_id = id;
+            notes.insert(
+                0,
+                crate::meeting::MeetingNote {
+                    id,
+                    ts: ts.clone(),
+                    title: note_title.clone(),
+                    duration_secs,
+                    loopback_used: false,
+                    transcript: cleaned_transcript.clone(),
+                    segments: Vec::new(),
+                    summary: String::new(),
+                    action_items: Vec::new(),
+                    ..Default::default()
+                },
+            );
+            true
+        })
+        .map(|_| {
+            self.repaint();
+            created_id
+        })
     }
 
     fn apply_cancel_meeting_state(&self) -> (bool, bool, u64) {
@@ -3293,6 +3241,41 @@ where
             return Ok(false);
         }
     }
+}
+
+fn persist_meeting_notes_for_gen_disk<M>(
+    core: &Core,
+    my_gen: u64,
+    mut mutate: M,
+) -> Result<bool, String>
+where
+    M: FnMut(&mut Vec<crate::meeting::MeetingNote>) -> bool,
+{
+    if core.preview {
+        return persist_meeting_notes_for_gen(core, my_gen, mutate, |_| Ok(()));
+    }
+    let _io = core.meetings_io.lock().unwrap();
+    if core.meeting.lock().unwrap().gen != my_gen {
+        return Ok(false);
+    }
+    let _lock = crate::storage::DataWriteLock::acquire()?;
+    let path = crate::storage::data_dir().join("meetings.json");
+    let mut disk_notes = crate::meeting::load_meetings_from_strict(&path)?;
+    if !mutate(&mut disk_notes) {
+        return Ok(false);
+    }
+    disk_notes.truncate(crate::meeting::MAX_MEETINGS);
+    if core.meeting.lock().unwrap().gen != my_gen {
+        return Ok(false);
+    }
+    crate::meeting::save_meetings_to(&path, &disk_notes).map_err(|e| e.to_string())?;
+    let mut m = core.meeting.lock().unwrap();
+    if m.gen == my_gen {
+        m.notes = disk_notes;
+        m.notes_ver = m.notes_ver.wrapping_add(1);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn persist_meeting_notes_unconditional<M, S>(
@@ -5026,6 +5009,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let sum_template_id = template_id.clone();
                         let sum_live_notes = live_notes.clone();
                         let tail_cancel = work_cancel.clone();
+                        if !fin_core.preview {
+                            let _ = fin_core.reload_meetings_from_disk(&crate::storage::data_dir());
+                        }
                         finalize_meeting_tracks_with(
                             &fin_core,
                             my_gen,
@@ -5140,9 +5126,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         );
                         match summary_res {
                             Ok((t, sum, items)) => {
-                                let preview = fin_core.preview;
                                 let mut found = false;
-                                let update_save = persist_meeting_notes_for_gen(
+                                let update_save = persist_meeting_notes_for_gen_disk(
                                     &fin_core,
                                     my_gen,
                                     |notes| {
@@ -5165,13 +5150,6 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             );
                                         note.action_items = items.clone();
                                         true
-                                    },
-                                    |candidate| {
-                                        if preview {
-                                            Ok(())
-                                        } else {
-                                            crate::meeting::save_meetings(candidate)
-                                        }
                                     },
                                 );
                                 let mut m = fin_core.meeting.lock().unwrap();
@@ -5445,7 +5423,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     cleanup::LAB_TIMEOUT,
                                     1024,
                                     None,
-                                    false,
+                                    true,
                                     Some(&cancel_flag),
                                     None,
                                 ) {

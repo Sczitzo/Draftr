@@ -310,6 +310,23 @@ pub fn save_meetings(notes: &[MeetingNote]) -> std::io::Result<()> {
     save_meetings_to(&storage::data_dir().join("meetings.json"), notes)
 }
 
+/// Strictly load, mutate, and atomically save `%APPDATA%\Draftr\meetings.json` under a single
+/// cross-process `DataWriteLock` so concurrent CLI/MCP edits are preserved and corrupt JSON fails closed.
+pub fn mutate_meetings_locked<M>(mut mutate: M) -> Result<(bool, Vec<MeetingNote>), String>
+where
+    M: FnMut(&mut Vec<MeetingNote>) -> bool,
+{
+    let _lock = storage::DataWriteLock::acquire()?;
+    let path = storage::data_dir().join("meetings.json");
+    let mut notes = load_meetings_from_strict(&path)?;
+    if !mutate(&mut notes) {
+        return Ok((false, notes));
+    }
+    notes.truncate(MAX_MEETINGS);
+    save_meetings_to(&path, &notes).map_err(|e| e.to_string())?;
+    Ok((true, notes))
+}
+
 /// Strictly load meeting notes from `path`: returns `Ok(Vec::new())` if the file does not exist,
 /// and returns `Err` on unreadable or corrupt JSON so write paths never clobber damaged files.
 pub fn load_meetings_from_strict(path: &Path) -> Result<Vec<MeetingNote>, String> {
