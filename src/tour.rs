@@ -270,7 +270,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
-        "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
+        "1.14.4" | "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
         _ => None,
     }
 }
@@ -278,6 +278,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.14.4" => Some("1.14.4"),
         "1.14.3" => Some("1.14.3"),
         _ => None,
     }

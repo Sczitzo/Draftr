@@ -55,6 +55,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.14.4",
+        date: "December 2026",
+        summary: "Animated What's New previews and a one-click 4-step live Prompt Lab walkthrough with an opt-in sample prompt so every update shows where to try changes",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Pinned Prompt Lab footer & honest AI status",
+                detail: "Prompt Lab keeps Engineer prompt pinned in Sidebar and Compact layouts, shows real local AI availability, and now previews changes live with a 4-step walkthrough.",
+            },
+            ReleaseHighlight {
+                title: "One-click Recovery Load, Undo & safer speech append",
+                detail: "Load a rescued draft back into Prompt Lab in one click, press Undo if you need to step back, and dictate directly into Draft even when it is unfocused.",
+            },
+            ReleaseHighlight {
+                title: "Cleaner Paste & sharper keyboard focus",
+                detail: "Paste only replaces text when an active selection exists, modal shortcuts stay scoped safely, and workspace folders/icons follow hardened Windows paths.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.14.3",
         date: "December 2026",
         summary: "Prompt Lab polish: pinned Sidebar/Compact footer, Built-in AI status honesty, Recovery Load & Undo, unfocused Draft dictation, and path hardening",
@@ -506,24 +525,24 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.14.3")
+    matches!(clean, "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.14.3", 0) => HighlightSpotlight {
+        ("1.14.4" | "1.14.3", 0) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabFooterAndAi,
             cta_label: "Open Prompt Lab",
             target: HighlightTarget::PromptLab,
         },
-        ("1.14.3", 1) => HighlightSpotlight {
+        ("1.14.4" | "1.14.3", 1) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabVoiceAndRecovery,
             cta_label: "Open Prompt Lab",
             target: HighlightTarget::PromptLab,
         },
-        ("1.14.3", 2) => HighlightSpotlight {
+        ("1.14.4" | "1.14.3", 2) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabFocusAndSafety,
             cta_label: "Open Prompt Lab",
             target: HighlightTarget::PromptLab,

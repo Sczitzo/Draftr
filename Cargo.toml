@@ -1,6 +1,6 @@
 [package]
 name = "draftr"
-version = "1.14.3"
+version = "1.14.4"
 edition = "2021"
 authors = ["Sczitzo"]
 description = "Draftr — fast, private, 100% pure-Rust local voice dictation, Command Mode, Prompt Lab, Screen Assistant, and meeting notetaker for Windows."
