@@ -17,6 +17,9 @@ pub enum HighlightVisual {
     SettingsCompactHeaderAndSearch,
     SettingsInPageDrillDowns,
     SettingsShaderJewels,
+    MeetingsAdaptiveReader,
+    MeetingsLiveNotepadStudio,
+    MeetingsStrictCallDetect,
 }
 
 #[allow(dead_code)]
@@ -29,6 +32,7 @@ pub enum HighlightTarget {
     SettingsGeneral,
     SettingsVoiceAi,
     PromptLab,
+    Meetings,
 }
 
 #[allow(dead_code)]
@@ -57,6 +61,25 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.16.0",
+        date: "December 2026",
+        summary: "Adaptive Split Meetings reader & Live Notepad Studio, mid-call voice dictation without leaking into transcripts, and strict mic-verified call detection",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Adaptive Split Reader & 1-pane Compact",
+                detail: "Auto-slims the sidebar for a roomy 2-pane Split List + Reader on desktop, switches cleanly to 1-pane drill-down on Compact, and adds 1-step Undo delete.",
+            },
+            ReleaseHighlight {
+                title: "Live Notepad Studio & mid-call dictation",
+                detail: "Take live notes with dual Mic and System meters during calls, and dictate into other apps mid-meeting while Draftr mutes your mic inside the meeting track.",
+            },
+            ReleaseHighlight {
+                title: "Zero false call popups & instant AI cancel",
+                detail: "Verifies active microphone use and distinct headset endpoints to stop idle chat popups, auto-summarizes imported audio, and cancels local AI runs immediately.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.15.0",
         date: "December 2026",
@@ -547,13 +570,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.16.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::MeetingsAdaptiveReader,
+            cta_label: "Open Meetings",
+            target: HighlightTarget::Meetings,
+        },
+        ("1.16.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::MeetingsLiveNotepadStudio,
+            cta_label: "Open Meetings",
+            target: HighlightTarget::Meetings,
+        },
+        ("1.16.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::MeetingsStrictCallDetect,
+            cta_label: "Open Meetings",
+            target: HighlightTarget::Meetings,
+        },
         ("1.15.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsCompactHeaderAndSearch,
             cta_label: "Open Settings",

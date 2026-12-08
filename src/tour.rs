@@ -228,6 +228,36 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+pub const RELEASE_1_16_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1160-capture",
+        target_id: "meetings.record",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Precision Capture Bar & Live Notepad Studio",
+        body: "Pick your summary template, toggle system audio, and start a local recording — during a call this opens the Live Notepad Studio with dual meters and mid-call dictation.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1160-list",
+        target_id: "meetings.list",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Fast search, folders & adaptive split list",
+        body: "Filter meetings with Ctrl+F or folders in the left pane (or 1-pane drill-down on Compact), and use Hide list whenever you want a focused reader.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1160-reader",
+        target_id: "meetings.reader",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "3-tab Reader, inline skills & Undo delete",
+        body: "Switch between Summary & Tasks, auto-saved My Notes, and speaker-tagged Transcript, run any of the 12 local AI skills, or restore a deleted note in one click.",
+        sample_action: None,
+    },
+];
+
 pub const RELEASE_1_15_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1150-header",
@@ -300,6 +330,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.16.0" => Some(RELEASE_1_16_0_TOUR_STEPS),
         "1.15.0" => Some(RELEASE_1_15_0_TOUR_STEPS),
         "1.14.4" | "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
         _ => None,
@@ -309,6 +340,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.16.0" => Some("1.16.0"),
         "1.15.0" => Some("1.15.0"),
         "1.14.4" => Some("1.14.4"),
         "1.14.3" => Some("1.14.3"),
@@ -1253,6 +1285,31 @@ mod tests {
         assert_eq!(nav3.page, Some(Page::Settings));
         assert_eq!(nav3.settings_section, Some(SettingsSection::Appearance));
         assert_eq!(nav3.reveal_target, Some("settings.theme_deck"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1160_meetings_walkthrough_navigates_meetings_targets_without_marking_onboarding() {
+        let steps = release_tour_steps("1.16.0").expect("v1.16.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.16.0")
+            .expect("v1.16.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Meetings));
+        assert_eq!(nav1.reveal_target, Some("meetings.record"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Meetings));
+        assert_eq!(nav2.reveal_target, Some("meetings.list"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Meetings));
+        assert_eq!(nav3.reveal_target, Some("meetings.reader"));
 
         assert!(tour.next().is_none());
         assert!(!tour.active);

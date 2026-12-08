@@ -10196,6 +10196,179 @@ impl DraftrApp {
                     jx += jewel_s + gap;
                 }
             }
+            HighlightVisual::MeetingsAdaptiveReader => {
+                // Left list pane + right Reader pane with animated active meeting & 3 tabs
+                let gap = 8.0;
+                let list_w = (inner.width() * 0.34).clamp(92.0, 140.0);
+                let list_r = Rect::from_min_size(inner.left_top(), vec2(list_w, inner.height()));
+                let reader_r = Rect::from_min_size(
+                    pos2(list_r.right() + gap, inner.top()),
+                    vec2((inner.width() - list_w - gap).max(120.0), inner.height()),
+                );
+                painter.rect_filled(list_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(list_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                painter.rect_filled(reader_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(reader_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5)), StrokeKind::Inside);
+
+                let active_row = ((anim_t * 2.0) as usize) % 2;
+                for i in 0..2 {
+                    let ry = list_r.top() + 8.0 + i as f32 * 34.0;
+                    let row_r = Rect::from_min_size(pos2(list_r.left() + 6.0, ry), vec2(list_r.width() - 12.0, 28.0));
+                    let sel = i == active_row;
+                    painter.rect_filled(
+                        row_r,
+                        CornerRadius::same(5),
+                        if sel { p.accent.gamma_multiply(0.22) } else { p.surface },
+                    );
+                    if sel {
+                        let bar = Rect::from_min_size(pos2(row_r.left() + 1.5, row_r.top() + 4.0), vec2(2.5, row_r.height() - 8.0));
+                        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+                    }
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(row_r.left() + 9.0, row_r.top() + 8.0), vec2((row_r.width() - 22.0).max(20.0), 4.5)),
+                        CornerRadius::same(2),
+                        if sel { p.fg } else { p.muted },
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(row_r.left() + 9.0, row_r.top() + 17.0), vec2((row_r.width() - 42.0).max(14.0), 3.5)),
+                        CornerRadius::same(2),
+                        p.faint,
+                    );
+                }
+
+                // Reader 3 tabs + summary lines + 4-control footer hint
+                let active_tab = ((anim_t * 3.0) as usize) % 3;
+                let mut tx = reader_r.left() + 8.0;
+                for (ti, lbl) in ["Summary", "My Notes", "Transcript"].iter().enumerate() {
+                    let tw = if ti == 0 { 58.0 } else if ti == 1 { 56.0 } else { 62.0 };
+                    let tr = Rect::from_min_size(pos2(tx, reader_r.top() + 8.0), vec2(tw, 19.0));
+                    let is_act = ti == active_tab;
+                    painter.rect_filled(
+                        tr,
+                        CornerRadius::same(5),
+                        if is_act { p.accent.gamma_multiply(0.22) } else { Color32::TRANSPARENT },
+                    );
+                    if is_act {
+                        painter.rect_stroke(tr, CornerRadius::same(5), Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+                    }
+                    painter.text(
+                        tr.center(),
+                        Align2::CENTER_CENTER,
+                        *lbl,
+                        FontId::proportional(9.5),
+                        if is_act { p.fg } else { p.muted },
+                    );
+                    tx += tw + 4.0;
+                }
+                for li in 0..3 {
+                    let ly = reader_r.top() + 35.0 + li as f32 * 11.0;
+                    let lw = (reader_r.width() - 24.0 - li as f32 * 22.0).max(40.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(reader_r.left() + 10.0, ly), vec2(lw, 4.5)),
+                        CornerRadius::same(2),
+                        p.muted.gamma_multiply(0.65),
+                    );
+                }
+                let foot_r = Rect::from_min_size(
+                    pos2(reader_r.left() + 10.0, reader_r.bottom() - 20.0),
+                    vec2(72.0, 14.0),
+                );
+                painter.rect_filled(foot_r, CornerRadius::same(4), p.surface2);
+                painter.rect_stroke(foot_r, CornerRadius::same(4), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+                painter.text(foot_r.center(), Align2::CENTER_CENTER, "Copy summary", FontId::proportional(8.5), p.fg);
+            }
+            HighlightVisual::MeetingsLiveNotepadStudio => {
+                // Top live bar with pulse + dual Mic / System meters + notepad lines
+                let top_r = Rect::from_min_size(inner.left_top(), vec2(inner.width(), 34.0));
+                painter.rect_filled(top_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(top_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.rec.gamma_multiply(0.55)), StrokeKind::Inside);
+                let pulse = (anim_t * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                let dot_c = pos2(top_r.left() + 14.0, top_r.center().y);
+                painter.circle_filled(dot_c, 4.0 + pulse * 2.5, p.rec.gamma_multiply(0.28));
+                painter.circle_filled(dot_c, 3.8, p.rec);
+                painter.text(
+                    pos2(top_r.left() + 25.0, top_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Live Notepad Studio",
+                    FontId::proportional(11.0),
+                    p.fg,
+                );
+                let muted_now = anim_t > 0.55;
+                let badge_lbl = if muted_now { "Muted while dictating" } else { "Mic + System" };
+                let badge_col = if muted_now { p.amber } else { p.green };
+                let badge_r = Rect::from_min_size(
+                    pos2(top_r.right() - 122.0, top_r.center().y - 9.0),
+                    vec2(114.0, 18.0),
+                );
+                painter.rect_filled(badge_r, CornerRadius::same(9), badge_col.gamma_multiply(0.18));
+                painter.rect_stroke(badge_r, CornerRadius::same(9), Stroke::new(1.0_f32, badge_col.gamma_multiply(0.6)), StrokeKind::Inside);
+                painter.text(badge_r.center(), Align2::CENTER_CENTER, badge_lbl, FontId::proportional(9.0), p.fg);
+
+                // Dual level bars
+                let meter_y = top_r.bottom() + 8.0;
+                let half_w = (inner.width() - 10.0) * 0.5;
+                let mic_lv = if muted_now { 0.04 } else { 0.35 + pulse * 0.45 };
+                let sys_lv = 0.45 + (1.0 - pulse) * 0.35;
+                for (idx, (lbl, lv, col)) in [
+                    ("Mic", mic_lv, p.green),
+                    ("System", sys_lv, p.accent),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let mx = inner.left() + idx as f32 * (half_w + 10.0);
+                    painter.text(pos2(mx, meter_y + 5.0), Align2::LEFT_CENTER, *lbl, FontId::proportional(9.5), p.muted);
+                    let tr = Rect::from_min_size(pos2(mx, meter_y + 13.0), vec2(half_w, 6.0));
+                    painter.rect_filled(tr, CornerRadius::same(3), p.surface2);
+                    painter.rect_filled(
+                        Rect::from_min_size(tr.min, vec2((tr.width() * *lv).max(4.0), 6.0)),
+                        CornerRadius::same(3),
+                        *col,
+                    );
+                }
+
+                // Live notepad sheet below
+                let pad_r = Rect::from_min_max(pos2(inner.left(), meter_y + 26.0), inner.right_bottom());
+                painter.rect_filled(pad_r, CornerRadius::same(6), p.surface);
+                painter.rect_stroke(pad_r, CornerRadius::same(6), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                for li in 0..2 {
+                    let ly = pad_r.top() + 8.0 + li as f32 * 10.0;
+                    let lw = (pad_r.width() - 28.0 - li as f32 * 40.0).max(40.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(pad_r.left() + 10.0, ly), vec2(lw, 4.0)),
+                        CornerRadius::same(2),
+                        p.muted.gamma_multiply(0.55),
+                    );
+                }
+            }
+            HighlightVisual::MeetingsStrictCallDetect => {
+                // Two comparison rows: Verified Active Mic Call (green) vs Idle Chat Chime (ignored)
+                let row_h = (inner.height() - 10.0) * 0.5;
+                let active_r = Rect::from_min_size(inner.left_top(), vec2(inner.width(), row_h));
+                let idle_r = Rect::from_min_size(pos2(inner.left(), active_r.bottom() + 10.0), vec2(inner.width(), row_h));
+
+                painter.rect_filled(active_r, CornerRadius::same(7), p.green.gamma_multiply(0.14));
+                painter.rect_stroke(active_r, CornerRadius::same(7), Stroke::new(1.2_f32, p.green.gamma_multiply(0.65)), StrokeKind::Inside);
+                let mic_icon_r = Rect::from_center_size(pos2(active_r.left() + 18.0, active_r.center().y), vec2(15.0, 15.0));
+                ui::widgets::draw_icon(&painter, mic_icon_r, ui::widgets::Icon::Mic, p.green);
+                painter.text(
+                    pos2(active_r.left() + 34.0, active_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Active mic call · Record prompt shown",
+                    FontId::proportional(11.0),
+                    p.fg,
+                );
+
+                painter.rect_filled(idle_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(idle_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                painter.text(
+                    pos2(idle_r.left() + 14.0, idle_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Idle Slack / Teams / browser audio · Stay quiet",
+                    FontId::proportional(10.5),
+                    p.muted,
+                );
+            }
         }
     }
 
@@ -10266,6 +10439,7 @@ impl DraftrApp {
             crate::release_notes::HighlightTarget::None => None,
             crate::release_notes::HighlightTarget::InsightsOverview if self.settings.dictation_only => None,
             crate::release_notes::HighlightTarget::PromptLab if self.settings.dictation_only => None,
+            crate::release_notes::HighlightTarget::Meetings if self.settings.dictation_only => None,
             crate::release_notes::HighlightTarget::InsightsVocabulary if self.settings.dictation_only => {
                 Some("Open Dictionary")
             }
@@ -10445,6 +10619,9 @@ impl DraftrApp {
                                         }
                                         crate::release_notes::HighlightTarget::PromptLab => {
                                             actions.push(UiAction::GoPage(Page::Lab));
+                                        }
+                                        crate::release_notes::HighlightTarget::Meetings => {
+                                            actions.push(UiAction::GoPage(Page::Meetings));
                                         }
                                         crate::release_notes::HighlightTarget::None => {}
                                     }
@@ -20764,7 +20941,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::GoSettingsSection(crate::ui::SettingsSection::VoiceAi))));
+            .any(|a| matches!(a, UiAction::GoPage(super::Page::Meetings))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -20812,8 +20989,10 @@ mod close_policy_tests {
             gather_texts(&c.shape, &mut texts_do_s0);
         }
         assert!(
-            !texts_do_s0.iter().any(|(_, t)| t == "Open Prompt Lab" || t == "Walk me through it"),
-            "Dictation Only must hide Prompt Lab CTAs and walkthrough button"
+            !texts_do_s0
+                .iter()
+                .any(|(_, t)| t == "Open Meetings" || t == "Open Prompt Lab" || t == "Walk me through it"),
+            "Dictation Only must hide Meetings/Prompt Lab CTAs and walkthrough button"
         );
 
         // Mode Picker Esc defaults to Full Workspace and ChecklistReset clears all milestones atomically.
@@ -20860,11 +21039,11 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.page, super::Page::Meetings);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.header"
+            "meetings.record"
         );
 
         // Prompt Lab walkthrough sample prompt also loads cleanly into empty Draft without clobbering.

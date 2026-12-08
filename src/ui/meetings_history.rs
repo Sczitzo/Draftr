@@ -384,6 +384,9 @@ pub fn render_meetings(
 
     // 5. Empty archive onboarding state
     if state.notes.is_empty() {
+        let empty_left = ui.cursor().min.x;
+        let empty_top = ui.cursor().min.y;
+        let empty_w = ui.available_width();
         widgets::elevated_card(ui, p, false, Margin::symmetric(20, 22), |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
@@ -415,6 +418,12 @@ pub fn render_meetings(
                 ui.add_space(8.0);
             });
         });
+        let empty_rect = Rect::from_min_size(
+            pos2(empty_left, empty_top),
+            vec2(empty_w, (ui.cursor().min.y - empty_top).max(160.0)),
+        );
+        view.tour_registry.register("meetings.list", empty_rect);
+        view.tour_registry.register("meetings.reader", empty_rect);
         return;
     }
 
@@ -962,7 +971,7 @@ fn render_meetings_list_pane(
 ) {
     let pane_top_y = ui.cursor().min.y;
     // Search box (Ctrl+F focuses)
-    Frame::default()
+    let search_frame = Frame::default()
         .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
         .corner_radius(CornerRadius::same(8))
@@ -999,6 +1008,12 @@ fn render_meetings_list_pane(
                 }
             });
         });
+    let list_anchor = search_frame.response.rect;
+    view.tour_registry.register("meetings.list", list_anchor);
+    if view.tour_registry.requested_reveal() == Some("meetings.list") {
+        view.tour_registry.clear_reveal();
+        ui.scroll_to_rect(list_anchor, Some(Align::Center));
+    }
 
     ui.add_space(6.0);
     render_meetings_folders_bar(ui, p, view, state, actions);
@@ -1674,7 +1689,9 @@ fn render_meeting_detail_reader(
         .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
         .cloned();
 
+    let card_left_x = ui.cursor().min.x;
     let card_top_y = ui.cursor().min.y;
+    let card_w = ui.available_width();
     widgets::elevated_card(ui, p, false, Margin::symmetric(16, 12), |ui| {
         ui.set_width(ui.available_width());
 
@@ -2184,6 +2201,15 @@ fn render_meeting_detail_reader(
             );
         });
     });
+    let reader_rect = Rect::from_min_size(
+        pos2(card_left_x, card_top_y),
+        vec2(card_w, (ui.cursor().min.y - card_top_y).max(180.0)),
+    );
+    view.tour_registry.register("meetings.reader", reader_rect);
+    if view.tour_registry.requested_reveal() == Some("meetings.reader") {
+        view.tour_registry.clear_reveal();
+        ui.scroll_to_rect(reader_rect, Some(Align::Center));
+    }
 }
 
 fn render_meeting_tasks_list(

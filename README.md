@@ -54,7 +54,7 @@ Prefer a manual download? Grab the **`-windows-x64.zip`** archive from the [late
 
 ## Compare Alternatives
 
-| Capability / Metric | Draftr (`v1.4.3` tested / `v1.15.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
+| Capability / Metric | Draftr (`v1.4.3` tested / `v1.16.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
 | --- | --- | --- | --- | --- | --- |
 | **Platform** | Windows 10/11 (x64) | Windows, macOS, iOS | Windows, macOS, iOS | Windows, macOS, iOS | Windows 11 |
 | **Offline speech-to-text** | Yes (bundled CPU engine) | No (cloud required) | Yes (local model download) | No (cloud required) | Yes (built-in OS packs) |
