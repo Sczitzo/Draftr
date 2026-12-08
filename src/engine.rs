@@ -1694,6 +1694,7 @@ impl Core {
         self.repaint();
     }
 
+    #[cfg(test)]
     pub fn delete_meeting(&self, id: u64) -> bool {
         let preview = self.preview;
         self.delete_meeting_with_saver(id, move |notes| {
@@ -1705,6 +1706,7 @@ impl Core {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn delete_meeting_with_saver<S>(&self, id: u64, mut save: S) -> bool
     where
         S: FnMut(&[crate::meeting::MeetingNote]) -> std::io::Result<()>,

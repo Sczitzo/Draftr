@@ -445,7 +445,7 @@ pub fn render_meetings(
 
     let use_split = meetings_uses_split_view(avail_w, state.hide_list);
     let can_resummarize = !state.active && !state.summarizing;
-    let body_h = ui.available_height().max(260.0);
+    let body_h = (ui.available_height() - 10.0).max(240.0);
 
     if use_split {
         let gap = 12.0_f32;
@@ -967,6 +967,7 @@ fn render_meetings_list_pane(
     is_live: bool,
     actions: &mut Vec<UiAction>,
 ) {
+    let pane_top_y = ui.cursor().min.y;
     // Search box (Ctrl+F focuses)
     Frame::default()
         .fill(p.card_fill())
@@ -1031,7 +1032,8 @@ fn render_meetings_list_pane(
         return;
     }
 
-    let list_scroll_h = (pane_h - 104.0).max(160.0);
+    let used_above = (ui.cursor().min.y - pane_top_y).max(0.0);
+    let list_scroll_h = (pane_h - used_above - 6.0).max(120.0);
     let meeting_folders = view.folders.folders_for_scope(FolderScope::Meetings);
     ScrollArea::vertical()
         .id_salt("meetings_list_scroll")
@@ -1679,6 +1681,7 @@ fn render_meeting_detail_reader(
         .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
         .cloned();
 
+    let card_top_y = ui.cursor().min.y;
     widgets::elevated_card(ui, p, false, Margin::symmetric(16, 12), |ui| {
         ui.set_width(ui.available_width());
 
@@ -1891,8 +1894,10 @@ fn render_meeting_detail_reader(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        // Independent scrollable Reader body
-        let reader_scroll_h = (pane_h - 196.0).max(160.0);
+        // Independent scrollable Reader body (dynamically sized so the footer + bottom border never clip)
+        let used_above = (ui.cursor().min.y - card_top_y).max(0.0);
+        let footer_reserve = if ui.available_width() < 370.0 { 108.0 } else { 74.0 };
+        let reader_scroll_h = (pane_h - used_above - footer_reserve).max(110.0);
         ScrollArea::vertical()
             .id_salt(("meetings_reader_scroll", note_id))
             .max_height(reader_scroll_h)
@@ -1991,9 +1996,9 @@ fn render_meeting_detail_reader(
                 render_meeting_skill_result_card(ui, p, state, note_id, actions);
             });
 
-        ui.add_space(8.0);
+        ui.add_space(5.0);
         widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         // 4-Control Progressive-Disclosure Footer Bar
         let (summary_copy, action_items_copy, effective_transcript, resummarize_lbl) = {

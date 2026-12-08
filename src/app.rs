@@ -440,6 +440,7 @@ const SIDEBAR_COLLAPSED_W: f32 = 60.0;
 const SIDEBAR_AUTOCOLLAPSE_MIN_W: f32 = 906.0;
 const MEETINGS_SIDEBAR_SLIM_MAX_W: f32 = 1120.0;
 
+#[cfg(test)]
 pub(crate) fn effective_sidebar_collapsed(saved_collapsed: bool, viewport_width: f32) -> bool {
     saved_collapsed || viewport_width < SIDEBAR_AUTOCOLLAPSE_MIN_W
 }
@@ -16617,7 +16618,30 @@ mod close_policy_tests {
                             }
                         } else if sec == crate::ui::SettingsSection::General {
                             if page == super::Page::Meetings {
-                                assert!(texts.iter().any(|(_, txt)| txt == "Meeting archive"));
+                                assert!(
+                                    texts.iter().any(|(_, txt)| txt == "Start meeting"),
+                                    "{layout:?}/{theme:?}: Meetings missing 'Start meeting' CTA"
+                                );
+                                assert!(
+                                    texts.iter().any(|(_, txt)| txt.starts_with("Summary & Tasks")),
+                                    "{layout:?}/{theme:?}: Meetings wide split missing 'Summary & Tasks' reader tab"
+                                );
+                                let copy_pos = texts
+                                    .iter()
+                                    .find(|(_, txt)| txt == "Copy summary")
+                                    .map(|(pos, _)| *pos);
+                                assert!(
+                                    copy_pos.is_some(),
+                                    "{layout:?}/{theme:?}: Meetings wide split missing 'Copy summary' footer CTA"
+                                );
+                                if let Some(pos) = copy_pos {
+                                    assert!(
+                                        pos.y + 20.0 <= size.y,
+                                        "{layout:?}/{theme:?}: Meetings footer 'Copy summary' clipped off bottom (y={}, viewport_h={})",
+                                        pos.y,
+                                        size.y
+                                    );
+                                }
                             }
                             if page == super::Page::Insights {
                                 for kpi in ["Today", "This week", "Pace", "Avg speed"] {
@@ -17110,7 +17134,7 @@ mod close_policy_tests {
         }
         let pill_count = meet_texts
             .iter()
-            .filter(|(_, txt)| txt == "Mic + system audio" || txt == "Mic only")
+            .filter(|(_, txt)| txt == "System audio: On" || txt == "System audio: Off")
             .count();
         assert_eq!(pill_count, 1, "Expected 1 audio source pill at medium width, got {pill_count}");
 
