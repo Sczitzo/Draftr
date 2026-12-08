@@ -1166,6 +1166,38 @@ mod tests {
             assert!(seg_comp >= 3.0, "{name}: segmented_track_stroke vs card_composite_bg = {seg_comp:.2} (< 3.0)");
             assert!(seg_nav >= 3.0, "{name}: segmented_track_stroke vs nav = {seg_nav:.2} (< 3.0)");
 
+            // Prompt Lab tinted action banners, Recovery card heading, Diff lines, and matched-files text.
+            for (tone_name, tone) in [
+                ("green", p.green),
+                ("amber", p.amber),
+                ("rec", p.rec),
+                ("accent", p.accent),
+            ] {
+                let banner_fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
+                let banner_txt = Palette::ensure_text_aa(tone, banner_fill, p.fg);
+                let cr = contrast_ratio(banner_txt, banner_fill);
+                assert!(cr >= 4.5, "{name}: tinted_action_banner({tone_name}) = {cr:.2} (< 4.5)");
+            }
+            let rec_fill = blend(p.surface, p.amber, if p.dark { 0.09 } else { 0.06 });
+            let rec_hdr = Palette::ensure_text_aa(p.amber, rec_fill, p.fg);
+            let rec_cr = contrast_ratio(rec_hdr, rec_fill);
+            assert!(rec_cr >= 4.5, "{name}: recovery heading = {rec_cr:.2} (< 4.5)");
+            let diff_rem = Palette::ensure_text_aa(p.rec, p.surface2, p.fg);
+            let diff_add = Palette::ensure_text_aa(p.green, p.surface2, p.fg);
+            assert!(
+                contrast_ratio(diff_rem, p.surface2) >= 4.5,
+                "{name}: diff removed < 4.5"
+            );
+            assert!(
+                contrast_ratio(diff_add, p.surface2) >= 4.5,
+                "{name}: diff added < 4.5"
+            );
+            let matched_txt = Palette::ensure_text_aa(p.accent, p.surface, p.fg);
+            assert!(
+                contrast_ratio(matched_txt, p.surface) >= 4.5,
+                "{name}: matched project caption < 4.5"
+            );
+
             // What's New & Insights badge_colors (accent, green) + Option C ribbon dot tokens across all 18 themes.
             for (b_name, tint) in [("accent", p.accent), ("green", p.green)] {
                 let (fill, fg, _) = crate::ui::widgets::badge_colors(&p, Some(tint), false);

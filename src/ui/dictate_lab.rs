@@ -25,6 +25,8 @@ const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short s
 pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
 pub const LAB_ANNOTATION_DRAFT_ID: &str = "lab_annotation_draft";
 pub const LAB_FLOATING_ANNOTATION_ID: &str = "lab_floating_annotation_note";
+pub const LAB_PROJECT_PATH_ID: &str = "lab_project_path_input";
+pub const LAB_SAVE_FAV_NAME_ID: &str = "lab_save_fav_name_input";
 pub const DICTATE_SANDBOX_ID: &str = "dictate_sandbox_editor";
 const LAB_BOTTOM_CTA_BELOW_FOLD_ID: &str = "lab_bottom_cta_below_fold";
 
@@ -3142,12 +3144,13 @@ pub(crate) fn collect_lab_engineer_action(state: &LabUiState) -> UiAction {
     }
 }
 
-pub fn use_pinned_lab_footer(layout: crate::theme::LayoutId, screen_w: f32) -> bool {
-    layout == crate::theme::LayoutId::Compact || screen_w < 680.0
+pub fn use_pinned_lab_footer(layout: crate::theme::LayoutId, content_w: f32) -> bool {
+    layout == crate::theme::LayoutId::Compact || content_w < 640.0
 }
 
 pub fn compact_footer_min_height(state: &LabUiState, view: &UiView<'_>) -> f32 {
     let has_active_callout = !state.busy_label.is_empty()
+        || state.last_undo.is_some()
         || state.error.as_deref().is_some_and(|e| !e.trim().is_empty())
         || !state.status_note.trim().is_empty()
         || !view.retained.is_empty();
@@ -3156,18 +3159,6 @@ pub fn compact_footer_min_height(state: &LabUiState, view: &UiView<'_>) -> f32 {
     } else {
         56.0
     }
-}
-
-/// Render the Prompt Lab screen with a unified Engineer -> Copy + Refine workflow.
-#[cfg(test)]
-pub fn render_lab(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut LabUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    render_lab_with_footer_mode(ui, p, view, state, false, actions);
 }
 
 pub fn render_lab_with_footer_mode(
@@ -3204,8 +3195,14 @@ pub fn render_lab_with_footer_mode(
         None
     };
 
-    // Top bar: quiet right-aligned "Models · {writing}" dropdown toggle + "New draft"
-    render_lab_header(ui, p, view, state, busy, actions);
+    // Wide Desk combines Project/Toolbox strip (left) and Models + New draft (right) on one compact row
+    // when no project folder is attached; otherwise render two dedicated rows.
+    let combined_top_row = ui.available_width() >= 720.0 && state.project_folder.is_none();
+    if combined_top_row {
+        render_lab_combined_utility_row(ui, p, view, state, busy, actions);
+    } else {
+        render_lab_header(ui, p, view, state, busy, actions);
+    }
 
     // Inline Models popover card when opened
     if state.show_models_popover {
@@ -3213,9 +3210,10 @@ pub fn render_lab_with_footer_mode(
         render_models_popover(ui, p, view, state, busy, actions);
     }
 
-    // Slim Project context strip + optional expandable Project context popover
-    ui.add_space(6.0);
-    render_lab_project_strip(ui, p, view, state, busy, actions);
+    if !combined_top_row {
+        ui.add_space(6.0);
+        render_lab_project_strip(ui, p, view, state, busy, actions);
+    }
     if state.show_project_popover {
         ui.add_space(6.0);
         render_lab_project_popover(ui, p, view, state, busy, actions);
@@ -3235,8 +3233,8 @@ pub fn render_lab_with_footer_mode(
     );
 
     if pinned_footer {
-        // On Compact / narrow viewports, the primary CTA row and active status callouts live in
-        // `TopBottomPanel::bottom` so `[Copy] [Refine] [···]` never scroll below the fold,
+        // On Compact / narrow / stacked Sidebar viewports, the primary CTA row and active status callouts live in
+        // `TopBottomPanel::bottom` so `[Copy] [Refine] [···]` never scroll below the fold or clip half-off,
         // while open drawers render in an anchored bottom sheet right above the footer bar.
         ui.add_space(4.0);
         let prev_floating_custom_len = state.custom_annotations.len();
@@ -3248,7 +3246,7 @@ pub fn render_lab_with_footer_mode(
         return;
     }
 
-    // Inline Desk / Sidebar / Focus CTA row + drawers + status bar:
+    // Inline Desk CTA row + drawers + status bar:
     ui.add_space(10.0);
     let cta_rect = render_lab_cta_row(
         ui,
@@ -3262,7 +3260,7 @@ pub fn render_lab_with_footer_mode(
         Some(view.tour_registry),
         actions,
     );
-    let now_below_fold = cta_rect.bottom() > ui.clip_rect().bottom() + 2.0;
+    let now_below_fold = cta_rect.top() >= ui.clip_rect().bottom() - 2.0;
     let prev_below_fold = ui.ctx().data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
     if now_below_fold != prev_below_fold {
         ui.ctx().data_mut(|d| d.insert_temp(fold_id, now_below_fold));
@@ -3285,7 +3283,7 @@ pub fn render_lab_with_footer_mode(
     );
 
     let prev_floating_custom_len = state.custom_annotations.len();
-    // Render after CTA row so clicking Refine/Engineer directly on Desk/Sidebar reads the note before outside-click closes it.
+    // Render after CTA row so clicking Refine/Engineer directly on Desk reads the note before outside-click closes it.
     render_floating_annotation_box(ui, p, view, state, busy, pinned_footer);
     if state.custom_annotations.len() != prev_floating_custom_len {
         actions.push(UiAction::LabPreviewInputsChanged);
@@ -3315,26 +3313,33 @@ pub fn render_lab_compact_footer(
         || (state.show_archived && !state.archived.is_empty())
         || (state.show_recovery && !view.retained.is_empty());
 
+    let sheet_id = egui::Id::new("lab_compact_bottom_sheet");
+    let open_frame_key = sheet_id.with("open_frame");
+    let mut sheet_rect_opt: Option<Rect> = None;
+    let footer_rect = ui.max_rect();
     if has_open_drawer {
+        let pass_nr = ui.ctx().cumulative_pass_nr();
+        if ui.ctx().data(|d| d.get_temp::<u64>(open_frame_key)).is_none() {
+            ui.ctx().data_mut(|d| d.insert_temp(open_frame_key, pass_nr));
+        }
         let measured_bottom_h = ui
             .ctx()
             .data(|d| d.get_temp::<f32>(egui::Id::new("lab_compact_bottom_total_h")))
             .unwrap_or_else(|| compact_dock_height(view) + compact_footer_min_height(state, view));
         let total_bottom_h = measured_bottom_h.max(compact_dock_height(view) + compact_footer_min_height(state, view));
-        let sheet_id = egui::Id::new("lab_compact_bottom_sheet");
         let screen = ui.ctx().screen_rect();
-        let sheet_w = (screen.width() - 24.0).clamp(240.0, 448.0);
+        let sheet_w = footer_rect.width().clamp(240.0, 460.0);
         let est_h = ui
             .ctx()
             .data(|d| d.get_temp::<f32>(sheet_id.with("last_h")))
             .unwrap_or(190.0);
-        let x = screen.left() + (screen.width() - sheet_w) * 0.5;
+        let x = footer_rect.left() + (footer_rect.width() - sheet_w) * 0.5;
         let min_y = screen.top() + 58.0;
         let max_bottom = (screen.bottom() - total_bottom_h - 6.0).max(min_y + 110.0);
         let max_y = (max_bottom - 90.0).max(min_y);
         let y = (max_bottom - est_h).clamp(min_y, max_y);
         let max_scroll_h = ((max_bottom - min_y) - 22.0).clamp(90.0, 260.0);
-        egui::Area::new(sheet_id)
+        let area_resp = egui::Area::new(sheet_id)
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(x, y))
             .constrain(true)
@@ -3360,9 +3365,13 @@ pub fn render_lab_compact_footer(
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(sheet_id.with("last_h"), inner.response.rect.height()));
             });
+        sheet_rect_opt = Some(area_resp.response.rect);
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<u64>(open_frame_key));
     }
 
     let has_active_callout = busy
+        || state.last_undo.is_some()
         || state.error.as_deref().is_some_and(|e| !e.trim().is_empty())
         || !state.status_note.trim().is_empty()
         || !view.retained.is_empty();
@@ -3393,6 +3402,34 @@ pub fn render_lab_compact_footer(
         Some(view.tour_registry),
         actions,
     );
+
+    if let Some(sheet_rect) = sheet_rect_opt {
+        let opened_frame = ui
+            .ctx()
+            .data(|d| d.get_temp::<u64>(open_frame_key))
+            .unwrap_or(0);
+        let still_open = state.show_more_menu
+            || state.save_fav_open
+            || state.show_library
+            || (state.show_archived && !state.archived.is_empty())
+            || (state.show_recovery && !view.retained.is_empty());
+        if still_open
+            && ui.ctx().cumulative_pass_nr() > opened_frame.saturating_add(1)
+            && !ui.ctx().memory(|m| m.any_popup_open())
+            && ui.ctx().input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !sheet_rect.contains(pos) && !footer_rect.contains(pos)
+                    })
+            })
+        {
+            state.show_more_menu = false;
+            state.save_fav_open = false;
+            state.show_library = false;
+            state.show_archived = false;
+            state.show_recovery = false;
+        }
+    }
 
     let measured_bottom_h =
         (ui.ctx().screen_rect().bottom() - (ui.min_rect().top() - 10.0)).max(0.0);
@@ -3459,8 +3496,14 @@ fn render_lab_cta_row(
                 actions.push(collect_lab_engineer_action(state));
             }
         } else {
-            let eng_resp = widgets::primary_btn(ui, p, "Engineer", has_draft && !busy)
-                .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness");
+            let eng_enabled = has_draft && !busy;
+            let eng_resp = widgets::primary_btn(ui, p, "Engineer", eng_enabled)
+                .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness")
+                .on_disabled_hover_text(if busy {
+                    "Wait for the active pass to finish"
+                } else {
+                    "Write or dictate a draft first"
+                });
             cta_btn_rect = Some(eng_resp.rect);
             if let Some(reg) = tour_registry {
                 reg.track("lab.engineer", &eng_resp);
@@ -3471,8 +3514,16 @@ fn render_lab_cta_row(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (more_rect, mut more_resp) =
+                ui.allocate_exact_size(vec2(38.0, 32.0), Sense::click());
+            more_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More draft actions")
+            });
+            let hovered = more_resp.hovered();
             let more_fill = if state.show_more_menu {
                 blend(p.surface, p.accent, 0.16)
+            } else if hovered {
+                p.surface2
             } else {
                 Color32::TRANSPARENT
             };
@@ -3481,17 +3532,26 @@ fn render_lab_cta_row(
             } else {
                 Stroke::new(1.0_f32, p.line)
             };
-            let more_btn = egui::Button::new(RichText::new("···").size(15.0).strong().color(p.fg))
-                .fill(more_fill)
-                .stroke(more_stroke)
-                .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(38.0, 32.0));
-            if ui
-                .add(more_btn)
+            ui.painter()
+                .rect(more_rect, CornerRadius::same(8), more_fill, more_stroke, StrokeKind::Inside);
+            widgets::draw_icon(
+                ui.painter(),
+                Rect::from_center_size(more_rect.center(), vec2(15.0, 15.0)),
+                widgets::Icon::More,
+                if state.show_more_menu || hovered { p.fg } else { p.muted },
+            );
+            if more_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    more_rect.expand(2.0),
+                    CornerRadius::same(9),
+                    Stroke::new(2.0_f32, p.accent),
+                    StrokeKind::Outside,
+                );
+            }
+            more_resp = more_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("More draft actions")
-                .clicked()
-            {
+                .on_hover_text("More draft actions");
+            if more_resp.clicked() {
                 state.show_more_menu = !state.show_more_menu;
             }
         });
@@ -3548,7 +3608,11 @@ fn render_compact_top_cta_btn(
         .stroke(stroke)
         .corner_radius(CornerRadius::same(6))
         .min_size(vec2(0.0, 22.0));
-    let mut resp = ui.add_enabled(enabled, btn);
+    let mut resp = if enabled {
+        ui.add(btn)
+    } else {
+        widgets::add_disabled_btn(ui, btn)
+    };
     if resp.has_focus() {
         ui.painter().rect_stroke(
             resp.rect.expand(1.5),
@@ -3609,6 +3673,102 @@ fn render_lab_drawers(
     }
 }
 
+fn resolved_local_stage_summary(
+    view: &UiView<'_>,
+    chosen_local: &str,
+) -> (String, bool, bool) {
+    let pinned = chosen_local.trim();
+    if !pinned.is_empty() {
+        return (pinned.to_owned(), false, !view.ollama_available);
+    }
+    if let Some(entry) =
+        crate::local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
+            .filter(|_| view.local_llm_status.runtime_installed)
+    {
+        return (format!("Built-in · {}", entry.name), true, false);
+    }
+    if view.settings.local_ai_backend == crate::storage::LocalAiBackend::BuiltIn {
+        return ("Built-in AI".to_owned(), true, false);
+    }
+    (
+        view.settings.local_model.clone(),
+        false,
+        !view.ollama_available,
+    )
+}
+
+fn render_lab_header_controls_rtl(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let (local_summary, _, _) =
+        resolved_local_stage_summary(view, &view.settings.engine_local_model);
+    let writing =
+        provider_model_summary(view.settings.prompt_engine, &local_summary, view.settings);
+    let runtime_tag = if view.settings.prompt_engine == PromptProvider::Local {
+        "On-device"
+    } else {
+        "Cloud"
+    };
+    let models_btn_label = format!("Models · {writing} · {runtime_tag}");
+    let can_new_draft = !busy
+        && (!state.draft.trim().is_empty()
+            || !state.custom_annotations.is_empty()
+            || !state.annotation_draft.trim().is_empty()
+            || state.project_folder.is_some()
+            || state.assessment.is_some());
+
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if widgets::secondary_btn(ui, p, "New draft", can_new_draft)
+            .on_disabled_hover_text(if busy {
+                "Wait for the active pass to finish"
+            } else {
+                "Already on an empty draft"
+            })
+            .clicked()
+        {
+            state.show_more_menu = false;
+            state.show_models_popover = false;
+            state.show_project_popover = false;
+            state.score_breakdown_pinned = false;
+            state.show_recovery = false;
+            actions.push(UiAction::LabNewDraft);
+        }
+        let toggle = models_dropdown_btn(ui, p, &models_btn_label, state.show_models_popover);
+        if toggle
+            .on_hover_text(format!(
+                "{models_btn_label}\nClick to change Prompt Lab target and models"
+            ))
+            .clicked()
+        {
+            state.show_models_popover = !state.show_models_popover;
+            if state.show_models_popover {
+                state.show_project_popover = false;
+            }
+        }
+    });
+}
+
+fn render_lab_combined_utility_row(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut LabUiState,
+    busy: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        render_lab_project_add_and_toolbox(ui, p, state, actions, None);
+        render_lab_header_controls_rtl(ui, p, view, state, busy, actions);
+    });
+}
+
 fn render_lab_header(
     ui: &mut Ui,
     p: &Palette,
@@ -3617,43 +3777,8 @@ fn render_lab_header(
     busy: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let engine_local = if view.settings.engine_local_model.trim().is_empty() {
-        view.settings.local_model.as_str()
-    } else {
-        view.settings.engine_local_model.as_str()
-    };
-    let writing = provider_model_summary(view.settings.prompt_engine, engine_local, view.settings);
-    let runtime_tag = if view.settings.prompt_engine == PromptProvider::Local {
-        "On-device"
-    } else {
-        "Cloud"
-    };
-    let models_btn_label = format!("Models · {writing} · {runtime_tag}");
-
     ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if widgets::secondary_btn(ui, p, "New draft", !busy).clicked() {
-                state.show_more_menu = false;
-                state.show_models_popover = false;
-                state.show_project_popover = false;
-                state.score_breakdown_pinned = false;
-                state.show_recovery = false;
-                actions.push(UiAction::LabNewDraft);
-            }
-            let toggle = models_dropdown_btn(ui, p, &models_btn_label, state.show_models_popover);
-            if toggle
-                .on_hover_text(format!(
-                    "{models_btn_label}\nClick to change Prompt Lab target and models"
-                ))
-                .clicked()
-            {
-                state.show_models_popover = !state.show_models_popover;
-                if state.show_models_popover {
-                    state.show_project_popover = false;
-                }
-            }
-        });
+        render_lab_header_controls_rtl(ui, p, view, state, busy, actions);
     });
 }
 
@@ -3842,7 +3967,12 @@ fn render_model_role_block(
         view.settings.cloud_enabled,
         view.api_keys_present,
     );
-    let ollama_offline = !view.ollama_available && provider == PromptProvider::Local;
+    let (display_local, using_builtin, raw_ollama_offline) =
+        resolved_local_stage_summary(view, local_model);
+    let ollama_offline = provider == PromptProvider::Local && !using_builtin && raw_ollama_offline;
+    let builtin_missing = provider == PromptProvider::Local
+        && using_builtin
+        && !view.local_llm_status.runtime_installed;
     ui.horizontal_wrapped(|ui| {
         ui.set_min_height(20.0);
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -3850,6 +3980,9 @@ fn render_model_role_block(
         ui.label(RichText::new(role_title).size(12.0).strong().color(heading_col));
         let location = if provider == PromptProvider::Local { "On this device" } else { "Cloud" };
         ui.label(RichText::new(location).size(12.0).color(p.muted));
+        if provider == PromptProvider::Local && using_builtin {
+            widgets::badge(ui, p, "Built-in", Some(p.accent));
+        }
         if let Some((warn_txt, is_missing_key)) = warn {
             widgets::badge(
                 ui,
@@ -3857,6 +3990,9 @@ fn render_model_role_block(
                 warn_txt,
                 Some(if is_missing_key { p.rec } else { p.amber }),
             );
+        }
+        if builtin_missing {
+            widgets::badge(ui, p, "Check Settings", Some(p.amber));
         }
         if ollama_offline {
             widgets::badge(ui, p, "Ollama offline", Some(p.amber));
@@ -3910,18 +4046,45 @@ fn render_model_role_block(
             );
 
             if provider == PromptProvider::Local {
+                let effective_ollama = if local_model.trim().is_empty() {
+                    view.settings.local_model.as_str()
+                } else {
+                    local_model
+                };
                 if !view.models.is_empty() {
+                    let selected_lbl = if using_builtin {
+                        display_local.as_str()
+                    } else {
+                        effective_ollama
+                    };
                     widgets::bounded_combo(
                         ui,
                         local_id,
-                        local_model,
-                        Some(local_model),
+                        selected_lbl,
+                        Some(selected_lbl),
                         model_w,
                         |ui| {
-                            for m in view.models {
-                                if ui.selectable_label(local_model == m, m).clicked()
-                                    && local_model != m
+                            if view.settings.local_ai_backend != crate::storage::LocalAiBackend::Ollama {
+                                let auto_lbl = if using_builtin {
+                                    display_local.as_str()
+                                } else {
+                                    "Built-in (auto)"
+                                };
+                                if ui
+                                    .selectable_label(local_model.trim().is_empty() && using_builtin, auto_lbl)
+                                    .clicked()
+                                    && !local_model.trim().is_empty()
                                 {
+                                    actions.push(if is_writing {
+                                        UiAction::SetEngineLocalModel(String::new())
+                                    } else {
+                                        UiAction::SetJudgeLocalModel(String::new())
+                                    });
+                                }
+                            }
+                            for m in view.models {
+                                let selected = !using_builtin && effective_ollama == m;
+                                if ui.selectable_label(selected, m).clicked() && !selected {
                                     actions.push(if is_writing {
                                         UiAction::SetEngineLocalModel(m.clone())
                                     } else {
@@ -3931,7 +4094,7 @@ fn render_model_role_block(
                             }
                         },
                     );
-                } else if !local_model.trim().is_empty() {
+                } else if !display_local.trim().is_empty() {
                     ui.allocate_ui_with_layout(
                         vec2(model_w, 26.0),
                         Layout::left_to_right(Align::Center),
@@ -3939,11 +4102,11 @@ fn render_model_role_block(
                             ui.set_max_width(model_w);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(local_model).size(12.0).color(p.muted),
+                                    RichText::new(&display_local).size(12.0).color(p.muted),
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text(local_model);
+                            .on_hover_text(&display_local);
                         },
                     );
                 }
@@ -3969,16 +4132,8 @@ fn render_models_popover(
     busy: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let engine_local = if view.settings.engine_local_model.trim().is_empty() {
-        view.settings.local_model.as_str()
-    } else {
-        view.settings.engine_local_model.as_str()
-    };
-    let judge_local = if view.settings.judge_local_model.trim().is_empty() {
-        view.settings.local_model.as_str()
-    } else {
-        view.settings.judge_local_model.as_str()
-    };
+    let engine_local = view.settings.engine_local_model.as_str();
+    let judge_local = view.settings.judge_local_model.as_str();
 
     widgets::frame_titled(ui, p, "Active models", None, false, |ui| {
         let avail_w = ui.available_width().max(220.0);
@@ -4233,6 +4388,72 @@ fn project_pill_button(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn render_lab_toolbox_badges(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &LabUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    if let Some(tb_summary) = state
+        .toolbox_summary
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        let tb_label = format!("Toolbox: {tb_summary}");
+        let tb_resp = widgets::clickable_badge(ui, p, &tb_label, Some(p.accent)).on_hover_text(
+            "Always-on tools & commands file included alongside any project folder. Click to configure in Settings → Integrations.",
+        );
+        if tb_resp.clicked() {
+            actions.push(UiAction::GoSettingsSection(SettingsSection::Integrations));
+        }
+    }
+    if let Some(tb_err) = state
+        .toolbox_error
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        let err_resp = widgets::clickable_badge(ui, p, "Toolbox error", Some(p.amber))
+            .on_hover_text(format!("{tb_err}\nClick to fix in Settings → Integrations."));
+        if err_resp.clicked() {
+            actions.push(UiAction::GoSettingsSection(SettingsSection::Integrations));
+        }
+    }
+}
+
+fn render_lab_project_add_and_toolbox(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut LabUiState,
+    actions: &mut Vec<UiAction>,
+    hint: Option<&str>,
+) {
+    let pill_resp = project_pill_button(
+        ui,
+        p,
+        "Add project folder",
+        false,
+        state.show_project_popover,
+    )
+    .on_hover_text(
+        "Point Prompt Lab at a local project folder for file paths, stack, and commands",
+    );
+    if pill_resp.clicked() {
+        state.show_project_popover = !state.show_project_popover;
+        if state.show_project_popover {
+            state.show_models_popover = false;
+            ui.ctx()
+                .memory_mut(|m| m.request_focus(egui::Id::new(LAB_PROJECT_PATH_ID)));
+            actions.push(UiAction::LabPreviewInputsChanged);
+        }
+    }
+    if !state.show_project_popover {
+        if let Some(hint_text) = hint {
+            ui.add(egui::Label::new(RichText::new(hint_text).size(12.0).color(p.faint)).wrap());
+        }
+    }
+    render_lab_toolbox_badges(ui, p, state, actions);
+}
+
 fn render_lab_project_strip(
     ui: &mut Ui,
     p: &Palette,
@@ -4260,6 +4481,8 @@ fn render_lab_project_strip(
                 state.show_project_popover = !state.show_project_popover;
                 if state.show_project_popover {
                     state.show_models_popover = false;
+                    ui.ctx()
+                        .memory_mut(|m| m.request_focus(egui::Id::new(LAB_PROJECT_PATH_ID)));
                     actions.push(UiAction::LabPreviewInputsChanged);
                 }
             }
@@ -4276,6 +4499,14 @@ fn render_lab_project_strip(
                 if x_resp.hovered() {
                     ui.painter()
                         .rect_filled(x_rect, CornerRadius::same(6), p.surface2);
+                }
+                if x_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        x_rect.expand(2.0),
+                        CornerRadius::same(6),
+                        Stroke::new(2.0_f32, p.accent),
+                        StrokeKind::Outside,
+                    );
                 }
                 widgets::draw_close_x(
                     ui.painter(),
@@ -4317,48 +4548,18 @@ fn render_lab_project_strip(
                     .wrap(),
                 );
             }
+            render_lab_toolbox_badges(ui, p, state, actions);
         } else {
-            let pill_resp = project_pill_button(
-                ui,
-                p,
-                "Add project folder",
-                false,
-                state.show_project_popover,
-            )
-            .on_hover_text(
-                "Point Prompt Lab at a local project folder for file paths, stack, and commands",
-            );
-            if pill_resp.clicked() {
-                state.show_project_popover = !state.show_project_popover;
-                if state.show_project_popover {
-                    state.show_models_popover = false;
-                    actions.push(UiAction::LabPreviewInputsChanged);
-                }
-            }
-            if !state.show_project_popover && wide {
-                let hint = if !view.settings.lab_recent_folders.is_empty()
+            let hint = wide.then_some(
+                if !view.settings.lab_recent_folders.is_empty()
                     || !view.settings.vibe_coding_roots.is_empty()
                 {
                     "Ground prompts in a repo's files, stack, and commands (or pick a recent folder)"
                 } else {
                     "Ground prompts in a repo's files, stack, and commands"
-                };
-                ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.faint)).wrap());
-            }
-        }
-
-        if let Some(tb_summary) = state
-            .toolbox_summary
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            let tb_label = format!("Toolbox: {tb_summary}");
-            let tb_resp = widgets::clickable_badge(ui, p, &tb_label, Some(p.accent)).on_hover_text(
-                "Always-on tools & commands file included alongside any project folder. Click to configure in Settings → Integrations.",
+                },
             );
-            if tb_resp.clicked() {
-                actions.push(UiAction::GoSettingsSection(SettingsSection::Integrations));
-            }
+            render_lab_project_add_and_toolbox(ui, p, state, actions, hint);
         }
     });
 }
@@ -4426,7 +4627,11 @@ fn render_lab_project_popover(
                 let edit_resp = ui.add_enabled(
                     !busy,
                     TextEdit::singleline(&mut state.project_path_input)
-                        .hint_text(r"Paste folder path (e.g. C:\dev\my-project)")
+                        .id(egui::Id::new(LAB_PROJECT_PATH_ID))
+                        .hint_text(
+                            RichText::new(r"Paste folder path (e.g. C:\dev\my-project)")
+                                .color(p.muted),
+                        )
                         .desired_width(input_w),
                 );
                 if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -4615,7 +4820,11 @@ fn render_lab_project_popover(
                     } else {
                         "Empty folder (no non-secret files indexed)".to_owned()
                     };
-                    let matched_color = if empty_for_budget { p.muted } else { p.accent };
+                    let matched_color = if empty_for_budget {
+                        p.muted
+                    } else {
+                        Palette::ensure_text_aa(p.accent, p.surface, p.fg)
+                    };
                     ui.add(
                         egui::Label::new(RichText::new(matched_line).size(12.0).color(matched_color))
                             .wrap(),
@@ -4714,24 +4923,50 @@ fn render_more_actions_bar(
                 }
                 if widgets::secondary_btn(ui, p, "Save favorite", has_draft).clicked() {
                     state.show_more_menu = false;
-                    state.save_fav_open = !state.save_fav_open;
+                    let opening = !state.save_fav_open;
+                    state.save_fav_open = opening;
+                    if opening {
+                        state.show_library = false;
+                        state.show_archived = false;
+                        state.show_recovery = false;
+                        ui.ctx()
+                            .memory_mut(|m| m.request_focus(egui::Id::new(LAB_SAVE_FAV_NAME_ID)));
+                    }
                 }
                 if widgets::secondary_btn(ui, p, &lib_label, true).clicked() {
                     state.show_more_menu = false;
-                    state.show_library = !state.show_library;
+                    let opening = !state.show_library;
+                    state.show_library = opening;
+                    if opening {
+                        state.save_fav_open = false;
+                        state.show_archived = false;
+                        state.show_recovery = false;
+                    }
                 }
                 if !state.archived.is_empty() {
                     let arch_label = format!("Archived ({})", state.archived.len());
                     if widgets::secondary_btn(ui, p, &arch_label, true).clicked() {
                         state.show_more_menu = false;
-                        state.show_archived = !state.show_archived;
+                        let opening = !state.show_archived;
+                        state.show_archived = opening;
+                        if opening {
+                            state.save_fav_open = false;
+                            state.show_library = false;
+                            state.show_recovery = false;
+                        }
                     }
                 }
                 if !view.retained.is_empty() {
                     let rec_label = format!("Recovery ({})", view.retained.len());
                     if widgets::secondary_btn(ui, p, &rec_label, true).clicked() {
                         state.show_more_menu = false;
-                        state.show_recovery = !state.show_recovery;
+                        let opening = !state.show_recovery;
+                        state.show_recovery = opening;
+                        if opening {
+                            state.save_fav_open = false;
+                            state.show_library = false;
+                            state.show_archived = false;
+                        }
                     }
                 }
             });
@@ -4750,7 +4985,7 @@ fn render_favorites_panel(
         let mut clear_undo = false;
         if let Some((_, ref removed)) = state.last_removed_favorite {
             let msg = format!("Removed “{}”", removed.name);
-            render_tinted_action_banner(
+            widgets::tinted_action_banner(
                 ui,
                 p,
                 p.amber,
@@ -4838,37 +5073,29 @@ fn render_favorites_panel(
                         }
                     };
                     let mut render_fav_actions = |ui: &mut Ui, rtl: bool| {
-                        let buttons = |ui: &mut Ui,
-                                       state: &mut LabUiState,
-                                       actions: &mut Vec<UiAction>,
-                                       do_delete: bool| {
-                            if do_delete {
-                                if widgets::danger_btn(ui, p, "Delete", true).clicked() {
-                                    actions.push(UiAction::LabDeleteFavorite(idx));
+                        let order = if rtl { [2usize, 1, 0] } else { [0usize, 1, 2] };
+                        for slot in order {
+                            match slot {
+                                0 => {
+                                    if widgets::secondary_btn(ui, p, "Load", true).clicked() {
+                                        actions.push(UiAction::LabLoadFavorite(idx));
+                                        state.show_library = false;
+                                    }
                                 }
-                            } else if widgets::secondary_btn(ui, p, "Load", true).clicked() {
-                                actions.push(UiAction::LabLoadFavorite(idx));
-                                state.show_library = false;
+                                1 => {
+                                    if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
+                                        actions.push(UiAction::CopyText(
+                                            fav.text.clone(),
+                                            "Copied favorite",
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    if widgets::danger_btn(ui, p, "Delete", true).clicked() {
+                                        actions.push(UiAction::LabDeleteFavorite(idx));
+                                    }
+                                }
                             }
-                        };
-                        if rtl {
-                            buttons(ui, state, actions, true);
-                            if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
-                                actions.push(UiAction::CopyText(
-                                    fav.text.clone(),
-                                    "Copied favorite",
-                                ));
-                            }
-                            buttons(ui, state, actions, false);
-                        } else {
-                            buttons(ui, state, actions, false);
-                            if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
-                                actions.push(UiAction::CopyText(
-                                    fav.text.clone(),
-                                    "Copied favorite",
-                                ));
-                            }
-                            buttons(ui, state, actions, true);
                         }
                     };
                     if ui.available_width() >= 420.0 {
@@ -4898,19 +5125,6 @@ fn render_favorites_panel(
                 }
             });
     });
-}
-
-#[cfg(test)]
-#[cfg(test)]
-fn render_draft_card(
-    ui: &mut Ui,
-    p: &Palette,
-    state: &mut LabUiState,
-    busy: bool,
-    force_tooltip_open: bool,
-    actions: &mut Vec<UiAction>,
-) {
-    render_draft_card_with_tour(ui, p, state, busy, force_tooltip_open, None, None, actions);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5127,12 +5341,19 @@ fn render_draft_deck_body(
             .stroke(diff_stroke)
             .corner_radius(CornerRadius::same(6))
             .min_size(vec2(0.0, 22.0));
-            if ui
+            let diff_resp = ui
                 .add(diff_btn)
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Compare current revision against previous revision")
-                .clicked()
-            {
+                .on_hover_text("Compare current revision against previous revision");
+            if diff_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    diff_resp.rect.expand(2.0),
+                    CornerRadius::same(6),
+                    Stroke::new(2.0_f32, p.accent),
+                    StrokeKind::Outside,
+                );
+            }
+            if diff_resp.clicked() {
                 state.show_diff = !state.show_diff;
             }
         }
@@ -5147,7 +5368,12 @@ fn render_draft_deck_body(
                 .color(p.fg),
         );
         let badge_resp = widgets::hoverable_badge(ui, p, readiness_label, readiness_tint);
-        let hit = badge_resp.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hit = badge_resp
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        hit.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, readiness_label)
+        });
         if hit.has_focus() {
             ui.painter().rect_stroke(
                 hit.rect.expand(2.5),
@@ -5225,6 +5451,19 @@ fn render_draft_deck_body(
         tour_registry,
         actions,
     );
+    if !state.draft.trim().is_empty() {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Tip: select or right-click drag text in your draft to pin an inline note.",
+                )
+                .size(11.5)
+                .color(p.faint),
+            )
+            .wrap(),
+        );
+    }
 
     score_resp_out.expect("badge response created")
 }
@@ -5235,7 +5474,7 @@ pub(crate) enum DiffLine {
     Added(String),
 }
 
-pub(crate) fn compute_line_diff(prev: &str, curr: &str) -> Vec<DiffLine> {
+fn compute_line_diff_with_omitted(prev: &str, curr: &str) -> (Vec<DiffLine>, usize) {
     let a: Vec<&str> = prev.lines().take(200).collect();
     let b: Vec<&str> = curr.lines().take(200).collect();
     let m = a.len();
@@ -5280,12 +5519,18 @@ pub(crate) fn compute_line_diff(prev: &str, curr: &str) -> Vec<DiffLine> {
         }
         j += 1;
     }
+    let omitted = out.len().saturating_sub(40);
     out.truncate(40);
-    out
+    (out, omitted)
+}
+
+#[cfg(test)]
+pub(crate) fn compute_line_diff(prev: &str, curr: &str) -> Vec<DiffLine> {
+    compute_line_diff_with_omitted(prev, curr).0
 }
 
 fn render_revision_diff_box(ui: &mut Ui, p: &Palette, prev: &str, curr: &str) {
-    let diff = compute_line_diff(prev, curr);
+    let (diff, omitted) = compute_line_diff_with_omitted(prev, curr);
     Frame::default()
         .fill(p.surface2)
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -5306,10 +5551,11 @@ fn render_revision_diff_box(ui: &mut Ui, p: &Palette, prev: &str, curr: &str) {
                         );
                     } else {
                         for line in &diff {
-                            let (prefix, text, col) = match line {
+                            let (prefix, text, raw_col) = match line {
                                 DiffLine::Removed(s) => ("- ", s.as_str(), p.rec),
                                 DiffLine::Added(s) => ("+ ", s.as_str(), p.green),
                             };
+                            let col = Palette::ensure_text_aa(raw_col, p.surface2, p.fg);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("{prefix}{text}"))
@@ -5317,6 +5563,14 @@ fn render_revision_diff_box(ui: &mut Ui, p: &Palette, prev: &str, curr: &str) {
                                         .color(col),
                                 )
                                 .wrap(),
+                            );
+                        }
+                        if omitted > 0 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("+{omitted} more lines not shown"))
+                                    .size(11.5)
+                                    .color(p.muted),
                             );
                         }
                     }
@@ -5433,7 +5687,9 @@ fn render_lab_draft_editor(
         .desired_rows(rows)
         .desired_width(f32::INFINITY)
         .margin(Margin::same(12))
-        .hint_text("Write a prompt or describe what you want it to do.")
+        .hint_text(
+            RichText::new("Write a prompt or describe what you want it to do.").color(p.muted),
+        )
         .show(ui);
     if let Some(reg) = tour_registry {
         reg.track("lab.draft", &output.response);
@@ -5751,7 +6007,37 @@ fn render_floating_annotation_box(
                             };
                             ui.label(RichText::new(heading).size(12.5).strong().color(p.fg));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::ghost_btn(ui, p, "×", true)
+                                let (x_rect, x_resp) =
+                                    ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                x_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        "Close annotation box",
+                                    )
+                                });
+                                if x_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        x_rect,
+                                        CornerRadius::same(6),
+                                        p.surface2,
+                                    );
+                                }
+                                if x_resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        x_rect.expand(2.0),
+                                        CornerRadius::same(6),
+                                        Stroke::new(2.0_f32, p.accent),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                widgets::draw_close_x(
+                                    ui.painter(),
+                                    x_rect,
+                                    if x_resp.hovered() { p.fg } else { p.muted },
+                                );
+                                if x_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text("Close (Esc)")
                                     .clicked()
                                 {
@@ -5793,7 +6079,13 @@ fn render_floating_annotation_box(
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY)
                                 .margin(Margin::symmetric(8, 6))
-                                .hint_text("What should change here? (or speak with hotkey)"),
+                                .hint_text(
+                                    RichText::new(format!(
+                                        "What should change here? (or speak with {})",
+                                        view.hotkey_display
+                                    ))
+                                    .color(p.muted),
+                                ),
                         );
                         if floating.needs_focus {
                             resp.request_focus();
@@ -5857,13 +6149,15 @@ fn render_save_favorite_prompt(
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Save draft to Library", None, true, |ui| {
-        ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 165.0).max(140.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let input_w = (ui.available_width() - 165.0).clamp(140.0, ui.available_width());
             let resp = ui.add(
                 TextEdit::singleline(&mut state.save_fav_name)
+                    .id(egui::Id::new(LAB_SAVE_FAV_NAME_ID))
                     .desired_width(input_w)
                     .margin(Margin::symmetric(10, 7))
-                    .hint_text("Give this prompt a short name…"),
+                    .hint_text(RichText::new("Give this prompt a short name…").color(p.muted)),
             );
             let can_save = has_draft && !state.save_fav_name.trim().is_empty();
             let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -5879,6 +6173,58 @@ fn render_save_favorite_prompt(
     });
 }
 
+fn render_lab_undo_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &LabUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(ref undo) = state.last_undo else {
+        return;
+    };
+    let msg = match undo {
+        crate::ui::LabUndoRecord::DeletedArchived { title, .. } => {
+            if title.trim().is_empty() {
+                "Deleted archived draft".to_owned()
+            } else {
+                format!("Deleted archived “{}”", clip_text(title.trim(), 48))
+            }
+        }
+        crate::ui::LabUndoRecord::DismissedWorkspaceRetained { .. }
+        | crate::ui::LabUndoRecord::DismissedAppRetained { .. } => {
+            "Dismissed recovery item".to_owned()
+        }
+    };
+    widgets::tinted_action_banner(
+        ui,
+        p,
+        p.amber,
+        CornerRadius::same(9),
+        Margin::symmetric(12, 8),
+        &msg,
+        false,
+        true,
+        |ui, rtl| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if rtl {
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    actions.push(UiAction::LabDismissUndo);
+                }
+                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                    actions.push(UiAction::LabUndo);
+                }
+            } else {
+                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                    actions.push(UiAction::LabUndo);
+                }
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    actions.push(UiAction::LabDismissUndo);
+                }
+            }
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lab_status_bars(
     ui: &mut Ui,
@@ -5891,6 +6237,16 @@ fn render_lab_status_bars(
     top_space: bool,
     actions: &mut Vec<UiAction>,
 ) {
+    if state.last_undo.is_some() {
+        if top_space {
+            ui.add_space(8.0);
+        }
+        render_lab_undo_banner(ui, p, state, actions);
+    }
+
+    let undo_visible = state.last_undo.is_some();
+    let pad_top = if undo_visible || top_space { 8.0 } else { 0.0 };
+
     if busy {
         let base = if state.busy_label.trim().is_empty() {
             "Working on your draft…".to_owned()
@@ -5902,8 +6258,8 @@ fn render_lab_status_bars(
         } else {
             base
         };
-        if top_space {
-            ui.add_space(8.0);
+        if pad_top > 0.0 {
+            ui.add_space(pad_top);
         }
         Frame::default()
             .fill(blend(p.surface, p.accent, if p.dark { 0.10 } else { 0.06 }))
@@ -5937,8 +6293,8 @@ fn render_lab_status_bars(
     }
 
     if let Some(err) = state.error.as_deref().filter(|e| !e.trim().is_empty()) {
-        if top_space {
-            ui.add_space(8.0);
+        if pad_top > 0.0 {
+            ui.add_space(pad_top);
         }
         let action_label = (!view.retained.is_empty()).then_some(if state.show_recovery {
             "Hide recovery"
@@ -5946,7 +6302,7 @@ fn render_lab_status_bars(
             "View recovery"
         });
         let mut clicked = false;
-        render_tinted_action_banner(
+        widgets::tinted_action_banner(
             ui,
             p,
             p.rec,
@@ -5977,10 +6333,9 @@ fn render_lab_status_bars(
         };
         let is_applied = kind == "applied";
         let tone = if is_applied { p.green } else { p.amber };
-        let show_view_recovery =
-            !view.retained.is_empty() && (state.status_retained || !is_applied);
-        if top_space {
-            ui.add_space(8.0);
+        let show_view_recovery = !view.retained.is_empty();
+        if pad_top > 0.0 {
+            ui.add_space(pad_top);
         }
         let action_label = if show_view_recovery {
             Some(if state.show_recovery {
@@ -6009,8 +6364,8 @@ fn render_lab_status_bars(
         } else {
             "View recovery"
         };
-        if top_space {
-            ui.add_space(8.0);
+        if pad_top > 0.0 {
+            ui.add_space(pad_top);
         }
         if render_status_action_banner(ui, p, p.amber, &rec_msg, Some(toggle_lbl)) {
             state.show_recovery = !state.show_recovery;
@@ -6031,7 +6386,7 @@ fn render_status_action_banner(
     action_label: Option<&str>,
 ) -> bool {
     let mut clicked = false;
-    render_tinted_action_banner(
+    widgets::tinted_action_banner(
         ui,
         p,
         tone,
@@ -6049,59 +6404,6 @@ fn render_status_action_banner(
         },
     );
     clicked
-}
-
-/// Tinted banner that measures right-aligned actions first so the wrapping label automatically
-/// uses the exact remaining width (stacking below `340 px` to prevent narrow overlap).
-#[allow(clippy::too_many_arguments)]
-fn render_tinted_action_banner(
-    ui: &mut Ui,
-    p: &Palette,
-    tone: Color32,
-    corner_radius: CornerRadius,
-    inner_margin: Margin,
-    message: &str,
-    bold_msg: bool,
-    has_actions: bool,
-    mut add_actions: impl FnMut(&mut Ui, bool),
-) {
-    Frame::default()
-        .fill(blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 }))
-        .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
-        .corner_radius(corner_radius)
-        .inner_margin(inner_margin)
-        .show(ui, |ui| {
-            let inner_w = ui.available_width();
-            ui.set_width(inner_w);
-            let mut text = RichText::new(message).size(12.5).color(tone);
-            if bold_msg {
-                text = text.strong();
-            }
-            if has_actions && inner_w >= 340.0 {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    add_actions(ui, true);
-                    ui.add_space(8.0);
-                    let text_w = ui.available_width().max(110.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(text_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(text_w);
-                            ui.set_max_width(text_w);
-                            ui.add(egui::Label::new(text).wrap());
-                        },
-                    );
-                });
-            } else if has_actions {
-                ui.add(egui::Label::new(text).wrap());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    add_actions(ui, false);
-                });
-            } else {
-                ui.add(egui::Label::new(text).wrap());
-            }
-        });
 }
 
 fn render_resting_gap_summary(
@@ -6185,6 +6487,11 @@ fn render_annotations_margin(
                     };
                     if widgets::ghost_btn(ui, p, check_label, has_draft && !busy)
                         .on_hover_text("Check readiness and refresh review annotations")
+                        .on_disabled_hover_text(if busy {
+                            "Wait for the active pass to finish"
+                        } else {
+                            "Write or dictate a draft first"
+                        })
                         .clicked()
                     {
                         actions.push(UiAction::LabScoreDraft);
@@ -6220,9 +6527,11 @@ fn render_annotations_margin(
                 );
                 if !has_draft && !busy {
                     ui.add_space(6.0);
-                    if widgets::ghost_btn(ui, p, "Try a sample prompt", true).clicked() {
+                    if widgets::secondary_btn(ui, p, "Try a sample prompt", true).clicked() {
                         state.draft = "Summarize the key decisions, blockers, and next owners from today's standup into 3 crisp bullets.".to_owned();
                         actions.push(UiAction::LabDraftChanged(state.draft.clone()));
+                        ui.ctx()
+                            .memory_mut(|m| m.request_focus(egui::Id::new(LAB_DRAFT_ID)));
                     }
                 }
             } else {
@@ -6258,7 +6567,9 @@ fn render_annotations_margin(
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(8, 6))
-                    .hint_text("+ Add inline note or edit request…"),
+                    .hint_text(
+                        RichText::new("+ Add inline note or edit request…").color(p.muted),
+                    ),
             );
 
             ui.add_space(6.0);
@@ -6421,107 +6732,24 @@ fn render_annotation_cards_list(
                     // Full-width 2-line wrapped body + right-aligned chevron when expandable
                     let body_total_w = (cw - 28.0 - 6.0).max(72.0);
                     let clean_gap = gap.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let text_col = if included { p.fg } else { p.muted };
-                    let text_fmt = egui::TextFormat {
-                        font_id: FontId::proportional(12.0),
-                        line_height: Some(17.0),
-                        color: text_col,
-                        ..Default::default()
-                    };
-
-                    let probe_w = (body_total_w - 14.0).max(56.0);
-                    let is_expandable = ui.fonts(|f| {
-                        let mut probe_job =
-                            egui::text::LayoutJob::single_section(clean_gap.clone(), text_fmt.clone());
-                        probe_job.wrap = egui::text::TextWrapping {
-                            max_width: probe_w,
-                            max_rows: usize::MAX,
-                            break_anywhere: false,
-                            overflow_character: None,
-                        };
-                        f.layout_job(probe_job).rows.len() > 2
-                    });
-
-                    let text_w = if is_expandable { probe_w } else { body_total_w };
-                    let galley = ui.fonts(|f| {
-                        let mut job = egui::text::LayoutJob::single_section(clean_gap.clone(), text_fmt);
-                        job.wrap = egui::text::TextWrapping {
-                            max_width: text_w,
-                            max_rows: if expanded { usize::MAX } else { 2 },
-                            break_anywhere: false,
-                            overflow_character: Some('…'),
-                        };
-                        f.layout_job(job)
-                    });
-
-                    let body_h = (galley.size().y + 4.0).max(28.0);
-                    let (body_rect, body_resp) =
-                        ui.allocate_exact_size(vec2(body_total_w, body_h), Sense::click());
-                    body_hit_out = body_rect;
-                    body_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &clean_gap)
-                    });
-                    let text_y = if galley.rows.len() <= 1 {
-                        body_rect.center().y - galley.size().y * 0.5
+                    let hover_hdr = if is_optional_polish {
+                        ("Optional polish (click card to expand)", active_col)
                     } else {
-                        body_rect.top() + 2.0
+                        ("Review annotation (click card to expand)", active_col)
                     };
-                    ui.painter()
-                        .galley(pos2(body_rect.left(), text_y), galley, text_col);
-
-                    if is_expandable {
-                        let chev_col = if body_resp.hovered() || body_resp.has_focus() {
-                            p.accent
-                        } else {
-                            p.muted
-                        };
-                        paint_card_chevron(
-                            ui.painter(),
-                            pos2(body_rect.right() - 5.0, body_rect.top() + 14.0),
-                            expanded,
-                            chev_col,
-                        );
-                    }
-                    if body_resp.has_focus() {
-                        ui.painter().rect_stroke(
-                            body_rect.expand(2.0),
-                            CornerRadius::same(5),
-                            Stroke::new(2.0_f32, p.accent),
-                            StrokeKind::Outside,
-                        );
-                    }
-
-                    let body_resp = if is_expandable || expanded {
-                        body_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    } else {
-                        body_resp
-                    };
-                    if is_expandable && !expanded {
-                        body_resp.clone().on_hover_ui(|ui| {
-                            ui.set_max_width(320.0);
-                            ui.label(
-                                RichText::new(if is_optional_polish {
-                                    "Optional polish (click card to expand)"
-                                } else {
-                                    "Review annotation (click card to expand)"
-                                })
-                                .size(11.0)
-                                .strong()
-                                .color(active_col),
-                            );
-                            ui.add_space(3.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(gap)
-                                        .size(12.5)
-                                        .line_height(Some(17.5))
-                                        .color(p.fg),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    }
-                    if body_resp.clicked() && (is_expandable || expanded) {
+                    let (b_rect, toggled) = render_expandable_card_body(
+                        ui,
+                        p,
+                        &clean_gap,
+                        gap,
+                        if included { p.fg } else { p.muted },
+                        body_total_w,
+                        28.0,
+                        expanded,
+                        Some(hover_hdr),
+                    );
+                    body_hit_out = b_rect;
+                    if toggled {
                         toggle_expand = true;
                     }
                 });
@@ -6569,92 +6797,55 @@ fn render_annotation_cards_list(
                         "Note: {}",
                         note.split_whitespace().collect::<Vec<_>>().join(" ")
                     );
-                    let text_fmt = egui::TextFormat {
-                        font_id: FontId::proportional(12.0),
-                        line_height: Some(17.0),
-                        color: p.fg,
-                        ..Default::default()
-                    };
-                    let probe_w = (body_total_w - 14.0).max(56.0);
-                    let is_expandable = ui.fonts(|f| {
-                        let mut probe_job = egui::text::LayoutJob::single_section(
-                            clean_note.clone(),
-                            text_fmt.clone(),
-                        );
-                        probe_job.wrap = egui::text::TextWrapping {
-                            max_width: probe_w,
-                            max_rows: usize::MAX,
-                            break_anywhere: false,
-                            overflow_character: None,
-                        };
-                        f.layout_job(probe_job).rows.len() > 2
-                    });
-                    let text_w = if is_expandable { probe_w } else { body_total_w };
-                    let galley = ui.fonts(|f| {
-                        let mut job =
-                            egui::text::LayoutJob::single_section(clean_note.clone(), text_fmt);
-                        job.wrap = egui::text::TextWrapping {
-                            max_width: text_w,
-                            max_rows: if expanded { usize::MAX } else { 2 },
-                            break_anywhere: false,
-                            overflow_character: Some('…'),
-                        };
-                        f.layout_job(job)
-                    });
-
-                    let body_h = (galley.size().y + 4.0).max(26.0);
-                    let (body_rect, body_resp) =
-                        ui.allocate_exact_size(vec2(body_total_w, body_h), Sense::click());
-                    body_hit_out = body_rect;
-                    body_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &clean_note)
-                    });
-                    let text_y = if galley.rows.len() <= 1 {
-                        body_rect.center().y - galley.size().y * 0.5
-                    } else {
-                        body_rect.top() + 2.0
-                    };
-                    ui.painter()
-                        .galley(pos2(body_rect.left(), text_y), galley, p.fg);
-                    if is_expandable {
-                        let chev_col = if body_resp.hovered() || body_resp.has_focus() {
-                            p.accent
-                        } else {
-                            p.muted
-                        };
-                        paint_card_chevron(
-                            ui.painter(),
-                            pos2(body_rect.right() - 5.0, body_rect.top() + 13.0),
-                            expanded,
-                            chev_col,
-                        );
-                    }
-                    if body_resp.has_focus() {
-                        ui.painter().rect_stroke(
-                            body_rect.expand(2.0),
-                            CornerRadius::same(5),
-                            Stroke::new(2.0_f32, p.accent),
-                            StrokeKind::Outside,
-                        );
-                    }
-                    if body_resp.clicked() && (is_expandable || expanded) {
+                    let (b_rect, toggled) = render_expandable_card_body(
+                        ui,
+                        p,
+                        &clean_note,
+                        &clean_note,
+                        p.fg,
+                        body_total_w,
+                        26.0,
+                        expanded,
+                        None,
+                    );
+                    body_hit_out = b_rect;
+                    if toggled {
                         toggle_expand = true;
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        let del_btn = egui::Button::new(
-                            RichText::new("×").size(14.0).color(p.muted),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(26.0, 26.0));
-                        let del_resp = ui
-                            .add(del_btn)
+                        let (del_rect, del_resp) =
+                            ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                        del_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                "Remove note",
+                            )
+                        });
+                        if del_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(del_rect, CornerRadius::same(6), p.surface2);
+                        }
+                        if del_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                del_rect.expand(2.0),
+                                CornerRadius::same(6),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        widgets::draw_close_x(
+                            ui.painter(),
+                            del_rect,
+                            if del_resp.hovered() { p.fg } else { p.muted },
+                        );
+                        del_hit_out = del_rect;
+                        if del_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Remove note");
-                        del_hit_out = del_resp.rect;
-                        if del_resp.clicked() {
+                            .on_hover_text("Remove note")
+                            .clicked()
+                        {
                             *remove_custom = Some(c_idx);
                         }
                     });
@@ -6797,6 +6988,106 @@ fn render_archived_panel(
     });
 }
 
+fn render_expandable_card_body(
+    ui: &mut Ui,
+    p: &Palette,
+    clean_text: &str,
+    raw_text: &str,
+    text_col: Color32,
+    body_total_w: f32,
+    min_h: f32,
+    expanded: bool,
+    hover_heading: Option<(&str, Color32)>,
+) -> (Rect, bool) {
+    let text_fmt = egui::TextFormat {
+        font_id: FontId::proportional(12.0),
+        line_height: Some(17.0),
+        color: text_col,
+        ..Default::default()
+    };
+    let probe_w = (body_total_w - 14.0).max(56.0);
+    let is_expandable = ui.fonts(|f| {
+        let mut probe_job =
+            egui::text::LayoutJob::single_section(clean_text.to_owned(), text_fmt.clone());
+        probe_job.wrap = egui::text::TextWrapping {
+            max_width: probe_w,
+            max_rows: usize::MAX,
+            break_anywhere: false,
+            overflow_character: None,
+        };
+        f.layout_job(probe_job).rows.len() > 2
+    });
+    let text_w = if is_expandable { probe_w } else { body_total_w };
+    let galley = ui.fonts(|f| {
+        let mut job = egui::text::LayoutJob::single_section(clean_text.to_owned(), text_fmt);
+        job.wrap = egui::text::TextWrapping {
+            max_width: text_w,
+            max_rows: if expanded { usize::MAX } else { 2 },
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        };
+        f.layout_job(job)
+    });
+
+    let body_h = (galley.size().y + 4.0).max(min_h);
+    let (body_rect, body_resp) = ui.allocate_exact_size(vec2(body_total_w, body_h), Sense::click());
+    body_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, clean_text)
+    });
+    let text_y = if galley.rows.len() <= 1 {
+        body_rect.center().y - galley.size().y * 0.5
+    } else {
+        body_rect.top() + 2.0
+    };
+    ui.painter()
+        .galley(pos2(body_rect.left(), text_y), galley, text_col);
+    if is_expandable {
+        let chev_col = if body_resp.hovered() || body_resp.has_focus() {
+            p.accent
+        } else {
+            p.muted
+        };
+        paint_card_chevron(
+            ui.painter(),
+            pos2(body_rect.right() - 5.0, body_rect.top() + min_h * 0.5),
+            expanded,
+            chev_col,
+        );
+    }
+    if body_resp.has_focus() {
+        ui.painter().rect_stroke(
+            body_rect.expand(2.0),
+            CornerRadius::same(5),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    let body_resp = if is_expandable || expanded {
+        body_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        body_resp
+    };
+    if is_expandable && !expanded {
+        if let Some((hdr_txt, hdr_col)) = hover_heading {
+            body_resp.clone().on_hover_ui(|ui| {
+                ui.set_max_width(320.0);
+                ui.label(RichText::new(hdr_txt).size(11.0).strong().color(hdr_col));
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(raw_text)
+                            .size(12.5)
+                            .line_height(Some(17.5))
+                            .color(p.fg),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+    }
+    (body_rect, body_resp.clicked() && (is_expandable || expanded))
+}
+
 fn render_lab_recovery_panel(
     ui: &mut Ui,
     p: &Palette,
@@ -6805,26 +7096,26 @@ fn render_lab_recovery_panel(
     actions: &mut Vec<UiAction>,
 ) {
     let count_badge = format!("{} saved", view.retained.len());
-    widgets::frame_titled_help(
-        ui,
-        p,
-        "Recovery",
-        Some(&count_badge),
-        Some("Saved rewrites and unapplied text you can copy or dismiss."),
-        false,
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::ghost_btn(ui, p, "Close", true).clicked() {
-                        state.show_recovery = false;
-                    }
-                });
+    widgets::frame_titled(ui, p, "Recovery", Some(&count_badge), false, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Saved rewrites and unapplied text")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                    state.show_recovery = false;
+                }
             });
+        });
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = 8.0;
+        let fill = blend(p.surface, p.amber, if p.dark { 0.09 } else { 0.06 });
+        let heading_col = Palette::ensure_text_aa(p.amber, fill, p.fg);
         for (idx, (text, reason)) in view.retained.iter().enumerate() {
             Frame::default()
-                .fill(blend(p.surface, p.amber, if p.dark { 0.09 } else { 0.06 }))
+                .fill(fill)
                 .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.amber, 0.50)))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(12, 10))
@@ -6837,17 +7128,23 @@ fn render_lab_recovery_panel(
                     };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(heading).size(12.5).strong().color(p.amber),
+                            RichText::new(heading).size(12.5).strong().color(heading_col),
                         )
                         .wrap(),
                     );
                     ui.add_space(4.0);
                     ui.add(
-                        egui::Label::new(RichText::new(text).size(13.0).color(p.fg)).wrap(),
+                        egui::Label::new(RichText::new(text).size(13.0).color(p.fg))
+                            .wrap()
+                            .selectable(true),
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        if widgets::secondary_btn(ui, p, "Load into draft", true).clicked() {
+                            actions.push(UiAction::LabLoadRetained(idx));
+                            state.show_recovery = false;
+                        }
                         if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
                             actions.push(UiAction::CopyText(
                                 text.clone(),
@@ -6922,14 +7219,13 @@ fn criterion_tier_color(p: &Palette, value: f32) -> Color32 {
     }
 }
 
-fn score_delta_display(p: &Palette, score: f32, prev: f32, compact: bool) -> (String, Color32) {
+fn score_delta_display(p: &Palette, score: f32, prev: f32) -> (String, Color32) {
     let delta = ((score - prev) * 2.0).round() / 2.0;
-    let noun = if compact { "prev" } else { "previous" };
     let prev_s = fmt_half(prev);
     if delta > 0.05 {
-        (format!("+{} vs {noun} ({prev_s}/10)", fmt_half(delta)), p.green)
+        (format!("+{} vs prev ({prev_s}/10)", fmt_half(delta)), p.green)
     } else if delta < -0.05 {
-        (format!("{} vs {noun} ({prev_s}/10)", fmt_half(delta)), p.rec)
+        (format!("{} vs prev ({prev_s}/10)", fmt_half(delta)), p.rec)
     } else {
         (format!("unchanged ({prev_s}/10)"), p.muted)
     }
@@ -7364,7 +7660,7 @@ fn render_score_breakdown_tooltip_inner(
         let op = if (avg * 2.0 - score).abs() <= 0.25 {
             "="
         } else {
-            "≈"
+            "~"
         };
         let score_col = score_tier_color(p, score);
 
@@ -7384,7 +7680,7 @@ fn render_score_breakdown_tooltip_inner(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.set_min_height(20.0);
                 if let Some(prev) = a.prev_score {
-                    let (delta_str, delta_col) = score_delta_display(p, score, prev, true);
+                    let (delta_str, delta_col) = score_delta_display(p, score, prev);
                     ui.label(RichText::new(delta_str).size(11.0).strong().color(delta_col));
                 } else {
                     ui.label(
@@ -7428,7 +7724,7 @@ fn render_score_breakdown_tooltip_inner(
         let callout_rect = a
             .gaps
             .first()
-            .map(|first_gap| render_tooltip_callout(ui, p, tooltip_w, Some("Top gap: "), first_gap, "•"));
+            .map(|first_gap| render_tooltip_callout(ui, p, tooltip_w, Some("Top gap: "), first_gap, "·"));
 
         let divider_rect = render_tooltip_divider(ui, p, tooltip_w);
         let footer_rect = ui
@@ -7477,7 +7773,7 @@ fn render_score_breakdown_tooltip_inner(
                         ui.set_min_height(20.0);
                         if let Some(prev) = a.prev_score {
                             let (delta_str, delta_col) =
-                                score_delta_display(p, score, prev, true);
+                                score_delta_display(p, score, prev);
                             ui.label(
                                 RichText::new(delta_str)
                                     .size(11.0)
@@ -7500,7 +7796,7 @@ fn render_score_breakdown_tooltip_inner(
                         .map(String::as_str)
                         .or_else(|| (!summary_fallback.is_empty()).then_some(summary_fallback))
                         .unwrap_or("6-criteria breakdown unavailable for this check."),
-                    "•",
+                    "·",
                 ));
                 let divider_rect = render_tooltip_divider(ui, p, tooltip_w);
                 let footer_rect = ui
@@ -8075,7 +8371,16 @@ mod tests {
             };
             let _ = ctx.run(raw_input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_draft_card(ui, &p, &mut state, false, false, &mut actions);
+                    render_draft_card_with_tour(
+                        ui,
+                        &p,
+                        &mut state,
+                        false,
+                        false,
+                        None,
+                        None,
+                        &mut actions,
+                    );
                 });
             });
         }
@@ -8225,7 +8530,7 @@ mod tests {
             let out = ctx.run(raw_input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ScrollArea::vertical().show(ui, |ui| {
-                        render_lab(ui, &p, &view, &mut state, &mut actions);
+                        render_lab_with_footer_mode(ui, &p, &view, &mut state, false, &mut actions);
                     });
                 });
             });
@@ -12352,5 +12657,142 @@ mod tests {
         );
         assert!(!disabled_enabled, "disabled puck_record_btn must report enabled() == false");
         assert!(active_enabled, "recording puck_record_btn must report enabled() == true");
+    }
+
+    #[test]
+    fn sidebar_634_pins_lab_footer_with_single_engineer_and_honest_builtin_ai() {
+        assert!(
+            use_pinned_lab_footer(crate::theme::LayoutId::Sidebar, 634.0),
+            "Sidebar with 634px content width stacks Draft+Annotations and must pin the footer"
+        );
+        assert!(
+            !use_pinned_lab_footer(crate::theme::LayoutId::Desk, 760.0),
+            "Wide Desk content should keep inline bottom CTA row"
+        );
+
+        let (ctx, p) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let mut settings = crate::storage::Settings::default();
+        settings.layout = crate::theme::LayoutId::Sidebar;
+        settings.local_ai_backend = crate::storage::LocalAiBackend::BuiltIn;
+        settings.local_ai_model_id = "qwen2.5-1.5b".into();
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let local_llm_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            running: false,
+            model_id: None,
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_unload_secs: 60,
+            last_error: None,
+        };
+        let installed_ids: std::collections::HashSet<String> =
+            ["qwen2.5-1.5b".to_owned()].into_iter().collect();
+        let stores = crate::ui::test_stores();
+        let view = UiView {
+            page: Page::Lab,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Ctrl + Space",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &local_llm_status,
+            installed_local_llm_ids: &installed_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &stores.tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+        let mut state = LabUiState {
+            show_models_popover: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("test_sidebar")
+                    .exact_width(216.0)
+                    .show(ctx, |_ui| {});
+                egui::TopBottomPanel::bottom("test_footer").show(ctx, |ui| {
+                    render_lab_compact_footer(ui, &p, &view, &mut state, &mut actions);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p, &view, &mut state, true, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        let eng_count = texts.iter().filter(|(t, _)| t == "Engineer").count();
+        assert_eq!(eng_count, 1, "must render exactly 1 Engineer button");
+        assert!(
+            !texts.iter().any(|(t, _)| t.contains("Ollama offline")),
+            "Built-in AI must never show false Ollama offline badge: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.contains("Qwen 2.5 1.5B") || t.contains("Built-in")),
+            "expected Built-in AI model name in header/popover: {texts:?}"
+        );
     }
 }

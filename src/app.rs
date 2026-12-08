@@ -7772,8 +7772,10 @@ impl DraftrApp {
         }
         let full_ws = !self.settings.dictation_only;
         let c = Modifiers::COMMAND;
+        let popup_open = ctx.memory(|m| m.any_popup_open());
         let has_lab_overlay = full_ws
             && self.page == Page::Lab
+            && !popup_open
             && (self.lab_ui.floating_annotation.is_some()
                 || self.lab_ui.save_fav_open
                 || self.lab_ui.show_library
@@ -7782,12 +7784,12 @@ impl DraftrApp {
                 || self.lab_ui.show_more_menu
                 || self.lab_ui.show_models_popover
                 || self.lab_ui.show_project_popover
-                || self.lab_ui.score_breakdown_pinned);
+                || self.lab_ui.score_breakdown_pinned
+                || self.lab_ui.show_diff);
         let voice_modal_open = self.page == Page::Settings
             && self.settings_ui.section == SettingsSection::VoiceAi
             && self.settings_ui.voice_modal != 0;
         let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
-        let popup_open = ctx.memory(|m| m.any_popup_open());
         let dict_overlay_open = self.page == Page::Dictionary
             && !popup_open
             && match self.dictionary_ui.tab {
@@ -7809,9 +7811,18 @@ impl DraftrApp {
             || self.core.tts_speaking()
             || confirm_clear_open
             || has_lab_overlay
+            || (full_ws
+                && self.page == Page::Lab
+                && !popup_open
+                && !self.lab_ui.busy_label.is_empty())
             || dict_overlay_open;
         let non_draft_multiline_focused = Self::is_non_draft_multiline_focused(ctx);
         let any_multiline_focused = Self::is_any_multiline_focused(ctx);
+        let lab_singleline_focused = ctx.memory(|m| {
+            m.has_focus(egui::Id::new(ui::dictate_lab::LAB_PROJECT_PATH_ID))
+                || m.has_focus(egui::Id::new(ui::dictate_lab::LAB_SAVE_FAV_NAME_ID))
+        });
+        let any_text_input_focused = any_multiline_focused || lab_singleline_focused;
         let can_find = !self.tour_state.active
             && !self.mic_quiz.open
             && !self.palette_open
@@ -7857,7 +7868,7 @@ impl DraftrApp {
             l,
             esc,
         ) = ctx.input_mut(|i| {
-            let nav_ok = !any_multiline_focused
+            let nav_ok = !any_text_input_focused
                 && !self.tour_state.active
                 && !self.mic_quiz.open
                 && !self.palette_open
@@ -7887,13 +7898,13 @@ impl DraftrApp {
                     && self.insights_ui.vocab_undo.is_some()
                     && i.consume_key(Modifiers::NONE, Key::Z),
                 full_ws
-                    && !any_multiline_focused
+                    && !any_text_input_focused
                     && !self.tour_state.active
                     && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::B),
-                !any_multiline_focused
+                !any_text_input_focused
                     && !self.tour_state.active
                     && !self.mic_quiz.open
                     && !voice_modal_open
@@ -7904,6 +7915,8 @@ impl DraftrApp {
                     && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
+                    && !non_draft_multiline_focused
+                    && !lab_singleline_focused
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
                 full_ws
@@ -7912,15 +7925,16 @@ impl DraftrApp {
                     && !self.palette_open
                     && !voice_modal_open
                     && !non_draft_multiline_focused
+                    && !lab_singleline_focused
                     && (i.consume_key(c, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)),
-                !any_multiline_focused
+                !any_text_input_focused
                     && !self.tour_state.active
                     && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
                     && i.consume_key(c, Key::T),
                 full_ws
-                    && !any_multiline_focused
+                    && !any_text_input_focused
                     && !self.tour_state.active
                     && !self.mic_quiz.open
                     && !self.palette_open
@@ -8046,7 +8060,11 @@ impl DraftrApp {
                     self.lab_ui.show_models_popover = false;
                     self.lab_ui.show_project_popover = false;
                     self.lab_ui.score_breakdown_pinned = false;
+                    self.lab_ui.show_diff = false;
                 }
+            } else if full_ws && self.page == Page::Lab && !popup_open && !self.lab_ui.busy_label.is_empty() {
+                self.cancel_active_lab_job();
+                self.sync_lab_ui();
             } else if confirm_clear_open {
                 self.history_ui.confirm_clear = false;
             } else if voice_modal_open && !popup_open {
@@ -10489,11 +10507,19 @@ impl DraftrApp {
             deeplink_os_registered: self.deeplink_os_registered,
         };
 
+        let lab_content_w = if self.settings.layout == LayoutId::Sidebar {
+            let w = ctx.screen_rect().width();
+            let rail_w = if effective_sidebar_collapsed(self.settings.sidebar_collapsed, w) {
+                SIDEBAR_COLLAPSED_W
+            } else {
+                SIDEBAR_EXPANDED_W
+            };
+            (w - rail_w - f32::from(margin.left + margin.right) - 14.0).max(220.0)
+        } else {
+            (ctx.screen_rect().width() - f32::from(margin.left + margin.right) - 14.0).max(220.0)
+        };
         let pin_lab_footer = self.page == Page::Lab
-            && ui::dictate_lab::use_pinned_lab_footer(
-                self.settings.layout,
-                ctx.screen_rect().width(),
-            );
+            && ui::dictate_lab::use_pinned_lab_footer(self.settings.layout, lab_content_w);
         if pin_lab_footer {
             let footer_h =
                 ui::dictate_lab::compact_footer_min_height(&self.lab_ui, &view);
@@ -14440,7 +14466,7 @@ mod close_policy_tests {
                 };
                 let mut actions = Vec::new();
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui::dictate_lab::render_lab(ui, &p, &view, &mut app.lab_ui, &mut actions);
+                    crate::ui::dictate_lab::render_lab_with_footer_mode(ui, &p, &view, &mut app.lab_ui, false, &mut actions);
                 });
                 assert!(ctx.memory(|m| m.has_focus(note_id)));
             },
@@ -14478,7 +14504,7 @@ mod close_policy_tests {
                 };
                 let mut actions = Vec::new();
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui::dictate_lab::render_lab(ui, &p, &view, &mut app.lab_ui, &mut actions);
+                    crate::ui::dictate_lab::render_lab_with_footer_mode(ui, &p, &view, &mut app.lab_ui, false, &mut actions);
                 });
             },
         );
@@ -15064,6 +15090,155 @@ mod close_policy_tests {
         );
 
         remove_test_profile(&repo_dir);
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn lab_esc_closes_diff_cancels_busy_and_singleline_inputs_block_shortcuts() {
+        let path = test_profile("lab-esc-shortcuts");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.page = super::Page::Lab;
+        app.lab_ui.draft = "Sample draft".into();
+        app.lab_ui.prev_draft = Some("Prev draft".into());
+        app.lab_ui.show_diff = true;
+
+        let press_key = |ctx: &eframe::egui::Context,
+                         app: &mut super::DraftrApp,
+                         key: eframe::egui::Key,
+                         modifiers: eframe::egui::Modifiers| {
+            let _ = ctx.run(
+                eframe::egui::RawInput {
+                    events: vec![eframe::egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                },
+            );
+        };
+
+        // 1. Esc closes show_diff when open.
+        press_key(&ctx, &mut app, eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
+        assert!(!app.lab_ui.show_diff, "Esc should close Changes diff view");
+
+        // 2. Esc cancels active Prompt Lab job when no modal/overlay is open.
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.active_lab_job = Some(super::ActiveLabJob {
+            id: 99,
+            stage: crate::workspace::StageKind::Engineer,
+            provider: crate::storage::PromptProvider::Local,
+            model: "qwen2.5-1.5b".into(),
+            started_at: std::time::Instant::now(),
+            cancel: cancel_flag.clone(),
+            stream_chars: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            json_output: false,
+        });
+        app.lab_ui.busy_label = "Step 1/2 · Engineering…".into();
+        press_key(&ctx, &mut app, eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
+        assert!(
+            cancel_flag.load(std::sync::atomic::Ordering::Acquire) && app.active_lab_job.is_none(),
+            "Esc should cancel an active Prompt Lab job"
+        );
+
+        // 3. Focused single-line project path input blocks Ctrl+B, Ctrl+T, Ctrl+L, Ctrl+1, Ctrl+Enter.
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&eframe::egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif", "lantern-transcript"] {
+            fonts
+                .families
+                .insert(eframe::egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        app.lab_ui.show_project_popover = true;
+        let path_id = eframe::egui::Id::new(crate::ui::dictate_lab::LAB_PROJECT_PATH_ID);
+        let screen = Some(eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::vec2(920.0, 760.0),
+        ));
+        let run_lab_frame = |ctx: &eframe::egui::Context,
+                             app: &mut super::DraftrApp,
+                             key_ev: Option<(eframe::egui::Key, eframe::egui::Modifiers)>| {
+            let events = key_ev
+                .map(|(key, modifiers)| {
+                    vec![eframe::egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }]
+                })
+                .unwrap_or_default();
+            let _ = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: screen,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    let p = app.settings.theme.palette();
+                    let update_status = app.updater.snapshot();
+                    let view = crate::ui::UiView {
+                        snap: &app.snap,
+                        levels: &app.levels,
+                        history: &app.history,
+                        favorites: &app.favorites,
+                        models: &app.models,
+                        ollama_available: true,
+                        mics: &app.mics,
+                        update_status: &update_status,
+                        hotkey_display: "",
+                        ..crate::ui::make_test_view(super::Page::Lab, &app.settings)
+                    };
+                    let mut actions = Vec::new();
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::ui::dictate_lab::render_lab_with_footer_mode(
+                            ui,
+                            &p,
+                            &view,
+                            &mut app.lab_ui,
+                            false,
+                            &mut actions,
+                        );
+                    });
+                },
+            );
+        };
+
+        ctx.memory_mut(|m| m.request_focus(path_id));
+        run_lab_frame(&ctx, &mut app, None);
+        assert!(ctx.memory(|m| m.has_focus(path_id)));
+
+        let was_collapsed = app.settings.sidebar_collapsed;
+        let was_theme = app.settings.theme;
+        for (key, mods) in [
+            (eframe::egui::Key::B, eframe::egui::Modifiers::COMMAND),
+            (eframe::egui::Key::T, eframe::egui::Modifiers::COMMAND),
+            (eframe::egui::Key::L, eframe::egui::Modifiers::COMMAND),
+            (eframe::egui::Key::Num1, eframe::egui::Modifiers::COMMAND),
+            (eframe::egui::Key::Enter, eframe::egui::Modifiers::COMMAND),
+        ] {
+            run_lab_frame(&ctx, &mut app, Some((key, mods)));
+        }
+        assert_eq!(app.settings.sidebar_collapsed, was_collapsed);
+        assert_eq!(app.settings.theme, was_theme);
+        assert_eq!(app.settings.layout, crate::theme::LayoutId::Sidebar);
+        assert_eq!(app.page, super::Page::Lab);
+        assert!(app.lab_ui.error.is_none(), "Ctrl+Enter in path input must not run LabEngineer");
+
         remove_test_profile(&path);
     }
 

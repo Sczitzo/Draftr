@@ -1341,6 +1341,9 @@ fn badge_inner(
         Sense::hover()
     };
     let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    if mode == BadgeMode::Clickable {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    }
     let hovered = mode != BadgeMode::Static && resp.hovered();
     let (fg, fill, stroke) = badge_colors(p, tint, hovered);
     let galley = if fg == p.muted {
@@ -1356,6 +1359,14 @@ fn badge_inner(
         galley,
         fg,
     );
+    if mode == BadgeMode::Clickable && resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(99),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
     match mode {
         BadgeMode::Static => {}
         BadgeMode::HoverHelp => {
@@ -1382,6 +1393,60 @@ pub fn hoverable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color3
 /// jump links and drill-down badges.
 pub fn clickable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
     badge_inner(ui, p, text, tint, BadgeMode::Clickable)
+}
+
+/// Shared tinted status/undo banner enforcing WCAG AA text contrast across all 18 themes.
+#[allow(clippy::too_many_arguments)]
+pub fn tinted_action_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    tone: Color32,
+    corner_radius: CornerRadius,
+    inner_margin: Margin,
+    message: &str,
+    bold_msg: bool,
+    has_actions: bool,
+    mut add_actions: impl FnMut(&mut Ui, bool),
+) {
+    let fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
+    let msg_col = Palette::ensure_text_aa(tone, fill, p.fg);
+    Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
+        .corner_radius(corner_radius)
+        .inner_margin(inner_margin)
+        .show(ui, |ui| {
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            let mut text = RichText::new(message).size(12.5).color(msg_col);
+            if bold_msg {
+                text = text.strong();
+            }
+            if has_actions && inner_w >= 340.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    add_actions(ui, true);
+                    ui.add_space(8.0);
+                    let text_w = ui.available_width().max(110.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.set_max_width(text_w);
+                            ui.add(egui::Label::new(text).wrap());
+                        },
+                    );
+                });
+            } else if has_actions {
+                ui.add(egui::Label::new(text).wrap());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    add_actions(ui, false);
+                });
+            } else {
+                ui.add(egui::Label::new(text).wrap());
+            }
+        });
 }
 
 /// Interactive pill chip with a leading vector icon and trailing chevron, clamped cleanly

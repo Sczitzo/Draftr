@@ -383,7 +383,7 @@ fn render_transforms_undo_banner(
         return;
     };
     let msg = format!("Deleted custom recipe “{}”", recipe.name);
-    render_tinted_action_banner(
+    widgets::tinted_action_banner(
         ui,
         p,
         p.amber,
@@ -392,13 +392,22 @@ fn render_transforms_undo_banner(
         &msg,
         false,
         true,
-        |ui| {
+        |ui, rtl| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
-                actions.push(UiAction::TransformUndoDelete);
-            }
-            if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
-                actions.push(UiAction::TransformDismissUndo);
+            if rtl {
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    actions.push(UiAction::TransformDismissUndo);
+                }
+                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                    actions.push(UiAction::TransformUndoDelete);
+                }
+            } else {
+                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                    actions.push(UiAction::TransformUndoDelete);
+                }
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    actions.push(UiAction::TransformDismissUndo);
+                }
             }
         },
     );
@@ -641,60 +650,6 @@ pub(crate) fn truncate_snippet_preview(text: &str) -> String {
     format!("{}...", clipped.trim_end())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_tinted_action_banner(
-    ui: &mut Ui,
-    p: &Palette,
-    tone: Color32,
-    corner_radius: CornerRadius,
-    inner_margin: Margin,
-    message: &str,
-    bold_msg: bool,
-    has_actions: bool,
-    mut add_actions: impl FnMut(&mut Ui),
-) {
-    let fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
-    let msg_col = Palette::ensure_text_aa(tone, fill, p.fg);
-    Frame::default()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
-        .corner_radius(corner_radius)
-        .inner_margin(inner_margin)
-        .show(ui, |ui| {
-            let inner_w = ui.available_width();
-            ui.set_width(inner_w);
-            let mut text = RichText::new(message).size(12.5).color(msg_col);
-            if bold_msg {
-                text = text.strong();
-            }
-            if has_actions && inner_w >= 360.0 {
-                ui.horizontal(|ui| {
-                    let actions_w = 148.0_f32;
-                    let text_w = (inner_w - actions_w - 8.0).max(110.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(text_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(text_w);
-                            ui.set_max_width(text_w);
-                            ui.add(Label::new(text).wrap());
-                        },
-                    );
-                    ui.add_space(8.0);
-                    add_actions(ui);
-                });
-            } else if has_actions {
-                ui.add(Label::new(text).wrap());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    add_actions(ui);
-                });
-            } else {
-                ui.add(Label::new(text).wrap());
-            }
-        });
-}
-
 fn render_dictionary_undo_banner(
     ui: &mut Ui,
     p: &Palette,
@@ -719,7 +674,7 @@ fn render_dictionary_undo_banner(
             format!("Dismissed suggestion “{}” → “{}”", s.wrong, s.right)
         }
     };
-    render_tinted_action_banner(
+    widgets::tinted_action_banner(
         ui,
         p,
         p.amber,
@@ -728,13 +683,22 @@ fn render_dictionary_undo_banner(
         &msg,
         false,
         true,
-        |ui| {
+        |ui, rtl| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
-                actions.push(UiAction::DictionaryUndoDelete);
-            }
-            if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
-                actions.push(UiAction::DictionaryDismissUndo);
+            if rtl {
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    actions.push(UiAction::DictionaryDismissUndo);
+                }
+                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                    actions.push(UiAction::DictionaryUndoDelete);
+                }
+            } else {
+                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                    actions.push(UiAction::DictionaryUndoDelete);
+                }
+                if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                    actions.push(UiAction::DictionaryDismissUndo);
+                }
             }
         },
     );
