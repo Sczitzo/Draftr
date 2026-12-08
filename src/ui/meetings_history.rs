@@ -1215,9 +1215,9 @@ fn render_meeting_note_card(
                 );
             });
             if save_notes {
-                actions.push(UiAction::MeetingSetFolder {
+                actions.push(UiAction::MeetingSetMyNotes {
                     note_id,
-                    folder_id: state.notes[idx].folder_id.clone(),
+                    my_notes: state.notes[idx].my_notes.clone(),
                 });
             }
         }

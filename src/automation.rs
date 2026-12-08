@@ -1132,7 +1132,12 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
 
             let mut store = load_tasks_in(&ctx.data_dir);
             let mut scratch = load_scratchpad_in(&ctx.data_dir);
-            let mut meetings = load_meetings_in(&ctx.data_dir);
+            let mut meetings = if normalized_key.starts_with("meeting:") {
+                meeting::load_meetings_from_strict(&ctx.data_dir.join("meetings.json"))
+                    .map_err(ToolError::Execution)?
+            } else {
+                load_meetings_in(&ctx.data_dir)
+            };
 
             let new_done = tasks::toggle_task_by_key(
                 &normalized_key,

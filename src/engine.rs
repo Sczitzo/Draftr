@@ -929,6 +929,243 @@ impl Core {
             .filter(|id| !id.is_empty());
     }
 
+    fn save_meeting_notes_for_mode(&self, notes: &[crate::meeting::MeetingNote]) -> std::io::Result<()> {
+        if self.preview {
+            Ok(())
+        } else {
+            crate::meeting::save_meetings(notes)
+        }
+    }
+
+    pub fn update_meeting_title(&self, note_id: u64, title: String) -> Result<bool, String> {
+        let clean: String = title.trim().chars().take(160).collect();
+        if clean.is_empty() {
+            return Err("Meeting title cannot be empty.".into());
+        }
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                    return false;
+                };
+                if note.title == clean {
+                    return false;
+                }
+                note.title = clean.clone();
+                true
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(changed)
+    }
+
+    pub fn update_meeting_metadata(
+        &self,
+        note_id: u64,
+        folder_id: Option<Option<String>>,
+        my_notes: Option<String>,
+        template_id: Option<Option<String>>,
+    ) -> Result<bool, String> {
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                    return false;
+                };
+                let mut mutated = false;
+                if let Some(ref fid) = folder_id {
+                    if &note.folder_id != fid {
+                        note.folder_id = fid.clone();
+                        mutated = true;
+                    }
+                }
+                if let Some(ref txt) = my_notes {
+                    if &note.my_notes != txt {
+                        note.my_notes = txt.clone();
+                        mutated = true;
+                    }
+                }
+                if let Some(ref tid) = template_id {
+                    let norm = tid
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    if note.template_id != norm {
+                        note.template_id = norm;
+                        mutated = true;
+                    }
+                }
+                mutated
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(changed)
+    }
+
+    pub fn toggle_meeting_action_item(&self, note_id: u64, item_idx: usize) -> Result<bool, String> {
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                    return false;
+                };
+                if item_idx >= note.action_items.len() {
+                    return false;
+                }
+                let _ = note.toggle_action_item(item_idx);
+                true
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(changed)
+    }
+
+    pub fn set_meeting_action_item_done(
+        &self,
+        note_id: u64,
+        item_idx: usize,
+        done: bool,
+    ) -> Result<bool, String> {
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                    return false;
+                };
+                note.set_action_item_completed(item_idx, done)
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(changed)
+    }
+
+    pub fn rename_meeting_speaker(
+        &self,
+        note_id: u64,
+        default_label: String,
+        display_name: String,
+    ) -> Result<bool, String> {
+        let clean = display_name.trim().to_owned();
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                    return false;
+                };
+                if clean.is_empty() {
+                    note.speaker_names.remove(&default_label).is_some()
+                } else if note.speaker_names.get(&default_label).map(String::as_str)
+                    == Some(clean.as_str())
+                {
+                    false
+                } else {
+                    note.speaker_names.insert(default_label.clone(), clean.clone());
+                    true
+                }
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(changed)
+    }
+
+    pub fn clear_deleted_folder_from_meetings(&self, folder_id: &str) -> Result<usize, String> {
+        let mut count = 0usize;
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                count = 0;
+                for note in notes.iter_mut() {
+                    if note.folder_id.as_deref() == Some(folder_id) {
+                        note.folder_id = None;
+                        count += 1;
+                    }
+                }
+                count > 0
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(count)
+    }
+
+    pub fn delete_meeting_returning_note(
+        &self,
+        note_id: u64,
+    ) -> Result<Option<crate::meeting::MeetingNote>, String> {
+        let mut removed: Option<crate::meeting::MeetingNote> = None;
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                removed = None;
+                if let Some(pos) = notes.iter().position(|n| n.id == note_id) {
+                    removed = Some(notes.remove(pos));
+                    true
+                } else {
+                    false
+                }
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+            Ok(removed)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn restore_meeting_note(&self, note: crate::meeting::MeetingNote) -> Result<(), String> {
+        let changed = persist_meeting_notes_unconditional(
+            self,
+            |notes| {
+                if notes.iter().any(|n| n.id == note.id) {
+                    return false;
+                }
+                notes.push(note.clone());
+                notes.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+                true
+            },
+            |candidate| self.save_meeting_notes_for_mode(candidate),
+        )?;
+        if changed {
+            self.repaint();
+        }
+        Ok(())
+    }
+
+    pub fn reload_meetings_from_disk(
+        &self,
+        data_dir: &std::path::Path,
+    ) -> Result<Vec<crate::meeting::MeetingNote>, String> {
+        let _io = self.meetings_io.lock().unwrap();
+        let loaded = crate::meeting::load_meetings_from_strict(&data_dir.join("meetings.json"))?;
+        {
+            let mut m = self.meeting.lock().unwrap();
+            m.notes = loaded.clone();
+            m.notes_ver = m.notes_ver.wrapping_add(1);
+        }
+        self.repaint();
+        Ok(loaded)
+    }
+
     pub fn sync_meeting_note_meta(
         &self,
         note_id: u64,
@@ -937,11 +1174,22 @@ impl Core {
     ) {
         let mut m = self.meeting.lock().unwrap();
         if let Some(note) = m.notes.iter_mut().find(|n| n.id == note_id) {
+            let mut changed = false;
             if let Some(tid) = template_id {
-                note.template_id = (!tid.trim().is_empty()).then_some(tid);
+                let norm = (!tid.trim().is_empty()).then_some(tid);
+                if note.template_id != norm {
+                    note.template_id = norm;
+                    changed = true;
+                }
             }
             if let Some(notes) = my_notes {
-                note.my_notes = notes;
+                if note.my_notes != notes {
+                    note.my_notes = notes;
+                    changed = true;
+                }
+            }
+            if changed {
+                m.notes_ver = m.notes_ver.wrapping_add(1);
             }
         }
     }
@@ -4659,10 +4907,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     if m.active || m.transcribing {
                         Err("A meeting recording or summarization is already in progress.".to_owned())
                     } else if let Some(note) = m.notes.iter().find(|n| n.id == id) {
-                        if note.transcript.trim().is_empty() {
+                        let transcript = note.effective_transcript();
+                        if transcript.trim().is_empty() {
                             Err("Meeting transcript is empty.".to_owned())
                         } else {
-                            let transcript = note.transcript.clone();
                             let orig_ts = note.ts.clone();
                             let template_id = note.template_id.clone();
                             let my_notes = note.my_notes.clone();
@@ -4718,6 +4966,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             note.title = format!("Meeting — {orig_ts}");
                                         }
                                         note.summary = sum.clone();
+                                        note.completed_action_items =
+                                            crate::meeting::reconcile_completed_action_items(
+                                                &note.action_items,
+                                                &note.completed_action_items,
+                                                &items,
+                                            );
                                         note.action_items = items.clone();
                                         true
                                     },
@@ -9601,6 +9855,59 @@ mod tests {
         assert_eq!(m.notes[0].segments[0].speaker_id, Some(2));
         assert!(m.notes[0].transcript.contains("Speaker 2: First speaker."));
         assert_eq!(m.notes_ver, 2);
+    }
+
+    #[test]
+    fn core_meeting_mutations_sync_single_source_of_truth_and_undo_restore() {
+        let (core, _) = Core::new(Settings::default(), true);
+        let mut n1 = sample_note(101, "Alpha Sync");
+        n1.action_items = vec!["Ship v1".into(), "Write docs".into()];
+        n1.folder_id = Some("folder-eng".into());
+        let n2 = sample_note(102, "Beta Sync");
+        {
+            let mut m = core.meeting.lock().unwrap();
+            m.notes = vec![n2, n1];
+            m.notes_ver = 1;
+        }
+
+        assert!(core.update_meeting_title(101, "  Renamed Alpha  ".into()).unwrap());
+        assert!(core
+            .update_meeting_metadata(
+                101,
+                Some(Some("folder-eng".into())),
+                Some("My private takeaways".into()),
+                Some(Some("one-on-one".into())),
+            )
+            .unwrap());
+        assert!(core.toggle_meeting_action_item(101, 0).unwrap());
+        assert!(core
+            .rename_meeting_speaker(101, "Speaker 1".into(), "Alice".into())
+            .unwrap());
+
+        let snap = core.meeting_typed_snapshot(Some(0));
+        let notes = snap.notes.expect("notes_ver bumped");
+        let updated = notes.iter().find(|n| n.id == 101).unwrap();
+        assert_eq!(updated.title, "Renamed Alpha");
+        assert_eq!(updated.my_notes, "My private takeaways");
+        assert_eq!(updated.template_id.as_deref(), Some("one-on-one"));
+        assert!(updated.is_action_item_completed(0));
+        assert_eq!(updated.speaker_names.get("Speaker 1").map(String::as_str), Some("Alice"));
+
+        // Clearing deleted folder updates Core.meeting.notes
+        let cleared = core.clear_deleted_folder_from_meetings("folder-eng").unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            core.meeting.lock().unwrap().notes.iter().find(|n| n.id == 101).unwrap().folder_id,
+            None
+        );
+
+        // Delete returning note + 1-step Undo restore preserves full note and order
+        let deleted = core.delete_meeting_returning_note(101).unwrap().expect("deleted note");
+        assert_eq!(deleted.id, 101);
+        assert_eq!(core.meeting.lock().unwrap().notes.len(), 1);
+        core.restore_meeting_note(deleted).unwrap();
+        let ids: Vec<u64> = core.meeting.lock().unwrap().notes.iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![102, 101]);
     }
 
     #[test]

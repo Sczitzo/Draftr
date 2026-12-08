@@ -3384,7 +3384,10 @@ impl DraftrApp {
             self.voice_profile_cache = voice_profile::load_cache();
             self.meeting_templates = meeting_qa::all_templates();
             self.meeting_skills = meeting_qa::all_skills();
-            self.meeting_ui.notes = crate::meeting::load_meetings();
+            match self.core.reload_meetings_from_disk(&storage::data_dir()) {
+                Ok(_) => self.sync_meetings_ui(),
+                Err(e) => self.push_storage_warning(format!("Could not reload meetings: {e}")),
+            }
             self.history = storage::load_history();
             self.invalidate_history_cache();
             self.refresh_unified_tasks();
@@ -4727,11 +4730,80 @@ impl DraftrApp {
                 UiAction::MeetingDelete(id) => {
                     if let Ok(num) = id.parse::<u64>() {
                         if self.preview() {
-                            self.meeting_ui.notes.retain(|n| n.id != num);
+                            if let Some(pos) = self.meeting_ui.notes.iter().position(|n| n.id == num) {
+                                let removed = self.meeting_ui.notes.remove(pos);
+                                self.meeting_ui.last_deleted_note = Some(removed);
+                                self.insights_dirty = true;
+                                self.refresh_unified_tasks();
+                            }
+                        } else {
+                            match self.core.delete_meeting_returning_note(num) {
+                                Ok(Some(removed)) => {
+                                    self.meeting_ui.last_deleted_note = Some(removed);
+                                    self.sync_meetings_ui();
+                                    self.refresh_unified_tasks();
+                                    self.toast("Deleted meeting note (Undo available)");
+                                }
+                                Ok(None) => {}
+                                Err(e) => self.push_storage_warning(format!("Could not delete meeting note: {e}")),
+                            }
+                        }
+                    }
+                }
+                UiAction::MeetingUndoDelete => {
+                    if let Some(note) = self.meeting_ui.last_deleted_note.take() {
+                        let restored_id = note.id;
+                        if self.preview() {
+                            if !self.meeting_ui.notes.iter().any(|n| n.id == restored_id) {
+                                self.meeting_ui.notes.push(note);
+                                self.meeting_ui
+                                    .notes
+                                    .sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+                            }
+                            self.meeting_ui.selected_meeting_id = Some(restored_id);
                             self.insights_dirty = true;
-                        } else if self.core.delete_meeting(num) {
-                            self.sync_meetings_ui();
-                            self.toast("Deleted meeting note");
+                            self.refresh_unified_tasks();
+                            self.toast("Restored meeting note");
+                        } else {
+                            match self.core.restore_meeting_note(note.clone()) {
+                                Ok(()) => {
+                                    self.sync_meetings_ui();
+                                    self.meeting_ui.selected_meeting_id = Some(restored_id);
+                                    self.refresh_unified_tasks();
+                                    self.toast("Restored meeting note");
+                                }
+                                Err(e) => {
+                                    self.meeting_ui.last_deleted_note = Some(note);
+                                    self.push_storage_warning(format!("Could not restore meeting note: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::MeetingRenameTitle { note_id, title } => {
+                    let clean: String = title.trim().chars().take(160).collect();
+                    if !clean.is_empty() {
+                        if self.preview() {
+                            if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                                note.title = clean;
+                            }
+                        } else {
+                            match self.core.update_meeting_title(note_id, clean) {
+                                Ok(_) => self.sync_meetings_ui(),
+                                Err(e) => self.push_storage_warning(format!("Could not rename meeting: {e}")),
+                            }
+                        }
+                    }
+                }
+                UiAction::MeetingSetMyNotes { note_id, my_notes } => {
+                    if self.preview() {
+                        if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                            note.my_notes = my_notes;
+                        }
+                    } else {
+                        match self.core.update_meeting_metadata(note_id, None, Some(my_notes), None) {
+                            Ok(_) => self.sync_meetings_ui(),
+                            Err(e) => self.push_storage_warning(format!("Could not save meeting notes: {e}")),
                         }
                     }
                 }
@@ -5839,12 +5911,14 @@ impl DraftrApp {
 
                 // Meetings Upgrades
                 UiAction::MeetingSetFolder { note_id, folder_id } => {
-                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
-                        note.folder_id = folder_id;
-                        if !self.preview() {
-                            if let Err(e) = crate::meeting::save_meetings(&self.meeting_ui.notes) {
-                                self.push_storage_warning(format!("Could not save meeting folder: {e}"));
-                            }
+                    if self.preview() {
+                        if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                            note.folder_id = folder_id;
+                        }
+                    } else {
+                        match self.core.update_meeting_metadata(note_id, Some(folder_id), None, None) {
+                            Ok(_) => self.sync_meetings_ui(),
+                            Err(e) => self.push_storage_warning(format!("Could not save meeting folder: {e}")),
                         }
                     }
                 }
@@ -5852,14 +5926,19 @@ impl DraftrApp {
                     note_id,
                     template_id,
                 } => {
-                    self.core
-                        .sync_meeting_note_meta(note_id, Some(template_id.clone()), None);
-                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
-                        note.template_id = Some(template_id);
-                        if !self.preview() {
-                            if let Err(e) = crate::meeting::save_meetings(&self.meeting_ui.notes) {
-                                self.push_storage_warning(format!("Could not save meeting template: {e}"));
-                            }
+                    if self.preview() {
+                        if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                            note.template_id = Some(template_id);
+                        }
+                    } else {
+                        match self.core.update_meeting_metadata(
+                            note_id,
+                            None,
+                            None,
+                            Some(Some(template_id)),
+                        ) {
+                            Ok(_) => self.sync_meetings_ui(),
+                            Err(e) => self.push_storage_warning(format!("Could not save meeting template: {e}")),
                         }
                     }
                 }
@@ -5867,12 +5946,19 @@ impl DraftrApp {
                     note_id,
                     item_index,
                 } => {
-                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
-                        let _ = note.toggle_action_item(item_index);
-                        if !self.preview() {
-                            let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                    if self.preview() {
+                        if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                            let _ = note.toggle_action_item(item_index);
+                            self.refresh_unified_tasks();
                         }
-                        self.refresh_unified_tasks();
+                    } else {
+                        match self.core.toggle_meeting_action_item(note_id, item_index) {
+                            Ok(_) => {
+                                self.sync_meetings_ui();
+                                self.refresh_unified_tasks();
+                            }
+                            Err(e) => self.push_storage_warning(format!("Could not update action item: {e}")),
+                        }
                     }
                 }
                 UiAction::MeetingRenameSpeaker {
@@ -5880,15 +5966,19 @@ impl DraftrApp {
                     default_label,
                     display_name,
                 } => {
-                    if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
-                        let clean = display_name.trim().to_owned();
-                        if clean.is_empty() {
-                            note.speaker_names.remove(&default_label);
-                        } else {
-                            note.speaker_names.insert(default_label, clean);
+                    if self.preview() {
+                        if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                            let clean = display_name.trim().to_owned();
+                            if clean.is_empty() {
+                                note.speaker_names.remove(&default_label);
+                            } else {
+                                note.speaker_names.insert(default_label, clean);
+                            }
                         }
-                        if !self.preview() {
-                            let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                    } else {
+                        match self.core.rename_meeting_speaker(note_id, default_label, display_name) {
+                            Ok(_) => self.sync_meetings_ui(),
+                            Err(e) => self.push_storage_warning(format!("Could not rename speaker: {e}")),
                         }
                     }
                     self.meeting_ui.renaming_speaker = None;
@@ -5956,57 +6046,59 @@ impl DraftrApp {
                     sections,
                     instructions,
                 } => {
-                    let clean_name = name.trim().to_owned();
-                    if !clean_name.is_empty() {
-                        let mut custom = if self.preview() {
-                            Vec::new()
-                        } else {
-                            meeting_qa::load_custom_templates()
-                        };
-                        let id = format!(
-                            "custom-{}",
-                            clean_name
-                                .to_ascii_lowercase()
-                                .chars()
-                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                                .collect::<String>()
-                                .trim_matches('-')
-                        );
-                        custom.push(MeetingTemplate {
-                            id: if id == "custom-" {
-                                format!("custom-{}", storage::now_stamp().1)
-                            } else {
-                                id
-                            },
-                            name: clean_name,
-                            description: "Custom summary template".into(),
-                            sections,
-                            instructions: instructions.trim().to_owned(),
-                            builtin: false,
-                        });
-                        if !self.preview() {
-                            let _ = meeting_qa::save_custom_templates(&custom);
-                            self.meeting_templates = meeting_qa::all_templates();
-                        } else {
-                            let mut all = meeting_qa::builtin_templates();
-                            all.extend(custom);
-                            self.meeting_templates = all;
+                    if self.preview() {
+                        let clean_name = name.trim().to_owned();
+                        if !clean_name.is_empty() {
+                            self.meeting_templates.push(MeetingTemplate {
+                                id: format!("custom-{}", storage::now_stamp().1),
+                                name: clean_name,
+                                description: "Custom summary template".into(),
+                                sections,
+                                instructions: instructions.trim().to_owned(),
+                                builtin: false,
+                            });
+                            self.meeting_ui.custom_template_open = false;
+                            self.meeting_ui.custom_template_name.clear();
+                            self.meeting_ui.custom_template_sections.clear();
+                            self.meeting_ui.custom_template_instructions.clear();
+                            self.toast("Saved custom meeting template");
                         }
-                        self.meeting_ui.custom_template_open = false;
-                        self.meeting_ui.custom_template_name.clear();
-                        self.meeting_ui.custom_template_sections.clear();
-                        self.meeting_ui.custom_template_instructions.clear();
-                        self.toast("Saved custom meeting template");
+                    } else {
+                        match meeting_qa::add_custom_template(&name, sections, &instructions) {
+                            Ok(created) => {
+                                self.meeting_templates = meeting_qa::all_templates();
+                                self.meeting_ui.selected_template_id = created.id;
+                                self.meeting_ui.custom_template_open = false;
+                                self.meeting_ui.custom_template_name.clear();
+                                self.meeting_ui.custom_template_sections.clear();
+                                self.meeting_ui.custom_template_instructions.clear();
+                                self.toast("Saved custom meeting template");
+                            }
+                            Err(e) => {
+                                self.push_storage_warning(format!("Could not save custom template: {e}"));
+                            }
+                        }
                     }
                 }
                 UiAction::MeetingDeleteCustomTemplate(id) => {
                     if !self.preview() {
-                        let mut custom = meeting_qa::load_custom_templates();
-                        custom.retain(|t| t.id != id);
-                        let _ = meeting_qa::save_custom_templates(&custom);
-                        self.meeting_templates = meeting_qa::all_templates();
+                        match meeting_qa::delete_custom_template(&id) {
+                            Ok(_) => {
+                                self.meeting_templates = meeting_qa::all_templates();
+                                if self.meeting_ui.selected_template_id == id {
+                                    self.meeting_ui.selected_template_id = "general-sync".to_owned();
+                                }
+                                self.toast("Deleted custom meeting template");
+                            }
+                            Err(e) => {
+                                self.push_storage_warning(format!("Could not delete custom template: {e}"));
+                            }
+                        }
                     } else {
                         self.meeting_templates.retain(|t| t.id != id || t.builtin);
+                        if self.meeting_ui.selected_template_id == id {
+                            self.meeting_ui.selected_template_id = "general-sync".to_owned();
+                        }
                     }
                 }
 
@@ -6052,18 +6144,20 @@ impl DraftrApp {
                         if self.meeting_ui.selected_folder_id.as_deref() == Some(id.as_str()) {
                             self.meeting_ui.selected_folder_id = None;
                         }
-                        let mut meetings_changed = false;
-                        for note in &mut self.meeting_ui.notes {
-                            if note.folder_id.as_deref() == Some(id.as_str()) {
-                                note.folder_id = None;
-                                meetings_changed = true;
+                        if self.preview() {
+                            for note in &mut self.meeting_ui.notes {
+                                if note.folder_id.as_deref() == Some(id.as_str()) {
+                                    note.folder_id = None;
+                                }
                             }
-                        }
-                        if !self.preview() {
+                        } else {
                             let _ = scratchpad::save_folders(&self.folders);
                             let _ = scratchpad::save_scratchpad(&self.scratchpad);
-                            if meetings_changed {
-                                let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                            match self.core.clear_deleted_folder_from_meetings(&id) {
+                                Ok(_) => self.sync_meetings_ui(),
+                                Err(e) => self.push_storage_warning(format!(
+                                    "Could not clear deleted folder from meetings: {e}"
+                                )),
                             }
                         }
                     }
@@ -6181,23 +6275,33 @@ impl DraftrApp {
                 }
                 UiAction::TaskToggle(key) => {
                     let now_unix = storage::now_unix();
-                    if tasks::toggle_task_by_key(
+                    if let Some(new_done) = tasks::toggle_task_by_key(
                         &key,
                         &mut self.tasks_store,
                         &mut self.scratchpad,
                         &mut self.meeting_ui.notes,
                         now_unix,
-                    )
-                    .is_some()
-                    {
+                    ) {
                         if !self.preview() {
                             if key.starts_with("manual:") {
                                 let _ = tasks::save_tasks(&self.tasks_store);
                             } else if key.starts_with("scratch:") {
                                 let _ = scratchpad::save_scratchpad(&self.scratchpad);
                                 self.sync_selected_scratchpad_editor();
-                            } else if key.starts_with("meeting:") {
-                                let _ = crate::meeting::save_meetings(&self.meeting_ui.notes);
+                            } else if let Some(rest) = key.strip_prefix("meeting:") {
+                                let mut parts = rest.split(':');
+                                if let (Some(mid), Some(idx)) = (
+                                    parts.next().and_then(|s| s.parse::<u64>().ok()),
+                                    parts.next().and_then(|s| s.parse::<usize>().ok()),
+                                ) {
+                                    match self.core.set_meeting_action_item_done(mid, idx, new_done) {
+                                        Ok(_) => self.sync_meetings_ui(),
+                                        Err(e) => self.push_storage_warning(format!(
+                                            "Could not save meeting task toggle: {e}"
+                                        )),
+                                    }
+                                    let _ = tasks::save_tasks(&self.tasks_store);
+                                }
                             }
                         }
                         self.refresh_unified_tasks();

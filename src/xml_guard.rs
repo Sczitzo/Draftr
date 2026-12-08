@@ -34,6 +34,9 @@ const BOUNDARY_TAG_LIST: &[&str] = &[
     "selected_text",
     "voice_command",
     "user_text",
+    "meeting_context",
+    "skill_instructions",
+    "user_question",
 ];
 
 fn neutralize_with_regex(re: &Regex, content: &str) -> String {

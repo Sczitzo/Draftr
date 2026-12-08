@@ -568,6 +568,7 @@ pub struct MeetingUiState {
     pub ask_input: String,
     pub skill_output: Option<(String, String)>,
     pub skill_running: bool,
+    pub last_deleted_note: Option<MeetingNote>,
     pub jump_to_timestamp_secs: Option<u64>,
     pub custom_template_open: bool,
     pub custom_template_name: String,
@@ -1129,6 +1130,15 @@ pub enum UiAction {
     MeetingStopAndSummarize,
     MeetingCancel,
     MeetingDelete(String),
+    MeetingUndoDelete,
+    MeetingRenameTitle {
+        note_id: u64,
+        title: String,
+    },
+    MeetingSetMyNotes {
+        note_id: u64,
+        my_notes: String,
+    },
     MeetingResummarize(u64),
     MeetingCycleTurnSpeaker {
         note_id: u64,

@@ -85,7 +85,6 @@ impl TranscriptTurn {
 
     /// Resolve display label against custom `MeetingNote::speaker_names` overrides
     /// (for example `"Speaker 1" -> "Alex"`), falling back to `display_label()`.
-    #[allow(dead_code)]
     pub fn display_label_with_names(&self, speaker_names: &HashMap<String, String>) -> String {
         let base = self.display_label();
         speaker_names
@@ -163,14 +162,12 @@ pub struct MeetingNote {
 
 impl MeetingNote {
     /// Ensure `completed_action_items` has the exact same length as `action_items`.
-    #[allow(dead_code)]
     pub fn sync_completed_action_items(&mut self) {
         self.completed_action_items
             .resize(self.action_items.len(), false);
     }
 
     /// Return whether `action_items[idx]` is marked completed.
-    #[allow(dead_code)]
     pub fn is_action_item_completed(&self, idx: usize) -> bool {
         idx < self.action_items.len()
             && self.completed_action_items.get(idx).copied().unwrap_or(false)
@@ -179,7 +176,6 @@ impl MeetingNote {
     /// Toggle completion state of `action_items[idx]`, syncing `completed_action_items`
     /// to `action_items.len()`. Returns the new completion state (`false` if unchecked or
     /// if `idx` is out of bounds).
-    #[allow(dead_code)]
     pub fn toggle_action_item(&mut self, idx: usize) -> bool {
         if idx >= self.action_items.len() {
             return false;
@@ -191,7 +187,6 @@ impl MeetingNote {
     }
 
     /// Explicitly set completion state of `action_items[idx]`. Returns `false` if `idx` is out of bounds.
-    #[allow(dead_code)]
     pub fn set_action_item_completed(&mut self, idx: usize, done: bool) -> bool {
         if idx >= self.action_items.len() {
             return false;
@@ -203,7 +198,6 @@ impl MeetingNote {
 
     /// Resolve a default speaker label (e.g. `"Speaker 1"`, `"System"`, `"You"`)
     /// through `speaker_names`, returning the custom display name if non-empty.
-    #[allow(dead_code)]
     pub fn resolve_speaker_name(&self, default_label: &str) -> String {
         self.speaker_names
             .get(default_label)
@@ -212,6 +206,44 @@ impl MeetingNote {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| default_label.to_owned())
     }
+
+    /// Return the human-readable transcript with custom `speaker_names` applied whenever
+    /// structured segments exist, falling back to the raw `transcript` string for legacy notes.
+    pub fn effective_transcript(&self) -> String {
+        if !self.segments.is_empty() {
+            let rendered = format_segments_transcript_with_names(&self.segments, &self.speaker_names);
+            if !rendered.trim().is_empty() {
+                return rendered;
+            }
+        }
+        self.transcript.clone()
+    }
+}
+
+/// Reconcile `completed_action_items` when `action_items` is replaced (e.g. during re-summarization):
+/// preserves `true` for items matching a previously completed item (case-insensitively, trimmed),
+/// and initializes all new or changed items to `false`.
+pub fn reconcile_completed_action_items(
+    old_items: &[String],
+    old_completed: &[bool],
+    new_items: &[String],
+) -> Vec<bool> {
+    let mut completed_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (idx, item) in old_items.iter().enumerate() {
+        if old_completed.get(idx).copied().unwrap_or(false) {
+            let key = item.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                completed_set.insert(key);
+            }
+        }
+    }
+    new_items
+        .iter()
+        .map(|item| {
+            let key = item.trim().to_ascii_lowercase();
+            !key.is_empty() && completed_set.contains(&key)
+        })
+        .collect()
 }
 
 /// Crash-recovery draft persisted incrementally to `meeting-draft.json` in `data_dir()`.
@@ -271,18 +303,33 @@ pub fn load_meetings() -> Vec<MeetingNote> {
 }
 
 /// Save meeting notes atomically to `%APPDATA%\Draftr\meetings.json`, capped at `MAX_MEETINGS` (500) notes.
-/// Notes are stored in caller order (newest first recommended); entries beyond `MAX_MEETINGS` are dropped.
+/// Serialized cross-process via `DataWriteLock` so external CLI/MCP writers never race GUI saves.
 pub fn save_meetings(notes: &[MeetingNote]) -> std::io::Result<()> {
+    let _lock = storage::DataWriteLock::acquire()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
     save_meetings_to(&storage::data_dir().join("meetings.json"), notes)
 }
 
+/// Strictly load meeting notes from `path`: returns `Ok(Vec::new())` if the file does not exist,
+/// and returns `Err` on unreadable or corrupt JSON so write paths never clobber damaged files.
+pub fn load_meetings_from_strict(path: &Path) -> Result<Vec<MeetingNote>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut notes: Vec<MeetingNote> = serde_json::from_str(&raw)
+                .map_err(|e| format!("meetings.json is invalid JSON: {e}"))?;
+            notes.truncate(MAX_MEETINGS);
+            Ok(notes)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("Could not read meetings.json: {err}")),
+    }
+}
+
 pub(crate) fn load_meetings_from(path: &Path) -> Vec<MeetingNote> {
-    let mut notes: Vec<MeetingNote> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    notes.truncate(MAX_MEETINGS);
-    notes
+    load_meetings_from_strict(path).unwrap_or_default()
 }
 
 pub(crate) fn save_meetings_to(path: &Path, notes: &[MeetingNote]) -> std::io::Result<()> {
@@ -537,7 +584,6 @@ pub fn format_segments_transcript(segments: &[TranscriptSegment]) -> String {
 }
 
 /// Render speaker-labeled segments using custom `speaker_names` display overrides when set.
-#[allow(dead_code)]
 pub fn format_segments_transcript_with_names(
     segments: &[TranscriptSegment],
     speaker_names: &HashMap<String, String>,
@@ -2233,5 +2279,74 @@ mod tests {
         assert_eq!(prompt.matches("</my_notes>").count(), 0);
         assert!(prompt.contains("[/transcript]"));
         assert!(prompt.contains("[my_notes]"));
+    }
+
+    #[test]
+    fn strict_load_errors_on_corrupt_json_and_allows_missing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-meeting-strict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meetings.json");
+
+        assert!(load_meetings_from_strict(&path).unwrap().is_empty());
+
+        std::fs::write(&path, "{ not valid json").unwrap();
+        let err = load_meetings_from_strict(&path).unwrap_err();
+        assert!(!err.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_transcript_applies_speaker_names_and_falls_back() {
+        let mut note = MeetingNote {
+            transcript: "Microphone: Hello\nSystem audio: Hi there".into(),
+            segments: vec![
+                TranscriptSegment {
+                    speaker: Speaker::Microphone,
+                    speaker_id: None,
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: "Hello".into(),
+                },
+                TranscriptSegment {
+                    speaker: Speaker::SystemAudio,
+                    speaker_id: Some(1),
+                    start_ms: 1200,
+                    end_ms: 2500,
+                    text: "Hi there".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        note.speaker_names.insert("Speaker 1".into(), "Alice".into());
+        let rendered = note.effective_transcript();
+        assert!(rendered.contains("Alice: Hi there"));
+        assert!(!rendered.contains("Speaker 1:"));
+
+        let legacy = MeetingNote {
+            transcript: "Legacy raw transcript".into(),
+            ..Default::default()
+        };
+        assert_eq!(legacy.effective_transcript(), "Legacy raw transcript");
+    }
+
+    #[test]
+    fn reconcile_completed_action_items_preserves_matching_and_resets_new() {
+        let old_items = vec![
+            "Send proposal to Alice".to_owned(),
+            "Book room".to_owned(),
+        ];
+        let old_done = vec![true, false];
+        let new_items = vec![
+            "Draft new deck".to_owned(),
+            "  send proposal to alice  ".to_owned(),
+            "Follow up Friday".to_owned(),
+        ];
+        let reconciled = reconcile_completed_action_items(&old_items, &old_done, &new_items);
+        assert_eq!(reconciled, vec![false, true, false]);
     }
 }
