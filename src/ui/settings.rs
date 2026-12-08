@@ -881,7 +881,10 @@ pub fn render_settings(
     let compact_chrome = is_compact_settings_chrome(view, avail_w);
 
     if compact_chrome {
-        render_compact_top_bar(ui, p, view, state, visible_sections, &query, actions);
+        let hdr = ui.vertical(|ui| {
+            render_compact_top_bar(ui, p, view, state, visible_sections, &query, actions);
+        });
+        view.tour_registry.track("settings.header", &hdr.response);
         ui.add_space(8.0);
         if state.compact_search_open || !query.is_empty() {
             let enter_submitted = widgets::search_box(
@@ -907,7 +910,7 @@ pub fn render_settings(
         let mut enter_submitted = false;
         let search_w = 248.0_f32;
         let left_w = (avail_w - search_w - 8.0).max(120.0);
-        ui.horizontal(|ui| {
+        let hdr = ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(vec2(left_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
                 widgets::page_title(ui, p, "Settings");
             });
@@ -923,6 +926,7 @@ pub fn render_settings(
                 );
             });
         });
+        view.tour_registry.track("settings.header", &hdr.response);
 
         if !query.is_empty() {
             ui.add_space(8.0);
@@ -1003,6 +1007,7 @@ pub(crate) fn writing_settings_visible(
             || !search_settings_entries(query_lower, dictation_only).is_empty())
 }
 
+#[cfg(test)]
 fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: bool) -> bool {
     let tokens = crate::ui::query_tokens(query_lower);
     if tokens.is_empty() {
@@ -6763,6 +6768,7 @@ fn render_appearance(
             },
         );
     });
+    view.tour_registry.track("settings.theme_deck", &theme_sc.response);
     maybe_highlight_search_target(ui, p, state, "appearance.theme", theme_sc.response.rect);
 
     ui.add_space(12.0);

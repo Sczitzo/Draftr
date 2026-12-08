@@ -9677,6 +9677,187 @@ impl DraftrApp {
                     bx += bw + 6.0;
                 }
             }
+            HighlightVisual::SettingsCompactHeaderAndSearch => {
+                // Top: slim Compact 48px bar with Settings title + Search + Menu buttons
+                let bar_r = Rect::from_min_size(inner.left_top(), vec2(inner.width(), 34.0));
+                painter.rect_filled(bar_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(
+                    bar_r,
+                    CornerRadius::same(7),
+                    Stroke::new(1.0_f32, p.line_soft()),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    pos2(bar_r.left() + 10.0, bar_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Settings · 48px",
+                    FontId::new(11.2, semibold.clone()),
+                    p.fg,
+                );
+                let search_pulse = (0.35..=0.80).contains(&anim_t);
+                let menu_r = Rect::from_min_size(pos2(bar_r.right() - 28.0, bar_r.center().y - 10.0), vec2(20.0, 20.0));
+                let search_r = Rect::from_min_size(pos2(menu_r.left() - 24.0, bar_r.center().y - 10.0), vec2(20.0, 20.0));
+                for (btn_r, ic, active) in [
+                    (search_r, ui::widgets::Icon::Search, search_pulse),
+                    (menu_r, ui::widgets::Icon::Menu, false),
+                ] {
+                    painter.rect_filled(btn_r, CornerRadius::same(5), if active { p.accent } else { p.surface });
+                    painter.rect_stroke(btn_r, CornerRadius::same(5), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                    ui::widgets::draw_icon(
+                        &painter,
+                        Rect::from_center_size(btn_r.center(), vec2(11.0, 11.0)),
+                        ic,
+                        if active { p.accent_fg } else { p.fg },
+                    );
+                }
+
+                // Bottom: 1-click search jump row
+                let jump_r = Rect::from_min_max(pos2(inner.left(), bar_r.bottom() + 10.0), inner.max);
+                painter.rect_filled(jump_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(
+                    jump_r,
+                    CornerRadius::same(7),
+                    Stroke::new(1.0_f32, if search_pulse { p.accent } else { p.line_soft() }),
+                    StrokeKind::Inside,
+                );
+                let (j_fg, j_fill, j_stroke) = ui::widgets::badge_colors(p, Some(p.accent), false);
+                let pill_lbl = "Jump: Voice & AI";
+                let j_font = FontId::new(10.0, semibold);
+                let jw = (ui.fonts(|f| f.layout_no_wrap(pill_lbl.into(), j_font.clone(), j_fg).size().x) + 14.0)
+                    .min(jump_r.width() * 0.56);
+                let pr = Rect::from_min_size(pos2(jump_r.right() - jw - 8.0, jump_r.center().y - 10.0), vec2(jw, 20.0));
+                painter.rect_filled(pr, CornerRadius::same(9), j_fill);
+                painter.rect_stroke(pr, CornerRadius::same(9), j_stroke, StrokeKind::Inside);
+                painter.text(pr.center(), Align2::CENTER_CENTER, pill_lbl, j_font, j_fg);
+
+                painter.text(
+                    pos2(jump_r.left() + 10.0, jump_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "vram",
+                    FontId::monospace(10.8),
+                    p.fg,
+                );
+            }
+            HighlightVisual::SettingsInPageDrillDowns => {
+                // Top: breadcrumb bar with back arrow
+                let bc_r = Rect::from_min_size(inner.left_top(), vec2(inner.width(), 32.0));
+                painter.rect_filled(bc_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(
+                    bc_r,
+                    CornerRadius::same(7),
+                    Stroke::new(1.0_f32, p.line_soft()),
+                    StrokeKind::Inside,
+                );
+                let back_r = Rect::from_min_size(pos2(bc_r.left() + 8.0, bc_r.center().y - 9.0), vec2(18.0, 18.0));
+                painter.rect_filled(back_r, CornerRadius::same(4), p.surface);
+                ui::widgets::draw_icon(
+                    &painter,
+                    Rect::from_center_size(back_r.center(), vec2(10.0, 10.0)),
+                    ui::widgets::Icon::ArrowLeft,
+                    p.fg,
+                );
+                painter.text(
+                    pos2(back_r.right() + 8.0, bc_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Voice & AI / AI models",
+                    FontId::new(11.0, semibold.clone()),
+                    p.fg,
+                );
+
+                // Bottom: inline drill-down selector strip with animated active highlight
+                let body_r = Rect::from_min_max(pos2(inner.left(), bc_r.bottom() + 10.0), inner.max);
+                painter.rect_filled(body_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(body_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+
+                let sel_second = (0.50..=0.92).contains(&anim_t);
+                let half_w = ((body_r.width() - 22.0) * 0.5).max(60.0);
+                for (idx, (lbl, active)) in [
+                    ("Qwen 2.5", !sel_second),
+                    ("Parakeet 0.6B", sel_second),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = body_r.left() + 8.0 + idx as f32 * (half_w + 6.0);
+                    let row_r = Rect::from_min_size(pos2(x, body_r.center().y - 13.0), vec2(half_w, 26.0));
+                    let (fg, fill, stroke) = ui::widgets::badge_colors(
+                        p,
+                        if active { Some(p.accent) } else { None },
+                        false,
+                    );
+                    painter.rect_filled(row_r, CornerRadius::same(6), if active { fill } else { p.surface2 });
+                    painter.rect_stroke(row_r, CornerRadius::same(6), stroke, StrokeKind::Inside);
+                    painter.text(
+                        row_r.center(),
+                        Align2::CENTER_CENTER,
+                        lbl,
+                        FontId::new(10.3, semibold.clone()),
+                        if active { fg } else { p.fg },
+                    );
+                }
+            }
+            HighlightVisual::SettingsShaderJewels => {
+                // Top: symbol-first All / Dark / Light filter strip
+                let flt_r = Rect::from_min_size(inner.left_top(), vec2(inner.width(), 28.0));
+                let active_flt = ((anim_t * 3.0) as usize) % 3;
+                let mut fx = flt_r.left();
+                for (i, ic) in [
+                    ui::widgets::Icon::HalfCircle,
+                    ui::widgets::Icon::Moon,
+                    ui::widgets::Icon::Sun,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let br = Rect::from_min_size(pos2(fx, flt_r.top() + 3.0), vec2(22.0, 22.0));
+                    let sel = i == active_flt;
+                    painter.rect_filled(br, CornerRadius::same(6), if sel { p.accent } else { p.surface2 });
+                    painter.rect_stroke(br, CornerRadius::same(6), Stroke::new(1.0_f32, if sel { p.accent } else { p.line }), StrokeKind::Inside);
+                    ui::widgets::draw_icon(
+                        &painter,
+                        Rect::from_center_size(br.center(), vec2(11.0, 11.0)),
+                        ic,
+                        if sel { p.accent_fg } else { p.fg },
+                    );
+                    fx += 28.0;
+                }
+                painter.text(
+                    pos2(flt_r.right(), flt_r.center().y),
+                    Align2::RIGHT_CENTER,
+                    "18 Shader Jewels",
+                    FontId::new(10.5, semibold),
+                    p.muted,
+                );
+
+                // Bottom: interactive Shader Jewel preview row
+                let themes = [
+                    crate::theme::ThemeId::ClassicBlueprint,
+                    crate::theme::ThemeId::Obsidian,
+                    crate::theme::ThemeId::WarmCharcoal,
+                    crate::theme::ThemeId::BlueprintPaper,
+                    crate::theme::ThemeId::Paper,
+                ];
+                let active_jewel = ((anim_t * themes.len() as f32) as usize) % themes.len();
+                let jewel_top = flt_r.bottom() + 10.0;
+                let jewel_s = ((inner.bottom() - jewel_top).min(38.0)).max(24.0);
+                let gap = 8.0;
+                let max_count = ((inner.width() + gap) / (jewel_s + gap)).floor().max(1.0) as usize;
+                let shown = themes.len().min(max_count);
+                let total_w = shown as f32 * jewel_s + (shown.saturating_sub(1)) as f32 * gap;
+                let mut jx = inner.center().x - total_w * 0.5;
+                for (idx, &th) in themes.iter().take(shown).enumerate() {
+                    let jr = Rect::from_min_size(pos2(jx, jewel_top), vec2(jewel_s, jewel_s));
+                    ui::widgets::paint_shader_jewel(
+                        &painter,
+                        jr,
+                        th,
+                        idx == active_jewel % shown,
+                        false,
+                        p,
+                    );
+                    jx += jewel_s + gap;
+                }
+            }
         }
     }
 
@@ -20021,7 +20202,9 @@ mod close_policy_tests {
         let jump_actions = click_at(&mut app, jump_pos);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert!(jump_actions.iter().any(|a| matches!(a, UiAction::GoPage(super::Page::Lab))));
+        assert!(jump_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::GoSettingsSection(crate::ui::SettingsSection::VoiceAi))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -20117,8 +20300,17 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Lab);
+        assert_eq!(app.page, super::Page::Settings);
         assert!(app.tour_state.active);
+        assert_eq!(
+            app.tour_state.active_card().unwrap().target_id,
+            "settings.header"
+        );
+
+        // Prompt Lab walkthrough sample prompt also loads cleanly into empty Draft without clobbering.
+        let nav_144 = app.tour_state.start_release_tour("1.14.4").unwrap();
+        app.apply_tour_nav(nav_144);
+        assert_eq!(app.page, super::Page::Lab);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
             "lab.models"

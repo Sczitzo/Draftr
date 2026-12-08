@@ -14,6 +14,9 @@ pub enum HighlightVisual {
     PromptLabFooterAndAi,
     PromptLabVoiceAndRecovery,
     PromptLabFocusAndSafety,
+    SettingsCompactHeaderAndSearch,
+    SettingsInPageDrillDowns,
+    SettingsShaderJewels,
 }
 
 #[allow(dead_code)]
@@ -54,6 +57,25 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.15.0",
+        date: "December 2026",
+        summary: "Redesigned Settings with a compact 48px header, one-click search jumps, in-page drill-downs, and an interactive 18-theme Shader Jewel deck",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Compact 48px Settings bar & 1-click search",
+                detail: "Replaces stacked narrow-window tabs with a slim 48px bar, a slide-down section menu, and search results that jump straight to any setting.",
+            },
+            ReleaseHighlight {
+                title: "In-page drill-downs with live breadcrumbs",
+                detail: "Speech models, AI cleanup models, writing preferences, and integrations open cleanly inside Settings with back breadcrumbs and full keyboard support.",
+            },
+            ReleaseHighlight {
+                title: "18-theme Shader Jewel deck with symbol filters",
+                detail: "Compare all 18 themes using diagonal 3-color Shader Jewel previews and quick symbol-first All, Dark, and Light filters.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.14.4",
         date: "December 2026",
@@ -525,13 +547,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.14.4" | "1.14.3")
+    matches!(clean, "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.15.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+            cta_label: "Open Settings",
+            target: HighlightTarget::SettingsGeneral,
+        },
+        ("1.15.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsInPageDrillDowns,
+            cta_label: "Open Voice & AI",
+            target: HighlightTarget::SettingsVoiceAi,
+        },
+        ("1.15.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsShaderJewels,
+            cta_label: "Open Appearance",
+            target: HighlightTarget::SettingsAppearance,
+        },
         ("1.14.4" | "1.14.3", 0) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabFooterAndAi,
             cta_label: "Open Prompt Lab",

@@ -228,6 +228,36 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+pub const RELEASE_1_15_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1150-header",
+        target_id: "settings.header",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Compact header & 1-click search",
+        body: "Switch sections from the streamlined header or search any setting by name to jump straight there and highlight it.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1150-drilldowns",
+        target_id: "settings.local_ai",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "In-page Voice & AI drill-downs",
+        body: "Open speech engines, AI models, and writing preferences right inside Settings with a back breadcrumb instead of stacked modals.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1150-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "18-theme Shader Jewel deck",
+        body: "Filter by All, Dark, or Light with compact icons and preview every theme's background, card, and accent colors interacting together.",
+        sample_action: None,
+    },
+];
+
 pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1143-models",
@@ -270,6 +300,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.15.0" => Some(RELEASE_1_15_0_TOUR_STEPS),
         "1.14.4" | "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
         _ => None,
     }
@@ -278,6 +309,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.15.0" => Some("1.15.0"),
         "1.14.4" => Some("1.14.4"),
         "1.14.3" => Some("1.14.3"),
         _ => None,
@@ -1197,5 +1229,33 @@ mod tests {
             !tour.completed_once,
             "completing a What's New walkthrough must not mark onboarding completed_once"
         );
+    }
+
+    #[test]
+    fn v1150_settings_walkthrough_navigates_settings_targets_without_marking_onboarding() {
+        let steps = release_tour_steps("1.15.0").expect("v1.15.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.15.0")
+            .expect("v1.15.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Settings));
+        assert_eq!(nav1.settings_section, Some(SettingsSection::General));
+        assert_eq!(nav1.reveal_target, Some("settings.header"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Settings));
+        assert_eq!(nav2.settings_section, Some(SettingsSection::VoiceAi));
+        assert_eq!(nav2.reveal_target, Some("settings.local_ai"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Settings));
+        assert_eq!(nav3.settings_section, Some(SettingsSection::Appearance));
+        assert_eq!(nav3.reveal_target, Some("settings.theme_deck"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
     }
 }

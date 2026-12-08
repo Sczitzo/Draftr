@@ -119,6 +119,7 @@ impl SettingsSection {
         }
     }
 
+    #[cfg(test)]
     pub fn keywords(self) -> &'static str {
         match self {
             Self::General => "general hotkey dictation clean paste mouse button command mode screen assistant gemini live vision screenshot speak tts voice zonos speed tone elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray auto learn edits",
