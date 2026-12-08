@@ -142,6 +142,8 @@ pub enum Cmd {
     RunTransform { version: u64, recipe: TransformRecipe, one_off: bool, cancel: Arc<AtomicBool> },
     /// Ask a grounded Q&A question over one meeting (`Some(id)`) or all meetings (`None`).
     AskMeeting { meeting_id: Option<u64>, question: String },
+    /// Cancel any in-flight Ask-a-Meeting local AI query.
+    CancelMeetingQa,
     /// Rebuild the bounded Vibe Coding workspace file & symbol index asynchronously.
     RefreshVibeIndex,
     /// Rebuild the bounded Toolbox command & Prompt Lab context index asynchronously.
@@ -302,8 +304,15 @@ pub struct MeetingSnapshot {
     pub loopback_warning: String,
     pub notes_ver: u64,
     pub notes: Option<Vec<crate::meeting::MeetingNote>>,
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub mic_muted_for_dictation: bool,
+    pub live_notes: String,
+    pub live_segments: Vec<crate::meeting::TranscriptSegment>,
+    pub last_completed_note_id: Option<u64>,
 }
 
+#[derive(Default)]
 pub struct MeetingState {
     pub active: bool,
     pub transcribing: bool,
@@ -318,6 +327,10 @@ pub struct MeetingState {
     draft_id: u64,
     draft_ts: String,
     active_template_id: Option<String>,
+    pub live_notes: String,
+    pub live_segments: Vec<crate::meeting::TranscriptSegment>,
+    pub last_completed_note_id: Option<u64>,
+    work_cancel: Option<Arc<AtomicBool>>,
 }
 
 fn sample_meeting_notes() -> Vec<crate::meeting::MeetingNote> {
@@ -482,6 +495,9 @@ pub struct Core {
     pub shared: Mutex<Shared>,
     pub settings: Mutex<Settings>,
     pub level: Arc<AtomicU32>,
+    pub meeting_mic_level: Arc<AtomicU32>,
+    pub meeting_system_level: Arc<AtomicU32>,
+    pub meeting_mic_muted: Arc<AtomicBool>,
     pub engine: Mutex<Option<Speech>>,
     pub meeting: Mutex<MeetingState>,
     pub file_import: Mutex<FileImportState>,
@@ -513,6 +529,7 @@ pub struct Core {
     toolbox_indexing: AtomicBool,
     transform_state: Mutex<TransformRunState>,
     meeting_qa_state: Mutex<MeetingQaState>,
+    meeting_qa_cancel: Mutex<Option<Arc<AtomicBool>>>,
     stacked_queue: Arc<OrderedDeliveryQueue<QueuedDelivery>>,
     controller_working: AtomicBool,
     #[cfg(windows)]
@@ -592,21 +609,14 @@ impl Core {
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_level: Arc::new(AtomicU32::new(0)),
+            meeting_system_level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_muted: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(None),
             meeting: Mutex::new(MeetingState {
-                active: false,
-                transcribing: false,
-                started: None,
-                elapsed_secs: 0,
-                loopback_active: false,
-                loopback_warning: None,
                 status: initial_meeting_status,
                 notes: initial_notes,
-                notes_ver: 0,
-                gen: 0,
-                draft_id: 0,
-                draft_ts: String::new(),
-                active_template_id: None,
+                ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -645,6 +655,7 @@ impl Core {
             toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            meeting_qa_cancel: Mutex::new(None),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
@@ -768,6 +779,44 @@ impl Core {
         m.active || m.transcribing
     }
 
+    pub fn meeting_transcribing(&self) -> bool {
+        self.meeting.lock().unwrap().transcribing
+    }
+
+    pub fn meeting_recording_only(&self) -> bool {
+        let m = self.meeting.lock().unwrap();
+        m.active && !m.transcribing
+    }
+
+    pub fn set_meeting_mic_muted(&self, muted: bool) {
+        self.meeting_mic_muted.store(muted, Ordering::Release);
+        self.repaint();
+    }
+
+    pub fn set_meeting_live_notes(&self, notes: String) {
+        let mut m = self.meeting.lock().unwrap();
+        if m.active || m.transcribing {
+            m.live_notes = notes;
+        }
+    }
+
+    pub fn cancel_meeting_qa(&self) {
+        if let Some(flag) = self
+            .meeting_qa_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            flag.store(true, Ordering::Release);
+        }
+        {
+            let mut st = self.meeting_qa_state.lock().unwrap();
+            st.version = st.version.wrapping_add(1);
+            st.running = false;
+        }
+        self.repaint();
+    }
+
     pub fn file_import_active(&self) -> bool {
         self.file_import.lock().unwrap().active
     }
@@ -874,6 +923,11 @@ impl Core {
         } else {
             None
         };
+        let live_segments = if m.active || m.transcribing {
+            m.live_segments.clone()
+        } else {
+            Vec::new()
+        };
         MeetingSnapshot {
             active: m.active,
             transcribing: m.transcribing,
@@ -882,6 +936,12 @@ impl Core {
             loopback_warning: m.loopback_warning.clone().unwrap_or_default(),
             notes_ver: m.notes_ver,
             notes,
+            mic_level: f32::from_bits(self.meeting_mic_level.load(Ordering::Relaxed)),
+            system_level: f32::from_bits(self.meeting_system_level.load(Ordering::Relaxed)),
+            mic_muted_for_dictation: self.meeting_mic_muted.load(Ordering::Acquire),
+            live_notes: m.live_notes.clone(),
+            live_segments,
+            last_completed_note_id: m.last_completed_note_id,
         }
     }
 
@@ -1472,7 +1532,7 @@ impl Core {
         title: String,
         transcript: String,
         duration_secs: u64,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         if self.preview {
             return Err("Saving to Meetings is unavailable in sample mode.".into());
         }
@@ -1486,11 +1546,13 @@ impl Core {
         } else {
             title.trim().to_owned()
         };
+        let mut created_id = 0u64;
         persist_meeting_notes_unconditional(
             self,
             |notes| {
                 let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
                 let id = unix.max(max_existing.saturating_add(1));
+                created_id = id;
                 notes.insert(
                     0,
                     crate::meeting::MeetingNote {
@@ -1510,10 +1572,11 @@ impl Core {
             },
             crate::meeting::save_meetings,
         )
-        .map(|_| ())
+        .map(|_| created_id)
     }
 
     fn apply_cancel_meeting_state(&self) -> (bool, bool, u64) {
+        self.meeting_mic_muted.store(false, Ordering::Release);
         let mut m = self.meeting.lock().unwrap();
         let was_active = m.active;
         let was_transcribing = m.transcribing;
@@ -1521,6 +1584,9 @@ impl Core {
             return (false, false, 0);
         }
         let draft_id = m.draft_id;
+        if let Some(cancel) = m.work_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         m.gen = m.gen.wrapping_add(1);
         if m.gen == 0 {
             m.gen = 1;
@@ -1532,6 +1598,8 @@ impl Core {
             m.elapsed_secs = 0;
             m.loopback_active = false;
             m.loopback_warning = None;
+            m.live_notes.clear();
+            m.live_segments.clear();
             m.status = "Meeting recording discarded.".into();
         } else {
             m.status = "Summarization canceled.".into();
@@ -2090,7 +2158,7 @@ fn abandon_live_cache(core: &Core, gen: u64) {
     }
 }
 
-fn uses_builtin_local_ai(settings: &Settings) -> bool {
+pub(crate) fn uses_builtin_local_ai(settings: &Settings) -> bool {
     uses_builtin_local_ai_with(settings, || {
         crate::local_llm::is_installed(&settings.local_ai_model_id)
     })
@@ -3116,6 +3184,22 @@ where
     result
 }
 
+fn apply_meeting_dictionary_postpass(
+    raw: &str,
+    base_vocab: &str,
+    dict_entries: &[crate::dictionary::DictionaryEntry],
+) -> String {
+    let (after_dict, _, _) = crate::dictionary::apply_replacements(raw, dict_entries);
+    let effective_vocab = merge_effective_vocab(base_vocab, dict_entries);
+    let exclusions = case_sensitive_vocab_exclusions(dict_entries);
+    crate::formatting::apply_vocab_postpass_with_exclusions(
+        &after_dict,
+        &effective_vocab,
+        &exclusions,
+    )
+    .0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transcribe_meeting_tracks(
     core: &Core,
@@ -3123,10 +3207,13 @@ fn transcribe_meeting_tracks(
     system: &[f32],
     start_sample: u64,
     loopback_active: bool,
-    vocab: &str,
+    base_vocab: &str,
+    dict_entries: &[crate::dictionary::DictionaryEntry],
     my_gen: u64,
+    cancel: Option<&AtomicBool>,
     clusterer: &mut crate::meeting::SpeakerClusterer,
 ) -> MeetingChunkResult {
+    let effective_vocab = merge_effective_vocab(base_vocab, dict_entries);
     let use_cli_mixed = matches!(
         core.engine.lock().unwrap().as_ref(),
         Some(Speech::Cli { .. })
@@ -3138,13 +3225,21 @@ fn transcribe_meeting_tracks(
         loopback_active,
         use_cli_mixed,
         clusterer,
-        || core.meeting.lock().unwrap().gen != my_gen,
+        || {
+            cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || core.meeting.lock().unwrap().gen != my_gen
+        },
         |chunk| {
             let mut eng_guard = core.engine.lock().unwrap();
-            match eng_guard.as_mut() {
-                Some(eng) => eng.transcribe(chunk, vocab),
+            let raw = match eng_guard.as_mut() {
+                Some(eng) => eng.transcribe_cancelable(chunk, &effective_vocab, cancel),
                 None => Err("speech engine isn't loaded".into()),
-            }
+            }?;
+            Ok(apply_meeting_dictionary_postpass(
+                &raw,
+                base_vocab,
+                dict_entries,
+            ))
         },
     )
 }
@@ -3262,6 +3357,7 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
         draft_id,
         draft_ts,
         None,
+        String::new(),
         loopback_used,
         duration_secs,
         drain_out,
@@ -3283,6 +3379,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     draft_id: u64,
     draft_ts: String,
     template_id: Option<String>,
+    live_notes: String,
     loopback_used: bool,
     duration_secs: u64,
     drain_out: MeetingDrainOutput,
@@ -3395,6 +3492,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
                     summary: chunk_warning.clone().unwrap_or_default(),
                     action_items: Vec::new(),
                     template_id: template_id.clone(),
+                    my_notes: live_notes.clone(),
                     ..Default::default()
                 },
             );
@@ -3523,7 +3621,10 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
             m.transcribing = false;
             m.started = None;
             match update_save {
-                Ok(true) => m.status = done_status,
+                Ok(true) => {
+                    m.last_completed_note_id = Some(saved_note_id);
+                    m.status = done_status;
+                }
                 Ok(false) if !found => {
                     m.status = "Meeting note was deleted before summarization finished.".into();
                 }
@@ -3740,9 +3841,9 @@ fn handle_dictation_start(
         core.cue(Cue::Error);
         return;
     }
-    if core.meeting_active() {
-        core.set_status("Stop the active meeting recording before dictating.");
-        core.set_outcome("Meeting recording active", 2.5);
+    if core.meeting_transcribing() {
+        core.set_status("Wait for meeting finalization to finish before dictating.");
+        core.set_outcome("Meeting finalizing", 2.5);
         core.cue(Cue::Error);
         return;
     }
@@ -3775,14 +3876,18 @@ fn handle_dictation_start(
     match recorder.start_with_options(&s.microphone, s.quiet_mode) {
         Ok(label) => {
             if core.file_import_active()
-                || core.meeting_active()
+                || core.meeting_transcribing()
                 || core.benchmark_active.load(Ordering::Acquire)
                 || core.engine_loading()
             {
                 recorder.cancel();
+                core.set_meeting_mic_muted(false);
                 core.set_status("Another speech task started — canceled recording.");
                 core.cue(Cue::Error);
                 return;
+            }
+            if core.meeting_recording_only() {
+                core.set_meeting_mic_muted(true);
             }
             *active_command = None;
             *active_assistant = None;
@@ -3874,7 +3979,7 @@ fn handle_dictation_start(
             core.set_phase(Phase::Recording);
             core.set_status(format!("Listening on {label}."));
             core.cue(Cue::Start);
-            if s.auto_pause_media {
+            if s.auto_pause_media && !core.meeting_active() {
                 core.media_duck.pause(gen);
             }
             if !core.preview {
@@ -3953,7 +4058,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
         }
     }
     let recorder = Recorder::spawn(core.level.clone());
-    let meeting_recorder = Arc::new(Mutex::new(audio::MeetingRecorder::spawn(core.level.clone())));
+    let meeting_recorder = Arc::new(Mutex::new(audio::MeetingRecorder::spawn_with_channels(
+        core.level.clone(),
+        core.meeting_mic_level.clone(),
+        core.meeting_system_level.clone(),
+        core.meeting_mic_muted.clone(),
+    )));
     let mut meeting_drain_handle: Option<std::thread::JoinHandle<MeetingDrainOutput>> = None;
     let mut recording_clipboard = None;
     let mut active_command: Option<ActiveCommand> = None;
@@ -4011,9 +4121,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
-                if core.meeting_active() {
-                    core.set_status("Stop the active meeting recording before using Command Mode.");
-                    core.set_outcome("Meeting recording active", 2.5);
+                if core.meeting_transcribing() {
+                    core.set_status("Wait for meeting finalization to finish before using Command Mode.");
+                    core.set_outcome("Meeting finalizing", 2.5);
                     core.cue(Cue::Error);
                     continue;
                 }
@@ -4056,14 +4166,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
                         if core.file_import_active()
-                            || core.meeting_active()
+                            || core.meeting_transcribing()
                             || core.benchmark_active.load(Ordering::Acquire)
                             || core.engine_loading()
                         {
                             recorder.cancel();
+                            core.set_meeting_mic_muted(false);
                             core.set_status("Another speech task started — canceled Command Mode.");
                             core.cue(Cue::Error);
                             continue;
+                        }
+                        if core.meeting_recording_only() {
+                            core.set_meeting_mic_muted(true);
                         }
                         recording_clipboard = clipboard;
                         let start_status = match &plan.restore_warning {
@@ -4103,7 +4217,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.set_phase(Phase::Recording);
                         core.set_status(start_status);
                         core.cue(Cue::Start);
-                        if s.auto_pause_media {
+                        if s.auto_pause_media && !core.meeting_active() {
                             core.media_duck.pause(gen);
                         }
                         if !core.preview {
@@ -4369,6 +4483,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 };
                 core.repaint();
                 let samples = recorder.stop();
+                core.set_meeting_mic_muted(false);
                 let (auto_resume, stacked_messages) = {
                     let s = core.settings.lock().unwrap();
                     (s.auto_resume_media, s.stacked_messages)
@@ -4523,6 +4638,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.live.cancel_turn();
                     }
                     recorder.cancel();
+                    core.set_meeting_mic_muted(false);
                     let auto_resume = core.settings.lock().unwrap().auto_resume_media;
                     core.media_duck.resume(gen, auto_resume);
                     {
@@ -4619,6 +4735,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             continue;
                         }
                         let (draft_ts, unix) = storage::now_stamp();
+                        let work_cancel = Arc::new(AtomicBool::new(false));
                         let draft_id = {
                             let mut m = core.meeting.lock().unwrap();
                             let max_existing = m.notes.iter().map(|n| n.id).max().unwrap_or(0);
@@ -4632,6 +4749,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             m.loopback_warning = info.loopback_warning.clone();
                             m.draft_id = draft_id;
                             m.draft_ts = draft_ts.clone();
+                            m.live_notes.clear();
+                            m.live_segments.clear();
+                            m.work_cancel = Some(work_cancel.clone());
                             m.status = match &info.loopback_label {
                                 Some(lb) => format!("Recording meeting ({} + {lb})…", info.mic_label),
                                 None => format!("Recording meeting ({} · mic only)…", info.mic_label),
@@ -4641,6 +4761,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let drain_core = core.clone();
                         let drain_rec = meeting_recorder.clone();
                         let vocab = s.vocab.clone();
+                        let drain_cancel = work_cancel.clone();
                         let loopback_used = info.loopback_active;
                         meeting_drain_handle = std::thread::Builder::new()
                             .name("meeting-drain".into())
@@ -4719,6 +4840,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             Vec::new()
                                         };
                                         let chunk_start_sample = out.carry_start_sample;
+                                        let dict_entries = {
+                                            let _io = drain_core.dictionary_io.lock().unwrap();
+                                            crate::dictionary::load().0.entries
+                                        };
                                         let chunk_res = transcribe_meeting_tracks(
                                             &drain_core,
                                             &mic_chunk,
@@ -4726,7 +4851,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             chunk_start_sample,
                                             loopback_used,
                                             &vocab,
+                                            &dict_entries,
                                             my_gen,
+                                            Some(drain_cancel.as_ref()),
                                             &mut out.speaker_clusterer,
                                         );
                                         if drain_core.meeting.lock().unwrap().gen != my_gen {
@@ -4739,6 +4866,35 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         out.carry_start_sample += cut as u64;
                                         let added_text = !chunk_res.parts.is_empty()
                                             || !chunk_res.segments.is_empty();
+                                        let live_add: Vec<crate::meeting::TranscriptSegment> =
+                                            if !chunk_res.segments.is_empty() {
+                                                chunk_res.segments.clone()
+                                            } else if !chunk_res.parts.is_empty() {
+                                                let start_ms = chunk_start_sample
+                                                    .saturating_mul(1000)
+                                                    / speech::SAMPLE_RATE as u64;
+                                                let end_ms = out
+                                                    .carry_start_sample
+                                                    .saturating_mul(1000)
+                                                    / speech::SAMPLE_RATE as u64;
+                                                vec![crate::meeting::TranscriptSegment {
+                                                    speaker: crate::meeting::Speaker::Microphone,
+                                                    speaker_id: None,
+                                                    start_ms,
+                                                    end_ms,
+                                                    text: chunk_res.parts.join(" "),
+                                                }]
+                                            } else {
+                                                Vec::new()
+                                            };
+                                        if !live_add.is_empty() {
+                                            let mut m = drain_core.meeting.lock().unwrap();
+                                            if m.gen == my_gen && m.active {
+                                                m.live_segments.extend(live_add);
+                                            }
+                                            drop(m);
+                                            drain_core.repaint();
+                                        }
                                         out.parts.extend(chunk_res.parts);
                                         out.segments.extend(chunk_res.segments);
                                         if chunk_res.failed_chunks > 0 {
@@ -4797,6 +4953,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
             }
             Cmd::StopMeeting { reply } => {
+                core.set_meeting_mic_muted(false);
                 let stop_info = {
                     let mut m = core.meeting.lock().unwrap();
                     if !m.active {
@@ -4807,6 +4964,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         m.transcribing = true;
                         m.elapsed_secs = elapsed_wall;
                         m.status = "Transcribing remaining audio…".into();
+                        let live_notes = std::mem::take(&mut m.live_notes);
+                        m.live_segments.clear();
+                        let work_cancel = m
+                            .work_cancel
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                        m.work_cancel = Some(work_cancel.clone());
                         Some((
                             m.gen,
                             m.loopback_active,
@@ -4814,6 +4978,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             m.draft_id,
                             m.draft_ts.clone(),
                             m.active_template_id.clone(),
+                            live_notes,
+                            work_cancel,
                         ))
                     }
                 };
@@ -4824,6 +4990,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     draft_id,
                     draft_ts,
                     template_id,
+                    live_notes,
+                    work_cancel,
                 )) = stop_info else {
                     let _ = reply.send(Err("No meeting recording is active.".into()));
                     continue;
@@ -4845,17 +5013,24 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     .name("meeting-finalize".into())
                     .spawn(move || {
                         let s = fin_core.settings();
+                        let dict_entries = {
+                            let _io = fin_core.dictionary_io.lock().unwrap();
+                            crate::dictionary::load().0.entries
+                        };
                         let drain_out = drain_handle
                             .and_then(|h| h.join().ok())
                             .unwrap_or_default();
                         let cancel_core = fin_core.clone();
                         let sum_template_id = template_id.clone();
+                        let sum_live_notes = live_notes.clone();
+                        let tail_cancel = work_cancel.clone();
                         finalize_meeting_tracks_with(
                             &fin_core,
                             my_gen,
                             draft_id,
                             draft_ts,
                             template_id,
+                            live_notes,
                             loopback_used,
                             duration_secs,
                             drain_out,
@@ -4869,7 +5044,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     start_sample,
                                     loopback_used,
                                     &s.vocab,
+                                    &dict_entries,
                                     my_gen,
+                                    Some(tail_cancel.as_ref()),
                                     clusterer,
                                 )
                             },
@@ -4878,12 +5055,17 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             crate::meeting::load_draft,
                             crate::meeting::clear_draft,
                             |transcript| {
-                                cleanup::summarize_meeting_with_template_cancellable(
+                                let cancel_check = work_cancel.clone();
+                                cleanup::summarize_meeting_with_template_cancellable_with_token(
                                     &s,
                                     transcript,
                                     sum_template_id.as_deref(),
-                                    "",
-                                    move || cancel_core.meeting.lock().unwrap().gen != my_gen,
+                                    &sum_live_notes,
+                                    Some(&work_cancel),
+                                    move || {
+                                        cancel_check.load(Ordering::Acquire)
+                                            || cancel_core.meeting.lock().unwrap().gen != my_gen
+                                    },
                                 )
                             },
                         );
@@ -4914,17 +5096,19 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let orig_ts = note.ts.clone();
                             let template_id = note.template_id.clone();
                             let my_notes = note.my_notes.clone();
+                            let work_cancel = Arc::new(AtomicBool::new(false));
                             m.gen = m.gen.wrapping_add(1);
                             let my_gen = m.gen;
                             m.transcribing = true;
+                            m.work_cancel = Some(work_cancel.clone());
                             m.status = "Re-summarizing meeting…".into();
-                            Ok((my_gen, transcript, orig_ts, template_id, my_notes))
+                            Ok((my_gen, transcript, orig_ts, template_id, my_notes, work_cancel))
                         }
                     } else {
                         Err("Meeting note not found.".to_owned())
                     }
                 };
-                let (my_gen, transcript, orig_ts, template_id, my_notes) = match prep {
+                let (my_gen, transcript, orig_ts, template_id, my_notes, work_cancel) = match prep {
                     Ok(v) => v,
                     Err(msg) => {
                         let _ = reply.send(Err(msg));
@@ -4940,12 +5124,17 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     .spawn(move || {
                         let s = fin_core.settings();
                         let cancel_core = fin_core.clone();
-                        let summary_res = cleanup::summarize_meeting_with_template_cancellable(
+                        let cancel_check = work_cancel.clone();
+                        let summary_res = cleanup::summarize_meeting_with_template_cancellable_with_token(
                             &s,
                             &transcript,
                             template_id.as_deref(),
                             &my_notes,
-                            move || cancel_core.meeting.lock().unwrap().gen != my_gen,
+                            Some(&work_cancel),
+                            move || {
+                                cancel_check.load(Ordering::Acquire)
+                                    || cancel_core.meeting.lock().unwrap().gen != my_gen
+                            },
                         );
                         match summary_res {
                             Ok((t, sum, items)) => {
@@ -4989,7 +5178,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 }
                                 m.transcribing = false;
                                 match update_save {
-                                    Ok(true) => m.status = "Meeting summary updated.".into(),
+                                    Ok(true) => {
+                                        m.last_completed_note_id = Some(id);
+                                        m.status = "Meeting summary updated.".into();
+                                    }
                                     Ok(false) if !found => {
                                         m.status = "Meeting note was deleted before re-summarization finished.".into();
                                     }
@@ -5192,10 +5384,22 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.finish_transform(version, Err("Could not start Transform. Try again.".into()));
                 }
             }
+            Cmd::CancelMeetingQa => {
+                core.cancel_meeting_qa();
+            }
             Cmd::AskMeeting { meeting_id, question } => {
                 let c = core.clone();
                 let s = core.settings();
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                if let Some(prev) = c
+                    .meeting_qa_cancel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(cancel_flag.clone())
                 {
+                    prev.store(true, Ordering::Release);
+                }
+                let my_version = {
                     let mut st = c.meeting_qa_state.lock().unwrap();
                     st.version = st.version.wrapping_add(1);
                     st.running = true;
@@ -5206,7 +5410,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     st.passages.clear();
                     st.used_llm = false;
                     st.error = None;
-                }
+                    st.version
+                };
                 c.repaint();
                 let _ = std::thread::Builder::new()
                     .name("ask-meeting".into())
@@ -5239,7 +5444,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     1024,
                                     None,
                                     false,
-                                    None,
+                                    Some(&cancel_flag),
                                     None,
                                 ) {
                                     Ok(raw_ans) => {
@@ -5271,9 +5476,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 )
                             }
                         };
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return;
+                        }
                         let citations = crate::meeting_qa::parse_timestamp_citations(&answer);
                         {
                             let mut st = c.meeting_qa_state.lock().unwrap();
+                            if st.version != my_version || cancel_flag.load(Ordering::Acquire) {
+                                return;
+                            }
                             st.version = st.version.wrapping_add(1);
                             st.running = false;
                             st.answer = answer;
@@ -9911,6 +10122,44 @@ mod tests {
     }
 
     #[test]
+    fn meeting_mid_call_dictation_gate_live_notes_and_dictionary_postpass() {
+        let (core, _) = Core::new(Settings::default(), true);
+        assert!(!core.meeting_recording_only());
+        assert!(!core.meeting_transcribing());
+
+        {
+            let mut m = core.meeting.lock().unwrap();
+            m.active = true;
+            m.transcribing = false;
+        }
+        assert!(core.meeting_recording_only());
+        assert!(!core.meeting_transcribing());
+
+        core.set_meeting_mic_muted(true);
+        let snap = core.meeting_typed_snapshot(None);
+        assert!(snap.mic_muted_for_dictation);
+        core.set_meeting_mic_muted(false);
+        assert!(!core.meeting_typed_snapshot(None).mic_muted_for_dictation);
+
+        core.set_meeting_live_notes("Decision: launch Friday".into());
+        assert_eq!(core.meeting_typed_snapshot(None).live_notes, "Decision: launch Friday");
+
+        // Personal dictionary postpass applies replacements + vocab casing to meeting chunks.
+        let dict = vec![crate::dictionary::DictionaryEntry {
+            id: 1,
+            wrong: "drafter".into(),
+            right: "Draftr".into(),
+            case_sensitive: false,
+            hits: 0,
+            starred: false,
+            source: crate::dictionary::DictSource::Manual,
+            created_unix: 0,
+        }];
+        let fixed = apply_meeting_dictionary_postpass("we shipped drafter today", "Parakeet", &dict);
+        assert_eq!(fixed, "we shipped Draftr today");
+    }
+
+    #[test]
     fn chunk_transcription_errors_are_surfaced() {
         let loud = vec![0.2f32; speech::SAMPLE_RATE];
         let silent = vec![0.0f32; speech::SAMPLE_RATE];
@@ -10648,6 +10897,9 @@ mod tests {
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_level: Arc::new(AtomicU32::new(0)),
+            meeting_system_level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_muted: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(None),
             meeting: Mutex::new(MeetingState {
                 active: false,
@@ -10663,6 +10915,7 @@ mod tests {
                 draft_id: 100,
                 draft_ts: "2026-11-25 14:00".into(),
                 active_template_id: None,
+                ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -10689,6 +10942,7 @@ mod tests {
             toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            meeting_qa_cancel: Mutex::new(None),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
@@ -10951,6 +11205,9 @@ mod tests {
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_level: Arc::new(AtomicU32::new(0)),
+            meeting_system_level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_muted: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(None),
             meeting: Mutex::new(MeetingState {
                 active: false,
@@ -10966,6 +11223,7 @@ mod tests {
                 draft_id: 0,
                 draft_ts: String::new(),
                 active_template_id: None,
+                ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -10992,6 +11250,7 @@ mod tests {
             toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            meeting_qa_cancel: Mutex::new(None),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
@@ -11080,6 +11339,9 @@ mod tests {
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_level: Arc::new(AtomicU32::new(0)),
+            meeting_system_level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_muted: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(None),
             meeting: Mutex::new(MeetingState {
                 active: false,
@@ -11095,6 +11357,7 @@ mod tests {
                 draft_id: 42,
                 draft_ts: "2020-01-01 00:00".into(),
                 active_template_id: None,
+                ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -11121,6 +11384,7 @@ mod tests {
             toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            meeting_qa_cancel: Mutex::new(None),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
@@ -11155,6 +11419,7 @@ mod tests {
             42,
             "2020-01-01 00:00".into(),
             Some("daily-standup".into()),
+            String::new(),
             true,
             30,
             MeetingDrainOutput {
@@ -12669,6 +12934,9 @@ mod tests {
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_level: Arc::new(AtomicU32::new(0)),
+            meeting_system_level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_muted: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(None),
             meeting: Mutex::new(MeetingState {
                 active: false,
@@ -12684,6 +12952,7 @@ mod tests {
                 draft_id: 0,
                 draft_ts: String::new(),
                 active_template_id: None,
+                ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
             draft_io: Mutex::new(()),
@@ -12710,6 +12979,7 @@ mod tests {
             toolbox_indexing: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            meeting_qa_cancel: Mutex::new(None),
             stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]

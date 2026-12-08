@@ -651,7 +651,8 @@ pub struct DraftrApp {
     mic_quiz: MicQuizState,
     mic_quiz_monitor: Option<audio::MicLevelMonitor>,
     last_frame_time: Option<f64>,
-    skill_rx: Option<Receiver<(String, Result<String, String>)>>,
+    skill_rx: Option<(u64, u64, Arc<AtomicBool>, Receiver<(u64, u64, String, Result<String, String>)>)>,
+    skill_run_seq: u64,
     narrative_rx: Option<Receiver<Result<String, String>>>,
     call_detect_shared: Arc<Mutex<CallDetectShared>>,
     call_detect_stop: Arc<AtomicBool>,
@@ -1195,6 +1196,7 @@ impl DraftrApp {
             mic_quiz_monitor: None,
             last_frame_time: None,
             skill_rx: None,
+            skill_run_seq: 0,
             narrative_rx: None,
             call_detect_shared,
             call_detect_stop,
@@ -4093,10 +4095,23 @@ impl DraftrApp {
                         let title = self.file_import.file_name.trim().to_owned();
                         let duration = self.file_import.duration_secs;
                         match self.core.save_transcript_as_meeting(title, text, duration) {
-                            Ok(()) => {
+                            Ok(new_id) => {
                                 self.sync_meetings_ui();
+                                self.meeting_ui.selected_meeting_id = Some(new_id);
+                                self.meeting_ui.compact_detail_open = true;
                                 self.switch_page(Page::Meetings);
-                                self.toast("Saved transcript to Meetings");
+                                self.core
+                                    .benchmark_active
+                                    .store(self.benchmarker.is_active(), Ordering::Relaxed);
+                                match self.core.resummarize_meeting(new_id) {
+                                    Ok(()) => {
+                                        self.sync_meetings_ui();
+                                        self.toast("Saved to Meetings & summarizing locally…");
+                                    }
+                                    Err(_) => {
+                                        self.toast("Saved transcript to Meetings");
+                                    }
+                                }
                             }
                             Err(msg) => self.toast(msg),
                         }
@@ -5996,40 +6011,72 @@ impl DraftrApp {
                         .find(|s| s.id == skill_id)
                         .cloned();
                     if let (Some(note), Some(skill)) = (note, skill) {
+                        if let Some((_, _, prev_cancel, _)) = self.skill_rx.take() {
+                            prev_cancel.store(true, Ordering::Release);
+                        }
+                        self.meeting_ui.skill_error = None;
+                        self.meeting_ui.skill_note_id = Some(note_id);
                         if self.preview() {
+                            self.meeting_ui.skill_running = false;
                             self.meeting_ui.skill_output = Some((
                                 skill.name,
                                 format!("Preview output for {} on \"{}\".", skill.id, note.title),
                             ));
                         } else {
-                            let prompt = meeting_qa::build_skill_prompt(&skill, &note);
+                            let prompt = if skill.multi_meeting {
+                                let mut multi: Vec<crate::meeting::MeetingNote> = Vec::new();
+                                multi.push(note.clone());
+                                for other in &self.meeting_ui.notes {
+                                    if other.id != note.id {
+                                        multi.push(other.clone());
+                                    }
+                                    if multi.len() >= 10 {
+                                        break;
+                                    }
+                                }
+                                meeting_qa::build_multi_meeting_skill_prompt(
+                                    &skill,
+                                    &multi,
+                                    meeting_qa::MAX_QA_CONTEXT_CHARS,
+                                )
+                            } else {
+                                meeting_qa::build_skill_prompt(&skill, &note)
+                            };
                             let settings = self.settings.clone();
                             let skill_name = skill.name.clone();
+                            self.skill_run_seq = self.skill_run_seq.wrapping_add(1).max(1);
+                            let run_id = self.skill_run_seq;
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let worker_cancel = cancel_flag.clone();
                             let (tx, rx) = std::sync::mpsc::sync_channel(1);
                             let repaint_ctx = ctx.clone();
                             self.meeting_ui.skill_running = true;
-                            self.skill_rx = Some(rx);
+                            self.meeting_ui.skill_output = None;
+                            self.skill_rx = Some((run_id, note_id, cancel_flag, rx));
                             let _ = std::thread::Builder::new()
                                 .name("meeting-skill".into())
                                 .spawn(move || {
-                                    let res = run_local_text_prompt(
+                                    let res = run_local_text_prompt_cancellable(
                                         &settings,
                                         &prompt.system,
                                         &prompt.user,
                                         900,
                                         Duration::from_secs(45),
-                                    )
-                                    .or_else(|_| {
-                                        Ok(format!(
-                                            "{}\n\n(Built-in local AI is not installed yet — showing meeting summary excerpt:\n{})",
-                                            skill_name, note.summary
-                                        ))
-                                    });
-                                    let _ = tx.send((skill_name, res));
-                                    repaint_ctx.request_repaint();
+                                        Some(&worker_cancel),
+                                    );
+                                    if !worker_cancel.load(Ordering::Acquire) {
+                                        let _ = tx.send((run_id, note_id, skill_name, res));
+                                        repaint_ctx.request_repaint();
+                                    }
                                 });
                         }
                     }
+                }
+                UiAction::MeetingCancelSkill => {
+                    if let Some((_, _, cancel, _)) = self.skill_rx.take() {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    self.meeting_ui.skill_running = false;
                 }
                 UiAction::MeetingAsk {
                     meeting_id,
@@ -6039,6 +6086,16 @@ impl DraftrApp {
                     if !q.is_empty() {
                         self.core.ask_meeting(meeting_id, q);
                         self.meeting_qa = self.core.meeting_qa_snapshot();
+                    }
+                }
+                UiAction::MeetingCancelAsk => {
+                    self.core.cancel_meeting_qa();
+                    self.meeting_qa = self.core.meeting_qa_snapshot();
+                }
+                UiAction::MeetingSetLiveNotes(notes) => {
+                    self.meeting_ui.live_notes = notes.clone();
+                    if !self.preview() {
+                        self.core.set_meeting_live_notes(notes);
                     }
                 }
                 UiAction::MeetingAddCustomTemplate {
@@ -12797,17 +12854,25 @@ impl eframe::App for DraftrApp {
         self.meeting_qa = self.core.meeting_qa_snapshot();
 
         // Poll optional background Meeting Skill and Voice Profile narrative completions.
-        if let Some(rx) = &self.skill_rx {
+        if let Some((expected_run, _, _, ref rx)) = self.skill_rx {
             match rx.try_recv() {
-                Ok((name, Ok(output))) => {
-                    self.skill_rx = None;
-                    self.meeting_ui.skill_running = false;
-                    self.meeting_ui.skill_output = Some((name, output));
+                Ok((run_id, note_id, name, Ok(output))) => {
+                    if run_id == expected_run {
+                        self.skill_rx = None;
+                        self.meeting_ui.skill_running = false;
+                        self.meeting_ui.skill_note_id = Some(note_id);
+                        self.meeting_ui.skill_error = None;
+                        self.meeting_ui.skill_output = Some((name, output));
+                    }
                 }
-                Ok((name, Err(err))) => {
-                    self.skill_rx = None;
-                    self.meeting_ui.skill_running = false;
-                    self.meeting_ui.skill_output = Some((name, format!("Could not run skill: {err}")));
+                Ok((run_id, note_id, name, Err(err))) => {
+                    if run_id == expected_run {
+                        self.skill_rx = None;
+                        self.meeting_ui.skill_running = false;
+                        self.meeting_ui.skill_note_id = Some(note_id);
+                        self.meeting_ui.skill_output = None;
+                        self.meeting_ui.skill_error = Some(format!("{name}: {err}"));
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.skill_rx = None;
@@ -13060,12 +13125,25 @@ fn run_local_text_prompt(
     max_tokens: u32,
     timeout: Duration,
 ) -> Result<String, String> {
+    run_local_text_prompt_cancellable(settings, system, user, max_tokens, timeout, None)
+}
+
+fn run_local_text_prompt_cancellable(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
     let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
-    if matches!(
-        resolved,
-        cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }
-    ) {
-        return Err("No local AI model is installed or running yet.".into());
+    if let cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } = resolved {
+        let msg = if reason.trim().is_empty() {
+            "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
+        } else {
+            reason
+        };
+        return Err(msg);
     }
     cleanup::run_resolved_local_chat(
         &resolved,
@@ -13075,7 +13153,7 @@ fn run_local_text_prompt(
         max_tokens,
         None,
         false,
-        None,
+        cancel,
         None,
     )
 }
@@ -13994,10 +14072,26 @@ fn sync_meeting_ui_from_core(
     last_notes_ver: &mut Option<u64>,
     core: &Core,
 ) {
+    let was_live = meeting_ui.active || meeting_ui.summarizing;
     let snap = core.meeting_typed_snapshot(*last_notes_ver);
     meeting_ui.active = snap.active;
     meeting_ui.summarizing = snap.transcribing;
     meeting_ui.elapsed_secs = snap.elapsed_secs;
+    meeting_ui.mic_level = snap.mic_level;
+    meeting_ui.system_level = snap.system_level;
+    meeting_ui.mic_muted_for_dictation = snap.mic_muted_for_dictation;
+    meeting_ui.live_segments = snap.live_segments;
+    if !meeting_ui.active && !meeting_ui.summarizing {
+        meeting_ui.live_notes.clear();
+        meeting_ui.browse_archive_during_live = false;
+    } else if !was_live && (meeting_ui.active || meeting_ui.summarizing) {
+        meeting_ui.live_notes = snap.live_notes;
+        meeting_ui.browse_archive_during_live = false;
+        meeting_ui.browsed_other_during_live = false;
+    }
+    if meeting_ui.browse_archive_during_live {
+        meeting_ui.browsed_other_during_live = true;
+    }
     if !snap.status.is_empty() {
         meeting_ui.status_text = snap.status;
     } else if !snap.loopback_warning.is_empty() {
@@ -14008,6 +14102,23 @@ fn sync_meeting_ui_from_core(
     if let Some(notes) = snap.notes {
         meeting_ui.notes = notes;
         *last_notes_ver = Some(snap.notes_ver);
+    }
+    if let Some(done_id) = snap.last_completed_note_id {
+        if meeting_ui.last_seen_completed_note_id != Some(done_id) {
+            meeting_ui.last_seen_completed_note_id = Some(done_id);
+            let reading_other = meeting_ui.browsed_other_during_live
+                && meeting_ui
+                    .selected_meeting_id
+                    .is_some_and(|cur| cur != done_id)
+                && meeting_ui.notes.iter().any(|n| n.id == done_id);
+            meeting_ui.browsed_other_during_live = false;
+            if reading_other {
+                meeting_ui.ready_banner_note_id = Some(done_id);
+            } else if meeting_ui.notes.iter().any(|n| n.id == done_id) {
+                meeting_ui.selected_meeting_id = Some(done_id);
+                meeting_ui.compact_detail_open = true;
+            }
+        }
     }
 }
 
@@ -14466,6 +14577,7 @@ mod close_policy_tests {
             mic_quiz_monitor: None,
             last_frame_time: None,
             skill_rx: None,
+            skill_run_seq: 0,
             narrative_rx: None,
             call_detect_shared: std::sync::Arc::new(std::sync::Mutex::new(
                 super::CallDetectShared::default(),

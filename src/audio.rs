@@ -1131,10 +1131,25 @@ struct MeetingLevelState {
 struct MeetingLevels {
     state: Arc<Mutex<MeetingLevelState>>,
     combined: Arc<AtomicU32>,
+    mic_out: Arc<AtomicU32>,
+    loop_out: Arc<AtomicU32>,
 }
 
 impl MeetingLevels {
+    #[cfg(test)]
     fn new(combined: Arc<AtomicU32>) -> Self {
+        Self::new_with_channels(
+            combined,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+        )
+    }
+
+    fn new_with_channels(
+        combined: Arc<AtomicU32>,
+        mic_out: Arc<AtomicU32>,
+        loop_out: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(MeetingLevelState {
                 mic_peak: 0.0,
@@ -1145,6 +1160,8 @@ impl MeetingLevels {
                 last_loop_at: None,
             })),
             combined,
+            mic_out,
+            loop_out,
         }
     }
 
@@ -1157,6 +1174,8 @@ impl MeetingLevels {
         st.loop_rms = 0.0;
         st.last_loop_at = None;
         self.combined.store(0, Ordering::Relaxed);
+        self.mic_out.store(0, Ordering::Relaxed);
+        self.loop_out.store(0, Ordering::Relaxed);
     }
 
     fn update_loopback(&self, rms: f32) {
@@ -1170,6 +1189,8 @@ impl MeetingLevels {
         st.loop_rms = rms;
         st.last_loop_at = Some(now);
         st.mic_rms = decay_stale_level(st.mic_peak, st.last_mic_at, now);
+        self.mic_out.store(st.mic_rms.to_bits(), Ordering::Relaxed);
+        self.loop_out.store(st.loop_rms.to_bits(), Ordering::Relaxed);
         self.combined
             .store(st.loop_rms.max(st.mic_rms).to_bits(), Ordering::Relaxed);
     }
@@ -1185,6 +1206,8 @@ impl MeetingLevels {
         st.mic_rms = rms;
         st.last_mic_at = Some(now);
         st.loop_rms = decay_stale_level(st.loop_peak, st.last_loop_at, now);
+        self.mic_out.store(st.mic_rms.to_bits(), Ordering::Relaxed);
+        self.loop_out.store(st.loop_rms.to_bits(), Ordering::Relaxed);
         self.combined
             .store(st.mic_rms.max(st.loop_rms).to_bits(), Ordering::Relaxed);
     }
@@ -1219,13 +1242,30 @@ pub struct MeetingRecorder {
 }
 
 impl MeetingRecorder {
+    #[cfg(test)]
     pub fn spawn(level: Arc<AtomicU32>) -> Self {
+        Self::spawn_with_channels(
+            level,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn spawn_with_channels(
+        level: Arc<AtomicU32>,
+        mic_level: Arc<AtomicU32>,
+        system_level: Arc<AtomicU32>,
+        mic_muted: Arc<AtomicBool>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let mix = Arc::new(Mutex::new(MeetingMixBuffer::new(MEETING_MAX_SAMPLES_16K)));
         let mix_worker = mix.clone();
         std::thread::Builder::new()
             .name("meeting-audio".into())
-            .spawn(move || meeting_audio_thread(rx, level, mix_worker))
+            .spawn(move || {
+                meeting_audio_thread(rx, level, mic_level, system_level, mic_muted, mix_worker)
+            })
             .expect("meeting-audio thread");
         Self { tx, mix }
     }
@@ -1312,16 +1352,20 @@ impl MeetingRecorder {
 fn meeting_audio_thread(
     rx: mpsc::Receiver<MeetingCmd>,
     level: Arc<AtomicU32>,
+    mic_level: Arc<AtomicU32>,
+    system_level: Arc<AtomicU32>,
+    mic_muted: Arc<AtomicBool>,
     mix: Arc<Mutex<MeetingMixBuffer>>,
 ) {
     let mut current: Option<ActiveMeeting> = None;
-    let levels = MeetingLevels::new(level);
+    let levels = MeetingLevels::new_with_channels(level, mic_level, system_level);
 
     for cmd in rx {
         match cmd {
             MeetingCmd::Start(device_name, include_system_audio, gen, abandoned, reply) => {
                 current = None;
                 levels.reset();
+                mic_muted.store(false, Ordering::Release);
                 if abandoned.load(Ordering::Acquire) {
                     mix.lock().unwrap().reset_for_gen(0);
                     continue;
@@ -1333,6 +1377,7 @@ fn meeting_audio_thread(
                     include_system_audio,
                     mix.clone(),
                     levels.clone(),
+                    mic_muted.clone(),
                     &abandoned,
                 ) {
                     Ok((active, info)) => {
@@ -1362,6 +1407,7 @@ fn meeting_audio_thread(
                 // Drop both streams before draining the mix buffer so no callback runs after flush.
                 drop(current.take());
                 levels.reset();
+                mic_muted.store(false, Ordering::Release);
                 let tail = {
                     let mut guard = mix.lock().unwrap();
                     let tail = guard.finish_tracks();
@@ -1373,6 +1419,7 @@ fn meeting_audio_thread(
             MeetingCmd::Cancel => {
                 drop(current.take());
                 levels.reset();
+                mic_muted.store(false, Ordering::Release);
                 mix.lock().unwrap().reset_for_gen(0);
             }
         }
@@ -1384,6 +1431,7 @@ fn open_meeting_streams(
     include_system_audio: bool,
     mix: Arc<Mutex<MeetingMixBuffer>>,
     levels: MeetingLevels,
+    mic_muted: Arc<AtomicBool>,
     abandoned: &AtomicBool,
 ) -> Result<(ActiveMeeting, MeetingStartInfo), String> {
     let host = cpal::default_host();
@@ -1409,6 +1457,7 @@ fn open_meeting_streams(
         mix.clone(),
         false,
         levels.clone(),
+        Some(mic_muted),
     )?;
     mic_stream.play().map_err(|e| format!("microphone: {e}"))?;
     if abandoned.load(Ordering::Acquire) {
@@ -1463,11 +1512,22 @@ fn open_loopback_stream(
         mix,
         true,
         levels,
+        None,
     )?;
     stream
         .play()
         .map_err(|e| format!("system audio loopback couldn't start: {e}"))?;
     Ok((stream, label))
+}
+
+#[inline]
+fn apply_mic_mute_gate(samples: &mut [f32], rms: f32, muted: bool) -> f32 {
+    if muted {
+        samples.fill(0.0);
+        0.0
+    } else {
+        rms
+    }
 }
 
 fn build_meeting_stream_any(
@@ -1477,19 +1537,20 @@ fn build_meeting_stream_any(
     mix: Arc<Mutex<MeetingMixBuffer>>,
     is_loopback: bool,
     levels: MeetingLevels,
+    mic_muted: Option<Arc<AtomicBool>>,
 ) -> Result<cpal::Stream, String> {
     match fmt {
         cpal::SampleFormat::F32 => build_meeting_stream::<f32>(
-            device, config, mix, is_loopback, levels,
+            device, config, mix, is_loopback, levels, mic_muted,
         ),
         cpal::SampleFormat::I16 => build_meeting_stream::<i16>(
-            device, config, mix, is_loopback, levels,
+            device, config, mix, is_loopback, levels, mic_muted,
         ),
         cpal::SampleFormat::U16 => build_meeting_stream::<u16>(
-            device, config, mix, is_loopback, levels,
+            device, config, mix, is_loopback, levels, mic_muted,
         ),
         cpal::SampleFormat::I32 => build_meeting_stream::<i32>(
-            device, config, mix, is_loopback, levels,
+            device, config, mix, is_loopback, levels, mic_muted,
         ),
         other => Err(format!(
             "{} format ({other:?}) isn't supported",
@@ -1504,6 +1565,7 @@ fn build_meeting_stream<T>(
     mix: Arc<Mutex<MeetingMixBuffer>>,
     is_loopback: bool,
     levels: MeetingLevels,
+    mic_muted: Option<Arc<AtomicBool>>,
 ) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample,
@@ -1522,20 +1584,30 @@ where
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let ts = info.timestamp();
                 let now = Instant::now();
+                let muted = !is_loopback
+                    && mic_muted
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
                 mono_scratch.clear();
                 let mut sum_sq = 0f32;
-                for frame in data.chunks(ch) {
-                    let s = frame
-                        .iter()
-                        .map(|x| <f32 as cpal::FromSample<T>>::from_sample_(*x))
-                        .sum::<f32>()
-                        / ch as f32;
-                    let s = if s.is_finite() { s } else { 0.0 };
-                    mono_scratch.push(s);
-                    sum_sq += s * s;
+                if muted {
+                    let frames = data.chunks(ch).len();
+                    mono_scratch.resize(frames, 0.0);
+                } else {
+                    for frame in data.chunks(ch) {
+                        let s = frame
+                            .iter()
+                            .map(|x| <f32 as cpal::FromSample<T>>::from_sample_(*x))
+                            .sum::<f32>()
+                            / ch as f32;
+                        let s = if s.is_finite() { s } else { 0.0 };
+                        mono_scratch.push(s);
+                        sum_sq += s * s;
+                    }
                 }
                 if !mono_scratch.is_empty() {
-                    let rms = (sum_sq / mono_scratch.len() as f32).sqrt();
+                    let raw_rms = (sum_sq / mono_scratch.len() as f32).sqrt();
+                    let rms = apply_mic_mute_gate(&mut mono_scratch, raw_rms, muted);
                     if is_loopback {
                         levels.update_loopback(rms);
                     } else {
@@ -1544,6 +1616,9 @@ where
 
                     out_16k.clear();
                     resampler.push(&mono_scratch, &mut out_16k);
+                    if muted {
+                        out_16k.fill(0.0);
+                    }
                     if !out_16k.is_empty() {
                         let mut guard = mix.lock().unwrap();
                         if is_loopback {
@@ -2184,5 +2259,31 @@ mod tests {
         assert!(resample(&input, 0, 16_000).is_empty());
         assert!(resample(&input, 48_000, 0).is_empty());
         assert!(resample(&[], 48_000, 16_000).is_empty());
+    }
+
+    #[test]
+    fn meeting_levels_expose_dual_channels_and_mic_mute_gate_zeroes_samples() {
+        let combined = Arc::new(AtomicU32::new(0));
+        let mic_out = Arc::new(AtomicU32::new(0));
+        let sys_out = Arc::new(AtomicU32::new(0));
+        let levels = MeetingLevels::new_with_channels(combined.clone(), mic_out.clone(), sys_out.clone());
+        let t0 = Instant::now();
+
+        levels.update_mic_at(0.25, t0);
+        levels.update_loopback_at(0.60, t0);
+        assert!((f32::from_bits(mic_out.load(Ordering::Relaxed)) - 0.25).abs() < 1e-5);
+        assert!((f32::from_bits(sys_out.load(Ordering::Relaxed)) - 0.60).abs() < 1e-5);
+        assert!((f32::from_bits(combined.load(Ordering::Relaxed)) - 0.60).abs() < 1e-5);
+
+        levels.reset();
+        assert_eq!(f32::from_bits(mic_out.load(Ordering::Relaxed)), 0.0);
+        assert_eq!(f32::from_bits(sys_out.load(Ordering::Relaxed)), 0.0);
+
+        // Mute gate zeroes mic samples in-place while preserving exact length.
+        let mut samples = vec![0.3f32, -0.4, 0.5, 0.1];
+        let muted_rms = apply_mic_mute_gate(&mut samples, 0.35, true);
+        assert_eq!(muted_rms, 0.0);
+        assert!(samples.iter().all(|&s| s == 0.0));
+        assert_eq!(samples.len(), 4);
     }
 }

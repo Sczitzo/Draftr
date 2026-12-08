@@ -56,6 +56,7 @@ pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
 #[allow(dead_code)]
 pub const MEETING_TEMPLATE_INSTR_ID: &str = "draftr-meeting-template-instr";
+pub const MEETING_LIVE_NOTES_ID: &str = "draftr-meeting-live-notes";
 pub const DICT_SNIPPET_EXPANSION_ID: &str = "draftr-dict-snippet-expansion";
 pub const DICT_SEARCH_ID: &str = "draftr-dict-search";
 pub const SNIPPET_SEARCH_ID: &str = "draftr-snippet-search";
@@ -568,7 +569,24 @@ pub struct MeetingUiState {
     pub ask_input: String,
     pub skill_output: Option<(String, String)>,
     pub skill_running: bool,
+    pub skill_note_id: Option<u64>,
+    pub skill_error: Option<String>,
     pub last_deleted_note: Option<MeetingNote>,
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub mic_muted_for_dictation: bool,
+    pub live_notes: String,
+    pub live_segments: Vec<crate::meeting::TranscriptSegment>,
+    pub live_transcript_open: bool,
+    pub browse_archive_during_live: bool,
+    pub browsed_other_during_live: bool,
+    pub compact_detail_open: bool,
+    pub hide_list: bool,
+    pub ready_banner_note_id: Option<u64>,
+    pub last_seen_completed_note_id: Option<u64>,
+    pub renaming_title_id: Option<u64>,
+    pub rename_title_buf: String,
+    pub template_changed_note_id: Option<u64>,
     pub jump_to_timestamp_secs: Option<u64>,
     pub custom_template_open: bool,
     pub custom_template_name: String,
@@ -1165,10 +1183,13 @@ pub enum UiAction {
         note_id: u64,
         skill_id: String,
     },
+    MeetingCancelSkill,
     MeetingAsk {
         meeting_id: Option<u64>,
         question: String,
     },
+    MeetingCancelAsk,
+    MeetingSetLiveNotes(String),
     MeetingAddCustomTemplate {
         name: String,
         sections: Vec<String>,

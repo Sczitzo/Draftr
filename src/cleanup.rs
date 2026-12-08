@@ -4029,6 +4029,10 @@ fn format_segment_summaries(summaries: &[String]) -> String {
 }
 
 pub(crate) fn format_meeting_summary_error(raw: &str) -> String {
+    format_meeting_summary_error_for_backend(raw, false)
+}
+
+pub(crate) fn format_meeting_summary_error_for_backend(raw: &str, uses_builtin: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Meeting summarization failed with an empty error.".into();
@@ -4053,6 +4057,11 @@ pub(crate) fn format_meeting_summary_error(raw: &str) -> String {
     if lower.contains("transcript is empty") {
         return "Meeting transcript is empty.".into();
     }
+    let backend_label = if uses_builtin {
+        "Built-in local AI"
+    } else {
+        "Ollama"
+    };
     if let Some(idx) = trimmed.find("the model service answered ") {
         let detail = trimmed[idx + "the model service answered ".len()..].trim();
         let code = detail
@@ -4061,20 +4070,22 @@ pub(crate) fn format_meeting_summary_error(raw: &str) -> String {
             .unwrap_or("");
         if code == "404" {
             return format!(
-                "Ollama returned HTTP {detail} (check that the selected local model is installed)."
+                "{backend_label} returned HTTP {detail} (check that the selected local model is installed)."
             );
         }
-        return format!("Ollama returned HTTP {detail}.");
+        return format!("{backend_label} returned HTTP {detail}.");
     }
     if lower.contains("http ") || lower.contains("status ") {
-        return format!("Ollama returned an HTTP error: {trimmed}");
+        return format!("{backend_label} returned an HTTP error: {trimmed}");
     }
     if lower.contains("took too long")
         || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("used the available time")
     {
-        return "Ollama timed out while summarizing the meeting. Try again or choose a faster local model.".into();
+        return format!(
+            "{backend_label} timed out while summarizing the meeting. Try again or choose a faster local model."
+        );
     }
     if lower.contains("isn't running")
         || lower.contains("connection refused")
@@ -4082,6 +4093,9 @@ pub(crate) fn format_meeting_summary_error(raw: &str) -> String {
         || lower.contains("connect error")
         || lower.contains("dns")
     {
+        if uses_builtin {
+            return "Built-in local AI could not start or respond. Check Settings -> Voice & AI -> Built-in local AI.".into();
+        }
         return "Could not connect to local Ollama (is Ollama running at http://127.0.0.1:11434?).".into();
     }
     if lower.contains("stopped before finishing") {
@@ -4104,7 +4118,7 @@ pub(crate) fn format_meeting_summary_error(raw: &str) -> String {
         return format!("Failed to parse meeting summary JSON response: {trimmed}");
     }
     if lower.contains("verify") || lower.contains("read the selected") {
-        return format!("Could not verify local Ollama model: {trimmed}");
+        return format!("Could not verify {backend_label} model: {trimmed}");
     }
     format!("Meeting summarization failed: {trimmed}")
 }
@@ -4122,6 +4136,28 @@ fn summarize_meeting_with_template_runner<C, R>(
     transcript: &str,
     template: Option<&crate::meeting_qa::MeetingTemplate>,
     my_notes: &str,
+    is_cancelled: C,
+    run_llm: R,
+) -> Result<(String, String, Vec<String>), String>
+where
+    C: Fn() -> bool,
+    R: FnMut(&str, &str, bool) -> Result<String, String>,
+{
+    summarize_meeting_with_template_runner_for_backend(
+        transcript,
+        template,
+        my_notes,
+        false,
+        is_cancelled,
+        run_llm,
+    )
+}
+
+fn summarize_meeting_with_template_runner_for_backend<C, R>(
+    transcript: &str,
+    template: Option<&crate::meeting_qa::MeetingTemplate>,
+    my_notes: &str,
+    uses_builtin: bool,
     is_cancelled: C,
     mut run_llm: R,
 ) -> Result<(String, String, Vec<String>), String>
@@ -4145,7 +4181,7 @@ where
             if is_cancelled() {
                 MEETING_SUMMARY_CANCELED.to_owned()
             } else {
-                format_meeting_summary_error(&e)
+                format_meeting_summary_error_for_backend(&e, uses_builtin)
             }
         })?;
         if is_cancelled() {
@@ -4293,12 +4329,32 @@ fn meeting_summary_json_schema() -> (&'static str, Value) {
 
 /// Summarize a meeting transcript into `(title, summary, action_items)` via the active local AI backend,
 /// optionally guided by a built-in or custom meeting template and user notes,
-/// checking `is_cancelled` before starting and between every map/reduce chunk.
+/// checking `is_cancelled` before starting and between every map/reduce chunk, and forwarding
+/// an optional atomic `cancel` token straight into active local LLM generation.
+#[cfg(test)]
 pub fn summarize_meeting_with_template_cancellable<F: Fn() -> bool>(
     s: &Settings,
     transcript: &str,
     template_id: Option<&str>,
     my_notes: &str,
+    is_cancelled: F,
+) -> Result<(String, String, Vec<String>), String> {
+    summarize_meeting_with_template_cancellable_with_token(
+        s,
+        transcript,
+        template_id,
+        my_notes,
+        None,
+        is_cancelled,
+    )
+}
+
+pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
+    s: &Settings,
+    transcript: &str,
+    template_id: Option<&str>,
+    my_notes: &str,
+    cancel: Option<&Arc<AtomicBool>>,
     is_cancelled: F,
 ) -> Result<(String, String, Vec<String>), String> {
     let template = template_id
@@ -4309,10 +4365,12 @@ pub fn summarize_meeting_with_template_cancellable<F: Fn() -> bool>(
             crate::meeting_qa::find_template(id, &custom)
         });
     let mut cached_endpoint: Option<ResolvedLocalEndpoint> = None;
-    summarize_meeting_with_template_runner(
+    let uses_builtin = crate::engine::uses_builtin_local_ai(s);
+    summarize_meeting_with_template_runner_for_backend(
         transcript,
         template.as_ref(),
         my_notes,
+        uses_builtin,
         is_cancelled,
         |system, prompt, json_output| {
             let resolved = cached_endpoint
@@ -4325,7 +4383,7 @@ pub fn summarize_meeting_with_template_cancellable<F: Fn() -> bool>(
                 if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS },
                 json_output.then(meeting_summary_json_schema),
                 false,
-                None,
+                cancel,
                 None,
             )
         },
@@ -5342,6 +5400,16 @@ mod local_tests {
 
         let canceled = format_meeting_summary_error("Summarization canceled.");
         assert_eq!(canceled, "Summarization canceled.");
+
+        // Built-in local AI errors must never blame Ollama or 127.0.0.1:11434!
+        let builtin_conn = format_meeting_summary_error_for_backend("connection refused", true);
+        assert!(builtin_conn.contains("Built-in local AI"), "got: {builtin_conn}");
+        assert!(!builtin_conn.contains("Ollama"), "got: {builtin_conn}");
+        assert!(!builtin_conn.contains("11434"), "got: {builtin_conn}");
+
+        let builtin_timeout = format_meeting_summary_error_for_backend("timed out", true);
+        assert!(builtin_timeout.contains("Built-in local AI"), "got: {builtin_timeout}");
+        assert!(!builtin_timeout.contains("Ollama"), "got: {builtin_timeout}");
 
         let empty_resp = summarize_meeting_with_runner("Alice: hi.", || false, |_, _, _| Ok("   ".into())).unwrap_err();
         assert!(empty_resp.to_ascii_lowercase().contains("empty"), "got: {empty_resp}");
