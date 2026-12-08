@@ -59,6 +59,38 @@ pub fn is_browser_process(process_name: &str) -> bool {
     )
 }
 
+/// WASAPI endpoint signal summary aggregated per process ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioSessionSignals {
+    pub has_active_capture: bool,
+    pub has_comm_render: bool,
+    pub has_console_render: bool,
+}
+
+/// Candidate audio process inspected by the strict call detector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateAudioProcess {
+    pub pid: u32,
+    pub process_name: String,
+    pub signals: AudioSessionSignals,
+    pub window_titles: Vec<String>,
+}
+
+fn is_chat_hybrid_stem(stem: &str) -> bool {
+    matches!(stem, "slack" | "discord" | "discordptb" | "discordcanary")
+}
+
+fn is_teams_stem(stem: &str) -> bool {
+    matches!(stem, "ms-teams" | "teams")
+}
+
+fn is_idle_teams_title(lower: &str) -> bool {
+    let trimmed = lower.trim();
+    trimmed.starts_with("chat |")
+        || trimmed.starts_with("activity |")
+        || trimmed.starts_with("calendar |")
+}
+
 /// Matches a browser top-level window title against known web conferencing services.
 pub fn match_conferencing_browser_title(title: &str) -> Option<&'static str> {
     let lower = title.to_ascii_lowercase();
@@ -66,29 +98,55 @@ pub fn match_conferencing_browser_title(title: &str) -> Option<&'static str> {
         Some("Google Meet")
     } else if lower.contains("zoom meeting") {
         Some("Zoom")
-    } else if lower.contains("microsoft teams") {
+    } else if lower.contains("microsoft teams") && !is_idle_teams_title(&lower) {
         Some("Microsoft Teams")
-    } else if lower.contains("whereby") {
+    } else if lower.contains("whereby.com")
+        || lower.contains(" - whereby")
+        || lower.contains("| whereby")
+        || lower.contains("— whereby")
+    {
         Some("Whereby")
-    } else if lower.contains("huddle") {
+    } else if lower.contains("slack") && lower.contains("huddle") {
         Some("Slack Huddle")
     } else {
         None
     }
 }
 
-/// Classifies an active WASAPI audio session by executable name and (for browsers)
-/// visible window titles.
-pub fn classify_audio_session(
+/// Classifies an active WASAPI audio session using strict capture/communications endpoint signals.
+pub fn classify_audio_session_with_signals(
     process_name: &str,
     window_titles: &[String],
     pid: u32,
+    signals: AudioSessionSignals,
 ) -> Option<DetectedCall> {
     let normalized = process_name.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return None;
     }
+    let stem = normalized.strip_suffix(".exe").unwrap_or(&normalized);
     if let Some(app_name) = match_conferencing_process(&normalized) {
+        if is_chat_hybrid_stem(stem) {
+            if !signals.has_active_capture {
+                return None;
+            }
+        } else if !signals.has_active_capture && !signals.has_comm_render {
+            return None;
+        }
+        if is_teams_stem(stem) && !signals.has_active_capture {
+            let non_empty: Vec<&str> = window_titles
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !non_empty.is_empty()
+                && non_empty
+                    .iter()
+                    .all(|t| is_idle_teams_title(&t.to_ascii_lowercase()))
+            {
+                return None;
+            }
+        }
         let window_title = window_titles
             .iter()
             .find(|t| !t.trim().is_empty())
@@ -101,6 +159,9 @@ pub fn classify_audio_session(
         });
     }
     if is_browser_process(&normalized) {
+        if !signals.has_active_capture {
+            return None;
+        }
         for title in window_titles {
             if let Some(app_name) = match_conferencing_browser_title(title) {
                 return Some(DetectedCall {
@@ -113,6 +174,66 @@ pub fn classify_audio_session(
         }
     }
     None
+}
+
+/// Resolve the strongest live conferencing call across aggregated candidate audio processes,
+/// sharing visible top-level window titles across same-executable browser processes so
+/// Chromium/Firefox audio child PIDs match their main browser window title.
+pub fn resolve_candidate_sessions(candidates: &[CandidateAudioProcess]) -> Option<DetectedCall> {
+    let mut browser_titles: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for c in candidates {
+        let norm = c.process_name.trim().to_ascii_lowercase();
+        if is_browser_process(&norm) && !c.window_titles.is_empty() {
+            browser_titles
+                .entry(norm)
+                .or_default()
+                .extend(c.window_titles.iter().cloned());
+        }
+    }
+
+    // Check active-capture sessions first (strongest signal), then comm-render sessions.
+    for require_capture in [true, false] {
+        for c in candidates {
+            if require_capture && !c.signals.has_active_capture {
+                continue;
+            }
+            if !require_capture && c.signals.has_active_capture {
+                continue;
+            }
+            let norm = c.process_name.trim().to_ascii_lowercase();
+            let fallback_titles = if is_browser_process(&norm) && c.window_titles.is_empty() {
+                browser_titles.get(&norm).map(Vec::as_slice).unwrap_or(&[])
+            } else {
+                c.window_titles.as_slice()
+            };
+            if let Some(call) =
+                classify_audio_session_with_signals(&norm, fallback_titles, c.pid, c.signals)
+            {
+                return Some(call);
+            }
+        }
+    }
+    None
+}
+
+/// Classifies an active WASAPI audio session assuming active microphone capture.
+#[cfg(test)]
+pub fn classify_audio_session(
+    process_name: &str,
+    window_titles: &[String],
+    pid: u32,
+) -> Option<DetectedCall> {
+    classify_audio_session_with_signals(
+        process_name,
+        window_titles,
+        pid,
+        AudioSessionSignals {
+            has_active_capture: true,
+            has_comm_render: false,
+            has_console_render: false,
+        },
+    )
 }
 
 /// Stateful monitor managing the 5-second WASAPI poll cadence, 30-minute snooze,
@@ -237,8 +358,11 @@ pub fn poll_active_call() -> Option<DetectedCall> {
 
 #[cfg(windows)]
 mod win {
-    use super::{classify_audio_session, is_browser_process, DetectedCall};
-    use std::collections::HashSet;
+    use super::{
+        is_browser_process, is_teams_stem, resolve_candidate_sessions, AudioSessionSignals,
+        CandidateAudioProcess, DetectedCall,
+    };
+    use std::collections::{HashMap, HashSet};
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, eRender, AudioSessionStateActive,
@@ -289,24 +413,19 @@ mod win {
         }
     }
 
-    fn visible_window_titles_for_pid(target_pid: u32) -> Vec<String> {
-        struct Context {
-            target_pid: u32,
-            titles: Vec<String>,
-        }
-
+    fn visible_window_titles_by_pid() -> HashMap<u32, Vec<String>> {
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
-            let ctx = unsafe { &mut *(lparam as *mut Context) };
+            let titles_by_pid = unsafe { &mut *(lparam as *mut HashMap<u32, Vec<String>>) };
             if unsafe { IsWindowVisible(hwnd) } == 0 {
-                return 1;
-            }
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-            if pid != ctx.target_pid {
                 return 1;
             }
             let len = unsafe { GetWindowTextLengthW(hwnd) };
             if len <= 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == 0 {
                 return 1;
             }
             let mut buf = [0u16; 256];
@@ -315,29 +434,29 @@ mod win {
                 let title = String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())]);
                 let trimmed = title.trim();
                 if !trimmed.is_empty() {
-                    ctx.titles.push(trimmed.to_owned());
+                    titles_by_pid.entry(pid).or_default().push(trimmed.to_owned());
                 }
             }
             1
         }
 
-        let mut ctx = Context {
-            target_pid,
-            titles: Vec::new(),
-        };
+        let mut titles_by_pid: HashMap<u32, Vec<String>> = HashMap::new();
         unsafe {
-            let _ = EnumWindows(Some(enum_proc), (&mut ctx as *mut Context) as LPARAM);
+            let _ = EnumWindows(
+                Some(enum_proc),
+                (&mut titles_by_pid as *mut HashMap<u32, Vec<String>>) as LPARAM,
+            );
         }
-        ctx.titles
+        titles_by_pid
     }
 
-    fn collect_active_session_pids(
+    fn record_active_session_pids(
         enumerator: &IMMDeviceEnumerator,
         flow: windows::Win32::Media::Audio::EDataFlow,
         role: windows::Win32::Media::Audio::ERole,
         own_pid: u32,
-        seen: &mut HashSet<u32>,
-        out: &mut Vec<u32>,
+        signals_by_pid: &mut HashMap<u32, AudioSessionSignals>,
+        order: &mut Vec<u32>,
     ) {
         let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }) else {
             return;
@@ -368,8 +487,19 @@ mod win {
             let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
                 continue;
             };
-            if pid != 0 && pid != own_pid && seen.insert(pid) {
-                out.push(pid);
+            if pid == 0 || pid == own_pid {
+                continue;
+            }
+            let entry = signals_by_pid.entry(pid).or_insert_with(|| {
+                order.push(pid);
+                AudioSessionSignals::default()
+            });
+            if flow == eCapture {
+                entry.has_active_capture = true;
+            } else if role == eCommunications {
+                entry.has_comm_render = true;
+            } else {
+                entry.has_console_render = true;
             }
         }
     }
@@ -382,34 +512,85 @@ mod win {
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
 
         let own_pid = std::process::id();
-        let mut seen = HashSet::new();
-        let mut pids = Vec::new();
+        let mut signals_by_pid: HashMap<u32, AudioSessionSignals> = HashMap::new();
+        let mut pid_order: Vec<u32> = Vec::new();
 
-        // Check capture endpoints first (active mic stream is the strongest live-call signal),
-        // then render endpoints (covers muted calls and browser conferencing tabs).
         for (flow, role) in [
             (eCapture, eCommunications),
             (eCapture, eConsole),
             (eRender, eCommunications),
             (eRender, eConsole),
         ] {
-            collect_active_session_pids(&enumerator, flow, role, own_pid, &mut seen, &mut pids);
+            record_active_session_pids(
+                &enumerator,
+                flow,
+                role,
+                own_pid,
+                &mut signals_by_pid,
+                &mut pid_order,
+            );
+        }
+        if pid_order.is_empty() {
+            return None;
         }
 
-        for pid in pids {
-            let Some(proc_name) = process_image_basename(pid) else {
-                continue;
-            };
-            let titles = if is_browser_process(&proc_name) {
-                visible_window_titles_for_pid(pid)
-            } else {
-                Vec::new()
-            };
-            if let Some(call) = classify_audio_session(&proc_name, &titles, pid) {
-                return Some(call);
+        let mut proc_by_pid: HashMap<u32, String> = HashMap::new();
+        let mut active_capture_browsers: HashSet<String> = HashSet::new();
+        let mut needs_windows = false;
+
+        for &pid in &pid_order {
+            if let Some(proc_name) = process_image_basename(pid) {
+                let sig = signals_by_pid.get(&pid).copied().unwrap_or_default();
+                let stem = proc_name.strip_suffix(".exe").unwrap_or(&proc_name);
+                if is_browser_process(&proc_name) && sig.has_active_capture {
+                    active_capture_browsers.insert(proc_name.clone());
+                    needs_windows = true;
+                } else if is_teams_stem(stem) {
+                    needs_windows = true;
+                }
+                proc_by_pid.insert(pid, proc_name);
             }
         }
-        None
+
+        let mut titles_by_pid = if needs_windows {
+            visible_window_titles_by_pid()
+        } else {
+            HashMap::new()
+        };
+
+        let mut candidates: Vec<CandidateAudioProcess> = Vec::with_capacity(pid_order.len());
+        for pid in pid_order {
+            let Some(proc_name) = proc_by_pid.get(&pid).cloned() else {
+                continue;
+            };
+            let signals = signals_by_pid.get(&pid).copied().unwrap_or_default();
+            let window_titles = titles_by_pid.remove(&pid).unwrap_or_default();
+            candidates.push(CandidateAudioProcess {
+                pid,
+                process_name: proc_name,
+                signals,
+                window_titles,
+            });
+        }
+
+        // Attach visible top-level windows from main browser processes when an audio child PID
+        // holds the active mic capture stream (standard Chromium/Firefox multi-process model).
+        if !active_capture_browsers.is_empty() {
+            for (win_pid, titles) in titles_by_pid {
+                if let Some(proc_name) = process_image_basename(win_pid) {
+                    if active_capture_browsers.contains(&proc_name) {
+                        candidates.push(CandidateAudioProcess {
+                            pid: win_pid,
+                            process_name: proc_name,
+                            signals: AudioSessionSignals::default(),
+                            window_titles: titles,
+                        });
+                    }
+                }
+            }
+        }
+
+        resolve_candidate_sessions(&candidates)
     }
 }
 
@@ -457,18 +638,18 @@ mod tests {
 
         let teams_web = classify_audio_session(
             "firefox.exe",
-            &["Chat | Microsoft Teams — Mozilla Firefox".into()],
+            &["Weekly Sync | Microsoft Teams — Mozilla Firefox".into()],
             4202,
         )
-        .expect("should detect Teams web");
+        .expect("should detect active Teams web call");
         assert_eq!(teams_web.app_name, "Microsoft Teams");
 
         let huddle = classify_audio_session(
             "brave.exe",
-            &["#eng-huddle - Huddle - Brave".into()],
+            &["#eng - Slack Huddle - Brave".into()],
             4203,
         )
-        .expect("should detect Huddle");
+        .expect("should detect Slack Huddle");
         assert_eq!(huddle.app_name, "Slack Huddle");
 
         let whereby = classify_audio_session(
@@ -583,5 +764,121 @@ mod tests {
                 .cloned(),
             Some(zoom_call)
         );
+    }
+
+    #[test]
+    fn strict_signals_reject_render_only_pings_false_titles_and_support_browser_child_pids() {
+        let console_only = AudioSessionSignals {
+            has_active_capture: false,
+            has_comm_render: false,
+            has_console_render: true,
+        };
+        let comm_render_only = AudioSessionSignals {
+            has_active_capture: false,
+            has_comm_render: true,
+            has_console_render: false,
+        };
+        let active_mic = AudioSessionSignals {
+            has_active_capture: true,
+            has_comm_render: false,
+            has_console_render: true,
+        };
+
+        // Slack / Discord notification pings & video playback (render-only) must NOT fire!
+        assert_eq!(
+            classify_audio_session_with_signals("slack.exe", &[], 101, console_only),
+            None
+        );
+        assert_eq!(
+            classify_audio_session_with_signals("discord.exe", &[], 102, comm_render_only),
+            None
+        );
+        assert_eq!(
+            classify_audio_session_with_signals("slack.exe", &[], 101, active_mic)
+                .map(|c| c.app_name),
+            Some("Slack".into())
+        );
+        assert_eq!(
+            classify_audio_session_with_signals("discord.exe", &[], 102, active_mic)
+                .map(|c| c.app_name),
+            Some("Discord".into())
+        );
+
+        // Dedicated hosts (Zoom) detect on active mic OR eCommunications (muted mic in live call),
+        // but reject plain eConsole chimes.
+        assert_eq!(
+            classify_audio_session_with_signals("zoom.exe", &[], 201, console_only),
+            None
+        );
+        assert_eq!(
+            classify_audio_session_with_signals("zoom.exe", &[], 201, comm_render_only)
+                .map(|c| c.app_name),
+            Some("Zoom".into())
+        );
+        // Teams desktop idle Chat tab without active mic must NOT fire.
+        assert_eq!(
+            classify_audio_session_with_signals(
+                "ms-teams.exe",
+                &["Chat | Microsoft Teams".into()],
+                202,
+                comm_render_only,
+            ),
+            None
+        );
+
+        // Browser tabs with false-positive words ("whereby", "huddle") or render-only must NOT fire!
+        assert_eq!(
+            classify_audio_session_with_signals(
+                "chrome.exe",
+                &["A law whereby people prosper - YouTube - Google Chrome".into()],
+                301,
+                active_mic,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_audio_session_with_signals(
+                "chrome.exe",
+                &["Team huddle notes - Notion - Google Chrome".into()],
+                302,
+                active_mic,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_audio_session_with_signals(
+                "chrome.exe",
+                &["Meet - abc-defg-hij - Google Meet - Google Chrome".into()],
+                303,
+                console_only,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_audio_session_with_signals(
+                "chrome.exe",
+                &["Chat | Microsoft Teams - Google Chrome".into()],
+                304,
+                active_mic,
+            ),
+            None
+        );
+        // Browser child-PID mic capture resolves against visible top-level window of same browser exe!
+        let resolved = resolve_candidate_sessions(&[
+            CandidateAudioProcess {
+                pid: 4001,
+                process_name: "chrome.exe".into(),
+                signals: active_mic,
+                window_titles: vec![], // Chromium audio utility subprocess has no HWND
+            },
+            CandidateAudioProcess {
+                pid: 4000,
+                process_name: "chrome.exe".into(),
+                signals: AudioSessionSignals::default(),
+                window_titles: vec!["Meet - abc-defg-hij - Google Meet - Google Chrome".into()],
+            },
+        ]);
+        let detected = resolved.expect("child-PID browser mic capture should match main browser HWND");
+        assert_eq!(detected.app_name, "Google Meet");
     }
 }
