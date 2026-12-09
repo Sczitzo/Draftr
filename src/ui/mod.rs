@@ -745,6 +745,7 @@ pub enum ThemeFilter {
     All,
     Dark,
     Light,
+    Textured,
 }
 
 #[allow(dead_code)]

@@ -23,10 +23,16 @@ pub enum ThemeId {
     Obsidian,
     Mist,
     Blossom,
+    AtelierObsidian,
+    AtelierCobalt,
+    AtelierSpruce,
+    ArchivalVellum,
+    LinenPress,
+    LimestoneStudio,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 18] = [
+    pub const ALL: [ThemeId; 24] = [
         ThemeId::ClassicBlueprint,
         ThemeId::BlueprintPaper,
         ThemeId::CadSlate,
@@ -45,6 +51,12 @@ impl ThemeId {
         ThemeId::Obsidian,
         ThemeId::Mist,
         ThemeId::Blossom,
+        ThemeId::AtelierObsidian,
+        ThemeId::AtelierCobalt,
+        ThemeId::AtelierSpruce,
+        ThemeId::ArchivalVellum,
+        ThemeId::LinenPress,
+        ThemeId::LimestoneStudio,
     ];
 
     pub fn label(self) -> &'static str {
@@ -67,6 +79,12 @@ impl ThemeId {
             ThemeId::Obsidian => "Obsidian",
             ThemeId::Mist => "Mist",
             ThemeId::Blossom => "Blossom",
+            ThemeId::AtelierObsidian => "Atelier obsidian",
+            ThemeId::AtelierCobalt => "Atelier cobalt",
+            ThemeId::AtelierSpruce => "Atelier spruce",
+            ThemeId::ArchivalVellum => "Archival vellum",
+            ThemeId::LinenPress => "Linen press",
+            ThemeId::LimestoneStudio => "Limestone studio",
         }
     }
 
@@ -90,7 +108,27 @@ impl ThemeId {
             ThemeId::Obsidian => "obsidian",
             ThemeId::Mist => "mist",
             ThemeId::Blossom => "blossom",
+            ThemeId::AtelierObsidian => "atelier-obsidian",
+            ThemeId::AtelierCobalt => "atelier-cobalt",
+            ThemeId::AtelierSpruce => "atelier-spruce",
+            ThemeId::ArchivalVellum => "archival-vellum",
+            ThemeId::LinenPress => "linen-press",
+            ThemeId::LimestoneStudio => "limestone-studio",
         }
+    }
+
+    /// True for Textured Studio themes that add tactile procedural micro-grain, `+` registration
+    /// ticks, dual-layer card shadows, specular bevels, and a theme-synced Lantern overlay.
+    pub const fn is_textured(self) -> bool {
+        matches!(
+            self,
+            ThemeId::AtelierObsidian
+                | ThemeId::AtelierCobalt
+                | ThemeId::AtelierSpruce
+                | ThemeId::ArchivalVellum
+                | ThemeId::LinenPress
+                | ThemeId::LimestoneStudio
+        )
     }
 
     /// Optional subtle drafting-grid styling `(base_rgb, minor_weight_255, major_weight_255)` for
@@ -104,6 +142,12 @@ impl ThemeId {
             ThemeId::CadPaper => Some((hex(0x0369a1), 9, 19)),
             ThemeId::GraphiteDesk => Some((hex(0xffffff), 7, 15)),
             ThemeId::VellumGraph => Some((hex(0x0e7490), 10, 21)),
+            ThemeId::AtelierObsidian => Some((hex(0xf4e3d0), 7, 16)),
+            ThemeId::AtelierCobalt => Some((hex(0x93c5fd), 8, 19)),
+            ThemeId::AtelierSpruce => Some((hex(0xa7d7c5), 7, 16)),
+            ThemeId::ArchivalVellum => Some((hex(0x155475), 9, 20)),
+            ThemeId::LinenPress => Some((hex(0x9a3a1e), 8, 18)),
+            ThemeId::LimestoneStudio => Some((hex(0x145d63), 8, 18)),
             _ => None,
         }
     }
@@ -120,6 +164,7 @@ impl ThemeId {
 
     pub fn palette(self) -> Palette {
         let grid = self.grid_style();
+        let textured = self.is_textured();
         match self {
             ThemeId::ClassicBlueprint => Palette {
                 dark: true,
@@ -138,6 +183,7 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x74b9ff),
                 grid,
+                textured,
             },
             ThemeId::BlueprintPaper => Palette {
                 dark: false,
@@ -156,6 +202,7 @@ impl ThemeId {
                 green: hex(0x16794b),
                 blue: hex(0x1d5cd6),
                 grid,
+                textured,
             },
             ThemeId::CadSlate => Palette {
                 dark: true,
@@ -174,6 +221,7 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x60b5ff),
                 grid,
+                textured,
             },
             ThemeId::CadPaper => Palette {
                 dark: false,
@@ -192,6 +240,7 @@ impl ThemeId {
                 green: hex(0x157a4b),
                 blue: hex(0x0369a1),
                 grid,
+                textured,
             },
             ThemeId::GraphiteDesk => Palette {
                 dark: true,
@@ -210,6 +259,7 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x6ea8fe),
                 grid,
+                textured,
             },
             ThemeId::VellumGraph => Palette {
                 dark: false,
@@ -228,6 +278,7 @@ impl ThemeId {
                 green: hex(0x17784a),
                 blue: hex(0x1d5e96),
                 grid,
+                textured,
             },
             // Values taken from the original app.css (:root) — see MECHANICS.md.
             ThemeId::WarmCharcoal => Palette {
@@ -247,6 +298,7 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x5b8cff),
                 grid,
+                textured,
             },
             ThemeId::Paper => Palette {
                 dark: false,
@@ -265,6 +317,7 @@ impl ThemeId {
                 green: hex(0x247240),
                 blue: hex(0x3a6ee8),
                 grid,
+                textured,
             },
             ThemeId::Midnight => Palette {
                 dark: true,
@@ -283,6 +336,7 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x5b8cff),
                 grid,
+                textured,
             },
             ThemeId::Sage => Palette {
                 dark: true,
@@ -301,6 +355,7 @@ impl ThemeId {
                 green: hex(0x6ee7a0),
                 blue: hex(0x6aa0ff),
                 grid,
+                textured,
             },
             ThemeId::HighContrast => Palette {
                 dark: true,
@@ -319,6 +374,7 @@ impl ThemeId {
                 green: hex(0x3cff7a),
                 blue: hex(0x5b8cff),
                 grid,
+                textured,
             },
             ThemeId::Espresso => Palette {
                 dark: true,
@@ -337,6 +393,7 @@ impl ThemeId {
                 green: hex(0x62d98b),
                 blue: hex(0x7aa8ff),
                 grid,
+                textured,
             },
             ThemeId::Nordic => Palette {
                 dark: true,
@@ -355,6 +412,7 @@ impl ThemeId {
                 green: hex(0x6bdba0),
                 blue: hex(0x78b0ff),
                 grid,
+                textured,
             },
             ThemeId::Plum => Palette {
                 dark: true,
@@ -373,6 +431,7 @@ impl ThemeId {
                 green: hex(0x6ce0a4),
                 blue: hex(0x86b3ff),
                 grid,
+                textured,
             },
             ThemeId::Ocean => Palette {
                 dark: true,
@@ -391,6 +450,7 @@ impl ThemeId {
                 green: hex(0x64e09e),
                 blue: hex(0x73b6ff),
                 grid,
+                textured,
             },
             ThemeId::Obsidian => Palette {
                 dark: true,
@@ -409,6 +469,7 @@ impl ThemeId {
                 green: hex(0x56df8c),
                 blue: hex(0x6ea4ff),
                 grid,
+                textured,
             },
             ThemeId::Mist => Palette {
                 dark: false,
@@ -427,6 +488,7 @@ impl ThemeId {
                 green: hex(0x1a7244),
                 blue: hex(0x2557c2),
                 grid,
+                textured,
             },
             ThemeId::Blossom => Palette {
                 dark: false,
@@ -445,6 +507,121 @@ impl ThemeId {
                 green: hex(0x226e44),
                 blue: hex(0x325ec4),
                 grid,
+                textured,
+            },
+            ThemeId::AtelierObsidian => Palette {
+                dark: true,
+                bg: hex(0x12151b),
+                surface: hex(0x1b2029),
+                surface2: hex(0x252c38),
+                nav: hex(0x0c0e12),
+                line: hex(0x697994),
+                fg: hex(0xf4f6fa),
+                muted: hex(0xbac5d6),
+                faint: hex(0x9caac0),
+                accent: hex(0xea9247),
+                accent_fg: hex(0x180d04),
+                rec: hex(0xff8288),
+                amber: hex(0xf5b249),
+                green: hex(0x4ade80),
+                blue: hex(0x6ea8fe),
+                grid,
+                textured,
+            },
+            ThemeId::AtelierCobalt => Palette {
+                dark: true,
+                bg: hex(0x08111f),
+                surface: hex(0x11223b),
+                surface2: hex(0x1b3356),
+                nav: hex(0x050b14),
+                line: hex(0x6287b8),
+                fg: hex(0xf3f7fd),
+                muted: hex(0xb8cde9),
+                faint: hex(0x9ab6db),
+                accent: hex(0x5daeff),
+                accent_fg: hex(0x051326),
+                rec: hex(0xff828a),
+                amber: hex(0xf5b249),
+                green: hex(0x4ade80),
+                blue: hex(0x74b9ff),
+                grid,
+                textured,
+            },
+            ThemeId::AtelierSpruce => Palette {
+                dark: true,
+                bg: hex(0x0d1513),
+                surface: hex(0x15221f),
+                surface2: hex(0x1e302c),
+                nav: hex(0x080e0d),
+                line: hex(0x5e7d75),
+                fg: hex(0xf1f7f5),
+                muted: hex(0xb6cbc5),
+                faint: hex(0x95b0a8),
+                accent: hex(0xdfb05c),
+                accent_fg: hex(0x181103),
+                rec: hex(0xff8489),
+                amber: hex(0xf5b64d),
+                green: hex(0x52e088),
+                blue: hex(0x6db2ff),
+                grid,
+                textured,
+            },
+            ThemeId::ArchivalVellum => Palette {
+                dark: false,
+                bg: hex(0xeee8da),
+                surface: hex(0xfdfaf3),
+                surface2: hex(0xe2d9c5),
+                nav: hex(0xe4dcc9),
+                line: hex(0x73695a),
+                fg: hex(0x1a1815),
+                muted: hex(0x4a433a),
+                faint: hex(0x5c5348),
+                accent: hex(0x155475),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb52934),
+                amber: hex(0x8c4f00),
+                green: hex(0x156f44),
+                blue: hex(0x1a568d),
+                grid,
+                textured,
+            },
+            ThemeId::LinenPress => Palette {
+                dark: false,
+                bg: hex(0xede5dc),
+                surface: hex(0xfcf8f3),
+                surface2: hex(0xe1d6c9),
+                nav: hex(0xe3d8cb),
+                line: hex(0x74665b),
+                fg: hex(0x1d1714),
+                muted: hex(0x4e4139),
+                faint: hex(0x605147),
+                accent: hex(0x9a3a1e),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb02732),
+                amber: hex(0x8a4d00),
+                green: hex(0x176d43),
+                blue: hex(0x1b568c),
+                grid,
+                textured,
+            },
+            ThemeId::LimestoneStudio => Palette {
+                dark: false,
+                bg: hex(0xe5e8ea),
+                surface: hex(0xf6f8f9),
+                surface2: hex(0xd6dcdf),
+                nav: hex(0xd9dfe2),
+                line: hex(0x626c74),
+                fg: hex(0x151a1e),
+                muted: hex(0x3f4950),
+                faint: hex(0x505b63),
+                accent: hex(0x145d63),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xae2733),
+                amber: hex(0x884c00),
+                green: hex(0x156b42),
+                blue: hex(0x19548a),
+                grid,
+                textured,
             },
         }
     }
@@ -540,6 +717,7 @@ pub struct Palette {
     #[allow(dead_code)]
     pub blue: Color32,
     pub grid: Option<(Color32, u8, u8)>,
+    pub textured: bool,
 }
 
 impl Palette {
@@ -916,7 +1094,15 @@ pub fn visuals(p: &Palette) -> Visuals {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = p.bg;
     v.window_fill = p.surface2;
-    v.extreme_bg_color = blend(p.bg, p.surface, 0.35);
+    v.extreme_bg_color = if p.textured {
+        if p.dark {
+            blend(p.bg, p.nav, 0.70)
+        } else {
+            blend(p.bg, p.surface2, 0.65)
+        }
+    } else {
+        blend(p.bg, p.surface, 0.35)
+    };
     v.faint_bg_color = p.surface2;
     v.code_bg_color = p.surface2;
     v.override_text_color = Some(p.fg);
@@ -990,7 +1176,7 @@ mod tests {
 
     #[test]
     fn all_themes_meet_wcag_aa_contrast() {
-        assert_eq!(ThemeId::ALL.len(), 18);
+        assert_eq!(ThemeId::ALL.len(), 24);
 
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
@@ -1194,8 +1380,8 @@ mod tests {
                 }
             }
 
-            // Style Proof sheet, segmented controls, and amber status/conflict subtitles across all 18 themes.
-            assert_eq!(ThemeId::ALL.len(), 18, "expected 18 themes in ThemeId::ALL");
+            // Style Proof sheet, segmented controls, and amber status/conflict subtitles across all themes.
+            assert_eq!(ThemeId::ALL.len(), 24, "expected 24 themes in ThemeId::ALL");
             let fg_sf2 = contrast_ratio(p.fg, p.surface2);
             let muted_nav = contrast_ratio(p.muted, p.nav);
             let muted_sf2 = contrast_ratio(p.muted, p.surface2);
@@ -1303,6 +1489,12 @@ mod tests {
                     | ThemeId::Obsidian
                     | ThemeId::Mist
                     | ThemeId::Blossom
+                    | ThemeId::AtelierObsidian
+                    | ThemeId::AtelierCobalt
+                    | ThemeId::AtelierSpruce
+                    | ThemeId::ArchivalVellum
+                    | ThemeId::LinenPress
+                    | ThemeId::LimestoneStudio
             ) {
                 for (label, color) in [
                     ("accent", p.accent),
@@ -1360,6 +1552,23 @@ mod tests {
                 def[0] >= min[0] && def[1] >= min[1],
                 "{layout:?}: default {def:?} smaller than min {min:?}"
             );
+        }
+    }
+
+    #[test]
+    fn textured_studio_themes_partition_into_three_dark_and_three_light() {
+        let textured: Vec<ThemeId> = ThemeId::ALL
+            .into_iter()
+            .filter(|t| t.is_textured())
+            .collect();
+        assert_eq!(textured.len(), 6);
+        assert_eq!(textured.iter().filter(|t| t.palette().dark).count(), 3);
+        assert_eq!(textured.iter().filter(|t| !t.palette().dark).count(), 3);
+        for t in ThemeId::ALL {
+            assert_eq!(t.palette().textured, t.is_textured());
+            if t.is_textured() {
+                assert!(t.grid_style().is_some(), "{}: textured theme must define drafting grid", t.label());
+            }
         }
     }
 }

@@ -746,7 +746,8 @@ impl DraftrApp {
         let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
         if opts.screenshot.is_some() {
             settings.theme = ThemeId::ClassicBlueprint;
-            settings.layout = LayoutId::Desk;
+            settings.layout = LayoutId::Sidebar;
+            settings.checklist_dismissed = true;
         }
         if let Some(t) = opts.theme {
             settings.theme = t;
@@ -919,6 +920,9 @@ impl DraftrApp {
         };
         if let Some(sec) = opts.settings_section.as_deref() {
             settings_ui.section = SettingsSection::from_key(sec).unwrap_or(SettingsSection::General);
+        }
+        if opts.screenshot.is_some() && settings_ui.section == SettingsSection::Appearance {
+            settings_ui.theme_deck_expanded = true;
         }
 
         let mut meeting_ui = MeetingUiState {
@@ -5976,7 +5980,10 @@ impl DraftrApp {
                         }
                     }
                 }
-                UiAction::SetTheme(t) => self.settings.theme = t,
+                UiAction::SetTheme(t) => {
+                    self.settings.theme = t;
+                    self.lantern.set_theme_palette(t.is_textured().then(|| t.palette()));
+                }
                 UiAction::SetLayout(l) => self.settings.layout = l,
                 UiAction::SetZoom(z) => {
                     let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
@@ -11311,7 +11318,7 @@ impl DraftrApp {
                 painter.text(
                     pos2(flt_r.right(), flt_r.center().y),
                     Align2::RIGHT_CENTER,
-                    "18 Shader Jewels",
+                    "24 Shader Jewels",
                     FontId::new(10.5, semibold),
                     p.muted,
                 );
@@ -14340,6 +14347,9 @@ impl DraftrApp {
             self.settings.theme == crate::theme::ThemeId::HighContrast,
         );
         self.lantern.set_style(self.settings.lantern_style);
+        self.lantern.set_theme_palette(
+            self.settings.theme.is_textured().then(|| self.settings.theme.palette()),
+        );
 
         let recording = self.snap.phase == Phase::Recording;
         let has_retained_outcome = self
@@ -14780,6 +14790,9 @@ impl eframe::App for DraftrApp {
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
             self.lantern.set_style(self.settings.lantern_style);
+            self.lantern.set_theme_palette(
+                self.settings.theme.is_textured().then(|| self.settings.theme.palette()),
+            );
             self.lantern.update(&card, t, 0.092, true);
             self.lantern.draw(ctx, &card, t, true);
             self.screenshot_step(ctx);

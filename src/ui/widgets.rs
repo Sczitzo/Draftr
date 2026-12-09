@@ -985,7 +985,72 @@ pub fn brand_wordmark(ui: &mut Ui, p: &Palette, size: f32) {
     ui.add(egui::Label::new(job).selectable(false));
 }
 
-/// Paint whisper-faint architectural drafting grid lines behind app surfaces when enabled by the theme.
+/// Cached deterministic `64x64` procedural micro-grain tile so Textured Studio surfaces feel
+/// tactile (anodized slate on dark themes, cotton-rag / stone paper on light themes) without assets.
+fn canvas_grain_texture(ctx: &egui::Context, dark: bool) -> TextureHandle {
+    let key = Id::new(("draftr_surface_grain_v1", dark));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return tex;
+    }
+    const N: usize = 64;
+    let mut pixels = Vec::with_capacity(N * N);
+    let mut state: u64 = if dark { 0x9e37_79b9_7f4a_7c15 } else { 0xd1b5_4a32_d192_ed03 };
+    for _ in 0..(N * N) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let v = (z & 0xff) as u8;
+        let bright = (z & 0x100) != 0;
+        let col = if dark {
+            let a = 1 + (v % 3);
+            if bright {
+                Color32::from_rgba_unmultiplied(235, 240, 248, a)
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, a)
+            }
+        } else if bright {
+            let a = 2 + (v % 3);
+            Color32::from_rgba_unmultiplied(255, 255, 255, a)
+        } else {
+            let a = 2 + (v % 4);
+            Color32::from_rgba_unmultiplied(54, 42, 26, a)
+        };
+        pixels.push(col);
+    }
+    let img = ColorImage { size: [N, N], pixels };
+    let opts = TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    let tex = ctx.load_texture(if dark { "grain_dark" } else { "grain_light" }, img, opts);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
+fn grain_mesh(ctx: &egui::Context, rect: Rect, dark: bool, tint_alpha: u8) -> Shape {
+    let tex = canvas_grain_texture(ctx, dark);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2((rect.width() / 64.0).max(0.1), (rect.height() / 64.0).max(0.1)),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::from_white_alpha(tint_alpha));
+    Shape::mesh(mesh)
+}
+
+/// Paint subtle cached procedural micro-grain inside an already-drawn surface (e.g. Textured Lantern).
+pub(crate) fn paint_interior_grain(painter: &egui::Painter, rect: Rect, dark: bool, tint_alpha: u8) {
+    if rect.is_positive() {
+        painter.add(grain_mesh(painter.ctx(), rect, dark, tint_alpha));
+    }
+}
+
+/// Paint whisper-faint architectural drafting grid lines behind app surfaces when enabled by the theme,
+/// plus subtle `+` registration ticks and tactile micro-grain on Textured Studio themes.
 pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let Some((base, minor_w, major_w)) = p.grid else { return };
     if !rect.is_positive() {
@@ -999,9 +1064,14 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let minor_st = Stroke::new(0.75_f32, minor_col);
     let major_st = Stroke::new(1.0_f32, major_col);
     let mut shapes = Vec::new();
+    let mut major_xs = Vec::new();
+    let mut major_ys = Vec::new();
     let mut x = (rect.left() / minor).ceil() * minor;
     while x < rect.right() {
         let is_major = ((x / major).round() * major - x).abs() < 0.5;
+        if p.textured && is_major {
+            major_xs.push(x);
+        }
         shapes.push(Shape::line_segment(
             [pos2(x, rect.top()), pos2(x, rect.bottom())],
             if is_major { major_st } else { minor_st },
@@ -1011,11 +1081,25 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let mut y = (rect.top() / minor).ceil() * minor;
     while y < rect.bottom() {
         let is_major = ((y / major).round() * major - y).abs() < 0.5;
+        if p.textured && is_major {
+            major_ys.push(y);
+        }
         shapes.push(Shape::line_segment(
             [pos2(rect.left(), y), pos2(rect.right(), y)],
             if is_major { major_st } else { minor_st },
         ));
         y += minor;
+    }
+    if p.textured {
+        let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.9).min(56.0) / 255.0);
+        let tick_st = Stroke::new(1.0_f32, tick_col);
+        for &mx in &major_xs {
+            for &my in &major_ys {
+                shapes.push(Shape::line_segment([pos2(mx - 4.0, my), pos2(mx + 4.0, my)], tick_st));
+                shapes.push(Shape::line_segment([pos2(mx, my - 4.0), pos2(mx, my + 4.0)], tick_st));
+            }
+        }
+        shapes.push(grain_mesh(painter.ctx(), rect, p.dark, if p.dark { 72 } else { 64 }));
     }
     painter.extend(shapes);
 }
@@ -1073,6 +1157,57 @@ fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
         spread: 0,
         color: Color32::from_black_alpha(if p.dark { 72 } else { 22 }),
     }
+}
+
+fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2] {
+    let key = egui::epaint::Shadow {
+        offset: [0, 3],
+        blur: 8,
+        spread: 0,
+        color: if p.dark {
+            Color32::from_black_alpha(96)
+        } else {
+            Color32::from_rgba_unmultiplied(36, 26, 14, 30)
+        },
+    };
+    let ambient = egui::epaint::Shadow {
+        offset: [0, 12],
+        blur: 26,
+        spread: 0,
+        color: if p.dark {
+            Color32::from_black_alpha(124)
+        } else {
+            Color32::from_rgba_unmultiplied(36, 26, 14, 42)
+        },
+    };
+    [
+        Shape::from(ambient.as_shape(rect, radius)),
+        Shape::from(key.as_shape(rect, radius)),
+    ]
+}
+
+fn card_bevel_highlights(p: &Palette, rect: Rect) -> [Shape; 2] {
+    let x0 = rect.left() + 11.0;
+    let x1 = (rect.right() - 11.0).max(x0);
+    let top_rim = Shape::line_segment(
+        [pos2(x0, rect.top() + 1.0), pos2(x1, rect.top() + 1.0)],
+        Stroke::new(
+            1.0_f32,
+            Color32::from_white_alpha(if p.dark { 28 } else { 195 }),
+        ),
+    );
+    let bot_lip = Shape::line_segment(
+        [pos2(x0, rect.bottom() - 1.0), pos2(x1, rect.bottom() - 1.0)],
+        Stroke::new(
+            1.0_f32,
+            if p.dark {
+                Color32::from_black_alpha(78)
+            } else {
+                Color32::from_rgba_unmultiplied(36, 26, 14, 24)
+            },
+        ),
+    );
+    [top_rim, bot_lip]
 }
 
 fn corner_chord_trim(dist_from_edge: f32, radius: f32) -> f32 {
@@ -1145,12 +1280,22 @@ pub fn machined_bezel_frame(
         });
     let card_rect = inner.response.rect;
     let inner_stroke = if focused { p.accent } else { p.line_soft() };
-    let shadow_shape = card_shadow(p, 14, 5).as_shape(card_rect, CornerRadius::same(12));
 
-    let mut shapes = vec![
-        Shape::from(shadow_shape),
-        Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
-    ];
+    let mut shapes = if p.textured {
+        let [ambient_sh, key_sh] = dual_card_shadows(p, card_rect, CornerRadius::same(12));
+        vec![
+            ambient_sh,
+            key_sh,
+            Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
+            grain_mesh(ui.ctx(), card_rect.shrink(1.0), p.dark, 54),
+        ]
+    } else {
+        let shadow_shape = card_shadow(p, 14, 5).as_shape(card_rect, CornerRadius::same(12));
+        vec![
+            Shape::from(shadow_shape),
+            Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
+        ]
+    };
     if p.grid.is_none() && grid_bg {
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
@@ -1159,10 +1304,21 @@ pub fn machined_bezel_frame(
         CornerRadius::same(11),
         Stroke::new(
             1.0_f32,
-            Color32::from_white_alpha(if p.dark { 10 } else { 110 }),
+            Color32::from_white_alpha(if p.textured {
+                if p.dark { 14 } else { 130 }
+            } else if p.dark {
+                10
+            } else {
+                110
+            }),
         ),
         StrokeKind::Inside,
     ));
+    if p.textured {
+        let [top_rim, bot_lip] = card_bevel_highlights(p, card_rect);
+        shapes.push(top_rim);
+        shapes.push(bot_lip);
+    }
     shapes.push(Shape::rect_stroke(
         card_rect,
         CornerRadius::same(12),
@@ -1193,29 +1349,48 @@ pub fn elevated_card(
         });
     let rect = inner.response.rect;
     let border = if focused { p.accent } else { p.line_soft() };
-    let shadow_shape = card_shadow(p, 14, 5).as_shape(rect, CornerRadius::same(12));
-    ui.painter().set(
-        bg_idx,
-        Shape::Vec(vec![
+    let mut shapes = if p.textured {
+        let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
+        vec![
+            ambient_sh,
+            key_sh,
+            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
+            grain_mesh(ui.ctx(), rect.shrink(1.0), p.dark, 48),
+        ]
+    } else {
+        let shadow_shape = card_shadow(p, 14, 5).as_shape(rect, CornerRadius::same(12));
+        vec![
             Shape::from(shadow_shape),
             Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            Shape::rect_stroke(
-                rect.shrink(1.0),
-                CornerRadius::same(11),
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_white_alpha(if p.dark { 9 } else { 100 }),
-                ),
-                StrokeKind::Inside,
-            ),
-            Shape::rect_stroke(
-                rect,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ),
-        ]),
-    );
+        ]
+    };
+    shapes.push(Shape::rect_stroke(
+        rect.shrink(1.0),
+        CornerRadius::same(11),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_white_alpha(if p.textured {
+                if p.dark { 13 } else { 120 }
+            } else if p.dark {
+                9
+            } else {
+                100
+            }),
+        ),
+        StrokeKind::Inside,
+    ));
+    if p.textured {
+        let [top_rim, bot_lip] = card_bevel_highlights(p, rect);
+        shapes.push(top_rim);
+        shapes.push(bot_lip);
+    }
+    shapes.push(Shape::rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    ));
+    ui.painter().set(bg_idx, Shape::Vec(shapes));
     rect
 }
 
@@ -1917,11 +2092,26 @@ fn frame_titled_ext_with_badges(
     // `top_outer` so the border-inline legend sits cleanly inside reserved headroom.
     let mut rect = inner.response.rect;
     rect.min.y += top_outer as f32;
-    let shadow_shape = card_shadow(p, 10, 4).as_shape(rect, CornerRadius::same(12));
     let painter = ui.painter();
-    painter.set(
-        bg_idx,
-        Shape::Vec(vec![
+    let shapes = if p.textured {
+        let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
+        let [_, bot_lip] = card_bevel_highlights(p, rect);
+        vec![
+            ambient_sh,
+            key_sh,
+            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
+            grain_mesh(ui.ctx(), rect.shrink(1.0), p.dark, 44),
+            bot_lip,
+            Shape::rect_stroke(
+                rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            ),
+        ]
+    } else {
+        let shadow_shape = card_shadow(p, 10, 4).as_shape(rect, CornerRadius::same(12));
+        vec![
             Shape::from(shadow_shape),
             Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
             Shape::rect_stroke(
@@ -1930,8 +2120,9 @@ fn frame_titled_ext_with_badges(
                 Stroke::new(1.0_f32, border),
                 StrokeKind::Inside,
             ),
-        ]),
-    );
+        ]
+    };
+    painter.set(bg_idx, Shape::Vec(shapes));
 
     // Keep the seam mask strictly past the 12 px rounded top corners so it never clips the arc.
     let mask_left = rect.left() + 13.0;
@@ -2854,6 +3045,12 @@ pub fn paint_shader_jewel(
             if max_y > rect.top() + 3.0 {
                 clipped.line_segment([pos2(x, rect.top() + 2.0), pos2(x, max_y)], gst);
             }
+        }
+        if theme.is_textured() {
+            let tick_y = rect.top() + top_h * 0.52;
+            let tick_st = Stroke::new(1.0_f32, tp.accent.gamma_multiply(0.85));
+            clipped.line_segment([pos2(c.x - 3.0, tick_y), pos2(c.x + 3.0, tick_y)], tick_st);
+            clipped.line_segment([pos2(c.x, tick_y - 3.0), pos2(c.x, tick_y + 3.0)], tick_st);
         }
     }
 

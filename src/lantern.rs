@@ -134,7 +134,24 @@ impl LanternPalette {
         }
     }
 
-    fn voice_palette(self, high_contrast: bool) -> VoicePalette {
+    fn resolve(theme: Option<crate::theme::Palette>, high_contrast: bool) -> Self {
+        if high_contrast {
+            return Self::new(true);
+        }
+        let Some(p) = theme else {
+            return Self::new(false);
+        };
+        Self {
+            bg: p.surface,
+            border: p.line,
+            text: p.fg,
+            muted: p.muted,
+            accent: p.accent,
+            chip_bg: p.surface2,
+        }
+    }
+
+    fn voice_palette(self, theme: Option<crate::theme::Palette>, high_contrast: bool) -> VoicePalette {
         if high_contrast {
             VoicePalette {
                 tile_bg: self.bg,
@@ -143,6 +160,15 @@ impl LanternPalette {
                 border: self.border,
                 accent: self.accent,
                 secondary: self.text,
+            }
+        } else if let Some(p) = theme {
+            VoicePalette {
+                tile_bg: p.surface,
+                well_bg: p.nav,
+                grid: Color32::from_rgba_unmultiplied(p.line.r(), p.line.g(), p.line.b(), 44),
+                border: p.line,
+                accent: p.accent,
+                secondary: p.fg,
             }
         } else {
             VoicePalette::for_lantern()
@@ -174,6 +200,7 @@ pub struct State {
     anim: VoiceAnimState,
     animated: bool,
     high_contrast: bool,
+    theme_palette: Option<crate::theme::Palette>,
     hovered: bool,
     exclude_from_capture: bool,
     demo_mode: bool,
@@ -197,6 +224,11 @@ impl State {
     /// Toggles the high-contrast Lantern palette to align with the High Contrast app theme.
     pub fn set_high_contrast(&mut self, high_contrast: bool) {
         self.high_contrast = high_contrast;
+    }
+
+    /// Syncs Lantern colors and tactile finish with the active Textured Studio theme (`None` for classic warm stone).
+    pub fn set_theme_palette(&mut self, palette: Option<crate::theme::Palette>) {
+        self.theme_palette = palette;
     }
 
     /// Returns true while the desktop cursor is positioned inside the floating Lantern window.
@@ -242,12 +274,14 @@ impl State {
         };
         let style = self.style;
         let high_contrast = self.high_contrast;
+        let theme_palette = self.theme_palette;
         let exclude_from_capture = self.exclude_from_capture;
         let demo_mode = self.demo_mode;
         *self = Self {
             window_seq,
             style,
             high_contrast,
+            theme_palette,
             exclude_from_capture,
             demo_mode,
             ..Self::default()
@@ -258,6 +292,7 @@ impl State {
         if self.generation != Some(card.generation) {
             let style = self.style;
             let high_contrast = self.high_contrast;
+            let theme_palette = self.theme_palette;
             let hovered = self.hovered;
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
@@ -268,6 +303,7 @@ impl State {
                 window_seq: self.window_seq,
                 style,
                 high_contrast,
+                theme_palette,
                 hovered,
                 exclude_from_capture,
                 demo_mode,
@@ -331,18 +367,62 @@ impl State {
 
     pub fn draw(&self, ctx: &egui::Context, card: &Card<'_>, t: f64, demo: bool) -> Action {
         let mut action = Action::None;
-        let pal = LanternPalette::new(self.high_contrast);
+        let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-            let rect = ui.max_rect().shrink(1.0);
+            let full = ui.max_rect();
             let painter = ui.painter().clone();
+            let rect = if demo {
+                if let Some(tp) = self.theme_palette {
+                    painter.rect_filled(full, 0.0, tp.bg);
+                    crate::ui::widgets::paint_canvas_grid(&painter, full, &tp);
+                    let card_rect = full.shrink2(vec2(32.0, 32.0));
+                    let shadow_ambient = egui::epaint::Shadow {
+                        offset: [0, 14],
+                        blur: 30,
+                        spread: 0,
+                        color: if tp.dark {
+                            Color32::from_black_alpha(155)
+                        } else {
+                            Color32::from_rgba_unmultiplied(36, 26, 14, 58)
+                        },
+                    };
+                    let shadow_key = egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 10,
+                        spread: 0,
+                        color: if tp.dark {
+                            Color32::from_black_alpha(115)
+                        } else {
+                            Color32::from_rgba_unmultiplied(36, 26, 14, 38)
+                        },
+                    };
+                    painter.add(shadow_ambient.as_shape(card_rect, egui::CornerRadius::same(CARD_RADIUS as u8)));
+                    painter.add(shadow_key.as_shape(card_rect, egui::CornerRadius::same(CARD_RADIUS as u8)));
+                    card_rect
+                } else {
+                    full.shrink(1.0)
+                }
+            } else {
+                full.shrink(1.0)
+            };
             let dent = if demo || card.recovery { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent, &pal);
+            if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
+                crate::ui::widgets::paint_interior_grain(&painter, rect.shrink(2.0), tp.dark, 42);
+                painter.line_segment(
+                    [
+                        pos2(rect.left() + CARD_RADIUS, rect.top() + 1.0),
+                        pos2(rect.right() - CARD_RADIUS, rect.top() + 1.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(if tp.dark { 30 } else { 195 })),
+                );
+            }
 
             let header = if card.recording { HEADER } else { 0.0 };
             let footer_top = rect.bottom() - FOOTER;
             if card.recording {
                 let center = rect.left_top() + vec2(14.0 + 42.0, 6.0 + 42.0);
-                let voice_pal = pal.voice_palette(self.high_contrast);
+                let voice_pal = pal.voice_palette(self.theme_palette, self.high_contrast);
                 self.anim.draw(
                     &painter,
                     center,
@@ -579,13 +659,16 @@ impl State {
         demo: bool,
     ) -> RecoveryAction {
         let mut action = RecoveryAction::None;
-        let pal = LanternPalette::new(self.high_contrast);
+        let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
         let visible = &card.items[..card.items.len().min(MAX_RECOVERY_STACK)];
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let rect = ui.max_rect().shrink(1.0);
             let painter = ui.painter().clone();
             // Recovery cards never dent or dodge clicks.
             let _ = draw_card_surface(&painter, rect, None, &pal);
+            if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
+                crate::ui::widgets::paint_interior_grain(&painter, rect.shrink(2.0), tp.dark, 42);
+            }
 
             if visible.is_empty() {
                 return;
@@ -3033,9 +3116,28 @@ mod tests {
         assert!(contrast(pal.accent, pal.bg) >= 7.0);
         assert!(contrast(pal.bg, pal.accent) >= 7.0);
         assert!(contrast(pal.text, pal.chip_bg) >= 7.0);
-        let voice = pal.voice_palette(true);
+        let voice = pal.voice_palette(None, true);
         assert!(contrast(voice.secondary, voice.tile_bg) >= 7.0);
         assert!(contrast(voice.accent, voice.well_bg) >= 7.0);
+    }
+
+    #[test]
+    fn textured_themes_lantern_palette_meets_wcag_aa() {
+        use crate::theme::contrast_ratio;
+        for theme in crate::theme::ThemeId::ALL.into_iter().filter(|t| t.is_textured()) {
+            let tp = theme.palette();
+            let pal = LanternPalette::resolve(Some(tp), false);
+            let name = theme.label();
+            assert!(contrast_ratio(pal.text, pal.bg) >= 7.0, "{name}: lantern text vs bg");
+            assert!(contrast_ratio(pal.muted, pal.bg) >= 4.5, "{name}: lantern muted vs bg");
+            assert!(contrast_ratio(pal.accent, pal.bg) >= 4.5, "{name}: lantern accent vs bg");
+            assert!(contrast_ratio(pal.bg, pal.accent) >= 4.5, "{name}: lantern copy btn bg vs accent");
+            assert!(contrast_ratio(pal.text, pal.chip_bg) >= 4.5, "{name}: lantern text vs chip_bg");
+            assert!(contrast_ratio(pal.border, pal.bg) >= 3.0, "{name}: lantern border vs bg");
+            let voice = pal.voice_palette(Some(tp), false);
+            assert!(contrast_ratio(voice.secondary, voice.tile_bg) >= 7.0, "{name}: lantern voice secondary");
+            assert!(contrast_ratio(voice.accent, voice.well_bg) >= 4.5, "{name}: lantern voice accent");
+        }
     }
 
     #[test]

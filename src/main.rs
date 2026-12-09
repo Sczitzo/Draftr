@@ -243,9 +243,21 @@ fn main() -> eframe::Result<()> {
         settings.live_preview = true;
         settings.floating_card = true;
     }
-    let layout = if preview { opts.layout.unwrap_or(LayoutId::Desk) } else { opts.layout.unwrap_or(settings.layout) };
+    let layout = if opts.screenshot.is_some() {
+        opts.layout.unwrap_or(LayoutId::Sidebar)
+    } else if preview {
+        opts.layout.unwrap_or(LayoutId::Desk)
+    } else {
+        opts.layout.unwrap_or(settings.layout)
+    };
     let size = if opts.demo_lantern {
-        [lantern::WIDTH, 247.0]
+        if opts.screenshot.is_some() && opts.theme.unwrap_or(settings.theme).is_textured() {
+            [lantern::WIDTH + 64.0, 247.0 + 64.0]
+        } else {
+            [lantern::WIDTH, 247.0]
+        }
+    } else if opts.screenshot.is_some() && layout != LayoutId::Compact {
+        [1140.0, 760.0]
     } else if preview && layout != LayoutId::Compact {
         [920.0, 760.0]
     } else {
