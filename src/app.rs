@@ -421,6 +421,7 @@ enum PCmd {
     StopAssistantSpeech,
     PasteDraft,
     NewLabDraft,
+    NewScratchNote,
     AttachLabProject,
     DetachLabProject,
     ToggleMeeting,
@@ -431,6 +432,7 @@ enum PCmd {
     ShareFeedback,
     CopyHistory(String),
     JumpMeeting(u64),
+    JumpScratchNote(u64),
     LoadFavorite(usize),
 }
 
@@ -958,20 +960,66 @@ impl DraftrApp {
         if let Some(w) = dict_warn {
             storage_warnings.push(w);
         }
-        let folders = if preview {
-            FolderStore::default()
+        let (folders, scratchpad_store, tasks_store) = if preview {
+            let now_unix = storage::now_unix();
+            let today = storage::local_today_ymd();
+            let today_iso = format!("{:04}-{:02}-{:02}", today.0, today.1, today.2);
+            let mut f = FolderStore::default();
+            let prod_id = f
+                .create_folder("Product", scratchpad::FolderScope::Shared, 1)
+                .ok()
+                .map(|folder| folder.id.clone());
+            let mut sp = ScratchpadStore::default();
+            let n1_id = sp
+                .create_note(
+                    "v1.17 Release Checklist",
+                    "Voice capture notes for the upcoming release:\n- [ ] Verify Compact 480x760 layout across themes\n- [x] Run automated Rust test suite\n- [ ] Capture release screenshots",
+                    prod_id.clone(),
+                    "voice",
+                    now_unix.saturating_sub(3_600),
+                )
+                .id;
+            let _ = sp.toggle_pin(n1_id);
+            let _ = sp.try_update_note(
+                n1_id,
+                "v1.17 Release Checklist",
+                "Voice capture notes for the upcoming release:\n- [ ] Verify Compact 480x760 layout across themes\n- [x] Run automated Rust test suite\n- [ ] Capture release screenshots\n- [ ] Share changelog with testers",
+                Some("major edit"),
+                None,
+                now_unix.saturating_sub(1_200),
+            );
+            let _ = sp.create_note(
+                "Quick Voice Idea",
+                "Add one-click checklist helper and keyboard search focus in Scratchpad.",
+                None,
+                "voice",
+                now_unix.saturating_sub(600),
+            );
+            let mut ts = TaskStore::default();
+            let _ = ts.add_task_at(
+                "Review customer onboarding feedback",
+                tasks::TaskPriority::High,
+                Some(today_iso),
+                now_unix.saturating_sub(1_800),
+                today,
+            );
+            if let Ok(done_task) = ts.add_task_at(
+                "Confirm offline speech benchmark",
+                tasks::TaskPriority::Low,
+                None,
+                now_unix.saturating_sub(7_200),
+                today,
+            ) {
+                let done_id = done_task.id;
+                ts.toggle_standalone(done_id, now_unix.saturating_sub(5_400));
+            }
+            (f, sp, ts)
         } else {
-            scratchpad::load_folders()
-        };
-        let scratchpad_store = if preview {
-            ScratchpadStore::default()
-        } else {
-            scratchpad::load_scratchpad()
-        };
-        let tasks_store = if preview {
-            TaskStore::default()
-        } else {
-            tasks::load_tasks()
+            (
+                scratchpad::load_folders(),
+                scratchpad::load_scratchpad(),
+                tasks::load_tasks(),
+            )
         };
         let (transforms_store, transforms_warn) = if preview {
             (TransformStore::default(), None)
@@ -9073,6 +9121,18 @@ impl DraftrApp {
             && self.insights_ui.tab == InsightsTab::VoiceProfile
             && !popup_open
             && self.insights_ui.generating_narrative;
+        let scratchpad_esc_active = full_ws
+            && self.page == Page::Scratchpad
+            && !popup_open
+            && (self.scratchpad_ui.renaming_folder_id.is_some()
+                || self.scratchpad_ui.show_folder_creator
+                || self.scratchpad_ui.show_versions
+                || self.scratchpad_ui.compact_editor_open
+                || !self.scratchpad_ui.filter.is_empty());
+        let tasks_esc_active = full_ws
+            && self.page == Page::Tasks
+            && !popup_open
+            && (self.tasks_ui.editing_task_id.is_some() || !self.tasks_ui.search.is_empty());
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
@@ -9093,7 +9153,9 @@ impl DraftrApp {
                 && !popup_open
                 && !self.lab_ui.busy_label.is_empty())
             || dict_overlay_open
-            || meetings_esc_active;
+            || meetings_esc_active
+            || scratchpad_esc_active
+            || tasks_esc_active;
         let non_draft_multiline_focused =
             Self::is_non_draft_multiline_focused(ctx, self.meeting_ui.selected_meeting_id);
         let any_multiline_focused =
@@ -9102,7 +9164,19 @@ impl DraftrApp {
             m.has_focus(egui::Id::new(ui::dictate_lab::LAB_PROJECT_PATH_ID))
                 || m.has_focus(egui::Id::new(ui::dictate_lab::LAB_SAVE_FAV_NAME_ID))
         });
-        let any_text_input_focused = any_multiline_focused || lab_singleline_focused;
+        let scratchpad_tasks_singleline_focused = ctx.memory(|m| {
+            m.has_focus(egui::Id::new(ui::SCRATCHPAD_TITLE_ID))
+                || m.has_focus(egui::Id::new(ui::SCRATCHPAD_SEARCH_ID))
+                || m.has_focus(egui::Id::new(ui::SCRATCHPAD_FOLDER_INPUT_ID))
+                || m.has_focus(egui::Id::new(ui::SCRATCHPAD_FOLDER_RENAME_ID))
+                || m.has_focus(egui::Id::new(ui::TASKS_QUICK_ADD_ID))
+                || m.has_focus(egui::Id::new(ui::TASKS_DUE_INPUT_ID))
+                || m.has_focus(egui::Id::new(ui::TASKS_EDIT_TEXT_ID))
+                || m.has_focus(egui::Id::new(ui::TASKS_EDIT_DUE_ID))
+                || m.has_focus(egui::Id::new(ui::TASKS_SEARCH_ID))
+        });
+        let any_text_input_focused =
+            any_multiline_focused || lab_singleline_focused || scratchpad_tasks_singleline_focused;
         let can_find = !self.tour_state.active
             && !self.mic_quiz.open
             && !self.palette_open
@@ -9114,7 +9188,11 @@ impl DraftrApp {
             && !self.desk_more_open
             && !self.compact_more_open
             && (self.page == Page::Dictionary
-                || (full_ws && matches!(self.page, Page::Insights | Page::Meetings)));
+                || (full_ws
+                    && matches!(
+                        self.page,
+                        Page::Insights | Page::Meetings | Page::Scratchpad | Page::Tasks
+                    )));
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let overlay_open = self.tour_state.active
@@ -9203,6 +9281,7 @@ impl DraftrApp {
                     && !voice_modal_open
                     && !non_draft_multiline_focused
                     && !lab_singleline_focused
+                    && !scratchpad_tasks_singleline_focused
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
                 full_ws
@@ -9212,6 +9291,7 @@ impl DraftrApp {
                     && !voice_modal_open
                     && !non_draft_multiline_focused
                     && !lab_singleline_focused
+                    && !scratchpad_tasks_singleline_focused
                     && (i.consume_key(c, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)),
                 !any_text_input_focused
                     && !self.tour_state.active
@@ -9279,6 +9359,16 @@ impl DraftrApp {
                     Some(egui::Id::new(crate::ui::meetings_history::HISTORY_SEARCH_ID))
                 }
                 Page::Meetings => Some(egui::Id::new(crate::ui::meetings_history::MEETINGS_SEARCH_ID)),
+                Page::Scratchpad => {
+                    self.flush_scratchpad_edits();
+                    self.scratchpad_ui.compact_editor_open = false;
+                    self.scratchpad_ui.focus_search_requested = true;
+                    Some(egui::Id::new(crate::ui::SCRATCHPAD_SEARCH_ID))
+                }
+                Page::Tasks => {
+                    self.tasks_ui.focus_search_requested = true;
+                    Some(egui::Id::new(crate::ui::TASKS_SEARCH_ID))
+                }
                 Page::Dictionary => Some(egui::Id::new(match self.dictionary_ui.tab {
                     ui::DictionaryTab::Dictionary => crate::ui::DICT_SEARCH_ID,
                     ui::DictionaryTab::Snippets => crate::ui::SNIPPET_SEARCH_ID,
@@ -9403,6 +9493,32 @@ impl DraftrApp {
                         self.dictionary_ui.clear_snippet_form();
                         self.dictionary_ui.snippet_composer_open = false;
                     }
+                }
+            } else if scratchpad_esc_active {
+                if self.scratchpad_ui.renaming_folder_id.is_some() {
+                    self.scratchpad_ui.renaming_folder_id = None;
+                    self.scratchpad_ui.rename_folder_name.clear();
+                    self.scratchpad_ui.error = None;
+                } else if self.scratchpad_ui.show_folder_creator {
+                    self.scratchpad_ui.show_folder_creator = false;
+                    self.scratchpad_ui.error = None;
+                } else if self.scratchpad_ui.show_versions {
+                    self.scratchpad_ui.show_versions = false;
+                } else if self.scratchpad_ui.compact_editor_open {
+                    self.flush_scratchpad_edits();
+                    self.scratchpad_ui.compact_editor_open = false;
+                } else if !self.scratchpad_ui.filter.is_empty() {
+                    self.scratchpad_ui.filter.clear();
+                }
+            } else if tasks_esc_active {
+                if self.tasks_ui.editing_task_id.is_some() {
+                    self.tasks_ui.editing_task_id = None;
+                    self.tasks_ui.edit_session = self.tasks_ui.edit_session.wrapping_add(1);
+                    self.tasks_ui.edit_text.clear();
+                    self.tasks_ui.edit_due.clear();
+                    self.tasks_ui.error = None;
+                } else if !self.tasks_ui.search.is_empty() {
+                    self.tasks_ui.search.clear();
                 }
             }
         }
@@ -13251,6 +13367,7 @@ impl DraftrApp {
         cmds.push(("Action", "Toggle Hide from screen share".into(), PCmd::ToggleExcludeFromCapture));
         if !dict_only {
             cmds.push(("Action", "New Prompt Lab draft".into(), PCmd::NewLabDraft));
+            cmds.push(("Action", "New Scratchpad note".into(), PCmd::NewScratchNote));
             cmds.push((
                 "Action",
                 "Attach project folder in Prompt Lab".into(),
@@ -13321,6 +13438,15 @@ impl DraftrApp {
                     format!("{title} — {}", palette_clip(&note.summary, 48)),
                     PCmd::JumpMeeting(note.id),
                 ));
+            }
+            for note in self.scratchpad.sorted_notes(None, "").into_iter().take(50) {
+                let preview = palette_clip(&note.body, 48);
+                let label = if preview.is_empty() {
+                    note.display_title().to_owned()
+                } else {
+                    format!("{} — {preview}", note.display_title())
+                };
+                cmds.push(("Note", label, PCmd::JumpScratchNote(note.id)));
             }
         }
         for entry in self.history.iter().rev().take(40) {
@@ -13526,6 +13652,10 @@ impl DraftrApp {
                     self.switch_page(Page::Lab);
                     self.handle_actions(ctx, vec![UiAction::LabNewDraft]);
                 }
+                PCmd::NewScratchNote => {
+                    self.handle_actions(ctx, vec![UiAction::ScratchpadCreate { folder_id: None }]);
+                    self.switch_page(Page::Scratchpad);
+                }
                 PCmd::AttachLabProject => {
                     self.switch_page(Page::Lab);
                     self.lab_ui.show_models_popover = false;
@@ -13600,6 +13730,9 @@ impl DraftrApp {
                     }
                     self.meeting_ui.expanded_transcripts.insert(id.to_string());
                     self.switch_page(Page::Meetings);
+                }
+                PCmd::JumpScratchNote(id) => {
+                    self.jump_to_scratchpad_note(id);
                 }
                 PCmd::LoadFavorite(idx) => {
                     self.switch_page(Page::Lab);
@@ -21538,6 +21671,7 @@ mod close_policy_tests {
                 | super::PCmd::GoInsightsTab(_)
                 | super::PCmd::ToggleSidebar
                 | super::PCmd::NewLabDraft
+                | super::PCmd::NewScratchNote
                 | super::PCmd::ToggleMeeting
                 | super::PCmd::StartAssistant
                 | super::PCmd::PasteDraft
@@ -21545,6 +21679,7 @@ mod close_policy_tests {
                 | super::PCmd::StartTour
                 | super::PCmd::LoadFavorite(_)
                 | super::PCmd::JumpMeeting(_)
+                | super::PCmd::JumpScratchNote(_)
                 | super::PCmd::Layout(_)
                 | super::PCmd::SettingsSection(SettingsSection::PromptLab | SettingsSection::Integrations)
         )));
@@ -24482,6 +24617,143 @@ mod close_policy_tests {
         // Send to Lab prepends `# Title\n\n` only when custom title differs from first line of body.
         app.handle_actions(&ctx, vec![crate::ui::UiAction::ScratchpadSendToLab(nid)]);
         assert!(app.lab_ui.draft.starts_with("# Deep note\n\n- [ ] Fix jump"));
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn scratchpad_and_tasks_shortcuts_ctrl_f_esc_singleline_guards_and_palette_notes() {
+        use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, vec2};
+
+        let path = test_profile("scratchpad-tasks-shortcuts");
+        let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let p = app.settings.theme.palette();
+
+        let nid = app
+            .scratchpad
+            .create_note("Launch checklist", "- [ ] Ship v1.17", None, "manual", 10)
+            .id;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ScratchpadSelect(nid)]);
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::ScratchpadUpdate {
+                id: nid,
+                title: "Launch checklist".into(),
+                body: "- [ ] Ship v1.17\n- [ ] Verify".into(),
+            }],
+        );
+        app.scratchpad_ui.compact_editor_open = true;
+
+        let render_only = |app: &mut super::DraftrApp, width: f32| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        };
+        let send_key = |app: &mut super::DraftrApp, width: f32, key: Key, modifiers: Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.0))),
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        };
+
+        // Ctrl+F on Scratchpad (even in Compact Editor) flushes dirty edits, exits Compact editor, and focuses search.
+        render_only(&mut app, 480.0);
+        send_key(&mut app, 480.0, Key::F, Modifiers::COMMAND);
+        assert!(!app.scratchpad_ui.dirty, "Ctrl+F must flush staged Scratchpad edit");
+        assert!(!app.scratchpad_ui.compact_editor_open, "Ctrl+F must reveal search in Compact mode");
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::SCRATCHPAD_SEARCH_ID))));
+
+        // Single-line focus guard: Ctrl+1/B/T/L must not fire while focused on Scratchpad title or Tasks quick-add.
+        let initial_theme = app.settings.theme;
+        render_only(&mut app, 960.0);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::ui::SCRATCHPAD_TITLE_ID)));
+        send_key(&mut app, 960.0, Key::Num1, Modifiers::COMMAND);
+        send_key(&mut app, 960.0, Key::T, Modifiers::COMMAND);
+        assert_eq!(app.page, super::Page::Scratchpad);
+        assert_eq!(app.settings.theme, initial_theme);
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(crate::ui::SCRATCHPAD_TITLE_ID)));
+
+        // Esc on Scratchpad closes drawers in order and respects open popups.
+        app.scratchpad_ui.show_folder_creator = true;
+        app.scratchpad_ui.show_versions = true;
+        app.scratchpad_ui.compact_editor_open = true;
+        ctx.memory_mut(|m| m.open_popup(egui::Id::new("test-sp-popup")));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 760.0))),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        assert!(app.scratchpad_ui.show_folder_creator, "Esc must yield to open popups");
+        ctx.memory_mut(|m| m.close_popup());
+        send_key(&mut app, 960.0, Key::Escape, Modifiers::NONE);
+        assert!(!app.scratchpad_ui.show_folder_creator);
+        send_key(&mut app, 960.0, Key::Escape, Modifiers::NONE);
+        assert!(!app.scratchpad_ui.show_versions);
+        send_key(&mut app, 960.0, Key::Escape, Modifiers::NONE);
+        assert!(!app.scratchpad_ui.compact_editor_open);
+
+        // Tasks: Ctrl+F focuses search, single-line guard blocks Ctrl+1, Esc cancels inline edit then search.
+        app.switch_page(super::Page::Tasks);
+        render_only(&mut app, 960.0);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::ui::TASKS_QUICK_ADD_ID)));
+        send_key(&mut app, 960.0, Key::Num1, Modifiers::COMMAND);
+        assert_eq!(app.page, super::Page::Tasks);
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(crate::ui::TASKS_QUICK_ADD_ID)));
+
+        send_key(&mut app, 960.0, Key::F, Modifiers::COMMAND);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::TASKS_SEARCH_ID))));
+
+        app.tasks_ui.editing_task_id = Some(42);
+        app.tasks_ui.search = "launch".into();
+        send_key(&mut app, 960.0, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.tasks_ui.editing_task_id, None);
+        assert_eq!(app.tasks_ui.search, "launch");
+        send_key(&mut app, 960.0, Key::Escape, Modifiers::NONE);
+        assert!(app.tasks_ui.search.is_empty());
+
+        // Ctrl+K palette includes NewScratchNote & JumpScratchNote in Full Workspace, hidden in Dictation Only.
+        let full_cmds = app.build_palette_commands();
+        assert!(full_cmds.iter().any(|(_, _, c)| matches!(c, super::PCmd::NewScratchNote)));
+        assert!(full_cmds
+            .iter()
+            .any(|(_, _, c)| matches!(c, super::PCmd::JumpScratchNote(id) if *id == nid)));
+
+        app.settings.dictation_only = true;
+        let dict_cmds = app.build_palette_commands();
+        assert!(!dict_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            super::PCmd::NewScratchNote | super::PCmd::JumpScratchNote(_)
+        )));
 
         remove_test_profile(&path);
     }

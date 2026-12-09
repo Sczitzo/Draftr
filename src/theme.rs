@@ -1119,6 +1119,26 @@ mod tests {
                 assert!(dot_nav_cr >= 3.0, "{name}: folder_dot({slot}) vs nav = {dot_nav_cr:.2} (< 3.0)");
             }
 
+            // Task due badges (Overdue = rec, Due today = amber, neutral = None) & tinted action banners:
+            // must meet WCAG AA (>= 4.5:1) across all 18 themes.
+            let badge_alpha = if p.dark { 0.14 } else { 0.07 };
+            for (label, tint) in [
+                ("overdue_rec", Some(p.rec)),
+                ("due_today_amber", Some(p.amber)),
+                ("neutral_due", None),
+            ] {
+                let fill = tint.map_or(p.surface2, |c| blend(p.surface, c, badge_alpha));
+                let fg = Palette::ensure_text_aa(tint.unwrap_or(p.muted), fill, p.fg);
+                let cr = contrast_ratio(fg, fill);
+                assert!(cr >= 4.5, "{name}: task badge {label} fg vs fill = {cr:.2} (< 4.5)");
+            }
+            for (label, tone) in [("undo_accent", p.accent), ("warn_amber", p.amber)] {
+                let fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
+                let fg = Palette::ensure_text_aa(tone, fill, p.fg);
+                let cr = contrast_ratio(fg, fill);
+                assert!(cr >= 4.5, "{name}: banner {label} fg vs fill = {cr:.2} (< 4.5)");
+            }
+
             // Info banner card text & CTA readability.
             let banner_bg = p.info_banner_fill();
             let banner_fg_cr = contrast_ratio(p.fg, banner_bg);
