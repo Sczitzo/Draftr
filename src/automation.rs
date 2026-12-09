@@ -661,11 +661,7 @@ fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value
         .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(DEFAULT_LIST_LIMIT);
 
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
     let now_unix = storage::now_unix();
     let cutoff_unix = days
@@ -788,11 +784,7 @@ fn tool_list_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, To
 
     let folders = load_folders_in(&ctx.data_dir);
     let resolved_folder = folder_param.map(|f| resolve_folder_id(&folders, f));
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
     let meetings = load_meetings_in(&ctx.data_dir);
     let mut filtered: Vec<&MeetingNote> = meetings
@@ -1054,11 +1046,7 @@ fn tool_list_tasks(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
     let open_count = tasks::count_open_tasks(&all_tasks);
     let total_count = all_tasks.len();
 
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
     let filtered: Vec<&tasks::UnifiedTask> = all_tasks
         .iter()

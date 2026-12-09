@@ -427,33 +427,6 @@ fn render_folder_creator_card(
     });
 }
 
-fn render_scratchpad_search(ui: &mut Ui, p: &Palette, state: &mut ScratchpadUiState) {
-    Frame::default()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), icon_r, Icon::Search, p.faint);
-                let clear_reserve = if state.filter.is_empty() { 4.0 } else { 24.0 };
-                let input_w = (ui.available_width() - clear_reserve).max(60.0);
-                ui.add(
-                    TextEdit::singleline(&mut state.filter)
-                        .id(Id::new(SCRATCHPAD_SEARCH_ID))
-                        .hint_text("Search notes…")
-                        .frame(false)
-                        .desired_width(input_w),
-                );
-                if !state.filter.is_empty() && close_icon_btn(ui, p, None, 24.0, "Clear search").clicked() {
-                    state.filter.clear();
-                }
-            });
-        });
-}
-
 fn render_folder_filter_pills(
     ui: &mut Ui,
     p: &Palette,
@@ -650,56 +623,6 @@ fn render_notes_vertical_list(
         });
 }
 
-fn render_notes_compact_strip(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    notes: &[&ScratchNote],
-    state: &mut ScratchpadUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    if notes.is_empty() {
-        ui.label(
-            RichText::new(if view.scratchpad.notes.is_empty() {
-                "No notes yet — tap + New note to begin."
-            } else {
-                "No notes match this filter."
-            })
-            .size(12.5)
-            .color(p.muted),
-        );
-        return;
-    }
-
-    ScrollArea::horizontal()
-        .id_salt("scratchpad_compact_note_strip")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for note in notes {
-                    let selected = state.selected_note_id == Some(note.id);
-                    let dot = note
-                        .folder_id
-                        .as_deref()
-                        .and_then(|fid| view.folders.find(fid))
-                        .map(|f| p.folder_dot(f.color_slot));
-                    let title = clip_inline(
-                        if note.title.trim().is_empty() {
-                            "Untitled note"
-                        } else {
-                            note.title.trim()
-                        },
-                        22,
-                    );
-                    if filter_chip(ui, p, &title, None, dot, selected).clicked() {
-                        actions.push(UiAction::ScratchpadSelect(note.id));
-                    }
-                }
-            });
-        });
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_scratchpad_editor_pane(
     ui: &mut Ui,
@@ -810,8 +733,8 @@ fn render_scratchpad_editor_pane(
             {
                 actions.push(UiAction::ScratchpadInsertChecklist(note_id));
             }
-            if checklist_count > 0 {
-                if widgets::clickable_badge(
+            if checklist_count > 0
+                && widgets::clickable_badge(
                     ui,
                     p,
                     &format!("{checklist_count} checklist"),
@@ -819,9 +742,8 @@ fn render_scratchpad_editor_pane(
                 )
                 .on_hover_text("Open Scratchpad checklist items in Tasks")
                 .clicked()
-                {
-                    actions.push(UiAction::OpenTasksFilter(TaskFilter::Scratchpad));
-                }
+            {
+                actions.push(UiAction::OpenTasksFilter(TaskFilter::Scratchpad));
             }
             if state.dirty {
                 widgets::badge(ui, p, "Saving…", Some(p.accent));
@@ -1801,28 +1723,6 @@ fn note_body_preview(body: &str, max_chars: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     clip_inline(&joined, max_chars)
-}
-
-fn format_unix_stamp(unix_secs: u64) -> String {
-    if unix_secs == 0 {
-        return "Saved snapshot".to_owned();
-    }
-    let days = (unix_secs / 86_400) as i64;
-    let rem = unix_secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    // Civil date from Unix days (Howard Hinnant algorithm)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
 }
 
 #[cfg(test)]

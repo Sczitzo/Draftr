@@ -587,11 +587,7 @@ pub fn filter_tasks<'a>(
     filter: TaskFilter,
     query: &str,
 ) -> Vec<&'a UnifiedTask> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
     tasks
         .iter()
@@ -720,17 +716,6 @@ pub fn load_tasks_from_strict(path: &Path) -> Result<TaskStore, String> {
 
 pub fn load_tasks_from(path: &Path) -> TaskStore {
     load_tasks_from_strict(path).unwrap_or_default()
-}
-
-pub fn mutate_tasks_locked<T>(
-    mutate: impl FnOnce(&mut TaskStore) -> Result<T, String>,
-) -> Result<(TaskStore, T), String> {
-    let _lock = storage::DataWriteLock::acquire()?;
-    let path = storage::data_dir().join(TASKS_FILENAME);
-    let mut store = load_tasks_from_strict(&path)?;
-    let out = mutate(&mut store)?;
-    save_tasks_to(&path, &store).map_err(|e| format!("Could not save tasks.json: {e}"))?;
-    Ok((store, out))
 }
 
 pub fn save_tasks_to(path: &Path, store: &TaskStore) -> std::io::Result<()> {

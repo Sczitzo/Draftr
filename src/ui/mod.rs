@@ -1068,11 +1068,7 @@ pub(crate) fn test_stores() -> &'static TestUiStores {
 
 /// Tokenize a UI search/filter query into trimmed lowercase non-empty terms.
 pub(crate) fn query_tokens(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect()
+    crate::storage::query_tokens(query)
 }
 
 /// Selectable spoken voice backend for text-based Screen Assistant replies.

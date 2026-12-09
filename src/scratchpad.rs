@@ -277,17 +277,6 @@ pub fn load_folders_from(path: &Path) -> FolderStore {
     load_folders_from_strict(path).unwrap_or_default()
 }
 
-pub fn mutate_folders_locked<T>(
-    mutate: impl FnOnce(&mut FolderStore) -> Result<T, String>,
-) -> Result<(FolderStore, T), String> {
-    let _lock = storage::DataWriteLock::acquire()?;
-    let path = storage::data_dir().join(FOLDERS_FILENAME);
-    let mut store = load_folders_from_strict(&path)?;
-    let out = mutate(&mut store)?;
-    save_folders_to(&path, &store).map_err(|e| format!("Could not save folders.json: {e}"))?;
-    Ok((store, out))
-}
-
 pub fn save_folders_to(path: &Path, store: &FolderStore) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(store)?;
     storage::atomic_write(path, &json)
@@ -562,6 +551,7 @@ impl ScratchpadStore {
     /// Update a note's title/body, automatically capturing a [`NoteVersion`] snapshot
     /// whenever `snapshot_reason` is supplied (e.g. a Transform) or the body undergoes
     /// a major edit.
+    #[cfg(test)]
     pub fn update_note(
         &mut self,
         id: u64,
@@ -627,11 +617,7 @@ impl ScratchpadStore {
     /// Return notes filtered by optional `folder_id` and tokenized case-insensitive `query`,
     /// sorted pinned-first, then newest `updated_unix` descending, then `id` descending.
     pub fn sorted_notes(&self, folder_filter: Option<&str>, query: &str) -> Vec<&ScratchNote> {
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
+        let tokens = storage::query_tokens(query);
 
         let mut list: Vec<&ScratchNote> = self
             .notes
