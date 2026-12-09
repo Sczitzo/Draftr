@@ -1142,12 +1142,47 @@ impl Core {
     }
 
     pub fn clear_deleted_folder_from_meetings(&self, folder_id: &str) -> Result<usize, String> {
+        Ok(self
+            .clear_deleted_folder_from_meetings_returning_ids(folder_id)?
+            .len())
+    }
+
+    pub fn clear_deleted_folder_from_meetings_returning_ids(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<u64>, String> {
+        let mut cleared_ids = Vec::new();
+        let changed = self.mutate_meeting_notes(|notes| {
+            cleared_ids.clear();
+            for note in notes.iter_mut() {
+                if note.folder_id.as_deref() == Some(folder_id) {
+                    note.folder_id = None;
+                    cleared_ids.push(note.id);
+                }
+            }
+            !cleared_ids.is_empty()
+        })?;
+        if changed {
+            self.repaint();
+        }
+        Ok(cleared_ids)
+    }
+
+    /// Restore a deleted folder assignment on meetings that are still unassigned (`folder_id.is_none()`).
+    pub fn restore_folder_on_meetings(
+        &self,
+        folder_id: &str,
+        meeting_ids: &[u64],
+    ) -> Result<usize, String> {
+        if meeting_ids.is_empty() {
+            return Ok(0);
+        }
         let mut count = 0usize;
         let changed = self.mutate_meeting_notes(|notes| {
             count = 0;
             for note in notes.iter_mut() {
-                if note.folder_id.as_deref() == Some(folder_id) {
-                    note.folder_id = None;
+                if meeting_ids.contains(&note.id) && note.folder_id.is_none() {
+                    note.folder_id = Some(folder_id.to_owned());
                     count += 1;
                 }
             }

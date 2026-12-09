@@ -47,6 +47,15 @@ use std::collections::{HashSet, VecDeque};
 /// (`Ctrl+B`, `Ctrl+K`, `Ctrl+Enter`, `Ctrl+1..9`) and in-app dictation routing stay guarded.
 #[allow(dead_code)]
 pub const SCRATCHPAD_BODY_ID: &str = "draftr-scratchpad-body";
+pub const SCRATCHPAD_TITLE_ID: &str = "draftr-scratchpad-title";
+pub const SCRATCHPAD_SEARCH_ID: &str = "draftr-scratchpad-search";
+pub const SCRATCHPAD_FOLDER_INPUT_ID: &str = "draftr-scratchpad-folder-input";
+pub const SCRATCHPAD_FOLDER_RENAME_ID: &str = "draftr-scratchpad-folder-rename";
+pub const TASKS_QUICK_ADD_ID: &str = "draftr-tasks-quick-add";
+pub const TASKS_DUE_INPUT_ID: &str = "draftr-tasks-due-input";
+pub const TASKS_EDIT_TEXT_ID: &str = "draftr-tasks-edit-text";
+pub const TASKS_EDIT_DUE_ID: &str = "draftr-tasks-edit-due";
+pub const TASKS_SEARCH_ID: &str = "draftr-tasks-search";
 #[allow(dead_code)]
 pub const TRANSFORMS_INPUT_ID: &str = "draftr-transforms-input";
 #[allow(dead_code)]
@@ -207,6 +216,29 @@ impl Default for InsightsUiState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum ScratchpadUndoRecord {
+    DeletedNote(crate::scratchpad::ScratchNote),
+    RestoredVersion {
+        note_id: u64,
+        previous_title: String,
+        previous_body: String,
+        previous_versions: Vec<crate::scratchpad::NoteVersion>,
+        previous_updated_unix: u64,
+    },
+    DeletedFolder {
+        folder: crate::scratchpad::Folder,
+        note_ids: Vec<u64>,
+        meeting_ids: Vec<u64>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum TasksUndoRecord {
+    DeletedTask(crate::tasks::StandaloneTask),
+    ClearedCompleted(Vec<crate::tasks::StandaloneTask>),
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct ScratchpadUiState {
@@ -215,11 +247,20 @@ pub struct ScratchpadUiState {
     pub filter: String,
     pub new_folder_name: String,
     pub new_folder_color: u8,
+    pub new_folder_shared: bool,
     pub show_folder_creator: bool,
+    pub renaming_folder_id: Option<String>,
+    pub rename_folder_name: String,
     pub show_versions: bool,
+    pub compact_editor_open: bool,
     pub editor_title: String,
     pub editor_body: String,
     pub dirty: bool,
+    pub dirty_note: Option<(u64, String, String, String, std::time::Instant)>,
+    pub last_undo: Option<ScratchpadUndoRecord>,
+    pub focus_search_requested: bool,
+    pub focus_body_requested: bool,
+    pub focus_rename_requested: bool,
     pub error: Option<String>,
 }
 
@@ -231,6 +272,13 @@ pub struct TasksUiState {
     pub new_task_text: String,
     pub new_task_priority: TaskPriority,
     pub new_task_due: String,
+    pub editing_task_id: Option<u64>,
+    pub edit_session: u64,
+    pub edit_text: String,
+    pub edit_due: String,
+    pub last_undo: Option<TasksUndoRecord>,
+    pub focus_search_requested: bool,
+    pub focus_edit_requested: bool,
     pub error: Option<String>,
 }
 
@@ -1212,6 +1260,10 @@ pub enum UiAction {
         id: String,
         name: String,
     },
+    FolderSetScope {
+        id: String,
+        scope: FolderScope,
+    },
     FolderDelete(String),
     ScratchpadCreate {
         folder_id: Option<String>,
@@ -1238,11 +1290,22 @@ pub enum UiAction {
         recipe_id: String,
     },
     ScratchpadExportMarkdown(u64),
+    ScratchpadCopyMarkdown(u64),
+    ScratchpadStartDictation,
+    ScratchpadInsertChecklist(u64),
+    ScratchpadUndo,
+    ScratchpadDismissUndo,
 
     // Unified Tasks
+    OpenTasksFilter(TaskFilter),
     TaskAdd {
         text: String,
         priority: TaskPriority,
+        due_date: Option<String>,
+    },
+    TaskUpdate {
+        id: u64,
+        text: String,
         due_date: Option<String>,
     },
     TaskToggle(String), // stable key: "manual:<id>" | "scratch:<note_id>:<line>" | "meeting:<id>:<idx>"
@@ -1255,6 +1318,9 @@ pub enum UiAction {
         due_date: Option<String>,
     },
     TaskDelete(u64),
+    TasksClearCompleted,
+    TasksUndo,
+    TasksDismissUndo,
 
     // Insights, Voice Profile & History
     ClearHistory,

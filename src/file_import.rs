@@ -601,6 +601,94 @@ pub fn pick_folder(_title: &str) -> Option<PathBuf> {
     None
 }
 
+/// Sanitize a note title into a safe Windows `.md` filename (strips invalid chars/controls,
+/// trims trailing dots/spaces, avoids Windows DOS device names, and enforces `.md`).
+pub fn sanitize_markdown_filename(title: &str) -> String {
+    let mut mapped = String::with_capacity(title.len());
+    let mut prev_space = false;
+    for ch in title.chars() {
+        if ch <= '\u{1f}' || ch == '\u{7f}' || ch.is_whitespace() {
+            if !prev_space {
+                mapped.push(' ');
+                prev_space = true;
+            }
+        } else if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            mapped.push('_');
+            prev_space = false;
+        } else {
+            mapped.push(ch);
+            prev_space = false;
+        }
+    }
+    let mut stem = mapped.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let lower = stem.to_ascii_lowercase();
+    if lower.ends_with(".markdown") {
+        stem = &stem[..stem.len() - ".markdown".len()];
+    } else if lower.ends_with(".md") {
+        stem = &stem[..stem.len() - ".md".len()];
+    }
+    let stem = stem.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let mut truncated: String = stem.chars().take(80).collect();
+    while truncated.ends_with(|c: char| c.is_whitespace() || c == '.') {
+        truncated.pop();
+    }
+    if truncated.is_empty() {
+        return "scratchpad-note.md".to_owned();
+    }
+    let device_head = truncated
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        device_head.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{truncated}.md")
+    } else {
+        format!("{truncated}.md")
+    }
+}
+
+#[cfg(windows)]
+pub fn save_markdown_file_for_owner(
+    suggested_filename: &str,
+    owner_hwnd: Option<isize>,
+) -> Option<PathBuf> {
+    win_mf::save_markdown_file_sta(suggested_filename, owner_hwnd)
+}
+
+#[cfg(not(windows))]
+pub fn save_markdown_file_for_owner(
+    _suggested_filename: &str,
+    _owner_hwnd: Option<isize>,
+) -> Option<PathBuf> {
+    None
+}
+
 /// Decode an audio file (e.g. `.mp3` voice preview sample) into 24 kHz mono signed 16-bit LE PCM,
 /// capped at 6 MB so remote preview downloads stay bounded.
 pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
@@ -663,8 +751,9 @@ mod win_mf {
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST,
-        FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FILEOPENDIALOGOPTIONS,
+        FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
 
     const MF_MISSING_MSG: &str =
@@ -1164,6 +1253,63 @@ mod win_mf {
 
     pub(super) fn pick_folder_sta(title: &str) -> Option<PathBuf> {
         show_open_dialog_sta(FOS_PICKFOLDERS, title, &[], None)
+    }
+
+    pub(super) fn save_markdown_file_sta(
+        suggested_filename: &str,
+        owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
+        let _com = ComGuard::init_sta().ok()?;
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let name1: Vec<u16> = "Markdown files"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let spec1: Vec<u16> = "*.md".encode_utf16().chain(std::iter::once(0)).collect();
+        let name2: Vec<u16> = "All files"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let spec2: Vec<u16> = "*.*".encode_utf16().chain(std::iter::once(0)).collect();
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name1.as_ptr()),
+                pszSpec: PCWSTR(spec1.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name2.as_ptr()),
+                pszSpec: PCWSTR(spec2.as_ptr()),
+            },
+        ];
+        let opts = unsafe { dialog.GetOptions() }.ok()?;
+        unsafe {
+            dialog
+                .SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                .ok()?;
+            let _ = dialog.SetFileTypes(&filters);
+            let _ = dialog.SetFileTypeIndex(1);
+            let _ = dialog.SetDefaultExtension(&HSTRING::from("md"));
+            let _ = dialog.SetFileName(&HSTRING::from(suggested_filename));
+            let _ = dialog.SetTitle(&HSTRING::from("Export Scratchpad note as Markdown"));
+        }
+        let show_res = unsafe {
+            match owner_hwnd.filter(|&h| h != 0) {
+                Some(h) => dialog.Show(HWND(h as *mut c_void)),
+                None => dialog.Show(None),
+            }
+        };
+        if show_res.is_err() {
+            return None;
+        }
+        let item = unsafe { dialog.GetResult() }.ok()?;
+        let raw_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+        let _guard = CoTaskStr(raw_path);
+        let len = (0..32768)
+            .position(|i| unsafe { *raw_path.0.add(i) } == 0)
+            .unwrap_or(0);
+        let slice = unsafe { std::slice::from_raw_parts(raw_path.0, len) };
+        Some(PathBuf::from(String::from_utf16_lossy(slice)))
     }
 }
 
@@ -1678,5 +1824,17 @@ mod tests {
         assert!(long_out.cancelled);
         assert!(long_out.partial);
         assert_eq!(long_out.text, "First chunk.");
+    }
+
+    #[test]
+    fn sanitize_markdown_filename_strips_invalid_chars_controls_and_windows_device_names() {
+        assert_eq!(sanitize_markdown_filename("Q4 Plan: Ship / Fix?"), "Q4 Plan_ Ship _ Fix_.md");
+        assert_eq!(sanitize_markdown_filename("  ...hello\x07world...  "), "hello world.md");
+        assert_eq!(sanitize_markdown_filename(""), "scratchpad-note.md");
+        assert_eq!(sanitize_markdown_filename("CON"), "_CON.md");
+        assert_eq!(sanitize_markdown_filename("nul.md"), "_nul.md");
+        assert_eq!(sanitize_markdown_filename("COM1"), "_COM1.md");
+        assert_eq!(sanitize_markdown_filename("lpt9.txt"), "_lpt9.txt.md");
+        assert_eq!(sanitize_markdown_filename("Release Notes.MD"), "Release Notes.md");
     }
 }
