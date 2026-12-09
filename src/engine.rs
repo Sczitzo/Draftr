@@ -525,8 +525,11 @@ pub struct Core {
     transform_cancel: Mutex<Option<Arc<AtomicBool>>>,
     vibe_index: Mutex<Arc<crate::vibe_code::WorkspaceCodeIndex>>,
     vibe_indexing: AtomicBool,
+    vibe_index_dirty: AtomicBool,
     toolbox_index: Mutex<Arc<crate::toolbox::ToolboxIndex>>,
     toolbox_indexing: AtomicBool,
+    toolbox_index_dirty: AtomicBool,
+    pub settings_read_only: AtomicBool,
     transform_state: Mutex<TransformRunState>,
     meeting_qa_state: Mutex<MeetingQaState>,
     meeting_qa_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -651,8 +654,11 @@ impl Core {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            vibe_index_dirty: AtomicBool::new(false),
             toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
             toolbox_indexing: AtomicBool::new(false),
+            toolbox_index_dirty: AtomicBool::new(false),
+            settings_read_only: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             meeting_qa_cancel: Mutex::new(None),
@@ -5661,6 +5667,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
 }
 
 fn spawn_vibe_index_refresh(core: &Arc<Core>) {
+    core.vibe_index_dirty.store(true, Ordering::Release);
     if core
         .vibe_indexing
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -5669,7 +5676,6 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
         return;
     }
     let c = core.clone();
-    let roots = core.settings().vibe_coding_roots;
     let spawn_res = std::thread::Builder::new()
         .name("vibe-code-index".into())
         .spawn(move || {
@@ -5680,9 +5686,16 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
                 }
             }
             let _guard = Guard(c.clone());
-            let built = crate::vibe_code::WorkspaceCodeIndex::build_from_strings(&roots);
-            *c.vibe_index.lock().unwrap() = Arc::new(built);
-            c.repaint();
+            loop {
+                c.vibe_index_dirty.store(false, Ordering::SeqCst);
+                let roots = c.settings().vibe_coding_roots;
+                let built = crate::vibe_code::WorkspaceCodeIndex::build_from_strings(&roots);
+                *c.vibe_index.lock().unwrap() = Arc::new(built);
+                c.repaint();
+                if !c.vibe_index_dirty.load(Ordering::Acquire) {
+                    break;
+                }
+            }
         });
     if spawn_res.is_err() {
         core.vibe_indexing.store(false, Ordering::Release);
@@ -5690,6 +5703,7 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
 }
 
 fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
+    core.toolbox_index_dirty.store(true, Ordering::Release);
     let s = core.settings();
     if !s.effective_toolbox() {
         *core.toolbox_index.lock().unwrap() = Arc::new(crate::toolbox::ToolboxIndex::default());
@@ -5704,7 +5718,6 @@ fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
         return;
     }
     let c = core.clone();
-    let path = s.toolbox_file_path;
     let spawn_res = std::thread::Builder::new()
         .name("toolbox-index".into())
         .spawn(move || {
@@ -5715,9 +5728,27 @@ fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
                 }
             }
             let _guard = Guard(c.clone());
-            let built = crate::toolbox::ToolboxIndex::load_from_str_path(&path);
-            *c.toolbox_index.lock().unwrap() = Arc::new(built);
-            c.repaint();
+            loop {
+                c.toolbox_index_dirty.store(false, Ordering::SeqCst);
+                let cur = c.settings();
+                if !cur.effective_toolbox() {
+                    *c.toolbox_index.lock().unwrap() =
+                        Arc::new(crate::toolbox::ToolboxIndex::default());
+                    c.repaint();
+                } else {
+                    let built = crate::toolbox::ToolboxIndex::load_from_str_path(&cur.toolbox_file_path);
+                    if c.settings().effective_toolbox() {
+                        *c.toolbox_index.lock().unwrap() = Arc::new(built);
+                    } else {
+                        *c.toolbox_index.lock().unwrap() =
+                            Arc::new(crate::toolbox::ToolboxIndex::default());
+                    }
+                    c.repaint();
+                }
+                if !c.toolbox_index_dirty.load(Ordering::Acquire) {
+                    break;
+                }
+            }
         });
     if spawn_res.is_err() {
         core.toolbox_indexing.store(false, Ordering::Release);
@@ -8048,23 +8079,25 @@ fn record_pipeline_side_effects_in(
     };
 
     if !matched_snippet_triggers.is_empty() {
-        if let Some(s_path) = settings_path {
-            if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
-                if let Ok(mut disk_settings) = storage::load_settings_from_strict(s_path) {
-                    let mut changed = false;
-                    for trig in matched_snippet_triggers {
-                        if let Some(sn) = disk_settings
-                            .snippets
-                            .iter_mut()
-                            .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
-                        {
-                            sn.use_count = sn.use_count.saturating_add(1);
-                            changed = true;
+        if !core.settings_read_only.load(Ordering::Acquire) {
+            if let Some(s_path) = settings_path {
+                if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+                    if let Ok(mut disk_settings) = storage::load_settings_from_strict(s_path) {
+                        let mut changed = false;
+                        for trig in matched_snippet_triggers {
+                            if let Some(sn) = disk_settings
+                                .snippets
+                                .iter_mut()
+                                .find(|sn| crate::snippets::triggers_equal(&sn.trigger, trig))
+                            {
+                                sn.use_count = sn.use_count.saturating_add(1);
+                                changed = true;
+                            }
                         }
-                    }
-                    if changed {
-                        if let Ok(bytes) = serde_json::to_vec_pretty(&disk_settings) {
-                            let _ = storage::atomic_write(s_path, &bytes);
+                        if changed {
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&disk_settings) {
+                                let _ = storage::atomic_write(s_path, &bytes);
+                            }
                         }
                     }
                 }
@@ -11127,8 +11160,11 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            vibe_index_dirty: AtomicBool::new(false),
             toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
             toolbox_indexing: AtomicBool::new(false),
+            toolbox_index_dirty: AtomicBool::new(false),
+            settings_read_only: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             meeting_qa_cancel: Mutex::new(None),
@@ -11435,8 +11471,11 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            vibe_index_dirty: AtomicBool::new(false),
             toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
             toolbox_indexing: AtomicBool::new(false),
+            toolbox_index_dirty: AtomicBool::new(false),
+            settings_read_only: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             meeting_qa_cancel: Mutex::new(None),
@@ -11569,8 +11608,11 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            vibe_index_dirty: AtomicBool::new(false),
             toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
             toolbox_indexing: AtomicBool::new(false),
+            toolbox_index_dirty: AtomicBool::new(false),
+            settings_read_only: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             meeting_qa_cancel: Mutex::new(None),
@@ -13164,8 +13206,11 @@ mod tests {
             transform_cancel: Mutex::new(None),
             vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
             vibe_indexing: AtomicBool::new(false),
+            vibe_index_dirty: AtomicBool::new(false),
             toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
             toolbox_indexing: AtomicBool::new(false),
+            toolbox_index_dirty: AtomicBool::new(false),
+            settings_read_only: AtomicBool::new(false),
             transform_state: Mutex::new(TransformRunState::default()),
             meeting_qa_state: Mutex::new(MeetingQaState::default()),
             meeting_qa_cancel: Mutex::new(None),

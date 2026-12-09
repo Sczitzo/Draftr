@@ -298,7 +298,78 @@ pub(crate) fn is_all_function_stopwords(words: &[String]) -> bool {
             .all(|w| FUNCTION_STOPWORDS.contains(&w.as_str()))
 }
 
+fn is_reserved_windows_device_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('.');
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn path_has_reserved_device_segment(raw: &str) -> bool {
+    raw.split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .any(is_reserved_windows_device_name)
+}
+
+/// Validates a user-entered Vibe Coding workspace root before saving or scanning.
+/// Blocks UNC shares, raw device namespaces, reserved DOS device names, and root symlinks/reparse points.
+pub fn validate_vibe_root(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("Enter a workspace folder path.".into());
+    }
+    if crate::project_context::is_disallowed_network_or_device_path(clean)
+        || path_has_reserved_device_segment(clean)
+    {
+        return Err("Network shares and device paths cannot be indexed locally.".into());
+    }
+    let path = Path::new(clean);
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| "That workspace folder could not be found.".to_string())?;
+    if crate::project_context::is_reparse_or_symlink(&meta) {
+        return Err("Symlinked or junctioned folders cannot be indexed as workspace roots.".into());
+    }
+    if !meta.is_dir() {
+        return Err("Choose a folder path, not a file.".into());
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|_| "Could not resolve that workspace folder.".to_string())?;
+    let display = crate::project_context::normalize_display_path(&canon);
+    if crate::project_context::is_disallowed_network_or_device_path(&display)
+        || path_has_reserved_device_segment(&display)
+    {
+        return Err("Network shares and device paths cannot be indexed locally.".into());
+    }
+    Ok(display)
+}
+
 pub(crate) fn read_source_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    if path_has_reserved_device_segment(&path.to_string_lossy()) {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let limit = max_bytes.min(MAX_SOURCE_FILE_BYTES) as usize;
     let mut buf = Vec::with_capacity(limit.min(8192));
@@ -364,12 +435,33 @@ impl WorkspaceCodeIndex {
         let byte_cap = max_file_bytes.min(MAX_SOURCE_FILE_BYTES);
 
         for root in roots {
-            if !root.is_dir() {
+            let root_str = root.to_string_lossy();
+            if crate::project_context::is_disallowed_network_or_device_path(&root_str)
+                || path_has_reserved_device_segment(&root_str)
+            {
+                continue;
+            }
+            let Ok(root_meta) = fs::symlink_metadata(root) else {
+                continue;
+            };
+            if crate::project_context::is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                continue;
+            };
+            let display_root = crate::project_context::normalize_display_path(&canon_root);
+            if crate::project_context::is_disallowed_network_or_device_path(&display_root)
+                || path_has_reserved_device_segment(&display_root)
+            {
                 continue;
             }
             valid_roots += 1;
-            let root_rules = load_gitignore_rules(root);
-            let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.clone(), String::new(), 0)];
+            let root_rules = load_gitignore_rules(&canon_root);
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+            visited_dirs.insert(canon_root.clone());
+            let mut stack: Vec<(PathBuf, String, usize)> =
+                vec![(canon_root.clone(), String::new(), 0)];
 
             while let Some((dir, rel_prefix, depth)) = stack.pop() {
                 if files.len() >= cap {
@@ -382,7 +474,10 @@ impl WorkspaceCodeIndex {
                 let Ok(entries) = fs::read_dir(&dir) else {
                     continue;
                 };
-                let mut children: Vec<fs::DirEntry> = entries.flatten().collect();
+                let mut children: Vec<fs::DirEntry> = entries
+                    .flatten()
+                    .take(MAX_INDEXED_FILES + 512)
+                    .collect();
                 children.sort_by_key(|e| e.file_name());
 
                 for entry in children {
@@ -393,16 +488,22 @@ impl WorkspaceCodeIndex {
                     let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                         continue;
                     };
-                    if meta.file_type().is_symlink() {
+                    if crate::project_context::is_reparse_or_symlink(&meta) {
                         continue;
                     }
                     let name_os = entry.file_name();
                     let name = name_os.to_string_lossy();
+                    if is_reserved_windows_device_name(&name) {
+                        continue;
+                    }
                     let rel_path = if rel_prefix.is_empty() {
                         name.to_string()
                     } else {
                         format!("{rel_prefix}/{name}")
                     };
+                    if crate::project_context::is_sensitive_path(&rel_path, &name) {
+                        continue;
+                    }
 
                     if meta.is_dir() {
                         if is_skipped_dir_name(&name)
@@ -410,7 +511,13 @@ impl WorkspaceCodeIndex {
                         {
                             continue;
                         }
-                        stack.push((entry.path(), rel_path, depth + 1));
+                        let Ok(canon_dir) = fs::canonicalize(entry.path()) else {
+                            continue;
+                        };
+                        if !canon_dir.starts_with(&canon_root) || !visited_dirs.insert(canon_dir.clone()) {
+                            continue;
+                        }
+                        stack.push((canon_dir, rel_path, depth + 1));
                     } else if meta.is_file() {
                         if root_rules.iter().any(|r| r.matches(&rel_path, &name, false)) {
                             continue;
@@ -1206,6 +1313,45 @@ mod tests {
         assert!(crate::cleanup::is_coding_app_context("Antigravity"));
         assert!(!crate::cleanup::is_coding_app_context("Slack.exe"));
         assert!(!crate::cleanup::is_coding_app_context("OUTLOOK.EXE"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_vibe_root_and_scan_block_unc_device_dos_and_sensitive_files() {
+        for bad in [
+            "",
+            "   ",
+            r"\\attacker\share\repo",
+            "//attacker/share/repo",
+            r"\/attacker\share\repo",
+            r"/\attacker/share/repo",
+            r"\\?\UNC\attacker\share\repo",
+            r"\\.\PhysicalDrive0",
+            "CON",
+            r"C:\repo\NUL",
+        ] {
+            assert!(
+                validate_vibe_root(bad).is_err(),
+                "expected validate_vibe_root to reject {bad:?}"
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!("draftr-f12-s1-vibe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn safe_vibe_symbol() {}\n").unwrap();
+        fs::write(root.join(".env"), "API_KEY=secret_should_not_index\n").unwrap();
+
+        let ok_root = validate_vibe_root(&root.to_string_lossy())
+            .expect("normal local Windows folder must pass canonicalized validation");
+        let idx = WorkspaceCodeIndex::build_from_strings(&[
+            r"\\attacker\share\evil".into(),
+            ok_root,
+        ]);
+        assert_eq!(idx.stats().roots_count, 1);
+        assert!(idx.files().iter().any(|f| f == "src/lib.rs"));
+        assert!(!idx.files().iter().any(|f| f.ends_with(".env")));
 
         let _ = fs::remove_dir_all(&root);
     }

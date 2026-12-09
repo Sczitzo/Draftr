@@ -120,21 +120,7 @@ pub fn normalize_display_path(path: &Path) -> String {
 /// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\/...`, `/\...`,
 /// `\\?\UNC\...`) and raw device paths (`\\.\...`) so local-only scanners never trigger SMB probes.
 pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
-    let norm = raw.trim().replace('/', "\\");
-    if let Some(rest) = norm.strip_prefix(r"\\") {
-        if let Some(after_q) = rest.strip_prefix(r"?\") {
-            if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
-                return true;
-            }
-            let bytes = after_q.as_bytes();
-            return !(bytes.len() >= 3
-                && bytes[0].is_ascii_alphabetic()
-                && bytes[1] == b':'
-                && bytes[2] == b'\\');
-        }
-        return true;
-    }
-    false
+    crate::storage::is_disallowed_network_or_device_path(raw)
 }
 
 /// Returns `true` for symlinks and Windows reparse points (e.g. NTFS directory junctions).

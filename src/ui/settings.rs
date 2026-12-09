@@ -3453,6 +3453,7 @@ fn render_general_screen_assistant_card(
                                 state.assistant_live_model_custom_open = false;
                                 state.assistant_live_model_input = val.clone();
                                 actions.push(UiAction::SetAssistantLiveModel(val));
+                                actions.push(UiAction::FlushAssistantLiveModel);
                             }
                         }
                     },
@@ -3490,6 +3491,9 @@ fn render_general_screen_assistant_card(
                                 actions.push(UiAction::SetAssistantLiveModel(
                                     state.assistant_live_model_input.clone(),
                                 ));
+                            }
+                            if resp.lost_focus() {
+                                actions.push(UiAction::FlushAssistantLiveModel);
                             }
                             let still_focused = resp.has_focus();
                             ui.ctx()
@@ -3803,22 +3807,34 @@ fn render_general_screen_assistant_card(
                         "Speaking speed",
                         Some("Adjusts Zonos pacing from 0.75x (slower) to 1.40x (faster)."),
                         |ui| {
-                            let mut spd =
+                            let applied_spd =
                                 crate::storage::clamp_zonos_speed(view.settings.assistant_zonos_speed);
-                            let can_reset = (spd - 1.0).abs() > 1e-4;
+                            let mut spd = state.zonos_speed_draft.unwrap_or(applied_spd);
+                            let previewing = state.zonos_speed_draft.is_some();
+                            let can_reset =
+                                (spd - 1.0).abs() > 1e-4 || (applied_spd - 1.0).abs() > 1e-4;
                             let pill = format!("{spd:.2}x");
                             compact_slider_scope(ui, p, |ui| {
                                 if compact_reset_btn(ui, p, can_reset).clicked() {
+                                    state.zonos_speed_draft = None;
                                     actions.push(UiAction::SetAssistantZonosSpeed(1.0));
                                 }
                                 let slider = Slider::new(&mut spd, 0.75..=1.40)
                                     .step_by(0.05)
                                     .show_value(false)
                                     .trailing_fill(true);
-                                if ui.add(slider).changed() {
-                                    actions.push(UiAction::SetAssistantZonosSpeed(spd));
+                                let resp = ui.add(slider);
+                                if let Some(committed) = slider_commit_on_release(
+                                    ui,
+                                    &resp,
+                                    spd,
+                                    &mut state.zonos_speed_draft,
+                                    applied_spd,
+                                    |a, b| (a - b).abs() > 1e-4,
+                                ) {
+                                    actions.push(UiAction::SetAssistantZonosSpeed(committed));
                                 }
-                                compact_readout_pill(ui, p, &pill, false);
+                                compact_readout_pill(ui, p, &pill, previewing);
                             });
                         },
                     );
@@ -7579,8 +7595,14 @@ fn render_provider_cloud_model_row(
                     actions.push(UiAction::SetClaudeModel(selected));
                     actions.push(UiAction::FlushClaudeModel);
                 }
-                PromptProvider::OpenAi => actions.push(UiAction::SetOpenAiModel(selected)),
-                PromptProvider::Gemini => actions.push(UiAction::SetGeminiModel(selected)),
+                PromptProvider::OpenAi => {
+                    actions.push(UiAction::SetOpenAiModel(selected));
+                    actions.push(UiAction::FlushOpenAiModel);
+                }
+                PromptProvider::Gemini => {
+                    actions.push(UiAction::SetGeminiModel(selected));
+                    actions.push(UiAction::FlushGeminiModel);
+                }
                 PromptProvider::Local => {}
             }
         }
@@ -7655,8 +7677,14 @@ fn render_cloud_model_selector(
                         actions.push(UiAction::SetClaudeModel(val));
                         actions.push(UiAction::FlushClaudeModel);
                     }
-                    PromptProvider::OpenAi => actions.push(UiAction::SetOpenAiModel(val)),
-                    PromptProvider::Gemini => actions.push(UiAction::SetGeminiModel(val)),
+                    PromptProvider::OpenAi => {
+                        actions.push(UiAction::SetOpenAiModel(val));
+                        actions.push(UiAction::FlushOpenAiModel);
+                    }
+                    PromptProvider::Gemini => {
+                        actions.push(UiAction::SetGeminiModel(val));
+                        actions.push(UiAction::FlushGeminiModel);
+                    }
                     PromptProvider::Local => {}
                 }
             }
@@ -7703,8 +7731,13 @@ fn render_cloud_model_selector(
                         PromptProvider::Local => {}
                     }
                 }
-                if resp.lost_focus() && provider == PromptProvider::Anthropic {
-                    actions.push(UiAction::FlushClaudeModel);
+                if resp.lost_focus() {
+                    match provider {
+                        PromptProvider::Anthropic => actions.push(UiAction::FlushClaudeModel),
+                        PromptProvider::OpenAi => actions.push(UiAction::FlushOpenAiModel),
+                        PromptProvider::Gemini => actions.push(UiAction::FlushGeminiModel),
+                        PromptProvider::Local => {}
+                    }
                 }
                 let still_focused = resp.has_focus();
                 ui.ctx()
@@ -7899,7 +7932,7 @@ fn render_system(
                     ui.set_max_width(col_w);
                     render_system_updates_card(ui, p, view, actions);
                     ui.add_space(12.0);
-                    render_system_maintenance_card(ui, p, state, actions);
+                    render_system_maintenance_card(ui, p, view, state, actions);
                 });
                 ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(col_w);
@@ -7914,7 +7947,7 @@ fn render_system(
             ui.add_space(12.0);
             render_system_shortcuts_card(ui, p, view);
             ui.add_space(12.0);
-            render_system_maintenance_card(ui, p, state, actions);
+            render_system_maintenance_card(ui, p, view, state, actions);
             ui.add_space(12.0);
             render_system_diagnostics_card(ui, p, state, actions);
         }
@@ -8126,26 +8159,71 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
 fn render_system_maintenance_card(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Saved files & maintenance", None, false, |ui| {
+        if !view.settings.dictation_only {
+            setting_row(
+                ui,
+                p,
+                "Clear drafts & recovery",
+                Some("Removes saved Prompt Lab drafts, archived drafts, and recovery snapshots."),
+                |ui| {
+                    if state.confirm_clear_drafts {
+                        if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            state.confirm_clear_drafts = false;
+                        }
+                        if widgets::danger_btn(ui, p, "Confirm clear", true).clicked() {
+                            state.confirm_clear_drafts = false;
+                            actions.push(UiAction::ClearDrafts);
+                        }
+                    } else if widgets::secondary_btn(ui, p, "Clear drafts & recovery", true)
+                        .clicked()
+                    {
+                        state.confirm_clear_drafts = true;
+                    }
+                },
+            );
+
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+        }
+
+        let history_busy = view.snap.phase != crate::engine::Phase::Idle
+            || view.stacked_in_flight > 0
+            || view.file_import.active;
+        let can_clear_history = !view.history.is_empty() && !history_busy;
+        if !can_clear_history {
+            state.confirm_clear_history = false;
+        }
         setting_row(
             ui,
             p,
-            "Clear drafts & recovery",
-            Some("Removes saved Prompt Lab drafts, archived drafts, and recovery snapshots."),
+            "Clear dictation history",
+            Some("Removes saved dictation history entries and cached Voice Profile stats."),
             |ui| {
-                if state.confirm_clear_drafts {
+                if state.confirm_clear_history {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                        state.confirm_clear_drafts = false;
+                        state.confirm_clear_history = false;
                     }
-                    if widgets::danger_btn(ui, p, "Confirm clear", true).clicked() {
-                        state.confirm_clear_drafts = false;
-                        actions.push(UiAction::ClearDrafts);
+                    if widgets::danger_btn(ui, p, "Confirm clear history", can_clear_history)
+                        .clicked()
+                    {
+                        state.confirm_clear_history = false;
+                        actions.push(UiAction::ClearHistory);
                     }
-                } else if widgets::secondary_btn(ui, p, "Clear drafts & recovery", true).clicked() {
-                    state.confirm_clear_drafts = true;
+                } else if widgets::secondary_btn(
+                    ui,
+                    p,
+                    "Clear dictation history",
+                    can_clear_history,
+                )
+                .clicked()
+                {
+                    state.confirm_clear_history = true;
                 }
             },
         );

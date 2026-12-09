@@ -609,24 +609,50 @@ pub fn bundled_speech_model() -> Option<PathBuf> {
     f.is_file().then_some(f)
 }
 
+/// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\/...`, `/\...`,
+/// `\\?\UNC\...`) and raw device paths (`\\.\...`) so local-only readers never trigger SMB probes.
+pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('/', "\\");
+    if let Some(rest) = norm.strip_prefix(r"\\") {
+        if let Some(after_q) = rest.strip_prefix(r"?\") {
+            if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
+                return true;
+            }
+            let bytes = after_q.as_bytes();
+            return !(bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\');
+        }
+        return true;
+    }
+    false
+}
+
 /// The runtime folder to use: a folder the person chose (with transcribe.dll), else the
 /// packaged copy, else the original app's install. A saved setting that just names the
 /// original's install (the old default) doesn't override the packaged copy.
 pub fn effective_transcribe_dir(configured: &str) -> PathBuf {
-    let c = PathBuf::from(configured);
-    let chosen = !configured.is_empty() && !same_path(&c, &PathBuf::from(installed_transcribe_dir()));
-    if chosen && c.join("transcribe.dll").is_file() {
-        return c;
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
+        let c = PathBuf::from(trimmed);
+        let chosen = !same_path(&c, &PathBuf::from(installed_transcribe_dir()));
+        if chosen && c.join("transcribe.dll").is_file() {
+            return c;
+        }
     }
     bundled_transcribe_dir().unwrap_or_else(|| PathBuf::from(installed_transcribe_dir()))
 }
 
 /// The model file to use: one the person chose, else the packaged copy, else the cache.
 pub fn effective_speech_model(configured: &str) -> PathBuf {
-    let c = PathBuf::from(configured);
-    let chosen = !configured.is_empty() && !same_path(&c, &PathBuf::from(cached_speech_model()));
-    if chosen && c.is_file() {
-        return c;
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
+        let c = PathBuf::from(trimmed);
+        let chosen = !same_path(&c, &PathBuf::from(cached_speech_model()));
+        if chosen && c.is_file() {
+            return c;
+        }
     }
     bundled_speech_model().unwrap_or_else(|| PathBuf::from(cached_speech_model()))
 }
@@ -802,72 +828,134 @@ fn quarantine_corrupt_file(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
+fn load_json_with_quarantine_ex<T>(
+    path: &Path,
+    label: &str,
+    parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
+    default: impl FnOnce() -> T,
+) -> (T, Option<String>, bool) {
+    let mut raw = None;
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                raw = Some(s);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (default(), None, false);
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+            }
+        }
+    }
+    let Some(raw) = raw else {
+        let e = last_err.expect("read error");
+        return (
+            default(),
+            Some(format!(
+                "Could not read {label} ({e}). Using defaults in read-only mode so your saved file is not overwritten."
+            )),
+            true,
+        );
+    };
+    if raw.trim().is_empty() {
+        return (default(), None, false);
+    }
+    match parse(&raw) {
+        Ok(value) => (value, None, false),
+        Err(parse_err) => {
+            let (warning, read_only) = match quarantine_corrupt_file(path) {
+                Ok(backup) => {
+                    let backup_name = backup
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| backup.display().to_string());
+                    (
+                        format!(
+                            "Your saved {label} file was unreadable ({parse_err}) and was moved to {backup_name}. Using defaults."
+                        ),
+                        false,
+                    )
+                }
+                Err(rename_err) => (
+                    format!(
+                        "Your saved {label} file was unreadable ({parse_err}) and could not be quarantined ({rename_err}). Using defaults in read-only mode."
+                    ),
+                    true,
+                ),
+            };
+            (default(), Some(warning), read_only)
+        }
+    }
+}
+
 pub(crate) fn load_json_with_quarantine<T>(
     path: &Path,
     label: &str,
     parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
     default: impl FnOnce() -> T,
 ) -> (T, Option<String>) {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default(), None),
-        Err(e) => {
-            return (
-                default(),
-                Some(format!("Could not read {label} ({e}). Using defaults.")),
-            )
-        }
-    };
-    if raw.trim().is_empty() {
-        return (default(), None);
-    }
-    match parse(&raw) {
-        Ok(value) => (value, None),
-        Err(parse_err) => {
-            let warning = match quarantine_corrupt_file(path) {
-                Ok(backup) => {
-                    let backup_name = backup
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| backup.display().to_string());
-                    format!(
-                        "Your saved {label} file was unreadable ({parse_err}) and was moved to {backup_name}. Using defaults."
-                    )
-                }
-                Err(rename_err) => format!(
-                    "Your saved {label} file was unreadable ({parse_err}) and could not be quarantined ({rename_err}). Using defaults."
-                ),
-            };
-            (default(), Some(warning))
-        }
-    }
+    let (v, warn, _) = load_json_with_quarantine_ex(path, label, parse, default);
+    (v, warn)
 }
 
-fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
-    load_json_with_quarantine(
+#[derive(Debug)]
+pub struct SettingsLoadOutcome {
+    pub settings: Settings,
+    pub warning: Option<String>,
+    pub is_fresh_install: bool,
+    pub read_only_on_disk: bool,
+}
+
+fn load_settings_with_outcome_from(path: &Path) -> SettingsLoadOutcome {
+    let is_fresh_install =
+        std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let (settings, warning, read_only_on_disk) = load_json_with_quarantine_ex(
         path,
         "settings",
         |s| serde_json::from_str::<Settings>(s),
         Settings::default,
-    )
+    );
+    SettingsLoadOutcome {
+        settings,
+        warning,
+        is_fresh_install,
+        read_only_on_disk,
+    }
 }
 
+fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
+    let out = load_settings_with_outcome_from(path);
+    (out.settings, out.warning)
+}
+
+#[cfg(test)]
 fn load_settings_with_freshness_from(path: &Path) -> (Settings, Option<String>, bool) {
-    let is_fresh_install =
-        std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    let (settings, warning) = load_settings_from(path);
-    (settings, warning, is_fresh_install)
+    let out = load_settings_with_outcome_from(path);
+    (out.settings, out.warning, out.is_fresh_install)
 }
 
 static SETTINGS_WARNING: Mutex<Option<String>> = Mutex::new(None);
+static SETTINGS_READ_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn load_settings_with_freshness() -> (Settings, bool) {
-    let (settings, warning, is_fresh_install) =
-        load_settings_with_freshness_from(&data_dir().join("settings.json"));
-    if let Some(msg) = warning {
+    let out = load_settings_with_outcome_from(&data_dir().join("settings.json"));
+    if let Some(msg) = out.warning {
         *SETTINGS_WARNING.lock().unwrap() = Some(msg);
     }
-    (settings, is_fresh_install)
+    SETTINGS_READ_ONLY.store(out.read_only_on_disk, std::sync::atomic::Ordering::Release);
+    (out.settings, out.is_fresh_install)
+}
+
+#[allow(dead_code)]
+pub fn take_settings_read_only() -> bool {
+    SETTINGS_READ_ONLY.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn load_settings_with_warning() -> (Settings, Option<String>) {
@@ -886,6 +974,7 @@ pub fn load_settings() -> Settings {
     settings
 }
 
+#[allow(dead_code)]
 pub fn save_settings_checked(s: &Settings) -> std::io::Result<()> {
     write_settings(&data_dir().join("settings.json"), s)
 }
@@ -898,6 +987,37 @@ pub fn load_settings_from_strict(path: &Path) -> Result<Settings, String> {
     };
     serde_json::from_str::<Settings>(&raw)
         .map_err(|e| format!("Could not parse settings.json: {e}"))
+}
+
+fn load_settings_for_rmw(path: &Path) -> Result<Settings, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(format!("Could not read settings: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Settings::default());
+    }
+    serde_json::from_str::<Settings>(&raw)
+        .map_err(|e| format!("Could not parse settings.json: {e}"))
+}
+
+pub fn mutate_settings_locked_at(
+    path: &Path,
+    mutate: impl FnOnce(&mut Settings),
+) -> Result<Settings, String> {
+    let _write_lock = DataWriteLock::acquire()?;
+    let mut settings = load_settings_for_rmw(path)?;
+    mutate(&mut settings);
+    write_settings(path, &settings).map_err(|e| format!("Could not save settings: {e}"))?;
+    Ok(settings)
+}
+
+#[allow(dead_code)]
+pub fn mutate_settings_locked(
+    mutate: impl FnOnce(&mut Settings),
+) -> Result<Settings, String> {
+    mutate_settings_locked_at(&data_dir().join("settings.json"), mutate)
 }
 
 pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
@@ -2492,6 +2612,72 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         assert!(load_settings_from_strict(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_load_outcome_and_locked_rmw_preserve_disk_and_block_unc_speech_overrides() {
+        let dir = std::env::temp_dir().join(format!("draftr-f12-s1-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Non-NotFound read error (directory sitting at settings.json) sets read_only_on_disk = true.
+        let blocked_dir = dir.join("blocked");
+        std::fs::create_dir_all(blocked_dir.join("settings.json")).unwrap();
+        let blocked = load_settings_with_outcome_from(&blocked_dir.join("settings.json"));
+        assert!(blocked.read_only_on_disk, "unreadable settings.json must arm read-only guard");
+        assert!(blocked.warning.is_some());
+
+        // 2. Quarantined corrupt JSON moves file aside and stays writable (read_only_on_disk = false).
+        let corrupt_dir = dir.join("corrupt");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_path = corrupt_dir.join("settings.json");
+        std::fs::write(&corrupt_path, "{broken json").unwrap();
+        let quarantined = load_settings_with_outcome_from(&corrupt_path);
+        assert!(
+            !quarantined.read_only_on_disk,
+            "successfully quarantined corrupt settings.json must stay writable"
+        );
+        assert!(quarantined.warning.is_some());
+
+        // 3. 0-byte settings.json is writable and mutate_settings_locked_at succeeds while corrupt JSON fails closed.
+        let rmw_dir = dir.join("rmw");
+        std::fs::create_dir_all(&rmw_dir).unwrap();
+        let rmw_path = rmw_dir.join("settings.json");
+        std::fs::write(&rmw_path, "").unwrap();
+        let empty_out = load_settings_with_outcome_from(&rmw_path);
+        assert!(!empty_out.read_only_on_disk);
+        let updated = mutate_settings_locked_at(&rmw_path, |s| {
+            s.quiet_mode = true;
+        })
+        .expect("0-byte settings.json must succeed under locked RMW");
+        assert!(updated.quiet_mode);
+
+        std::fs::write(&rmw_path, "{corrupt").unwrap();
+        assert!(
+            mutate_settings_locked_at(&rmw_path, |s| s.quiet_mode = false).is_err(),
+            "corrupt settings.json must fail closed under locked RMW"
+        );
+
+        // 4. UNC/device overrides on transcribe_dir and speech_model are ignored.
+        for bad in [
+            r"\\attacker\share\transcribe",
+            "//attacker/share/model.gguf",
+            r"\\?\UNC\attacker\share\model.gguf",
+            r"\\.\PhysicalDrive0",
+        ] {
+            let td = effective_transcribe_dir(bad);
+            assert!(
+                !is_disallowed_network_or_device_path(&td.to_string_lossy()),
+                "effective_transcribe_dir leaked UNC/device path: {td:?}"
+            );
+            let sm = effective_speech_model(bad);
+            assert!(
+                !is_disallowed_network_or_device_path(&sm.to_string_lossy()),
+                "effective_speech_model leaked UNC/device path: {sm:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

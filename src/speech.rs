@@ -174,6 +174,29 @@ pub fn effective_whisper_language(model: &Path, configured: &str) -> String {
     crate::storage::normalize_speech_language(configured)
 }
 
+pub(crate) fn is_safe_custom_whisper_exe(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || crate::storage::is_disallowed_network_or_device_path(trimmed) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub(crate) fn is_safe_custom_speech_file(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !crate::storage::is_disallowed_network_or_device_path(trimmed)
+}
+
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
     let dll_ok = || -> Result<String, String> {
@@ -187,7 +210,11 @@ pub fn probe(s: &Settings) -> Result<String, String> {
         Ok("Parakeet 0.6B · CPU".into())
     };
     let cli_ok = || -> Result<String, String> {
-        if Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file() {
+        if is_safe_custom_whisper_exe(&s.whisper_cli)
+            && is_safe_custom_speech_file(&s.whisper_model)
+            && Path::new(&s.whisper_cli).is_file()
+            && Path::new(&s.whisper_model).is_file()
+        {
             Ok("whisper.cpp".into())
         } else {
             Err("no whisper.cpp program is set".into())
@@ -225,6 +252,11 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
             .map(Speech::Dll)
     };
     let cli = || {
+        if !is_safe_custom_whisper_exe(&s.whisper_cli)
+            || !is_safe_custom_speech_file(&s.whisper_model)
+        {
+            return Err("no whisper.cpp program and model are set".to_string());
+        }
         let exe = PathBuf::from(&s.whisper_cli);
         let model = PathBuf::from(&s.whisper_model);
         if exe.is_file() && model.is_file() {
@@ -1651,6 +1683,19 @@ mod tests {
         let fallback = bounded_whisper_prompt(&unbroken);
         assert_eq!(fallback.chars().count(), 500);
         assert_eq!(fallback, "é".repeat(500));
+    }
+
+    #[test]
+    fn custom_whisper_path_validation_blocks_unc_device_and_non_exe() {
+        assert!(!is_safe_custom_whisper_exe(r"\\attacker\share\whisper-cli.exe"));
+        assert!(!is_safe_custom_whisper_exe("//attacker/share/whisper-cli.exe"));
+        assert!(!is_safe_custom_whisper_exe(r"\\.\pipe\evil.exe"));
+        assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.bat"));
+        assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.cmd"));
+        assert!(is_safe_custom_whisper_exe(r"G:\Apps\Draftr\runtime\whisper-cli.exe"));
+        assert!(!is_safe_custom_speech_file(r"\\attacker\share\ggml-small.bin"));
+        assert!(!is_safe_custom_speech_file(r"\\?\UNC\attacker\share\model.bin"));
+        assert!(is_safe_custom_speech_file(r"G:\Apps\Draftr\models\ggml-small.bin"));
     }
 
     #[cfg(windows)]

@@ -611,6 +611,11 @@ pub struct DraftrApp {
     lab_draft_dirty: Option<DebouncedEdit>,
     lab_draft_save_error: Option<String>,
     pending_claude_model: Option<(String, DebouncedEdit)>,
+    pending_openai_model: Option<(String, DebouncedEdit)>,
+    pending_gemini_model: Option<(String, DebouncedEdit)>,
+    pending_live_model: Option<(String, DebouncedEdit)>,
+    settings_read_only: bool,
+    data_changed_retry: Option<(u8, Instant)>,
     active_lab_job: Option<ActiveLabJob>,
     #[cfg(test)]
     lab_test_dispatches: Option<Vec<(storage::PromptProvider, StageKind, bool)>>,
@@ -818,14 +823,19 @@ impl DraftrApp {
 
         let workspace = crate::workspace::Workspace::load(&profile);
         let mut storage_warnings = Vec::new();
-        if !preview {
+        let settings_read_only = if !preview {
+            let ro = storage::take_settings_read_only();
+            core.settings_read_only.store(ro, Ordering::Release);
             if let Some(w) = storage::take_settings_warning() {
                 storage_warnings.push(w);
             }
             if let Some(w) = storage::take_history_error() {
                 storage_warnings.push(w);
             }
-        }
+            ro
+        } else {
+            false
+        };
         let (mut favorites, fav_warning) = if preview {
             (Vec::new(), None)
         } else {
@@ -1058,12 +1068,13 @@ impl DraftrApp {
         let checklist = if preview {
             SetupChecklist::from_settings(&settings)
         } else {
-            let cl = reconcile_startup_stores_at(
+            let cl = reconcile_startup_stores_at_with_mode(
                 &mut dictionary,
                 &mut settings,
                 &core.dictionary_io,
                 &crate::dictionary::dictionary_path(),
                 &storage::data_dir().join("settings.json"),
+                settings_read_only,
             );
             *core.settings.lock().unwrap() = settings.clone();
             cl
@@ -1204,6 +1215,11 @@ impl DraftrApp {
             lab_draft_dirty: None,
             lab_draft_save_error: None,
             pending_claude_model: None,
+            pending_openai_model: None,
+            pending_gemini_model: None,
+            pending_live_model: None,
+            settings_read_only,
+            data_changed_retry: None,
             active_lab_job: None,
             #[cfg(test)]
             lab_test_dispatches: None,
@@ -2342,6 +2358,30 @@ impl DraftrApp {
         }
     }
 
+    fn flush_openai_model(&mut self) {
+        if let Some((clean, _)) = self.pending_openai_model.take() {
+            self.settings.openai_model = clean;
+            self.settings_ui.openai_model_error = None;
+        }
+    }
+
+    fn flush_gemini_model(&mut self) {
+        if let Some((clean, _)) = self.pending_gemini_model.take() {
+            self.settings.gemini_model = clean;
+            self.settings_ui.gemini_model_error = None;
+        }
+    }
+
+    fn flush_live_model(&mut self) {
+        if let Some((clean, _)) = self.pending_live_model.take() {
+            self.settings_ui.assistant_live_model_error = None;
+            if self.settings.assistant_live_model != clean {
+                self.settings.assistant_live_model = clean;
+                self.core.live.shutdown();
+            }
+        }
+    }
+
     fn flush_meeting_my_notes(&mut self) {
         let Some((note_id, my_notes, edited_at)) = self.meeting_ui.dirty_my_notes.take() else {
             return;
@@ -2482,6 +2522,9 @@ impl DraftrApp {
     fn flush_all_debounced(&mut self) {
         self.flush_lab_edits();
         self.flush_claude_model();
+        self.flush_openai_model();
+        self.flush_gemini_model();
+        self.flush_live_model();
         self.flush_meeting_my_notes();
         self.flush_scratchpad_edits();
     }
@@ -2498,6 +2541,31 @@ impl DraftrApp {
             .is_some_and(|(_, d)| !claude_focused || d.due(now))
         {
             self.flush_claude_model();
+        }
+        let openai_focused = ctx.memory(|m| m.has_focus(egui::Id::new("settings_openai_model")));
+        if self
+            .pending_openai_model
+            .as_ref()
+            .is_some_and(|(_, d)| !openai_focused || d.due(now))
+        {
+            self.flush_openai_model();
+        }
+        let gemini_focused = ctx.memory(|m| m.has_focus(egui::Id::new("settings_gemini_model")));
+        if self
+            .pending_gemini_model
+            .as_ref()
+            .is_some_and(|(_, d)| !gemini_focused || d.due(now))
+        {
+            self.flush_gemini_model();
+        }
+        let live_focused =
+            ctx.memory(|m| m.has_focus(egui::Id::new("settings_assistant_live_model")));
+        if self
+            .pending_live_model
+            .as_ref()
+            .is_some_and(|(_, d)| !live_focused || d.due(now))
+        {
+            self.flush_live_model();
         }
         if let Some((dirty_id, _, edited_at)) = self.meeting_ui.dirty_my_notes.as_ref() {
             let my_notes_focused =
@@ -2520,6 +2588,9 @@ impl DraftrApp {
         }
         if self.lab_draft_dirty.is_some()
             || self.pending_claude_model.is_some()
+            || self.pending_openai_model.is_some()
+            || self.pending_gemini_model.is_some()
+            || self.pending_live_model.is_some()
             || self.meeting_ui.dirty_my_notes.is_some()
             || self
                 .scratchpad_ui
@@ -3664,14 +3735,14 @@ impl DraftrApp {
         }
     }
 
-    fn reload_external_stores(&mut self) {
+    fn reload_external_stores(&mut self) -> Result<(), String> {
         if self.preview() {
-            return;
+            return Ok(());
         }
-        self.reload_external_stores_in(&storage::data_dir(), true);
+        self.reload_external_stores_in(&storage::data_dir(), true)
     }
 
-    fn reload_external_stores_in(&mut self, dir: &std::path::Path, reload_other_live_stores: bool) {
+    fn reload_external_stores_in(&mut self, dir: &std::path::Path, reload_other_live_stores: bool) -> Result<(), String> {
         let dirty_snapshot = if reload_other_live_stores {
             self.scratchpad_ui.dirty_note.take()
         } else {
@@ -3750,8 +3821,8 @@ impl DraftrApp {
                 if let Some(ds) = dirty_snapshot {
                     self.scratchpad_ui.dirty_note = Some(ds);
                 }
-                self.push_storage_warning(msg);
-                return;
+                self.push_storage_warning(msg.clone());
+                return Err(msg);
             }
         };
 
@@ -3828,6 +3899,7 @@ impl DraftrApp {
                 self.refresh_insights_cache();
             }
         }
+        Ok(())
     }
 
     fn cancel_narrative_job(&mut self) {
@@ -5475,15 +5547,23 @@ impl DraftrApp {
                     match crate::gemini_live::validate_live_model(&m) {
                         Ok(clean) => {
                             self.settings_ui.assistant_live_model_error = None;
-                            if self.settings.assistant_live_model != clean {
-                                self.settings.assistant_live_model = clean;
-                                self.core.live.shutdown();
+                            let now = Instant::now();
+                            match &mut self.pending_live_model {
+                                Some((val, deb)) => {
+                                    *val = clean;
+                                    deb.touch(now);
+                                }
+                                slot => *slot = Some((clean, DebouncedEdit::new(now))),
                             }
                         }
                         Err(err) => {
+                            self.pending_live_model = None;
                             self.settings_ui.assistant_live_model_error = Some(err);
                         }
                     }
+                }
+                UiAction::FlushAssistantLiveModel => {
+                    self.flush_live_model();
                 }
                 UiAction::SetAssistantLiveVoice(v) => {
                     match crate::gemini_live::validate_live_voice(&v) {
@@ -6044,25 +6124,47 @@ impl DraftrApp {
                     self.settings_ui.openai_model_input = m.clone();
                     match storage::validate_openai_model(&m) {
                         Ok(clean) => {
-                            self.settings.openai_model = clean;
                             self.settings_ui.openai_model_error = None;
+                            let now = Instant::now();
+                            match &mut self.pending_openai_model {
+                                Some((val, deb)) => {
+                                    *val = clean;
+                                    deb.touch(now);
+                                }
+                                slot => *slot = Some((clean, DebouncedEdit::new(now))),
+                            }
                         }
                         Err(err) => {
+                            self.pending_openai_model = None;
                             self.settings_ui.openai_model_error = Some(err);
                         }
                     }
+                }
+                UiAction::FlushOpenAiModel => {
+                    self.flush_openai_model();
                 }
                 UiAction::SetGeminiModel(m) => {
                     self.settings_ui.gemini_model_input = m.clone();
                     match storage::validate_gemini_model(&m) {
                         Ok(clean) => {
-                            self.settings.gemini_model = clean;
                             self.settings_ui.gemini_model_error = None;
+                            let now = Instant::now();
+                            match &mut self.pending_gemini_model {
+                                Some((val, deb)) => {
+                                    *val = clean;
+                                    deb.touch(now);
+                                }
+                                slot => *slot = Some((clean, DebouncedEdit::new(now))),
+                            }
                         }
                         Err(err) => {
+                            self.pending_gemini_model = None;
                             self.settings_ui.gemini_model_error = Some(err);
                         }
                     }
+                }
+                UiAction::FlushGeminiModel => {
+                    self.flush_gemini_model();
                 }
                 UiAction::ClearDrafts => {
                     self.cancel_active_lab_job();
@@ -6075,6 +6177,15 @@ impl DraftrApp {
                         if !self.preview() {
                             self.persist();
                         }
+                    }
+                    let had_recovery =
+                        !self.retained.is_empty() || !self.workspace_retained.is_empty();
+                    self.retained.clear();
+                    self.retained_ids.clear();
+                    self.lab_ui.last_undo = None;
+                    if had_recovery && self.assistant_reply.is_none() {
+                        self.core.shared.lock().unwrap().outcome = None;
+                        self.lantern.clear();
                     }
                     self.lab_ui.draft.clear();
                     self.lab_ui.gaps_signature.clear();
@@ -8425,23 +8536,28 @@ impl DraftrApp {
                     }
                 }
                 UiAction::AddVibeCodingRoot(path) => {
-                    let clean = path.trim().to_owned();
-                    if clean.is_empty() {
-                        self.settings_ui.vibe_root_error = Some("Enter a workspace folder path.".into());
-                    } else if self
-                        .settings
-                        .vibe_coding_roots
-                        .iter()
-                        .any(|r| r.eq_ignore_ascii_case(&clean))
-                    {
-                        self.settings_ui.vibe_root_error = Some("That folder is already listed.".into());
-                    } else {
-                        self.settings.vibe_coding_roots.push(clean);
-                        self.settings_ui.vibe_root_input.clear();
-                        self.settings_ui.vibe_root_error = None;
-                        self.persist();
-                        self.core.refresh_vibe_index();
-                        self.toast("Workspace folder added for Vibe Coding");
+                    match crate::vibe_code::validate_vibe_root(&path) {
+                        Err(err) => {
+                            self.settings_ui.vibe_root_error = Some(err);
+                        }
+                        Ok(clean) => {
+                            if self
+                                .settings
+                                .vibe_coding_roots
+                                .iter()
+                                .any(|r| r.eq_ignore_ascii_case(&clean))
+                            {
+                                self.settings_ui.vibe_root_error =
+                                    Some("That folder is already listed.".into());
+                            } else {
+                                self.settings.vibe_coding_roots.push(clean);
+                                self.settings_ui.vibe_root_input.clear();
+                                self.settings_ui.vibe_root_error = None;
+                                self.persist();
+                                self.core.refresh_vibe_index();
+                                self.toast("Workspace folder added for Vibe Coding");
+                            }
+                        }
                     }
                 }
                 UiAction::RemoveVibeCodingRoot(idx) => {
@@ -9121,26 +9237,25 @@ impl DraftrApp {
 
     fn persist(&mut self) {
         if self.settings != self.saved {
-            if !self.preview() {
-                let save_res = {
-                    let _write_lock = match storage::DataWriteLock::acquire() {
-                        Ok(lock) => lock,
-                        Err(e) => {
-                            self.push_storage_warning(format!("Could not save settings: {e}"));
-                            return;
-                        }
-                    };
-                    storage::save_settings_checked(&self.settings)
-                };
-                if let Err(e) = save_res {
-                    self.push_storage_warning(format!("Could not save settings: {e}"));
-                    return;
+            if !self.preview() && !self.settings_read_only {
+                match persist_settings_rmw_at(
+                    &storage::data_dir().join("settings.json"),
+                    &mut self.settings,
+                    &mut self.saved,
+                ) {
+                    Ok(()) => {
+                        self.storage_warnings
+                            .retain(|w| !w.starts_with("Could not save settings:"));
+                    }
+                    Err(e) => {
+                        self.push_storage_warning(format!("Could not save settings: {e}"));
+                        return;
+                    }
                 }
+            } else {
+                self.saved = self.settings.clone();
             }
-            self.storage_warnings
-                .retain(|w| !w.starts_with("Could not save settings:"));
             *self.core.settings.lock().unwrap() = self.settings.clone();
-            self.saved = self.settings.clone();
         }
     }
 
@@ -14820,8 +14935,28 @@ impl eframe::App for DraftrApp {
                 winput::show_window(self.hwnd);
                 self.handle_deeplink_target(target);
             }
-            if win_ipc::take_data_changed() {
-                self.reload_external_stores();
+            let due_retry = self
+                .data_changed_retry
+                .is_some_and(|(_, next_at)| Instant::now() >= next_at);
+            if win_ipc::take_data_changed() || due_retry {
+                let prev_attempt = self.data_changed_retry.map_or(0, |(a, _)| a);
+                match self.reload_external_stores() {
+                    Ok(()) => {
+                        self.data_changed_retry = None;
+                    }
+                    Err(msg) => {
+                        let is_parse = msg.contains("Could not parse");
+                        if !is_parse && prev_attempt < 3 {
+                            self.data_changed_retry = Some((
+                                prev_attempt + 1,
+                                Instant::now() + Duration::from_millis(500),
+                            ));
+                            ctx.request_repaint_after(Duration::from_millis(500));
+                        } else {
+                            self.data_changed_retry = None;
+                        }
+                    }
+                }
             }
         }
 
@@ -15939,12 +16074,59 @@ fn palette_clip(text: &str, max_chars: usize) -> String {
     }
 }
 
+pub(crate) fn persist_settings_rmw_at(
+    path: &std::path::Path,
+    settings: &mut Settings,
+    saved: &mut Settings,
+) -> Result<(), String> {
+    let desired = settings.clone();
+    let baseline = saved.clone();
+    let merged = storage::mutate_settings_locked_at(path, |disk| {
+        let mut out = desired.clone();
+        if desired.snippets == baseline.snippets {
+            out.snippets = disk.snippets.clone();
+        }
+        if desired.vocab == baseline.vocab {
+            out.vocab = disk.vocab.clone();
+        }
+        if desired.checklist_completed == baseline.checklist_completed {
+            out.checklist_completed = disk.checklist_completed.clone();
+        } else if disk.checklist_completed.iter().any(|id| id == "dict_or_snippet")
+            && !out.checklist_completed.iter().any(|id| id == "dict_or_snippet")
+        {
+            out.checklist_completed.push("dict_or_snippet".into());
+        }
+        *disk = out;
+    })?;
+    *settings = merged.clone();
+    *saved = merged;
+    Ok(())
+}
+
 pub(crate) fn reconcile_startup_stores_at(
     dictionary: &mut DictionaryStore,
     settings: &mut Settings,
     dictionary_io: &std::sync::Mutex<()>,
     dict_path: &std::path::Path,
     settings_path: &std::path::Path,
+) -> SetupChecklist {
+    reconcile_startup_stores_at_with_mode(
+        dictionary,
+        settings,
+        dictionary_io,
+        dict_path,
+        settings_path,
+        false,
+    )
+}
+
+pub(crate) fn reconcile_startup_stores_at_with_mode(
+    dictionary: &mut DictionaryStore,
+    settings: &mut Settings,
+    dictionary_io: &std::sync::Mutex<()>,
+    dict_path: &std::path::Path,
+    settings_path: &std::path::Path,
+    settings_read_only: bool,
 ) -> SetupChecklist {
     if !dictionary.migrated_vocab {
         let was_migrated = dictionary.migrated_vocab;
@@ -15969,9 +16151,10 @@ pub(crate) fn reconcile_startup_stores_at(
         checklist.mark_done("dict_or_snippet");
         checklist.sync_to_settings(settings);
     }
-    if settings.vocab != before_vocab
-        || settings.checklist_completed != before_completed
-        || settings.checklist_skipped != before_skipped
+    if !settings_read_only
+        && (settings.vocab != before_vocab
+            || settings.checklist_completed != before_completed
+            || settings.checklist_skipped != before_skipped)
     {
         if let Ok(_write_lock) = storage::DataWriteLock::acquire() {
             if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
@@ -16497,6 +16680,11 @@ mod close_policy_tests {
             lab_draft_dirty: None,
             lab_draft_save_error: None,
             pending_claude_model: None,
+            pending_openai_model: None,
+            pending_gemini_model: None,
+            pending_live_model: None,
+            settings_read_only: false,
+            data_changed_retry: None,
             active_lab_job: None,
             lab_test_dispatches: None,
             lab_app_context: None,
@@ -23542,7 +23730,7 @@ mod close_policy_tests {
         let bytes = serde_json::to_vec_pretty(&ext_settings).unwrap();
         crate::storage::atomic_write(&path.join("settings.json"), &bytes).unwrap();
 
-        app.reload_external_stores_in(&path, false);
+        let _ = app.reload_external_stores_in(&path, false);
 
         assert_eq!(app.dictionary.entries.len(), 1);
         assert_eq!(app.dictionary.entries[0].right, "Draftr");
@@ -23581,7 +23769,7 @@ mod close_policy_tests {
         // Corrupt settings.json must abort cleanly without wiping loaded stores or disk file.
         std::fs::write(path.join("settings.json"), "{corrupt settings").unwrap();
         let warn_before = app.storage_warnings.len();
-        app.reload_external_stores_in(&path, false);
+        let _ = app.reload_external_stores_in(&path, false);
         assert!(app.storage_warnings.len() > warn_before);
         assert_eq!(app.settings.snippets.len(), 1);
         assert_eq!(app.dictionary.entries.len(), 1);
@@ -24898,7 +25086,7 @@ mod close_policy_tests {
         crate::scratchpad::save_scratchpad_to(&path.join("scratchpad.json"), &ext_store).unwrap();
 
         // Reload external stores: must merge note 1's dirty edit into disk WITHOUT clobbering MCP note 2!
-        app.reload_external_stores_in(&path, true);
+        let _ = app.reload_external_stores_in(&path, true);
         assert!(!app.scratchpad_ui.dirty);
         assert!(app.scratchpad_ui.dirty_note.is_none());
         assert_eq!(app.scratchpad.notes.len(), 2);
@@ -25299,5 +25487,110 @@ mod close_policy_tests {
         );
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f12_s1_read_only_reconcile_three_way_persist_clear_drafts_and_debounced_models() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::snippets::Snippet;
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("draftr-f12-s1-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let dict_path = dir.join("dictionary.json");
+
+        // 1. Read-only mode prevents reconcile_startup_stores_at_with_mode from overwriting settings.json.
+        std::fs::write(&settings_path, r#"{"quiet_mode":true}"#).unwrap();
+        let mut dict = DictionaryStore::default();
+        dict.add_entry("teh", "the", false, DictSource::Manual).unwrap();
+        let mut defaults = Settings::default();
+        let io_lock = Mutex::new(());
+        let _ = super::reconcile_startup_stores_at_with_mode(
+            &mut dict,
+            &mut defaults,
+            &io_lock,
+            &dict_path,
+            &settings_path,
+            true,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            r#"{"quiet_mode":true}"#,
+            "read-only startup reconcile must not overwrite settings.json"
+        );
+
+        // 2. 3-way persist merges external MCP snippets without reverting GUI deletes.
+        let mut disk_s = Settings::default();
+        disk_s.snippets.push(Snippet {
+            trigger: "ext_sig".into(),
+            expansion: "External MCP snippet".into(),
+            ..Default::default()
+        });
+        std::fs::write(&settings_path, serde_json::to_vec_pretty(&disk_s).unwrap()).unwrap();
+
+        let mut gui_saved = Settings::default();
+        let mut gui_settings = gui_saved.clone();
+        gui_settings.quiet_mode = true;
+        super::persist_settings_rmw_at(&settings_path, &mut gui_settings, &mut gui_saved).unwrap();
+        assert!(gui_settings.quiet_mode);
+        assert_eq!(
+            gui_settings.snippets.len(),
+            1,
+            "GUI change to quiet_mode must preserve external snippet added on disk"
+        );
+        // Now GUI explicitly deletes that snippet; 3-way merge must NOT bring it back from disk.
+        gui_settings.snippets.clear();
+        super::persist_settings_rmw_at(&settings_path, &mut gui_settings, &mut gui_saved).unwrap();
+        assert!(
+            gui_settings.snippets.is_empty(),
+            "explicit GUI snippet delete must win over disk"
+        );
+
+        // 3. ClearDrafts wipes retained, retained_ids, and lab_ui.last_undo, and models debounce cleanly.
+        let path = test_profile("f12_s1_clear_and_debounce");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.retained.push(("draft".into(), "kept text".into()));
+        app.retained_ids.push(42);
+        app.lab_ui.last_undo = Some(crate::ui::LabUndoRecord::DismissedAppRetained {
+            text: "lost".into(),
+            reason: "missed".into(),
+        });
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
+        assert!(app.retained.is_empty());
+        assert!(app.retained_ids.is_empty());
+        assert!(app.lab_ui.last_undo.is_none());
+
+        let prev_oa = app.settings.openai_model.clone();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetOpenAiModel("gpt-5-mini".into())],
+        );
+        assert_eq!(app.settings.openai_model, prev_oa, "OpenAI model must debounce");
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::FlushOpenAiModel]);
+        assert_eq!(app.settings.openai_model, "gpt-5-mini");
+
+        let prev_gem = app.settings.gemini_model.clone();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetGeminiModel("gemini-2.5-pro".into())],
+        );
+        assert_eq!(app.settings.gemini_model, prev_gem, "Gemini model must debounce");
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::FlushGeminiModel]);
+        assert_eq!(app.settings.gemini_model, "gemini-2.5-pro");
+
+        let prev_live = app.settings.assistant_live_model.clone();
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetAssistantLiveModel("gemini-2.5-flash-native-audio-preview".into())],
+        );
+        assert_eq!(app.settings.assistant_live_model, prev_live, "Live model must debounce");
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::FlushAssistantLiveModel]);
+        assert_eq!(app.settings.assistant_live_model, "gemini-2.5-flash-native-audio-preview");
+
+        remove_test_profile(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

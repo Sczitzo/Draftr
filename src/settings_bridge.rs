@@ -146,14 +146,25 @@ fn speech_id(settings: &Settings) -> String {
     models::active_speech_id(settings)
 }
 
-fn update(core: &Core, change: impl FnOnce(&mut Settings) -> bool) -> bool {
-    let mut settings = core.settings.lock().unwrap();
-    let mut updated = settings.clone();
-    if !change(&mut updated) || (!core.preview && storage::save_settings_checked(&updated).is_err())
-    {
+fn update(core: &Core, change: impl Fn(&mut Settings) -> bool) -> bool {
+    let mut updated = core.settings.lock().unwrap().clone();
+    if !change(&mut updated) {
         return false;
     }
-    *settings = updated;
+    if !core.preview && !core.settings_read_only.load(std::sync::atomic::Ordering::Acquire) {
+        let mut applied = false;
+        let res = storage::mutate_settings_locked(|disk| {
+            applied = change(disk);
+        });
+        match res {
+            Ok(persisted) if applied => {
+                *core.settings.lock().unwrap() = persisted;
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    *core.settings.lock().unwrap() = updated;
     true
 }
 

@@ -47,16 +47,39 @@ fn diag_log_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+const MAX_DIAG_READ_BYTES: u64 = 64 * 1024;
+
+fn read_bounded_diag_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if crate::project_context::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_DIAG_READ_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn secret_patterns() -> &'static [(Regex, &'static str)] {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         vec![
             (
+                Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)")
+                    .expect("pem regex"),
+                "[REDACTED PRIVATE KEY]",
+            ),
+            (
                 Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("bearer regex"),
                 "Bearer [REDACTED]",
             ),
             (
-                Regex::new(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,}").expect("sk regex"),
+                Regex::new(r"\bsk-(?:proj-|ant-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{8,}").expect("sk regex"),
+                "[REDACTED]",
+            ),
+            (
+                Regex::new(r"\bsk_[A-Za-z0-9_-]{16,}").expect("elevenlabs sk_ regex"),
                 "[REDACTED]",
             ),
             (
@@ -64,14 +87,39 @@ fn secret_patterns() -> &'static [(Regex, &'static str)] {
                 "[REDACTED]",
             ),
             (
-                Regex::new(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{10,}")
-                    .expect("github token regex"),
+                Regex::new(r"\b(?:gh[pousr]|github_pat|glpat)_[A-Za-z0-9_-]{10,}")
+                    .expect("vcs token regex"),
                 "[REDACTED]",
+            ),
+            (
+                Regex::new(r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b")
+                    .expect("cloud token regex"),
+                "[REDACTED]",
+            ),
+            (
+                Regex::new(r"(?i)\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@")
+                    .expect("db uri regex"),
+                "[REDACTED_DB_URI]@",
+            ),
+            (
+                Regex::new(r#"(?i)([?&](?:api[_-]?key|key|token|access_token)=)[^&\s"']+"#)
+                    .expect("query secret regex"),
+                "$1[REDACTED]",
             ),
             (
                 Regex::new(r"(?i)\b(?:xi-api-key|x-api-key|x-goog-api-key)\s*[:=]\s*[^\s,;]+")
                     .expect("api header regex"),
                 "[REDACTED]",
+            ),
+            (
+                Regex::new(r#"(?i)\b([A-Z]:[/\\]Users[/\\])[^/\\\s"'<>|]+"#)
+                    .expect("mixed slash home regex"),
+                "$1<user>",
+            ),
+            (
+                Regex::new(r#"(?:\\\\|(?:^|[\s"'=(])//)[^/\\\s"'<>|]+[/\\][^/\\\s"'<>|]+"#)
+                    .expect("unc share regex"),
+                r"\\<host>\<share>",
             ),
         ]
     })
@@ -476,7 +524,7 @@ fn append_event_locked(profile: &Path, component: &str, event: &str) {
     let time = crate::storage::now_unix();
     let new_line = format!("[{time}] [{clean_comp}] {clean_event}");
 
-    let existing = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let existing = read_bounded_diag_file(&log_path).unwrap_or_default();
     let mut lines: Vec<String> = existing
         .lines()
         .map(str::trim)
@@ -504,7 +552,7 @@ pub(crate) fn read_recent_events(profile: &Path) -> Vec<String> {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let Ok(raw) = std::fs::read_to_string(profile.join("diagnostics-log.txt")) else {
+    let Some(raw) = read_bounded_diag_file(&profile.join("diagnostics-log.txt")) else {
         return Vec::new();
     };
     raw.lines()
@@ -515,7 +563,7 @@ pub(crate) fn read_recent_events(profile: &Path) -> Vec<String> {
 }
 
 pub(crate) fn read_latest_crash(profile: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(profile.join("last-crash.txt")).ok()?;
+    let raw = read_bounded_diag_file(&profile.join("last-crash.txt"))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -534,7 +582,7 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
 
 /// Loads `last-crash.txt` only if its timestamp/fingerprint has not already been marked seen.
 pub(crate) fn load_unseen_crash(profile: &Path) -> Option<PendingCrashReport> {
-    let raw = std::fs::read_to_string(profile.join("last-crash.txt")).ok()?;
+    let raw = read_bounded_diag_file(&profile.join("last-crash.txt"))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -944,5 +992,47 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_redacts_modern_secrets_mixed_slashes_unc_and_caps_reads() {
+        let sample = concat!(
+            "eleven=sk_1234567890abcdef1234567890 ",
+            "url=https://generativelanguage.googleapis.com/v1?key=AIzaSySecret1234567890&api_key=tok_abc987654 ",
+            "aws=AKIAIOSFODNN7EXAMPLE ",
+            "slack=xoxb-1234567890-abcdef ",
+            "db=postgres://admin:supersecret@db.internal:5432/prod ",
+            "pem=-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBg\n-----END PRIVATE KEY----- ",
+            "mixed=C:\\Users/Alice/AppData/Draftr ",
+            "unc=\\\\fileserver\\private\\notes.txt"
+        );
+        let scrubbed = sanitize_diagnostic_text(sample);
+        for forbidden in [
+            "sk_1234567890abcdef1234567890",
+            "AIzaSySecret1234567890",
+            "tok_abc987654",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-abcdef",
+            "supersecret",
+            "MIIEvAIBADANBg",
+            "Alice",
+            "fileserver",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "sanitize_diagnostic_text leaked {forbidden:?} in: {scrubbed}"
+            );
+        }
+
+        // Bounded read cap (64 KB) on diagnostics-log.txt & last-crash.txt.
+        let dir = std::env::temp_dir().join(format!("draftr-f12-s1-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = format!("{}END_MARKER", "A".repeat(80 * 1024));
+        std::fs::write(dir.join("last-crash.txt"), &big).unwrap();
+        let crash = read_latest_crash(&dir).expect("should read capped prefix");
+        assert!(crash.len() <= 64 * 1024 + 64, "crash len exceeded 64KB cap: {}", crash.len());
+        assert!(!crash.contains("END_MARKER"), "bytes past 64KB cap should not be read");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

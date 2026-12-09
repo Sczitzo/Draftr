@@ -582,44 +582,71 @@ mod imp {
         )
     }
 
+    fn apply_hotkey_slot_to_settings(
+        target: &mut crate::storage::Settings,
+        slot: crate::settings_bridge::HotkeySlot,
+        choice: &str,
+        parsed: Binding,
+    ) -> bool {
+        use crate::settings_bridge::HotkeySlot;
+        match (slot, parsed) {
+            (HotkeySlot::PlainDictation, Binding::Legacy(key)) => {
+                target.hotkey = key;
+                target.registered_hotkey = None;
+                true
+            }
+            (
+                HotkeySlot::PlainDictation,
+                Binding::Registered { .. } | Binding::Controller(_) | Binding::MouseButton(_),
+            ) => {
+                target.registered_hotkey = Some(choice.into());
+                true
+            }
+            (HotkeySlot::CleanDictation, _) => {
+                target.clean_hotkey = Some(choice.into());
+                true
+            }
+            (HotkeySlot::CommandMode, Binding::Legacy(key)) => {
+                target.command_hotkey = Some(key);
+                true
+            }
+            (HotkeySlot::ScreenAssistant, Binding::Legacy(key)) => {
+                target.assistant_hotkey = Some(key);
+                true
+            }
+            (_, _) => false,
+        }
+    }
+
     fn write_hotkey_for_slot(
         core: &Core,
         slot: crate::settings_bridge::HotkeySlot,
         choice: &str,
         parsed: Binding,
     ) -> bool {
-        use crate::settings_bridge::HotkeySlot;
-        let mut settings = core.settings.lock().unwrap();
-        if crate::settings_bridge::hotkey_conflict_role(choice, &settings, slot).is_some() {
+        let mut proposed = core.settings.lock().unwrap().clone();
+        if crate::settings_bridge::hotkey_conflict_role(choice, &proposed, slot).is_some() {
             return false;
         }
-        let mut proposed = settings.clone();
-        match (slot, parsed) {
-            (HotkeySlot::PlainDictation, Binding::Legacy(key)) => {
-                proposed.hotkey = key;
-                proposed.registered_hotkey = None;
-            }
-            (
-                HotkeySlot::PlainDictation,
-                Binding::Registered { .. } | Binding::Controller(_) | Binding::MouseButton(_),
-            ) => {
-                proposed.registered_hotkey = Some(choice.into());
-            }
-            (HotkeySlot::CleanDictation, _) => {
-                proposed.clean_hotkey = Some(choice.into());
-            }
-            (HotkeySlot::CommandMode, Binding::Legacy(key)) => {
-                proposed.command_hotkey = Some(key);
-            }
-            (HotkeySlot::ScreenAssistant, Binding::Legacy(key)) => {
-                proposed.assistant_hotkey = Some(key);
-            }
-            (_, _) => return false,
-        }
-        if !core.preview && storage::save_settings_checked(&proposed).is_err() {
+        if !apply_hotkey_slot_to_settings(&mut proposed, slot, choice, parsed) {
             return false;
         }
-        *settings = proposed;
+        if !core.preview && !core.settings_read_only.load(Ordering::Acquire) {
+            let mut ok = false;
+            let res = storage::mutate_settings_locked(|disk| {
+                if crate::settings_bridge::hotkey_conflict_role(choice, disk, slot).is_none() {
+                    ok = apply_hotkey_slot_to_settings(disk, slot, choice, parsed);
+                }
+            });
+            return match res {
+                Ok(persisted) if ok => {
+                    *core.settings.lock().unwrap() = persisted;
+                    true
+                }
+                _ => false,
+            };
+        }
+        *core.settings.lock().unwrap() = proposed;
         true
     }
 
@@ -678,14 +705,17 @@ mod imp {
                 if Instant::now() >= request.expires || core.phase() != Phase::Idle {
                     return (UNAVAILABLE, false);
                 }
-                {
-                    let mut settings = core.settings.lock().unwrap();
-                    let mut proposed = settings.clone();
-                    proposed.clean_hotkey = None;
-                    if !core.preview && storage::save_settings_checked(&proposed).is_err() {
-                        return (UNAVAILABLE, false);
+                if !core.preview && !core.settings_read_only.load(Ordering::Acquire) {
+                    match storage::mutate_settings_locked(|disk| {
+                        disk.clean_hotkey = None;
+                    }) {
+                        Ok(persisted) => {
+                            *core.settings.lock().unwrap() = persisted;
+                        }
+                        Err(_) => return (UNAVAILABLE, false),
                     }
-                    *settings = proposed;
+                } else {
+                    core.settings.lock().unwrap().clean_hotkey = None;
                 }
                 let failed = clean_reg.take().is_some_and(|old| !old.release());
                 (("saved", ""), failed)
