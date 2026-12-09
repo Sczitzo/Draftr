@@ -680,7 +680,9 @@ pub struct DraftrApp {
     skill_rx: Option<(u64, u64, Arc<AtomicBool>, Receiver<(u64, u64, String, Result<String, String>)>)>,
     skill_run_seq: u64,
     meetings_sidebar_override: Option<bool>,
-    narrative_rx: Option<Receiver<Result<String, String>>>,
+    narrative_rx: Option<Receiver<(u64, Result<(String, String), String>)>>,
+    narrative_gen: u64,
+    narrative_cancel: Option<Arc<AtomicBool>>,
     call_detect_shared: Arc<Mutex<CallDetectShared>>,
     call_detect_stop: Arc<AtomicBool>,
 
@@ -1226,6 +1228,8 @@ impl DraftrApp {
             skill_run_seq: 0,
             meetings_sidebar_override: None,
             narrative_rx: None,
+            narrative_gen: 0,
+            narrative_cancel: None,
             call_detect_shared,
             call_detect_stop,
             draft_change_stamp: 0,
@@ -3488,6 +3492,69 @@ impl DraftrApp {
         }
     }
 
+    fn cancel_narrative_job(&mut self) {
+        self.narrative_gen = self.narrative_gen.wrapping_add(1);
+        if let Some(flag) = self.narrative_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.narrative_rx = None;
+        self.insights_ui.generating_narrative = false;
+    }
+
+    fn poll_narrative_rx(&mut self) {
+        let Some(rx) = &self.narrative_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((gen, Ok((model_used, text)))) => {
+                if gen != self.narrative_gen {
+                    return;
+                }
+                self.narrative_rx = None;
+                self.narrative_cancel = None;
+                self.insights_ui.generating_narrative = false;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    self.insights_ui.narrative_error = Some(
+                        "The local model returned an empty narrative. Try again.".into(),
+                    );
+                    return;
+                }
+                self.insights_ui.narrative_error = None;
+                let now_unix = storage::now_unix();
+                self.voice_profile_cache.narrative = trimmed.to_owned();
+                self.voice_profile_cache.generated_unix = now_unix;
+                self.voice_profile_cache.based_on_words = self.voice_profile.total_words;
+                self.voice_profile_cache.archetype_id =
+                    self.voice_profile.archetype.id().to_owned();
+                self.voice_profile_cache.model_used = model_used;
+                if !self.preview() {
+                    if let Err(err) = voice_profile::save_cache(&self.voice_profile_cache) {
+                        self.insights_ui.narrative_error =
+                            Some(format!("Generated narrative, but could not save cache: {err}"));
+                        return;
+                    }
+                }
+                self.toast("Voice Profile narrative updated");
+            }
+            Ok((gen, Err(err))) => {
+                if gen != self.narrative_gen {
+                    return;
+                }
+                self.narrative_rx = None;
+                self.narrative_cancel = None;
+                self.insights_ui.generating_narrative = false;
+                self.insights_ui.narrative_error = Some(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.narrative_rx = None;
+                self.narrative_cancel = None;
+                self.insights_ui.generating_narrative = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     fn open_writing_preferences(&mut self) {
         if self.settings.dictation_only {
             return;
@@ -4985,8 +5052,12 @@ impl DraftrApp {
 
                 // History
                 UiAction::ClearHistory => {
-                    if self.core.phase() != Phase::Idle {
-                        self.toast("Finish the current recording before clearing History.");
+                    if self.core.phase() != Phase::Idle
+                        || self.core.stacked_in_flight() > 0
+                        || self.core.file_import_active()
+                        || self.file_import.active
+                    {
+                        self.toast("Finish active dictation or audio import before clearing History.");
                     } else {
                         if !self.preview() {
                             if let Err(e) = storage::clear_history() {
@@ -4994,11 +5065,22 @@ impl DraftrApp {
                                 continue;
                             }
                         }
+                        self.cancel_narrative_job();
+                        self.voice_profile_cache = VoiceProfileCache::default();
+                        self.insights_ui.narrative_error = None;
+                        self.insights_ui.selected_day = None;
+                        self.insights_ui.export_status = None;
+                        self.insights_ui.vocab_session_reviewed = 0;
                         self.history.clear();
                         self.history_ui.confirm_clear = false;
                         self.history_ui.filter.clear();
                         self.history_ui.drill_query = false;
                         self.history_ui.clear_drill();
+                        self.history_ui.open_ids.clear();
+                        self.history_ui.collapsed_groups.clear();
+                        self.history_ui.selected_group = None;
+                        self.history_ui.jump_target = None;
+                        self.history_ui.jump_frames = 0;
                         self.invalidate_history_cache();
                         self.invalidate_vocab_cache();
                         self.toast("History cleared");
@@ -6555,6 +6637,10 @@ impl DraftrApp {
                         let settings = self.settings.clone();
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         let repaint_ctx = ctx.clone();
+                        self.narrative_gen = self.narrative_gen.wrapping_add(1);
+                        let gen = self.narrative_gen;
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        self.narrative_cancel = Some(cancel);
                         self.insights_ui.generating_narrative = true;
                         self.insights_ui.narrative_error = None;
                         self.narrative_rx = Some(rx);
@@ -6567,8 +6653,9 @@ impl DraftrApp {
                                     &usr,
                                     260,
                                     Duration::from_secs(30),
-                                );
-                                let _ = tx.send(res);
+                                )
+                                .map(|text| (String::new(), text));
+                                let _ = tx.send((gen, res));
                                 repaint_ctx.request_repaint();
                             });
                     }
@@ -7785,10 +7872,11 @@ impl DraftrApp {
                         };
                         if let Some(last) = self.history.last_mut() {
                             if last.outcome == "added to Prompt Lab" {
+                                let prev = last.clone();
                                 last.outcome = outcome.to_owned();
                                 if !self.core.preview {
                                     crate::storage::update_latest_history_outcome_async(
-                                        last.clone(),
+                                        prev,
                                         outcome.to_owned(),
                                     );
                                 }
@@ -13426,35 +13514,7 @@ impl eframe::App for DraftrApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.narrative_rx {
-            match rx.try_recv() {
-                Ok(Ok(text)) => {
-                    self.narrative_rx = None;
-                    self.insights_ui.generating_narrative = false;
-                    self.insights_ui.narrative_error = None;
-                    let now_unix = storage::now_unix();
-                    self.voice_profile_cache.narrative = text.trim().to_owned();
-                    self.voice_profile_cache.generated_unix = now_unix;
-                    self.voice_profile_cache.based_on_words = self.voice_profile.total_words;
-                    self.voice_profile_cache.archetype_id =
-                        self.voice_profile.archetype.id().to_owned();
-                    if !self.preview() {
-                        let _ = voice_profile::save_cache(&self.voice_profile_cache);
-                    }
-                    self.toast("Voice Profile narrative updated");
-                }
-                Ok(Err(err)) => {
-                    self.narrative_rx = None;
-                    self.insights_ui.generating_narrative = false;
-                    self.insights_ui.narrative_error = Some(err);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.narrative_rx = None;
-                    self.insights_ui.generating_narrative = false;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        self.poll_narrative_rx();
 
         // Feed live RMS level to Mic Quiz while sampling.
         if self.mic_quiz.open && self.mic_quiz.sampling {
@@ -15133,6 +15193,8 @@ mod close_policy_tests {
             skill_run_seq: 0,
             meetings_sidebar_override: None,
             narrative_rx: None,
+            narrative_gen: 0,
+            narrative_cancel: None,
             call_detect_shared: std::sync::Arc::new(std::sync::Mutex::new(
                 super::CallDetectShared::default(),
             )),
@@ -23079,6 +23141,84 @@ mod close_policy_tests {
             "flush_all_debounced must flush dirty My Notes"
         );
         assert_eq!(app.meeting_ui.notes[0].my_notes, "Unsaved draft note");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn clear_history_wipes_voice_profile_cache_cancels_narrative_and_blocks_when_busy() {
+        let path = test_profile("clear_history_privacy");
+        let mut app = make_test_app_on_page(&path, super::Page::Insights);
+        let ctx = eframe::egui::Context::default();
+
+        app.history.push(crate::storage::HistoryEntry {
+            raw: "Private client note".into(),
+            cleaned: "Private client note.".into(),
+            when: "2026-04-12 10:00".into(),
+            unix: 1_776_000_000,
+            ..Default::default()
+        });
+        app.voice_profile_cache.narrative = "Sensitive personalized voice blurb.".into();
+        app.voice_profile_cache.archetype_id = "blueprint_architect".into();
+        let (stale_tx, stale_rx) = std::sync::mpsc::sync_channel(1);
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.narrative_gen = 7;
+        app.narrative_cancel = Some(cancel_flag.clone());
+        app.narrative_rx = Some(stale_rx);
+        app.insights_ui.generating_narrative = true;
+        app.insights_ui.narrative_error = Some("old error".into());
+        app.insights_ui.selected_day = Some("2026-04-12".into());
+        app.insights_ui.export_status = Some("Saved card".into());
+        app.insights_ui.vocab_session_reviewed = 3;
+        app.history_ui.open_ids.insert(1_776_000_000);
+        app.history_ui.collapsed_groups.insert("Today".into());
+        app.history_ui.selected_group = Some("Today".into());
+        app.history_ui.jump_target = Some("Today".into());
+
+        // Must block while an audio file import is active.
+        app.file_import.active = true;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearHistory]);
+        assert_eq!(
+            app.history.len(),
+            1,
+            "ClearHistory must block while audio file import is active"
+        );
+        app.file_import.active = false;
+
+        // Now idle: ClearHistory must wipe history, voice_profile_cache, cancel in-flight narrative,
+        // and reset transient UI state.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearHistory]);
+        assert!(app.history.is_empty());
+        assert!(
+            app.voice_profile_cache.narrative.is_empty(),
+            "ClearHistory must wipe in-memory voice_profile_cache"
+        );
+        assert!(app.voice_profile_cache.archetype_id.is_empty());
+        assert!(
+            cancel_flag.load(std::sync::atomic::Ordering::Acquire),
+            "ClearHistory must trip active narrative cancel token"
+        );
+        assert!(app.narrative_rx.is_none());
+        assert_ne!(app.narrative_gen, 7);
+        // Even if a stale result arrives with the old generation, poll_narrative_rx ignores it.
+        let (late_tx, late_rx) = std::sync::mpsc::sync_channel(1);
+        let _ = stale_tx.send((7, Ok(("qwen".into(), "Late leak".into()))));
+        let _ = late_tx.send((7, Ok(("qwen".into(), "Late leak".into()))));
+        app.narrative_rx = Some(late_rx);
+        app.poll_narrative_rx();
+        assert!(
+            app.voice_profile_cache.narrative.is_empty(),
+            "stale generation narrative completion must not repopulate cleared cache"
+        );
+        assert!(!app.insights_ui.generating_narrative);
+        assert!(app.insights_ui.narrative_error.is_none());
+        assert!(app.insights_ui.selected_day.is_none());
+        assert!(app.insights_ui.export_status.is_none());
+        assert_eq!(app.insights_ui.vocab_session_reviewed, 0);
+        assert!(app.history_ui.open_ids.is_empty());
+        assert!(app.history_ui.collapsed_groups.is_empty());
+        assert!(app.history_ui.selected_group.is_none());
+        assert!(app.history_ui.jump_target.is_none());
 
         remove_test_profile(&path);
     }

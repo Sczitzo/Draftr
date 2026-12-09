@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Milestone word thresholds for Voice Profile progress tracking.
 pub const VOICE_MILESTONES: [u64; 5] = [500, 2_000, 5_000, 10_000, 25_000];
-const CACHE_FILENAME: &str = "voice-profile-cache.json";
+pub(crate) const CACHE_FILENAME: &str = "voice-profile-cache.json";
 
 /// Ten deterministic voice personas derived from speaking rhythm, app context,
 /// utterance structure, and edit patterns.
@@ -700,6 +700,7 @@ pub fn load_cache() -> VoiceProfileCache {
 }
 
 pub fn save_cache(cache: &VoiceProfileCache) -> std::io::Result<()> {
+    let _lock = storage::DataWriteLock::acquire().map_err(std::io::Error::other)?;
     save_cache_to(&storage::data_dir().join(CACHE_FILENAME), cache)
 }
 

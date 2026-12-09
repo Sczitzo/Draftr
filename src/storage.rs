@@ -1285,11 +1285,19 @@ fn history_writer() -> &'static mpsc::Sender<HistoryJob> {
                 for job in rx {
                     match job {
                         HistoryJob::UpdateOutcome { path, entry, outcome } => {
-                            if let Err(err) = replace_history_outcome(&path, &entry, &outcome) {
+                            let is_default_history = path == data_dir().join("history.jsonl");
+                            let res = if is_default_history {
+                                DataWriteLock::acquire()
+                                    .map_err(std::io::Error::other)
+                                    .and_then(|_lock| replace_history_outcome(&path, &entry, &outcome))
+                            } else {
+                                replace_history_outcome(&path, &entry, &outcome)
+                            };
+                            if let Err(err) = res {
                                 let msg = format!("Could not update history outcome: {err}");
                                 eprintln!("{msg}");
                                 *last_history_error_cell().lock().unwrap() = Some(msg.clone());
-                                if path == data_dir().join("history.jsonl") {
+                                if is_default_history {
                                     crate::diagnostics::error(&msg);
                                 }
                             }
@@ -1315,11 +1323,13 @@ pub fn flush_history_updates() {
 
 pub fn append_history(e: &HistoryEntry) -> std::io::Result<()> {
     flush_history_updates();
+    let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
     append_history_row(&data_dir().join("history.jsonl"), e)
 }
 
 pub fn update_latest_history_outcome(entry: &HistoryEntry, outcome: &str) -> std::io::Result<()> {
     flush_history_updates();
+    let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
     replace_history_outcome(&data_dir().join("history.jsonl"), entry, outcome)
 }
 
@@ -1396,7 +1406,7 @@ fn rotate_history_if_needed(
         }
         combined.extend_from_slice(rotated_prefix);
         let bounded_archive = trim_jsonl_tail(&combined, max_bytes.min(usize::MAX as u64) as usize);
-        let _ = atomic_write(&archive_path, bounded_archive);
+        atomic_write(&archive_path, bounded_archive)?;
     }
 
     atomic_write(path, kept_tail)?;
@@ -1514,6 +1524,17 @@ pub fn record_app_icon(app_name: &str, icon_b64: &str) {
     if key.is_empty() || icon_b64.is_empty() {
         return;
     }
+    {
+        let guard = app_icons_cell().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.get(&key) {
+            if prev == icon_b64 || is_sharp_app_icon(prev) || !is_sharp_app_icon(icon_b64) {
+                return;
+            }
+        }
+    }
+    let Ok(_lock) = DataWriteLock::acquire() else {
+        return;
+    };
     let mut guard = app_icons_cell().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = guard.get(&key) {
         if prev == icon_b64 || is_sharp_app_icon(prev) || !is_sharp_app_icon(icon_b64) {
@@ -1564,6 +1585,78 @@ mod history_tests {
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
+
+    #[test]
+    fn rotate_history_aborts_without_truncating_when_archive_write_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-rotate-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.jsonl");
+        let archive_blocker = dir.join("history.1.jsonl");
+        // Occupy archive path with a directory so atomic_write(&archive_path, ..) fails.
+        std::fs::create_dir(&archive_blocker).unwrap();
+
+        let mut original = Vec::new();
+        for i in 0..8 {
+            let row = HistoryEntry {
+                raw: format!("Dictation row {i} with enough bytes to exceed rotation limit"),
+                ..Default::default()
+            };
+            original.extend(serde_json::to_vec(&row).unwrap());
+            original.push(b'\n');
+        }
+        std::fs::write(&file, &original).unwrap();
+
+        let res = rotate_history_if_needed(&file, 150, 80);
+        assert!(
+            res.is_err(),
+            "rotation must fail instead of silently swallowing archive write errors"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            original,
+            "history.jsonl must remain intact when archive write fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_history_in_removes_voice_profile_cache_and_app_icons() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-clear-history-in-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let files = [
+            dir.join("history.jsonl"),
+            dir.join("history.1.jsonl"),
+            dir.join(APP_ICONS_FILE),
+            dir.join(crate::voice_profile::CACHE_FILENAME),
+        ];
+        for f in &files {
+            std::fs::write(f, b"{\"sample\":true}\n").unwrap();
+            assert!(f.exists());
+        }
+
+        clear_history_in(&dir).unwrap();
+        for f in &files {
+            assert!(
+                !f.exists(),
+                "clear_history_in must remove {}",
+                f.display()
+            );
+        }
+
+        // Calling again on an already-clean directory succeeds idempotently.
+        clear_history_in(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn remove_history_file(path: &Path) -> std::io::Result<()> {
@@ -1574,12 +1667,18 @@ fn remove_history_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub fn clear_history() -> std::io::Result<()> {
-    flush_history_updates();
-    let dir = data_dir();
+pub(crate) fn clear_history_in(dir: &Path) -> std::io::Result<()> {
     remove_history_file(&dir.join("history.jsonl"))?;
     remove_history_file(&dir.join("history.1.jsonl"))?;
     remove_history_file(&dir.join(APP_ICONS_FILE))?;
+    remove_history_file(&dir.join(crate::voice_profile::CACHE_FILENAME))?;
+    Ok(())
+}
+
+pub fn clear_history() -> std::io::Result<()> {
+    flush_history_updates();
+    let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
+    clear_history_in(&data_dir())?;
     if !cfg!(test) && !APP_ICONS_PREVIEW.load(Ordering::Acquire) {
         *app_icons_cell().lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(HashMap::new());
     }
