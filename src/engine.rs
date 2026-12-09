@@ -8686,6 +8686,7 @@ fn save_and_deliver_with_store_and_fixes(
         core.cue(Cue::Error);
         return None;
     }
+    let mut deferred_workspace: Option<(Option<(u64, u64)>, Option<String>, bool)> = None;
     let outcome = if is_home_sandbox {
         core.emit(UiEvent::HomeSandbox(text.clone()));
         core.set_outcome("Added to Voice test", 2.0);
@@ -8695,12 +8696,7 @@ fn save_and_deliver_with_store_and_fixes(
             .unwrap_or_else(|| core.shared.lock().unwrap().captured_draft);
         let target_is_ours = target.is_some_and(Target::is_ours);
         let app_label = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
-        core.emit(UiEvent::ToWorkspace {
-            text: text.clone(),
-            draft,
-            app_label,
-            target_is_ours,
-        });
+        deferred_workspace = Some((draft, app_label, target_is_ours));
         core.set_outcome("Review in Draftr", 3.0);
         "added to Prompt Lab".to_string()
     } else {
@@ -8751,11 +8747,22 @@ fn save_and_deliver_with_store_and_fixes(
         }
     };
 
-    if matches!(outcome.as_str(), "paste confirmed" | "text sent" | "copied to clipboard" | "kept in Draftr") {
+    if matches!(
+        outcome.as_str(),
+        "paste confirmed" | "text sent" | "copied to clipboard" | "kept in Draftr" | "added to Prompt Lab"
+    ) {
         update_history_outcome(&entry, &outcome);
     }
     entry.outcome = outcome.clone();
     core.emit(UiEvent::History(entry));
+    if let Some((draft, app_label, target_is_ours)) = deferred_workspace {
+        core.emit(UiEvent::ToWorkspace {
+            text,
+            draft,
+            app_label,
+            target_is_ours,
+        });
+    }
     Some(outcome)
 }
 
@@ -9010,10 +9017,17 @@ mod offline_flow {
             |_, _| {},
         );
         assert_eq!(outcome.as_deref(), Some("added to Prompt Lab"));
-        assert!(rx.try_iter().any(|event| matches!(event,
+        let events: Vec<_> = rx.try_iter().collect();
+        let hist_pos = events.iter().position(|e| matches!(e, UiEvent::History(_)));
+        let ws_pos = events.iter().position(|e| matches!(e,
             UiEvent::ToWorkspace { text, draft: Some((17, 4)), target_is_ours: true, .. }
                 if text == "make this clearer"
-        )));
+        ));
+        assert!(ws_pos.is_some(), "expected UiEvent::ToWorkspace");
+        assert!(
+            hist_pos.is_some() && hist_pos < ws_pos,
+            "UiEvent::History must be emitted before UiEvent::ToWorkspace so fallback outcome updates target the new row"
+        );
     }
 
     #[test]

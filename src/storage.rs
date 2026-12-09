@@ -1186,7 +1186,7 @@ pub fn suggest_vocab(history: &[HistoryEntry], vocab: &str, dismissed: &[String]
     let mut counts: std::collections::HashMap<String, std::collections::HashMap<String, usize>> =
         std::collections::HashMap::new();
     for e in history {
-        if e.kind == "command" {
+        if e.is_non_dictation() {
             continue;
         }
         let text = e.text();
@@ -1407,7 +1407,11 @@ fn rotate_history_if_needed(
             .map(|s| format!("{}.1.jsonl", s.to_string_lossy()))
             .unwrap_or_else(|| "history.1.jsonl".into());
         let archive_path = path.with_file_name(archive_name);
-        let mut combined = std::fs::read(&archive_path).unwrap_or_default();
+        let mut combined = match std::fs::read(&archive_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         if !combined.is_empty() && !combined.ends_with(b"\n") {
             combined.push(b'\n');
         }
@@ -1503,6 +1507,13 @@ fn record_app_icon_in(
 
 static APP_ICONS_PREVIEW: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static APP_ICONS_REV: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic revision counter bumped whenever `app-icons.json` changes in memory.
+pub fn app_icons_revision() -> u64 {
+    APP_ICONS_REV.load(Ordering::Acquire)
+}
 
 /// Disables reading or writing `%APPDATA%\Draftr\app-icons.json` in preview/UI-check runs.
 pub fn set_app_icons_preview_mode(preview: bool) {
@@ -1551,6 +1562,7 @@ pub fn record_app_icon(app_name: &str, icon_b64: &str) {
     let mut map = (**guard).clone();
     if record_app_icon_in(&data_dir(), &mut map, app_name, icon_b64) {
         *guard = Arc::new(map);
+        APP_ICONS_REV.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1675,21 +1687,38 @@ fn remove_history_file(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn clear_history_in(dir: &Path) -> std::io::Result<()> {
-    remove_history_file(&dir.join("history.jsonl"))?;
-    remove_history_file(&dir.join("history.1.jsonl"))?;
-    remove_history_file(&dir.join(APP_ICONS_FILE))?;
-    remove_history_file(&dir.join(crate::voice_profile::CACHE_FILENAME))?;
-    Ok(())
+    let mut first_err: Option<std::io::Error> = None;
+    for name in [
+        "history.jsonl",
+        "history.1.jsonl",
+        APP_ICONS_FILE,
+        crate::voice_profile::CACHE_FILENAME,
+    ] {
+        if let Err(err) = remove_history_file(&dir.join(name)) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 pub fn clear_history() -> std::io::Result<()> {
     flush_history_updates();
     let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
-    clear_history_in(&data_dir())?;
-    if !cfg!(test) && !APP_ICONS_PREVIEW.load(Ordering::Acquire) {
+    let dir = data_dir();
+    let res = clear_history_in(&dir);
+    if !cfg!(test)
+        && !APP_ICONS_PREVIEW.load(Ordering::Acquire)
+        && !dir.join(APP_ICONS_FILE).exists()
+    {
         *app_icons_cell().lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(HashMap::new());
+        APP_ICONS_REV.fetch_add(1, Ordering::AcqRel);
     }
-    Ok(())
+    res
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

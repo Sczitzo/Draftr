@@ -1564,8 +1564,8 @@ pub fn compute_insights_with_options(
     let today_days = parse_local_stamp(now_when, now_unix)
         .map(|s| s.days_since_epoch)
         .unwrap_or_else(|| (now_unix / 86_400) as i64);
-    let win_days_opt = opts.window_days.filter(|&d| d > 0);
-    let cur_span: usize = win_days_opt.map_or(SERIES_DAYS_30, |d| d.clamp(1, 3650) as usize);
+    let win_days_opt = opts.window_days.filter(|&d| d > 0).map(|d| d.min(3650));
+    let cur_span: usize = win_days_opt.map_or(SERIES_DAYS_30, |d| d as usize);
     let cur_win_start = today_days - (cur_span as i64 - 1);
     let prev_win_end = cur_win_start - 1;
     let prev_win_start = prev_win_end - (cur_span as i64 - 1);
@@ -1747,8 +1747,11 @@ pub fn compute_insights_with_options(
             day_row.1 = day_row.1.saturating_add(1);
 
             if st.days_since_epoch >= today_days - 6 && word_count >= 3 && secs >= 1.5 {
-                recent_7d_words = recent_7d_words.saturating_add(word_count);
-                recent_7d_secs += secs;
+                let wpm = (word_count as f64) * 60.0 / secs;
+                if wpm.is_finite() && wpm > 0.0 && wpm <= 450.0 {
+                    recent_7d_words = recent_7d_words.saturating_add(word_count);
+                    recent_7d_secs += secs;
+                }
             }
 
             if st.days_since_epoch >= cur30_start && st.days_since_epoch <= today_days {
@@ -3389,7 +3392,7 @@ mod tests {
             5.0,
         );
         let snap = compute_insights_with_options(
-            &[prev_win, cur_early, cur_recent],
+            &[prev_win, cur_early, cur_recent.clone()],
             MeetingStats::default(),
             None,
             "2026-12-07 12:00",
@@ -3406,5 +3409,30 @@ mod tests {
             "expected +100% words_pct (10 vs 5) for 90d vs prior 90d, got {:?}",
             snap.deltas.words_pct
         );
+
+        // Oversized window_days (> 3650) must clamp consistently across active_window_days,
+        // in_window totals, and active_days_in_window.
+        let very_old = make_entry(
+            "2010-01-01 10:00",
+            "Slack",
+            "ancient entry beyond ten years",
+            "ancient entry beyond ten years",
+            5.0,
+        );
+        let clamped = compute_insights_with_options(
+            &[very_old, cur_recent],
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(10_000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(clamped.active_window_days, Some(3650));
+        assert_eq!(clamped.deltas.window_days, 3650);
+        assert_eq!(clamped.total_dictations, 1);
+        assert_eq!(clamped.active_days_in_window, 1);
     }
 }

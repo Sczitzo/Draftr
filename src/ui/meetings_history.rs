@@ -2827,7 +2827,7 @@ pub fn render_history(
     }
 
     // Filter history entries newest-first across ALL stored entries, preserving original index
-    let query = state.filter.trim().to_ascii_lowercase();
+    let query = state.filter.trim().to_lowercase();
     let matched: Vec<(usize, &HistoryEntry)> = view
         .history
         .iter()
@@ -2837,7 +2837,7 @@ pub fn render_history(
             let exclude_non_dict =
                 state.day_filter.is_some() || state.category_filter.is_some() || state.fixes_only;
             (!exclude_non_dict || !entry.is_non_dictation())
-                && entry_matches_query(entry, &query)
+                && entry_matches_query_lowered(entry, &query)
                 && state.day_filter.as_deref().is_none_or(|d| {
                     crate::insights::entry_local_date(entry)
                         .as_deref()
@@ -2908,7 +2908,7 @@ pub fn render_history(
         let icon_sig = (
             view.history.len(),
             view.history.last().map_or(0, |e| e.unix),
-            stored_icons.len(),
+            crate::storage::app_icons_revision() as usize,
         );
         if state.cached_icon_sig != icon_sig {
             let built = widgets::build_app_icon_map(view.history, &stored_icons);
@@ -3070,7 +3070,19 @@ fn render_jump_rail(
                         };
                         let count_str = format_count(entries.len());
                         let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
-                        let (count_col, active_fill) = p.jump_rail_count_colors(active);
+                        let (base_count_col, active_fill) = p.jump_rail_count_colors(active);
+                        let row_bg = if active {
+                            active_fill
+                        } else if resp.hovered() {
+                            p.surface2
+                        } else {
+                            p.surface
+                        };
+                        let count_col = if !active && resp.hovered() {
+                            Palette::ensure_text_aa(p.faint, row_bg, p.fg)
+                        } else {
+                            base_count_col
+                        };
                         {
                             let painter = ui.painter();
                             let fill = if active {
@@ -3850,11 +3862,10 @@ fn danger_ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Resp
     }
     let id = ui.make_persistent_id(Id::new(("danger_ghost", text)));
     let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let fg = if was_hovered { p.rec } else { p.muted };
-    let fill = if was_hovered {
-        blend(p.surface, p.rec, 0.14)
+    let (fg, fill) = if was_hovered {
+        p.danger_btn_colors()
     } else {
-        Color32::TRANSPARENT
+        (p.muted, Color32::TRANSPARENT)
     };
     let b = egui::Button::new(RichText::new(text).size(13.0).color(fg))
         .fill(fill)
@@ -3994,9 +4005,8 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     haystack.to_lowercase().contains(needle_lower)
 }
 
-fn entry_matches_query(entry: &HistoryEntry, query: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+fn entry_matches_query_lowered(entry: &HistoryEntry, lowered_query: &str) -> bool {
+    if lowered_query.is_empty() {
         return true;
     }
     let fields = [
@@ -4008,11 +4018,20 @@ fn entry_matches_query(entry: &HistoryEntry, query: &str) -> bool {
         entry.engine.as_str(),
         entry.kind.as_str(),
     ];
-    trimmed.split_whitespace().all(|tok| {
+    lowered_query.split_whitespace().all(|tok| {
         fields
             .iter()
             .any(|field| contains_ascii_case_insensitive(field, tok))
     })
+}
+
+#[cfg(test)]
+fn entry_matches_query(entry: &HistoryEntry, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    entry_matches_query_lowered(entry, &trimmed.to_lowercase())
 }
 
 fn group_entries<'a>(
@@ -5321,7 +5340,7 @@ mod tests {
 
     #[test]
     fn group_by_app_paginates_merges_case_insensitively_and_isolates_zero_unix_disclosures() {
-        let mut history: Vec<crate::storage::HistoryEntry> = (0..250)
+        let history: Vec<crate::storage::HistoryEntry> = (0..250)
             .map(|i| crate::storage::HistoryEntry {
                 when: "2026-12-07 10:00".into(),
                 unix: 0,
@@ -5494,6 +5513,21 @@ mod tests {
             !texts2.iter().any(|t| t.contains("raw dictation #248")),
             "entry 248 must stay collapsed even though it shares unix == 0"
         );
-        let _ = &mut history;
+
+        // Unicode uppercase & direct uppercase ASCII queries must match case-insensitively.
+        let unicode_entry = crate::storage::HistoryEntry {
+            raw: "Meet at the CAFÉ near Über HQ".into(),
+            cleaned: "Meet at the café near über HQ.".into(),
+            app_name: "Slack".into(),
+            ..Default::default()
+        };
+        assert!(
+            entry_matches_query(&unicode_entry, "CAFÉ"),
+            "Unicode uppercase query must match case-insensitively"
+        );
+        assert!(
+            entry_matches_query(&unicode_entry, "Slack"),
+            "Direct uppercase ASCII query must match case-insensitively"
+        );
     }
 }

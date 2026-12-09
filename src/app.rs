@@ -3506,6 +3506,7 @@ impl DraftrApp {
                 Err(e) => self.push_storage_warning(format!("Could not reload meetings: {e}")),
             }
             self.history = storage::load_history();
+            self.history_ui.open_ids.clear();
             self.invalidate_history_cache();
             self.refresh_unified_tasks();
             self.refresh_insights_cache();

@@ -257,6 +257,7 @@ fn extract_diff_corrections(raw: &str, cleaned: &str) -> Vec<String> {
 
 /// Compute a deterministic [`VoiceProfile`] over `entries` plus optional `(wrong, right, hits)`
 /// dictionary correction tuples.
+#[cfg(test)]
 pub fn compute_voice_profile(
     entries: &[HistoryEntry],
     dictionary_pairs: &[(String, String, u32)],
