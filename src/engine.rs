@@ -4445,6 +4445,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 voice_hint: s.assistant_live_voice_hint.clone(),
                                 screenshot: screenshot.clone(),
                                 tap: recorder.tap(),
+                                silence_rms: crate::audio::silence_rms(s.quiet_mode),
                                 on_progress,
                                 on_repaint,
                             }) {

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read as _};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
@@ -69,7 +69,28 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const TURN_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 const VOICE_PREVIEW_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_VOICE_PREVIEW_PCM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LIVE_TURN_PCM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIVE_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const MIN_STREAM_SAMPLES: usize = 320; // 20 ms at 16 kHz
+const SPEECH_GATE_MIN_SAMPLES: usize = 4000; // 250 ms at 16 kHz
+
+fn push_capped_str(buf: &mut String, delta: &str, max_bytes: usize) {
+    let avail = max_bytes.saturating_sub(buf.len());
+    if avail == 0 || delta.is_empty() {
+        return;
+    }
+    if delta.len() <= avail {
+        buf.push_str(delta);
+        return;
+    }
+    let mut end = avail;
+    while end > 0 && !delta.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end > 0 {
+        buf.push_str(&delta[..end]);
+    }
+}
 
 static RUSTLS_INIT: Once = Once::new();
 
@@ -752,6 +773,7 @@ pub struct LiveTurnStart {
     pub voice_hint: String,
     pub screenshot: CapturedScreen,
     pub tap: LiveTap,
+    pub silence_rms: f32,
     pub on_progress: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -769,6 +791,8 @@ struct TurnSpec {
     voice_hint: String,
     screenshot: CapturedScreen,
     tap: LiveTap,
+    silence_rms: f32,
+    turn_gen: u64,
     on_progress: Arc<dyn Fn(String, String) + Send + Sync>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     stop_flag: Arc<AtomicBool>,
@@ -816,6 +840,7 @@ pub struct LiveManager {
     state: Arc<Mutex<LiveInner>>,
     active_turn: Mutex<Option<ActiveTurnHandle>>,
     speaking: Arc<AtomicBool>,
+    active_gen: Arc<AtomicU64>,
 }
 
 impl LiveManager {
@@ -834,6 +859,7 @@ impl LiveManager {
             state: Arc::new(Mutex::new(LiveInner::default())),
             active_turn: Mutex::new(None),
             speaking: Arc::new(AtomicBool::new(false)),
+            active_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -851,6 +877,7 @@ impl LiveManager {
     }
 
     pub fn cancel_turn(&self) {
+        self.active_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut active) = self.active_turn.lock() {
             if let Some(handle) = active.take() {
                 handle.cancel_flag.store(true, Ordering::Release);
@@ -880,8 +907,10 @@ impl LiveManager {
         if !self.enabled {
             return Err("Live voice mode is disabled in preview mode.".into());
         }
+        let mut barged_in = false;
         if let Ok(mut active) = self.active_turn.lock() {
             if let Some(handle) = active.take() {
+                barged_in = true;
                 handle.cancel_flag.store(true, Ordering::Release);
                 let _ = handle.finish_tx.try_send(FinishSignal::Cancel);
             }
@@ -891,6 +920,7 @@ impl LiveManager {
                 flag.store(true, Ordering::Release);
             }
         }
+        let turn_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.speaking.store(false, Ordering::Release);
 
         let (finish_tx, finish_rx) = mpsc::sync_channel::<FinishSignal>(1);
@@ -908,6 +938,8 @@ impl LiveManager {
             voice_hint: voice_hint.clone(),
             screenshot: req.screenshot,
             tap: req.tap,
+            silence_rms: req.silence_rms,
+            turn_gen,
             on_progress: req.on_progress,
             on_repaint: req.on_repaint,
             stop_flag: stop_flag.clone(),
@@ -921,7 +953,12 @@ impl LiveManager {
         st.current_cancel = Some(cancel_flag.clone());
 
         let mut pending = Some(spec);
-        if st.warm_model == model
+        if barged_in {
+            if let Some(old_tx) = st.worker_tx.take() {
+                let _ = old_tx.send(WorkerMsg::Shutdown);
+            }
+            st.clear_warm();
+        } else if st.warm_model == model
             && st.warm_voice == voice
             && st.warm_voice_hint == voice_hint
             && st.warm_key == req.api_key
@@ -954,6 +991,7 @@ impl LiveManager {
             let ws_url = self.ws_url.clone();
             let state_arc = self.state.clone();
             let speaking_arc = self.speaking.clone();
+            let active_gen_arc = self.active_gen.clone();
             let player_audio_enabled = !ws_url.starts_with("ws://127.0.0.1:");
 
             if std::thread::Builder::new()
@@ -967,6 +1005,7 @@ impl LiveManager {
                         my_gen,
                         rx,
                         speaking_arc,
+                        active_gen_arc,
                         player_audio_enabled,
                     );
                     if let Ok(mut guard) = state_arc.lock() {
@@ -1199,6 +1238,7 @@ fn run_single_turn(
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
     spec: Box<TurnSpec>,
     speaking: &Arc<AtomicBool>,
+    active_gen: &Arc<AtomicU64>,
     audio_enabled: bool,
 ) -> (bool, LiveTurnResult) {
     let TurnSpec {
@@ -1208,6 +1248,8 @@ fn run_single_turn(
         voice_hint: _,
         screenshot,
         tap,
+        silence_rms,
+        turn_gen,
         on_progress,
         on_repaint,
         stop_flag,
@@ -1216,44 +1258,94 @@ fn run_single_turn(
         result_tx,
     } = *spec;
 
+    let set_speaking = |v: bool| {
+        if active_gen.load(Ordering::Acquire) == turn_gen {
+            speaking.store(v, Ordering::Release);
+        }
+    };
+
     let finish_and_send = |res: LiveTurnResult, keep_socket: bool| -> (bool, LiveTurnResult) {
         let _ = result_tx.send(res.clone());
         (keep_socket, res)
     };
 
-    let img_b64 = base64::engine::general_purpose::STANDARD.encode(&screenshot.image_bytes);
-    if let Err(e) = ws_send_json(ws, &build_video_message(screenshot.mime_type, &img_b64)) {
-        return finish_and_send(LiveTurnResult::FallbackError(e), false);
-    }
-    if let Err(e) = ws_send_json(ws, &build_activity_start_message()) {
-        return finish_and_send(LiveTurnResult::FallbackError(e), false);
-    }
+    let mut media_started = false;
+    let start_media = |ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+                       media_started: &mut bool|
+     -> Result<(), String> {
+        if *media_started {
+            return Ok(());
+        }
+        let img_b64 = base64::engine::general_purpose::STANDARD.encode(&screenshot.image_bytes);
+        ws_send_json(ws, &build_video_message(screenshot.mime_type, &img_b64))?;
+        ws_send_json(ws, &build_activity_start_message())?;
+        *media_started = true;
+        Ok(())
+    };
+
+    set_ws_read_timeout(ws, Some(Duration::from_millis(25)));
 
     let mut cursor = 0usize;
     let final_samples: Vec<f32> = loop {
         if cancel_flag.load(Ordering::Acquire) {
-            return finish_and_send(LiveTurnResult::Canceled, false);
+            return finish_and_send(LiveTurnResult::Canceled, !media_started);
         }
         match finish_rx.try_recv() {
             Ok(FinishSignal::Finish(samples)) => break samples,
-            Ok(FinishSignal::Cancel) => {
-                return finish_and_send(LiveTurnResult::Canceled, false);
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return finish_and_send(LiveTurnResult::Canceled, false);
+            Ok(FinishSignal::Cancel) | Err(mpsc::TryRecvError::Disconnected) => {
+                return finish_and_send(LiveTurnResult::Canceled, !media_started);
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
 
         let avail = tap.len_16k();
-        if avail.saturating_sub(cursor) >= MIN_STREAM_SAMPLES {
+        if !media_started
+            && avail >= SPEECH_GATE_MIN_SAMPLES
+            && crate::speech::peak_window_rms(&tap.range_16k(0, avail)) >= silence_rms
+        {
+            if let Err(e) = start_media(ws, &mut media_started) {
+                return finish_and_send(LiveTurnResult::FallbackError(e), false);
+            }
+        }
+        if media_started && avail.saturating_sub(cursor) >= MIN_STREAM_SAMPLES {
             if let Err(e) = send_tap_chunk(ws, &tap, &mut cursor, avail) {
                 return finish_and_send(LiveTurnResult::FallbackError(e), false);
             }
         }
-        std::thread::sleep(Duration::from_millis(35));
+
+        match ws_read_events(ws) {
+            Ok(Some((true, _))) => {
+                return finish_and_send(
+                    LiveTurnResult::FallbackError("Gemini Live closed unexpectedly.".into()),
+                    false,
+                );
+            }
+            Ok(Some((false, evs))) => {
+                for ev in evs {
+                    match ev {
+                        LiveServerEvent::Error(err) => {
+                            return finish_and_send(LiveTurnResult::FallbackError(err), false);
+                        }
+                        LiveServerEvent::GoAway => {
+                            return finish_and_send(
+                                LiveTurnResult::FallbackError(
+                                    "Gemini Live requested reconnect.".into(),
+                                ),
+                                false,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => return finish_and_send(LiveTurnResult::FallbackError(err), false),
+        }
     };
 
+    if let Err(e) = start_media(ws, &mut media_started) {
+        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    }
     if let Err(e) = send_final_tail(ws, &final_samples, &mut cursor) {
         return finish_and_send(LiveTurnResult::FallbackError(e), false);
     }
@@ -1263,6 +1355,7 @@ fn run_single_turn(
 
     let mut question = String::new();
     let mut answer = String::new();
+    let mut received_pcm_bytes: usize = 0;
     let mut player = StreamingPcmPlayer::new(stop_flag.clone(), audio_enabled);
     let mut audio_started = false;
     let mut playback_note: Option<String> = None;
@@ -1272,7 +1365,7 @@ fn run_single_turn(
         if cancel_flag.load(Ordering::Acquire) {
             let _ = result_tx.send(LiveTurnResult::Canceled);
             player.wait_until_drained();
-            speaking.store(false, Ordering::Release);
+            set_speaking(false);
             (on_repaint)();
             return (false, LiveTurnResult::Canceled);
         }
@@ -1289,7 +1382,7 @@ fn run_single_turn(
             };
             let _ = result_tx.send(res.clone());
             player.wait_until_drained();
-            speaking.store(false, Ordering::Release);
+            set_speaking(false);
             (on_repaint)();
             return (false, res);
         }
@@ -1299,23 +1392,35 @@ fn run_single_turn(
                 for ev in evs {
                     match ev {
                         LiveServerEvent::InputTranscript(delta) => {
-                            question.push_str(&delta);
+                            push_capped_str(&mut question, &delta, MAX_LIVE_TRANSCRIPT_BYTES);
                             on_progress(question.trim().to_owned(), answer.trim().to_owned());
                         }
                         LiveServerEvent::OutputTranscript(delta) => {
-                            answer.push_str(&delta);
+                            push_capped_str(&mut answer, &delta, MAX_LIVE_TRANSCRIPT_BYTES);
                             on_progress(question.trim().to_owned(), answer.trim().to_owned());
                         }
                         LiveServerEvent::AudioPcm24k(pcm) => {
                             if !stop_flag.load(Ordering::Acquire) {
-                                if let Err(err) = player.push_pcm_24k(&pcm) {
+                                let avail =
+                                    MAX_LIVE_TURN_PCM_BYTES.saturating_sub(received_pcm_bytes);
+                                let take = pcm.len().min(avail) & !1;
+                                if take == 0 {
+                                    if avail < 2 && playback_note.is_none() {
+                                        playback_note = Some(
+                                            "Live audio reached the per-turn limit.".into(),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                received_pcm_bytes += take;
+                                if let Err(err) = player.push_pcm_24k(&pcm[..take]) {
                                     if playback_note.is_none() {
                                         playback_note =
                                             Some(format!("Audio playback unavailable ({err})."));
                                     }
                                 } else if !audio_started {
                                     audio_started = true;
-                                    speaking.store(true, Ordering::Release);
+                                    set_speaking(true);
                                     (on_repaint)();
                                 }
                             }
@@ -1329,7 +1434,7 @@ fn run_single_turn(
                                 );
                                 let _ = result_tx.send(res.clone());
                                 player.wait_until_drained();
-                                speaking.store(false, Ordering::Release);
+                                set_speaking(false);
                                 (on_repaint)();
                                 return (false, res);
                             }
@@ -1341,7 +1446,7 @@ fn run_single_turn(
                             };
                             let _ = result_tx.send(res.clone());
                             player.wait_until_drained();
-                            speaking.store(false, Ordering::Release);
+                            set_speaking(false);
                             (on_repaint)();
                             return (!closed, res);
                         }
@@ -1358,7 +1463,7 @@ fn run_single_turn(
                             };
                             let _ = result_tx.send(res.clone());
                             player.wait_until_drained();
-                            speaking.store(false, Ordering::Release);
+                            set_speaking(false);
                             (on_repaint)();
                             return (false, res);
                         }
@@ -1379,7 +1484,7 @@ fn run_single_turn(
                             };
                             let _ = result_tx.send(res.clone());
                             player.wait_until_drained();
-                            speaking.store(false, Ordering::Release);
+                            set_speaking(false);
                             (on_repaint)();
                             return (false, res);
                         }
@@ -1401,7 +1506,7 @@ fn run_single_turn(
                     };
                     let _ = result_tx.send(res.clone());
                     player.wait_until_drained();
-                    speaking.store(false, Ordering::Release);
+                    set_speaking(false);
                     (on_repaint)();
                     return (false, res);
                 }
@@ -1422,7 +1527,7 @@ fn run_single_turn(
                 };
                 let _ = result_tx.send(res.clone());
                 player.wait_until_drained();
-                speaking.store(false, Ordering::Release);
+                set_speaking(false);
                 (on_repaint)();
                 return (false, res);
             }
@@ -1443,7 +1548,7 @@ fn run_single_turn(
     };
     let _ = result_tx.send(res.clone());
     player.wait_until_drained();
-    speaking.store(false, Ordering::Release);
+    set_speaking(false);
     (on_repaint)();
     (false, res)
 }
@@ -1457,6 +1562,7 @@ fn run_live_worker(
     my_gen: u64,
     rx: mpsc::Receiver<WorkerMsg>,
     speaking: Arc<AtomicBool>,
+    active_gen: Arc<AtomicU64>,
     audio_enabled: bool,
 ) {
     let first_spec = match rx.recv_timeout(Duration::from_secs(2)) {
@@ -1498,7 +1604,7 @@ fn run_live_worker(
 
     let mut next_spec = Some(first_spec);
     while let Some(spec) = next_spec.take() {
-        let (keep_socket, _) = run_single_turn(&mut ws, spec, &speaking, audio_enabled);
+        let (keep_socket, _) = run_single_turn(&mut ws, spec, &speaking, &active_gen, audio_enabled);
         let mut socket_alive = keep_socket;
         if socket_alive {
             // Stay warm on the same WebSocket for 15 s for quick follow-up turns, then exit ($0 idle).
@@ -1538,19 +1644,50 @@ fn run_live_worker(
         }
 
         // Synchronize shutdown under `state` so `start_turn` never queues a turn onto an exiting worker.
+        let mut queued_turn = None;
         if let Ok(mut guard) = state.lock() {
-            if socket_alive && guard.worker_gen == my_gen {
+            if guard.worker_gen == my_gen {
                 if let Ok(WorkerMsg::Turn(next)) = rx.try_recv() {
-                    next_spec = Some(next);
-                    continue;
+                    queued_turn = Some(next);
+                } else {
+                    guard.clear_warm();
                 }
             }
-            if guard.worker_gen == my_gen {
-                guard.clear_warm();
-            }
         }
-        if next_spec.is_none() {
+        let Some(next) = queued_turn else {
             break;
+        };
+        if socket_alive {
+            next_spec = Some(next);
+            continue;
+        }
+        let _ = ws.close(None);
+        let next_sys = build_live_assistant_system(&voice, &next.voice_hint);
+        match connect_and_setup(
+            &ws_url,
+            &next.api_key,
+            &model,
+            &voice,
+            &next_sys,
+            &next.cancel_flag,
+        ) {
+            Ok(new_ws) => {
+                ws = new_ws;
+                next_spec = Some(next);
+            }
+            Err(err) => {
+                if !next.cancel_flag.load(Ordering::Acquire) {
+                    let _ = next.result_tx.send(LiveTurnResult::FallbackError(err));
+                } else {
+                    let _ = next.result_tx.send(LiveTurnResult::Canceled);
+                }
+                if let Ok(mut guard) = state.lock() {
+                    if guard.worker_gen == my_gen {
+                        guard.clear_warm();
+                    }
+                }
+                return;
+            }
         }
     }
     let _ = ws.close(None);
@@ -1871,6 +2008,7 @@ mod tests {
                 voice_hint: String::new(),
                 screenshot: screen.clone(),
                 tap: LiveTap::default(),
+                silence_rms: 0.008,
                 on_progress: Arc::new(move |_q, _a| {
                     p_cb.fetch_add(1, Ordering::Relaxed);
                 }),
@@ -2148,5 +2286,366 @@ mod tests {
         assert!(sys.contains("Keep the selected voice's natural accent"));
         assert!(sys.contains("do not neutralize or shift your accent"));
         assert!(sys.contains("Vietnamese accent"));
+    }
+
+    #[test]
+    fn silent_or_canceled_turn_never_uploads_screenshot_video_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let video_count = Arc::new(AtomicUsize::new(0));
+        let audio_count = Arc::new(AtomicUsize::new(0));
+        let vc = Arc::clone(&video_count);
+        let ac = Arc::clone(&audio_count);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                let Ok(mut ws) = tungstenite::accept(stream) else {
+                    continue;
+                };
+                if let Ok(Message::Text(_)) = ws.read() {
+                    let _ = ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()));
+                }
+                loop {
+                    match ws.read() {
+                        Ok(Message::Text(t)) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                if !v["realtimeInput"]["video"].is_null() {
+                                    vc.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if !v["realtimeInput"]["audio"].is_null() {
+                                    ac.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let screen = CapturedScreen {
+            image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+            mime_type: "image/jpeg",
+            width: 640,
+            height: 360,
+            scope_label: "Active window".into(),
+        };
+
+        // Case 1: Silent release (`is_silent = true`) must not upload screenshot or audio.
+        let mgr1 = LiveManager::with_url(format!("ws://{addr}"), true);
+        mgr1.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen.clone(),
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(mgr1.finish_turn(&[], true), LiveTurnResult::Canceled);
+        mgr1.shutdown();
+
+        // Case 2: Explicit cancel (`cancel_turn`) while holding must not upload screenshot or audio.
+        let mgr2 = LiveManager::with_url(format!("ws://{addr}"), true);
+        mgr2.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen,
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        mgr2.cancel_turn();
+        mgr2.shutdown();
+
+        let _ = server.join();
+        assert_eq!(
+            video_count.load(Ordering::SeqCst),
+            0,
+            "silent or canceled turn must never upload screenshot pixels"
+        );
+        assert_eq!(
+            audio_count.load(Ordering::SeqCst),
+            0,
+            "silent or canceled turn must never upload audio"
+        );
+    }
+
+    #[test]
+    fn barge_in_and_warm_goaway_do_not_drop_next_turn_or_clobber_speaking() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(false);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done_flag);
+        let completed_turns = Arc::new(AtomicUsize::new(0));
+        let ct_srv = Arc::clone(&completed_turns);
+
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let ct = Arc::clone(&ct_srv);
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    let Ok(Message::Text(_)) = ws.read() else {
+                        return;
+                    };
+                    let _ = ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()));
+                    loop {
+                        match ws.read() {
+                            Ok(Message::Text(t)) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                    if v["realtimeInput"]["activityEnd"].is_object() {
+                                        let idx = ct.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let pcm_b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(vec![0u8; 64]);
+                                        let reply = json!({
+                                            "serverContent": {
+                                                "inputTranscription": {"text": format!("Q{idx}")},
+                                                "outputTranscription": {"text": format!("Answer {idx}")},
+                                                "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm_b64}}]},
+                                                "turnComplete": true
+                                            }
+                                        });
+                                        let _ = ws.send(Message::Text(reply.to_string().into()));
+                                        // After the first completed turn, send GoAway and close
+                                        // to exercise Race A (warm socket dying right as next turn queues).
+                                        if idx == 1 {
+                                            let _ = ws.send(Message::Text(r#"{"goAway":{}}"#.into()));
+                                            let _ = ws.close(None);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Message::Close(_)) | Err(_) => return,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mgr = LiveManager::with_url(format!("ws://{addr}"), true);
+        let screen = CapturedScreen {
+            image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+            mime_type: "image/jpeg",
+            width: 640,
+            height: 360,
+            scope_label: "Active window".into(),
+        };
+        let tail = vec![0.25_f32; 400];
+
+        // Race B: start turn 1 (never finish it), then immediately barge in with turn 2.
+        mgr.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen.clone(),
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        mgr.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen.clone(),
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        let res2 = mgr.finish_turn(&tail, false);
+        assert!(
+            matches!(res2, LiveTurnResult::Ok { ref answer, .. } if answer == "Answer 1"),
+            "barge-in turn 2 must succeed cleanly, got: {res2:?}"
+        );
+
+        // Race A: server just sent GoAway on turn 2's socket; immediately queue turn 3.
+        std::thread::sleep(Duration::from_millis(10));
+        mgr.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen,
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        let res3 = mgr.finish_turn(&tail, false);
+        assert!(
+            matches!(res3, LiveTurnResult::Ok { ref answer, .. } if answer == "Answer 2"),
+            "turn after warm GoAway must reconnect instead of failing, got: {res3:?}"
+        );
+
+        done_flag.store(true, Ordering::Release);
+        mgr.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn poll_ws_during_hold_catches_early_server_error_and_caps_transcript_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_activity_end_on_err_turn = Arc::new(AtomicBool::new(false));
+        let sae = Arc::clone(&saw_activity_end_on_err_turn);
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: sends an early server error while client is still holding.
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read();
+                let _ = ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()));
+                let _ = ws.send(Message::Text(
+                    r#"{"error":{"code":429,"message":"quota exceeded"}}"#.into(),
+                ));
+                while let Ok(msg) = ws.read() {
+                    if let Message::Text(t) = msg {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            if v["realtimeInput"]["activityEnd"].is_object() {
+                                sae.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+            }
+
+            // Connection 2: sends > 64 KB outputTranscription to verify per-turn transcript cap.
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read();
+                let _ = ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()));
+                loop {
+                    let msg = ws.read().unwrap();
+                    if let Message::Text(t) = msg {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["realtimeInput"]["activityEnd"].is_object() {
+                            break;
+                        }
+                    }
+                }
+                let big_chunk = "a".repeat(8192);
+                for _ in 0..10 {
+                    let msg = json!({
+                        "serverContent": {
+                            "outputTranscription": {"text": big_chunk}
+                        }
+                    });
+                    ws.send(Message::Text(msg.to_string().into())).unwrap();
+                }
+                ws.send(Message::Text(
+                    r#"{"serverContent":{"turnComplete":true}}"#.into(),
+                ))
+                .unwrap();
+                let _ = ws.close(None);
+            }
+        });
+
+        let screen = CapturedScreen {
+            image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+            mime_type: "image/jpeg",
+            width: 640,
+            height: 360,
+            scope_label: "Active window".into(),
+        };
+        let tail = vec![0.25_f32; 400];
+
+        // Sub-case 1: early server error during hold fails fast without uploading activityEnd.
+        let mgr1 = LiveManager::with_url(format!("ws://{addr}"), true);
+        mgr1.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen.clone(),
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let res1 = mgr1.finish_turn(&tail, false);
+        assert!(
+            matches!(res1, LiveTurnResult::FallbackError(ref e) if e.contains("quota exceeded")),
+            "expected early server error, got: {res1:?}"
+        );
+        assert!(
+            !saw_activity_end_on_err_turn.load(Ordering::SeqCst),
+            "early error during hold must abort before sending activityEnd"
+        );
+        mgr1.shutdown();
+
+        // Sub-case 2: oversized transcript is capped at 64 KB.
+        let mgr2 = LiveManager::with_url(format!("ws://{addr}"), true);
+        mgr2.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen,
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        let res2 = mgr2.finish_turn(&tail, false);
+        match res2 {
+            LiveTurnResult::Ok { answer, .. } => {
+                assert!(
+                    answer.len() <= 64 * 1024,
+                    "answer exceeded 64 KB cap: {} bytes",
+                    answer.len()
+                );
+                assert!(!answer.is_empty());
+            }
+            other => panic!("expected Ok with capped answer, got: {other:?}"),
+        }
+        mgr2.shutdown();
+
+        let _ = server.join();
     }
 }
