@@ -360,7 +360,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
-        "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
+        "1.17.1" | "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
         "1.16.0" => Some(RELEASE_1_16_0_TOUR_STEPS),
         "1.15.0" => Some(RELEASE_1_15_0_TOUR_STEPS),
         "1.14.4" | "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
@@ -371,6 +371,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.17.1" => Some("1.17.1"),
         "1.17.0" => Some("1.17.0"),
         "1.16.0" => Some("1.16.0"),
         "1.15.0" => Some("1.15.0"),
@@ -1357,6 +1358,31 @@ mod tests {
         let nav1 = tour
             .start_release_tour("v1.17.0")
             .expect("v1.17.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Scratchpad));
+        assert_eq!(nav1.reveal_target, Some("scratchpad.editor"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Tasks));
+        assert_eq!(nav2.reveal_target, Some("tasks.list"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Insights));
+        assert_eq!(nav3.reveal_target, Some("insights.overview"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1171_patch_release_inherits_workspace_walkthrough() {
+        let steps = release_tour_steps("1.17.1").expect("v1.17.1 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.17.1")
+            .expect("v1.17.1 walkthrough must start");
         assert_eq!(nav1.page, Some(Page::Scratchpad));
         assert_eq!(nav1.reveal_target, Some("scratchpad.editor"));
 

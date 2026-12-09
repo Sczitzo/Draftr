@@ -68,6 +68,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.17.1",
+        date: "December 2026",
+        summary: "Illuminated Spotlight walkthrough callout cards with matching focus rings, 2-pane Scratchpad & Unified Tasks, paginated History, and private Ask Screen",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Illuminated walkthrough cards & 2-pane Scratchpad",
+                detail: "Keeps Guided Tour and What's New walkthrough instruction cards brightly lit above the spotlight backdrop with matching 2px focus halos, alongside 2-pane Scratchpad, Dictate here, and .md export.",
+            },
+            ReleaseHighlight {
+                title: "Unified Tasks with due dates, inline edit & Undo",
+                detail: "Track standalone tasks, Scratchpad checklists, and Meeting action items together with Overdue and Due today badges, inline editing, and 1-step Undo for delete and Clear completed.",
+            },
+            ReleaseHighlight {
+                title: "Paginated History, Voice Profile & private Ask Screen",
+                detail: "Browse large dictation histories smoothly by Day or App with full theme contrast, cancel Voice Profile or Ask Screen runs anytime with Esc, and keep Ask Screen strictly scoped to your active window.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.17.0",
         date: "December 2026",
         summary: "2-pane Scratchpad & Unified Tasks with voice routing, due dates, and 1-step Undo, paginated Insights History, and private cancelable Ask Screen",
@@ -595,24 +614,24 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.17.0", 0) => HighlightSpotlight {
+        ("1.17.1" | "1.17.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::ScratchpadSplitAndVoice,
             cta_label: "Open Scratchpad",
             target: HighlightTarget::Scratchpad,
         },
-        ("1.17.0", 1) => HighlightSpotlight {
+        ("1.17.1" | "1.17.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::UnifiedTasksDueAndUndo,
             cta_label: "Open Tasks",
             target: HighlightTarget::Tasks,
         },
-        ("1.17.0", 2) => HighlightSpotlight {
+        ("1.17.1" | "1.17.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::InsightsAndPrivateAskScreen,
             cta_label: "Open History",
             target: HighlightTarget::InsightsHistory,
