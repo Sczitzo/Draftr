@@ -1186,30 +1186,6 @@ fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2
     ]
 }
 
-fn card_bevel_highlights(p: &Palette, rect: Rect) -> [Shape; 2] {
-    let x0 = rect.left() + 11.0;
-    let x1 = (rect.right() - 11.0).max(x0);
-    let top_rim = Shape::line_segment(
-        [pos2(x0, rect.top() + 1.0), pos2(x1, rect.top() + 1.0)],
-        Stroke::new(
-            1.0_f32,
-            Color32::from_white_alpha(if p.dark { 28 } else { 195 }),
-        ),
-    );
-    let bot_lip = Shape::line_segment(
-        [pos2(x0, rect.bottom() - 1.0), pos2(x1, rect.bottom() - 1.0)],
-        Stroke::new(
-            1.0_f32,
-            if p.dark {
-                Color32::from_black_alpha(78)
-            } else {
-                Color32::from_rgba_unmultiplied(36, 26, 14, 24)
-            },
-        ),
-    );
-    [top_rim, bot_lip]
-}
-
 fn corner_chord_trim(dist_from_edge: f32, radius: f32) -> f32 {
     if dist_from_edge >= radius {
         return 0.0;
@@ -1299,25 +1275,16 @@ pub fn machined_bezel_frame(
     if p.grid.is_none() && grid_bg {
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
-    shapes.push(Shape::rect_stroke(
-        card_rect.shrink(1.0),
-        CornerRadius::same(11),
-        Stroke::new(
-            1.0_f32,
-            Color32::from_white_alpha(if p.textured {
-                if p.dark { 14 } else { 130 }
-            } else if p.dark {
-                10
-            } else {
-                110
-            }),
-        ),
-        StrokeKind::Inside,
-    ));
-    if p.textured {
-        let [top_rim, bot_lip] = card_bevel_highlights(p, card_rect);
-        shapes.push(top_rim);
-        shapes.push(bot_lip);
+    if !p.textured {
+        shapes.push(Shape::rect_stroke(
+            card_rect.shrink(1.0),
+            CornerRadius::same(11),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_white_alpha(if p.dark { 10 } else { 110 }),
+            ),
+            StrokeKind::Inside,
+        ));
     }
     shapes.push(Shape::rect_stroke(
         card_rect,
@@ -1364,25 +1331,16 @@ pub fn elevated_card(
             Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
         ]
     };
-    shapes.push(Shape::rect_stroke(
-        rect.shrink(1.0),
-        CornerRadius::same(11),
-        Stroke::new(
-            1.0_f32,
-            Color32::from_white_alpha(if p.textured {
-                if p.dark { 13 } else { 120 }
-            } else if p.dark {
-                9
-            } else {
-                100
-            }),
-        ),
-        StrokeKind::Inside,
-    ));
-    if p.textured {
-        let [top_rim, bot_lip] = card_bevel_highlights(p, rect);
-        shapes.push(top_rim);
-        shapes.push(bot_lip);
+    if !p.textured {
+        shapes.push(Shape::rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(11),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_white_alpha(if p.dark { 9 } else { 100 }),
+            ),
+            StrokeKind::Inside,
+        ));
     }
     shapes.push(Shape::rect_stroke(
         rect,
@@ -2095,13 +2053,11 @@ fn frame_titled_ext_with_badges(
     let painter = ui.painter();
     let shapes = if p.textured {
         let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
-        let [_, bot_lip] = card_bevel_highlights(p, rect);
         vec![
             ambient_sh,
             key_sh,
             Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
             grain_mesh(ui.ctx(), rect.shrink(1.0), p.dark, 44),
-            bot_lip,
             Shape::rect_stroke(
                 rect,
                 CornerRadius::same(12),
@@ -2994,8 +2950,7 @@ pub fn hero_bars(ui: &mut Ui, p: &Palette, levels: &VecDeque<f32>, active: bool,
     }
 }
 
-/// Destiny-inspired pure-vector Shader Jewel showing a theme's canvas (+ optional grid),
-/// sidebar nav, card surface, secondary chip, line dividers, accent diamond, and status strip.
+/// Clean pure-vector theme swatch showing each theme's canvas, surface card, and accent tone.
 pub fn paint_shader_jewel(
     painter: &egui::Painter,
     rect: Rect,
@@ -3004,151 +2959,44 @@ pub fn paint_shader_jewel(
     hovered: bool,
     cur: &Palette,
 ) {
-    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-
     let tp = theme.palette();
-    let radius = if rect.width() >= 42.0 { 8 } else { 6 };
-    let r = f32::from(radius).min(rect.width() * 0.4).min(rect.height() * 0.4);
+    let radius = if rect.width() >= 42.0 { 9 } else { 7 };
     let cr = CornerRadius::same(radius);
     let clipped = painter.with_clip_rect(rect);
+    let s = rect.width().min(rect.height());
 
     clipped.rect_filled(rect, cr, tp.bg);
-
-    let c = rect.center();
-    let ctl = pos2(rect.left() + r, rect.top() + r);
-    let ctr = pos2(rect.right() - r, rect.top() + r);
-    let cbr = pos2(rect.right() - r, rect.bottom() - r);
-    let cbl = pos2(rect.left() + r, rect.bottom() - r);
-    let arc_pt = |center: Pos2, angle: f32| pos2(center.x + r * angle.cos(), center.y + r * angle.sin());
-    let push_arc = |pts: &mut Vec<Pos2>, center: Pos2, a0: f32, a1: f32| {
-        for i in 0..=3 {
-            let t = i as f32 / 3.0;
-            pts.push(arc_pt(center, a0 + (a1 - a0) * t));
-        }
-    };
-
-    // Subtle blueprint grid in top triangle on drafting-grid themes
-    if let Some((grid_rgb, _, major_w)) = theme.grid_style() {
-        let grid_col = blend(tp.bg, grid_rgb, (f32::from(major_w) / 255.0).max(0.18));
-        let gst = Stroke::new(0.8_f32, grid_col);
-        let top_h = (c.y - rect.top()).max(1.0);
-        for row in 1..3usize {
-            let t = row as f32 / 3.0;
-            let y = rect.top() + top_h * t;
-            let inset = ((rect.width() * 0.5) * t).max(r * 0.4);
-            clipped.line_segment([pos2(rect.left() + inset, y), pos2(rect.right() - inset, y)], gst);
-        }
-        for i in 1..4usize {
-            let x = rect.left() + rect.width() * (i as f32 / 4.0);
-            let dx_frac = ((x - c.x).abs() / (rect.width() * 0.5).max(1.0)).clamp(0.0, 1.0);
-            let max_y = rect.top() + top_h * (1.0 - dx_frac);
-            if max_y > rect.top() + 3.0 {
-                clipped.line_segment([pos2(x, rect.top() + 2.0), pos2(x, max_y)], gst);
-            }
-        }
-        if theme.is_textured() {
-            let tick_y = rect.top() + top_h * 0.52;
-            let tick_st = Stroke::new(1.0_f32, tp.accent.gamma_multiply(0.85));
-            clipped.line_segment([pos2(c.x - 3.0, tick_y), pos2(c.x + 3.0, tick_y)], tick_st);
-            clipped.line_segment([pos2(c.x, tick_y - 3.0), pos2(c.x, tick_y + 3.0)], tick_st);
-        }
-    }
-
-    // Left wedge (tp.nav): strictly bounded by rounded left corners
-    let mut left_pts = Vec::with_capacity(9);
-    push_arc(&mut left_pts, cbl, FRAC_PI_2 + FRAC_PI_4, PI);
-    push_arc(&mut left_pts, ctl, PI, PI + FRAC_PI_4);
-    left_pts.push(c);
-    clipped.add(Shape::convex_polygon(left_pts, tp.nav, Stroke::NONE));
-
-    // Right wedge (tp.surface): strictly bounded by rounded right corners
-    let mut right_pts = Vec::with_capacity(9);
-    push_arc(&mut right_pts, ctr, -FRAC_PI_4, 0.0);
-    push_arc(&mut right_pts, cbr, 0.0, FRAC_PI_4);
-    right_pts.push(c);
-    clipped.add(Shape::convex_polygon(right_pts, tp.surface, Stroke::NONE));
-
-    // Bottom wedge (tp.surface2): strictly bounded by rounded bottom corners
-    let mut bot_pts = Vec::with_capacity(9);
-    push_arc(&mut bot_pts, cbr, FRAC_PI_4, FRAC_PI_2);
-    push_arc(&mut bot_pts, cbl, FRAC_PI_2, FRAC_PI_2 + FRAC_PI_4);
-    bot_pts.push(c);
-    clipped.add(Shape::convex_polygon(bot_pts, tp.surface2, Stroke::NONE));
-
-    // Hairline wedge dividers clipped to rounded diagonal vertices
-    let hair = Stroke::new(0.9_f32, tp.line.gamma_multiply(0.55));
-    clipped.line_segment(
-        [arc_pt(ctl, PI + FRAC_PI_4), arc_pt(cbr, FRAC_PI_4)],
-        hair,
+    let inset = (s * 0.14).clamp(4.0, 6.5);
+    let card = rect.shrink(inset);
+    let card_cr = CornerRadius::same(if s >= 42.0 { 5 } else { 4 });
+    clipped.rect(
+        card,
+        card_cr,
+        tp.surface,
+        Stroke::new(1.0_f32, tp.line_soft()),
+        StrokeKind::Inside,
     );
-    clipped.line_segment(
-        [arc_pt(ctr, -FRAC_PI_4), arc_pt(cbl, FRAC_PI_2 + FRAC_PI_4)],
-        hair,
+    let pad_x = (card.width() * 0.16).clamp(3.5, 5.5);
+    let pad_y = (card.height() * 0.20).clamp(4.0, 6.0);
+    let pill_h = (card.height() * 0.16).clamp(3.2, 4.5);
+    let pill = Rect::from_min_size(
+        pos2(card.left() + pad_x, card.top() + pad_y),
+        vec2((card.width() - pad_x * 2.0) * 0.58, pill_h),
     );
-
-    // Top accent strip inset inside top rounded corners
-    let accent_h = (rect.height() * 0.095).clamp(2.5, 4.5);
-    let top_inset = (r - (r * r - (r - accent_h).max(0.0).powi(2)).max(0.0).sqrt()).clamp(1.0, r * 0.75);
-    clipped.add(Shape::convex_polygon(
-        vec![
-            pos2(rect.left() + r * 0.65, rect.top() + 0.5),
-            pos2(rect.right() - r * 0.65, rect.top() + 0.5),
-            pos2(rect.right() - top_inset * 0.45, rect.top() + accent_h),
-            pos2(rect.left() + top_inset * 0.45, rect.top() + accent_h),
-        ],
-        tp.accent,
-        Stroke::NONE,
-    ));
-
-    // Bottom 3-segment semantic status strip (green | amber | rec) inset inside bottom rounded corners
-    let strip_h = (rect.height() * 0.115).clamp(3.0, 5.0);
-    let strip_y = rect.bottom() - strip_h;
-    let bot_inset = (r - (r * r - (r - strip_h).max(0.0).powi(2)).max(0.0).sqrt()).clamp(1.0, r * 0.75);
-    let seg_w = rect.width() / 3.0;
-    for (idx, col) in [tp.green, tp.amber, tp.rec].iter().enumerate() {
-        let sx0 = rect.left() + idx as f32 * seg_w;
-        let sx1 = if idx == 2 { rect.right() } else { sx0 + seg_w + 0.3 };
-        let top_l = if idx == 0 { sx0 + bot_inset * 0.45 } else { sx0 };
-        let top_r = if idx == 2 { sx1 - bot_inset * 0.45 } else { sx1 };
-        let bot_l = if idx == 0 { sx0 + r * 0.65 } else { sx0 };
-        let bot_r = if idx == 2 { sx1 - r * 0.65 } else { sx1 };
-        clipped.add(Shape::convex_polygon(
-            vec![
-                pos2(top_l, strip_y),
-                pos2(top_r, strip_y),
-                pos2(bot_r, rect.bottom() - 0.5),
-                pos2(bot_l, rect.bottom() - 0.5),
-            ],
-            *col,
-            Stroke::NONE,
-        ));
+    clipped.rect_filled(pill, CornerRadius::same(2), tp.accent);
+    let line_h = (card.height() * 0.095).clamp(2.0, 2.6);
+    let line = Rect::from_min_size(
+        pos2(card.left() + pad_x, pill.bottom() + (card.height() * 0.14).clamp(2.5, 4.0)),
+        vec2((card.width() - pad_x * 2.0) * 0.86, line_h),
+    );
+    clipped.rect_filled(line, CornerRadius::same(1), tp.muted.gamma_multiply(0.50));
+    if theme.is_textured() {
+        clipped.circle_filled(
+            pos2(card.right() - pad_x, card.bottom() - pad_y * 0.85),
+            1.6,
+            tp.accent.gamma_multiply(0.85),
+        );
     }
-
-    // Central nested accent diamond
-    let r_outer = rect.width().min(rect.height()) * 0.25;
-    let diamond = |rad: f32| {
-        vec![
-            pos2(c.x, c.y - rad),
-            pos2(c.x + rad, c.y),
-            pos2(c.x, c.y + rad),
-            pos2(c.x - rad, c.y),
-        ]
-    };
-    clipped.add(Shape::convex_polygon(
-        diamond(r_outer),
-        tp.bg,
-        Stroke::new(1.2_f32, tp.fg),
-    ));
-    clipped.add(Shape::convex_polygon(
-        diamond(r_outer * 0.72),
-        tp.accent,
-        Stroke::NONE,
-    ));
-    clipped.add(Shape::convex_polygon(
-        diamond(r_outer * 0.36),
-        tp.accent_fg,
-        Stroke::NONE,
-    ));
 
     // Outer border (2px cur.accent active, 1.4px hovered, 1px soft idle)
     let border = if active {

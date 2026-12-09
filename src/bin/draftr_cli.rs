@@ -17,6 +17,8 @@ mod theme {
 
     impl ThemeId {
         #[allow(non_upper_case_globals)]
+        pub const AtelierObsidian: Self = Self(Cow::Borrowed("AtelierObsidian"));
+        #[allow(non_upper_case_globals, dead_code)]
         pub const ClassicBlueprint: Self = Self(Cow::Borrowed("ClassicBlueprint"));
     }
 

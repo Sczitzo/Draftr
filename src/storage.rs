@@ -729,7 +729,7 @@ impl Default for Settings {
             prompt_target: PromptTarget::Auto,
             auto_check_updates: true,
             learn: true,
-            theme: ThemeId::ClassicBlueprint,
+            theme: ThemeId::AtelierObsidian,
             layout: LayoutId::Sidebar,
             zoom: 1.0,
             sidebar_collapsed: false,

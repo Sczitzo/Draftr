@@ -33,6 +33,12 @@ pub enum ThemeId {
 
 impl ThemeId {
     pub const ALL: [ThemeId; 24] = [
+        ThemeId::AtelierObsidian,
+        ThemeId::AtelierCobalt,
+        ThemeId::AtelierSpruce,
+        ThemeId::ArchivalVellum,
+        ThemeId::LinenPress,
+        ThemeId::LimestoneStudio,
         ThemeId::ClassicBlueprint,
         ThemeId::BlueprintPaper,
         ThemeId::CadSlate,
@@ -51,12 +57,6 @@ impl ThemeId {
         ThemeId::Obsidian,
         ThemeId::Mist,
         ThemeId::Blossom,
-        ThemeId::AtelierObsidian,
-        ThemeId::AtelierCobalt,
-        ThemeId::AtelierSpruce,
-        ThemeId::ArchivalVellum,
-        ThemeId::LinenPress,
-        ThemeId::LimestoneStudio,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1557,6 +1557,8 @@ mod tests {
 
     #[test]
     fn textured_studio_themes_partition_into_three_dark_and_three_light() {
+        assert_eq!(ThemeId::ALL[0], ThemeId::AtelierObsidian);
+        assert_eq!(crate::storage::Settings::default().theme, ThemeId::AtelierObsidian);
         let textured: Vec<ThemeId> = ThemeId::ALL
             .into_iter()
             .filter(|t| t.is_textured())

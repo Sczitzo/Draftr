@@ -6557,7 +6557,7 @@ fn render_appearance(
             p,
             "Color scheme",
             Some(&theme_badge),
-            Some("Destiny Shader Jewels show each palette's canvas, sidebar, card, accent, and status tones live."),
+            Some("Theme swatches preview each palette's canvas, card surface, and accent tone live."),
             false,
             |ui| {
                 // Filter symbol row: All (HalfCircle) / Dark (Moon) / Light (Sun) / Textured (Sparkle)

@@ -745,7 +745,7 @@ impl DraftrApp {
         install_fonts(&cc.egui_ctx);
         let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
         if opts.screenshot.is_some() {
-            settings.theme = ThemeId::ClassicBlueprint;
+            settings.theme = ThemeId::AtelierObsidian;
             settings.layout = LayoutId::Sidebar;
             settings.checklist_dismissed = true;
         }

@@ -409,13 +409,6 @@ impl State {
             let contour = draw_card_surface(&painter, rect, dent, &pal);
             if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
                 crate::ui::widgets::paint_interior_grain(&painter, rect.shrink(2.0), tp.dark, 42);
-                painter.line_segment(
-                    [
-                        pos2(rect.left() + CARD_RADIUS, rect.top() + 1.0),
-                        pos2(rect.right() - CARD_RADIUS, rect.top() + 1.0),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(if tp.dark { 30 } else { 195 })),
-                );
             }
 
             let header = if card.recording { HEADER } else { 0.0 };
