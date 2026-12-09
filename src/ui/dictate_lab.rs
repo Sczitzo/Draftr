@@ -8404,6 +8404,7 @@ mod tests {
 
     #[test]
     fn draft_card_renders_option_b_split_and_stacks_on_compact() {
+        let mut rendered_heights = Vec::new();
         for width in [920.0_f32, 480.0_f32] {
             let (ctx, p) = test_egui_ctx(ThemeId::Obsidian);
             let mut state = LabUiState {
@@ -8414,25 +8415,50 @@ mod tests {
                 ..Default::default()
             };
             let mut actions = Vec::new();
+            let mut card_rect = Rect::NOTHING;
             let raw_input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
                 ..Default::default()
             };
-            let _ = ctx.run(raw_input, |ctx| {
+            let out = ctx.run(raw_input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_draft_card_with_tour(
-                        ui,
-                        &p,
-                        &mut state,
-                        false,
-                        false,
-                        None,
-                        None,
-                        &mut actions,
-                    );
+                    let resp = ui.vertical(|ui| {
+                        render_draft_card_with_tour(
+                            ui,
+                            &p,
+                            &mut state,
+                            false,
+                            false,
+                            None,
+                            None,
+                            &mut actions,
+                        );
+                    });
+                    card_rect = resp.response.rect;
                 });
             });
+            assert!(
+                !out.shapes.is_empty(),
+                "draft card at width {width} must emit painted shapes"
+            );
+            assert!(
+                card_rect.width() <= width + 1.0,
+                "draft card width {} overflowed viewport {width}",
+                card_rect.width()
+            );
+            assert!(
+                card_rect.height() > 100.0,
+                "draft card height {} collapsed unexpectedly at width {width}",
+                card_rect.height()
+            );
+            rendered_heights.push(card_rect.height());
         }
+        assert!(
+            rendered_heights[1] > rendered_heights[0],
+            "Compact 480px stacked draft card ({}) should render taller than 920px split card ({})",
+            rendered_heights[1],
+            rendered_heights[0]
+        );
     }
 
     #[test]

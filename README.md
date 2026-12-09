@@ -55,7 +55,7 @@ Prefer a manual download? Grab the **`-windows-x64.zip`** archive from the [late
 
 ## Compare Alternatives
 
-| Capability / Metric | Draftr (`v1.4.3` tested / `v1.17.1` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
+| Capability / Metric | Draftr (`v1.4.3` tested / `v1.18.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
 | --- | --- | --- | --- | --- | --- |
 | **Platform** | Windows 10/11 (x64) | Windows, macOS, iOS | Windows, macOS, iOS | Windows, macOS, iOS | Windows 11 |
 | **Offline speech-to-text** | Yes (bundled CPU engine) | No (cloud required) | Yes (local model download) | No (cloud required) | Yes (built-in OS packs) |
@@ -118,7 +118,7 @@ For deep runtime invariants and timing contracts, see [`MECHANICS.md`](MECHANICS
 draftr/
 ├── src/                # Pure-Rust app, Windows hooks, speech/LLM workers, UI, and unit tests
 │   ├── bin/            # draftr_cli.rs (headless CLI) and draftr_sign.rs (Ed25519 release signer)
-│   └── ui/             # Native egui screens, Prompt Lab, Settings, and 18 WCAG-AA themes
+│   └── ui/             # Native egui screens, Prompt Lab, Settings, and 24 WCAG-AA themes
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker (check_mechanics.py) & Windows benchmark harness
 ├── docs/images/readme/ # Refreshed v1.12.0 screenshots and animated GIFs
@@ -216,11 +216,11 @@ Open **Settings → Integrations** to copy one-click MCP configurations for **Cl
 
 ### Themes and layouts
 
-Choose from **18 WCAG AA-verified themes** (including 6 blueprint and drafting-paper grid themes) and 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
+Choose from **24 WCAG AA-verified themes** (including 6 Textured Studio finishes and 6 blueprint and drafting-paper grid themes) and 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
 
 ![Animated showcase wiping smoothly across Classic blueprint, Blueprint paper, CAD slate, Vellum graph, Warm charcoal, and High contrast themes.](docs/images/readme/themes-showcase.gif)
 
-![Settings Appearance screen displaying all 18 color scheme swatches and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.png)
+![Settings Appearance screen displaying all 24 color scheme swatches and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.png)
 
 ---
 

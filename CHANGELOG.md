@@ -4,6 +4,19 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.18.0] - 2026-12-09
+
+### Added
+- **6 Textured Studio themes & 24-theme Shader Jewel deck:** Added three dark (`Atelier obsidian`, `Atelier cobalt`, `Atelier spruce`) and three light (`Archival vellum`, `Linen press`, `Limestone studio`) textured themes with tactile micro-grain, drafting crosshairs, and `Atelier obsidian` as the new default across all 24 WCAG AA-verified themes.
+- **Dual-signed companion `draftr-cli.exe` updates:** In-app updates now verify, download, swap, and roll back `draftr-cli.exe` alongside `Draftr.exe` (keeping backward compatibility with v1.16/v1.17 updaters while blocking stripped v1.18+ manifests), with per-generation staging and owner-only private-key ACLs in `draftr-sign`.
+- **Live MCP stdio handshake probe & Integrations polish:** Split **Deep Links** from **Call Auto-Detect**, added a `Browse…` folder picker for Vibe Coding, masked developer paths in previews, and wired **Test MCP Handshake** to run a real bounded 4-second `Draftr.exe mcp` stdio handshake.
+
+### Fixed
+- **8 GB GPU sharing & conflict-free cross-process sync:** Added crash-safe `builtin-llm.lock` VRAM leasing and shared `Local\DraftrSingleInstance` MCP-to-GUI deference so IDE MCP calls never spawn a second `llama-server.exe` on an 8 GB GPU, capped MCP replies at `512 KiB`, preserved unknown future JSON fields across all 7 stores, and hardened 3-way read-modify-write sync for Settings, Meetings, Scratchpad, and Tasks.
+- **Hardened Settings, Models, Deep Links & Indexers:** Pinned immutable SHA-256 verification on Whisper and Built-in LLM downloads, wired all 4 Sound Packs, added `160%` zoom viewport scaling and universal `TextEdit` shortcut guards, gated deep links strictly on opt-in registration (removing browser-triggerable `draftr://dictate/*`), hardened CLI flag parsing and non-dictation filtering, and enforced secret redaction before excerpt truncation plus symlink/DOS-device blocks across Vibe Coding and Toolbox indexers.
+
+[Release v1.18.0](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0)
+
 ## [1.12.0] - 2026-12-05
 
 ### Added

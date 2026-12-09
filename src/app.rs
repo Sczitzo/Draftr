@@ -907,8 +907,8 @@ impl DraftrApp {
                 HistoryEntry {
                     when,
                     unix,
-                    raw: "Let's meet at 3 PM to review the native Rust UI across all 18 themes.".into(),
-                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 18 themes.".into(),
+                    raw: "Let's meet at 3 PM to review the native Rust UI across all 24 themes.".into(),
+                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 24 themes.".into(),
                     seconds: 3.8,
                     processing_secs: 0.3,
                     engine: "Parakeet".into(),
@@ -952,7 +952,7 @@ impl DraftrApp {
                 title: "Weekly Product Sync (Sample)".into(),
                 duration_secs: 185,
                 loopback_used: true,
-                summary: "Reviewed the pure-Rust migration checklist and verified local speech performance across all 18 WCAG AA themes.".into(),
+                summary: "Reviewed the pure-Rust migration checklist and verified local speech performance across all 24 WCAG AA themes.".into(),
                 action_items: vec![
                     "Verify dark and light theme contrast in Meetings".into(),
                     "Run full offline verification suite before tagging".into(),
@@ -23635,7 +23635,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::GoPage(super::Page::Tasks))));
+            .any(|a| matches!(a, UiAction::GoSettingsSection(super::SettingsSection::VoiceAi))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23741,11 +23741,12 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Scratchpad);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::Appearance);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "scratchpad.editor"
+            "settings.theme_deck"
         );
 
         // Full-shell paint order check: the v1.17.0 release walkthrough instruction card must
@@ -23769,27 +23770,34 @@ mod close_policy_tests {
             );
         }
         let scrim_col = p.spotlight_scrim();
+        let expected_title = app.tour_state.active_card().unwrap().title;
         let mut last_scrim_idx: Option<usize> = None;
         let mut walkthrough_title_idx: Option<usize> = None;
         fn walk_shapes(
             idx: usize,
             shape: &eframe::egui::Shape,
             scrim_col: eframe::egui::Color32,
+            expected_title: &str,
             last_scrim_idx: &mut Option<usize>,
             walkthrough_title_idx: &mut Option<usize>,
         ) {
             match shape {
                 eframe::egui::Shape::Vec(v) => {
                     for s in v {
-                        walk_shapes(idx, s, scrim_col, last_scrim_idx, walkthrough_title_idx);
+                        walk_shapes(
+                            idx,
+                            s,
+                            scrim_col,
+                            &expected_title,
+                            last_scrim_idx,
+                            walkthrough_title_idx,
+                        );
                     }
                 }
                 eframe::egui::Shape::Rect(r) if r.fill == scrim_col => {
                     *last_scrim_idx = Some(idx);
                 }
-                eframe::egui::Shape::Text(t)
-                    if t.galley.text().contains("2-pane Scratchpad & Dictate here") =>
-                {
+                eframe::egui::Shape::Text(t) if t.galley.text().contains(expected_title) => {
                     walkthrough_title_idx.get_or_insert(idx);
                 }
                 _ => {}
@@ -23800,13 +23808,15 @@ mod close_policy_tests {
                 idx,
                 &clipped.shape,
                 scrim_col,
+                &expected_title,
                 &mut last_scrim_idx,
                 &mut walkthrough_title_idx,
             );
         }
         let scrim_i = last_scrim_idx.expect("release walkthrough must paint spotlight scrim");
-        let title_i = walkthrough_title_idx
-            .expect("release walkthrough must paint '2-pane Scratchpad & Dictate here' callout title");
+        let title_i = walkthrough_title_idx.unwrap_or_else(|| {
+            panic!("release walkthrough must paint '{expected_title}' callout title")
+        });
         assert!(
             scrim_i < title_i,
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"

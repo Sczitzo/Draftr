@@ -228,6 +228,36 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+pub const RELEASE_1_18_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1180-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "6 Textured Studio themes (24-theme deck)",
+        body: "Filter by Textured to explore Atelier Obsidian, Cobalt, Spruce, Archival Vellum, Linen Press, and Limestone Studio alongside all 18 classic themes.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1180-integrations",
+        target_id: "settings.integrations",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Integrations),
+        title: "Live MCP probe, CLI updates & Vibe Coding",
+        body: "Run a real MCP stdio handshake check, pick Vibe Coding folders with Browse, and keep draftr-cli.exe updated and signed alongside Draftr.exe.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1180-voice-ai",
+        target_id: "settings.local_ai",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "SHA-256 verified models & 8 GB GPU sharing",
+        body: "Local speech and AI downloads verify exact SHA-256 checksums, and MCP shares one GPU lease with the desktop app so your VRAM never doubles up.",
+        sample_action: None,
+    },
+];
+
 pub const RELEASE_1_17_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1170-scratchpad",
@@ -360,6 +390,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.18.0" => Some(RELEASE_1_18_0_TOUR_STEPS),
         "1.17.1" | "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
         "1.16.0" => Some(RELEASE_1_16_0_TOUR_STEPS),
         "1.15.0" => Some(RELEASE_1_15_0_TOUR_STEPS),
@@ -371,6 +402,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.18.0" => Some("1.18.0"),
         "1.17.1" => Some("1.17.1"),
         "1.17.0" => Some("1.17.0"),
         "1.16.0" => Some("1.16.0"),
@@ -1425,6 +1457,34 @@ mod tests {
         let nav3 = tour.next().expect("step 3");
         assert_eq!(nav3.page, Some(Page::Insights));
         assert_eq!(nav3.reveal_target, Some("insights.overview"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1180_release_walkthrough_navigates_appearance_integrations_and_voice_ai() {
+        let steps = release_tour_steps("1.18.0").expect("v1.18.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.18.0")
+            .expect("v1.18.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Settings));
+        assert_eq!(nav1.settings_section, Some(SettingsSection::Appearance));
+        assert_eq!(nav1.reveal_target, Some("settings.theme_deck"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Settings));
+        assert_eq!(nav2.settings_section, Some(SettingsSection::Integrations));
+        assert_eq!(nav2.reveal_target, Some("settings.integrations"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Settings));
+        assert_eq!(nav3.settings_section, Some(SettingsSection::VoiceAi));
+        assert_eq!(nav3.reveal_target, Some("settings.local_ai"));
 
         assert!(tour.next().is_none());
         assert!(!tour.active);

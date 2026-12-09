@@ -68,6 +68,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.18.0",
+        date: "December 2026",
+        summary: "6 Textured Studio themes (Atelier Obsidian default), dual-signed draftr-cli updater, 8 GB GPU lease sharing, and hardened Settings & Integrations",
+        highlights: &[
+            ReleaseHighlight {
+                title: "6 Textured Studio themes & 24-theme deck",
+                detail: "Pick from six tactile studio finishes — Atelier Obsidian (new default), Cobalt, Spruce, Archival Vellum, Linen Press, and Limestone Studio — with verified WCAG AA contrast across all 24 themes.",
+            },
+            ReleaseHighlight {
+                title: "Signed companion CLI updates & 8 GB GPU lease",
+                detail: "In-app updates now verify and swap draftr-cli.exe alongside Draftr.exe, while MCP and GUI share a single local AI GPU lease and preserve future settings fields across versions.",
+            },
+            ReleaseHighlight {
+                title: "Hardened Settings, Integrations & live MCP test",
+                detail: "Verified SHA-256 model downloads, all 4 sound packs, split Deep Links and Call Auto-Detect cards, Vibe Coding folder picker, and a live 4-second MCP stdio handshake check.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.17.1",
         date: "December 2026",
         summary: "Illuminated Spotlight walkthrough callout cards with matching focus rings, 2-pane Scratchpad & Unified Tasks, paginated History, and private Ask Screen",
@@ -618,13 +637,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.18.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsShaderJewels,
+            cta_label: "Open Appearance",
+            target: HighlightTarget::SettingsAppearance,
+        },
+        ("1.18.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsInPageDrillDowns,
+            cta_label: "Open Voice & AI",
+            target: HighlightTarget::SettingsVoiceAi,
+        },
+        ("1.18.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+            cta_label: "Open Settings",
+            target: HighlightTarget::SettingsGeneral,
+        },
         ("1.17.1" | "1.17.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::ScratchpadSplitAndVoice,
             cta_label: "Open Scratchpad",
