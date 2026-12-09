@@ -170,84 +170,47 @@ pub(crate) fn is_speakable_voice_name(voice_id: &str) -> bool {
         && voice_id.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
+const BCP47_ACCENTS: &[(&str, &str)] = &[
+    ("en-gb", "British"),
+    ("en-au", "Australian"),
+    ("en-in", "Indian"),
+    ("en-ie", "Irish"),
+    ("en-nz", "New Zealand"),
+    ("en-za", "South African"),
+    ("pt-br", "Brazilian Portuguese"),
+    ("vi", "Vietnamese"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Mandarin"),
+    ("cmn", "Mandarin"),
+    ("hi", "Hindi"),
+    ("ru", "Russian"),
+    ("ar", "Arabic"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("tr", "Turkish"),
+    ("th", "Thai"),
+    ("id", "Indonesian"),
+];
+
+fn matches_bcp47_prefix(norm: &str, prefix: &str) -> bool {
+    norm == prefix
+        || (norm.starts_with(prefix) && norm.as_bytes().get(prefix.len()) == Some(&b'-'))
+}
+
 fn bcp47_accent_label(tag_or_id: &str) -> Option<&'static str> {
     let norm = tag_or_id.trim().to_ascii_lowercase().replace('_', "-");
-    if norm.is_empty() || norm == "en-us" || norm.starts_with("en-us-") {
+    if norm.is_empty() || matches_bcp47_prefix(&norm, "en-us") {
         return None;
     }
-    if norm == "en-gb" || norm.starts_with("en-gb-") {
-        return Some("British");
-    }
-    if norm == "en-au" || norm.starts_with("en-au-") {
-        return Some("Australian");
-    }
-    if norm == "en-in" || norm.starts_with("en-in-") {
-        return Some("Indian");
-    }
-    if norm == "en-ie" || norm.starts_with("en-ie-") {
-        return Some("Irish");
-    }
-    if norm == "en-nz" || norm.starts_with("en-nz-") {
-        return Some("New Zealand");
-    }
-    if norm == "en-za" || norm.starts_with("en-za-") {
-        return Some("South African");
-    }
-    if norm == "pt-br" || norm.starts_with("pt-br-") {
-        return Some("Brazilian Portuguese");
-    }
-    if norm == "vi" || norm.starts_with("vi-") {
-        return Some("Vietnamese");
-    }
-    if norm == "fr" || norm.starts_with("fr-") {
-        return Some("French");
-    }
-    if norm == "de" || norm.starts_with("de-") {
-        return Some("German");
-    }
-    if norm == "es" || norm.starts_with("es-") {
-        return Some("Spanish");
-    }
-    if norm == "it" || norm.starts_with("it-") {
-        return Some("Italian");
-    }
-    if norm == "pt" || norm.starts_with("pt-") {
-        return Some("Portuguese");
-    }
-    if norm == "ja" || norm.starts_with("ja-") {
-        return Some("Japanese");
-    }
-    if norm == "ko" || norm.starts_with("ko-") {
-        return Some("Korean");
-    }
-    if norm == "zh" || norm.starts_with("zh-") || norm == "cmn" || norm.starts_with("cmn-") {
-        return Some("Mandarin");
-    }
-    if norm == "hi" || norm.starts_with("hi-") {
-        return Some("Hindi");
-    }
-    if norm == "ru" || norm.starts_with("ru-") {
-        return Some("Russian");
-    }
-    if norm == "ar" || norm.starts_with("ar-") {
-        return Some("Arabic");
-    }
-    if norm == "nl" || norm.starts_with("nl-") {
-        return Some("Dutch");
-    }
-    if norm == "pl" || norm.starts_with("pl-") {
-        return Some("Polish");
-    }
-    if norm == "tr" || norm.starts_with("tr-") {
-        return Some("Turkish");
-    }
-    if norm == "th" || norm.starts_with("th-") {
-        return Some("Thai");
-    }
-    if norm == "id" || norm.starts_with("id-") {
-        return Some("Indonesian");
-    }
-    None
+    BCP47_ACCENTS
+        .iter()
+        .find_map(|&(prefix, label)| matches_bcp47_prefix(&norm, prefix).then_some(label))
 }
 
 pub fn infer_voice_accent_hint(voice_id: &str, saved_hint: &str) -> Option<String> {
@@ -786,8 +749,6 @@ enum FinishSignal {
 struct TurnSpec {
     api_key: String,
     model: String,
-    #[allow(dead_code)]
-    voice: String,
     voice_hint: String,
     screenshot: CapturedScreen,
     tap: LiveTap,
@@ -934,7 +895,6 @@ impl LiveManager {
         let spec = Box::new(TurnSpec {
             api_key: req.api_key.clone(),
             model: model.clone(),
-            voice: voice.clone(),
             voice_hint: voice_hint.clone(),
             screenshot: req.screenshot,
             tap: req.tap,
@@ -1244,7 +1204,6 @@ fn run_single_turn(
     let TurnSpec {
         api_key: _,
         model,
-        voice: _,
         voice_hint: _,
         screenshot,
         tap,
@@ -1361,33 +1320,41 @@ fn run_single_turn(
     let mut playback_note: Option<String> = None;
     let reply_deadline = Instant::now() + TURN_REPLY_TIMEOUT;
 
+    let finalize_reply = |res: LiveTurnResult,
+                          keep_socket: bool,
+                          player: StreamingPcmPlayer|
+     -> (bool, LiveTurnResult) {
+        let _ = result_tx.send(res.clone());
+        player.wait_until_drained();
+        set_speaking(false);
+        (on_repaint)();
+        (keep_socket, res)
+    };
+    let build_ok = |question: &str,
+                    answer: &str,
+                    note: Option<String>|
+     -> LiveTurnResult {
+        LiveTurnResult::Ok {
+            question: question.trim().to_owned(),
+            answer: answer.trim().to_owned(),
+            model_label: format!("Gemini Live ({model})"),
+            tts_note: note,
+        }
+    };
+
     while Instant::now() < reply_deadline {
         if cancel_flag.load(Ordering::Acquire) {
-            let _ = result_tx.send(LiveTurnResult::Canceled);
-            player.wait_until_drained();
-            set_speaking(false);
-            (on_repaint)();
-            return (false, LiveTurnResult::Canceled);
+            return finalize_reply(LiveTurnResult::Canceled, false, player);
         }
         if stop_flag.load(Ordering::Acquire) {
             let res = if audio_started || !answer.trim().is_empty() {
-                LiveTurnResult::Ok {
-                    question: question.trim().to_owned(),
-                    answer: answer.trim().to_owned(),
-                    model_label: format!("Gemini Live ({model})"),
-                    tts_note: playback_note.take(),
-                }
+                build_ok(&question, &answer, playback_note.take())
             } else {
                 LiveTurnResult::Canceled
             };
-            let _ = result_tx.send(res.clone());
-            player.wait_until_drained();
-            set_speaking(false);
-            (on_repaint)();
-            return (false, res);
+            return finalize_reply(res, false, player);
         }
-        let read_res = ws_read_events(ws);
-        match read_res {
+        match ws_read_events(ws) {
             Ok(Some((closed, evs))) => {
                 for ev in evs {
                     match ev {
@@ -1426,131 +1393,91 @@ fn run_single_turn(
                             }
                         }
                         LiveServerEvent::TurnComplete => {
-                            let clean_q = question.trim().to_owned();
-                            let clean_a = answer.trim().to_owned();
-                            if !audio_started && clean_a.is_empty() && playback_note.is_none() {
-                                let res = LiveTurnResult::FallbackError(
-                                    "Gemini Live returned an empty reply.".into(),
+                            if !audio_started && answer.trim().is_empty() && playback_note.is_none()
+                            {
+                                return finalize_reply(
+                                    LiveTurnResult::FallbackError(
+                                        "Gemini Live returned an empty reply.".into(),
+                                    ),
+                                    false,
+                                    player,
                                 );
-                                let _ = result_tx.send(res.clone());
-                                player.wait_until_drained();
-                                set_speaking(false);
-                                (on_repaint)();
-                                return (false, res);
                             }
-                            let res = LiveTurnResult::Ok {
-                                question: clean_q,
-                                answer: clean_a,
-                                model_label: format!("Gemini Live ({model})"),
-                                tts_note: playback_note.take(),
-                            };
-                            let _ = result_tx.send(res.clone());
-                            player.wait_until_drained();
-                            set_speaking(false);
-                            (on_repaint)();
-                            return (!closed, res);
+                            let res = build_ok(&question, &answer, playback_note.take());
+                            return finalize_reply(res, !closed, player);
                         }
                         LiveServerEvent::Error(err) => {
                             let res = if audio_started || !answer.trim().is_empty() {
-                                LiveTurnResult::Ok {
-                                    question: question.trim().to_owned(),
-                                    answer: answer.trim().to_owned(),
-                                    model_label: format!("Gemini Live ({model})"),
-                                    tts_note: playback_note.take().or(Some(err)),
-                                }
+                                build_ok(&question, &answer, playback_note.take().or(Some(err)))
                             } else {
                                 LiveTurnResult::FallbackError(err)
                             };
-                            let _ = result_tx.send(res.clone());
-                            player.wait_until_drained();
-                            set_speaking(false);
-                            (on_repaint)();
-                            return (false, res);
+                            return finalize_reply(res, false, player);
                         }
                         LiveServerEvent::GoAway => {
                             let res = if audio_started || !answer.trim().is_empty() {
-                                LiveTurnResult::Ok {
-                                    question: question.trim().to_owned(),
-                                    answer: answer.trim().to_owned(),
-                                    model_label: format!("Gemini Live ({model})"),
-                                    tts_note: playback_note
+                                build_ok(
+                                    &question,
+                                    &answer,
+                                    playback_note
                                         .take()
                                         .or_else(|| Some("Live reply ended early.".into())),
-                                }
+                                )
                             } else {
                                 LiveTurnResult::FallbackError(
                                     "Gemini Live requested reconnect.".into(),
                                 )
                             };
-                            let _ = result_tx.send(res.clone());
-                            player.wait_until_drained();
-                            set_speaking(false);
-                            (on_repaint)();
-                            return (false, res);
+                            return finalize_reply(res, false, player);
                         }
                         LiveServerEvent::SetupComplete => {}
                     }
                 }
                 if closed {
                     let res = if audio_started || !answer.trim().is_empty() {
-                        LiveTurnResult::Ok {
-                            question: question.trim().to_owned(),
-                            answer: answer.trim().to_owned(),
-                            model_label: format!("Gemini Live ({model})"),
-                            tts_note: playback_note
+                        build_ok(
+                            &question,
+                            &answer,
+                            playback_note
                                 .take()
                                 .or_else(|| Some("Live reply ended early.".into())),
-                        }
+                        )
                     } else {
                         LiveTurnResult::FallbackError("Gemini Live closed unexpectedly.".into())
                     };
-                    let _ = result_tx.send(res.clone());
-                    player.wait_until_drained();
-                    set_speaking(false);
-                    (on_repaint)();
-                    return (false, res);
+                    return finalize_reply(res, false, player);
                 }
             }
             Ok(None) => continue,
             Err(err) => {
                 let res = if audio_started || !answer.trim().is_empty() {
-                    LiveTurnResult::Ok {
-                        question: question.trim().to_owned(),
-                        answer: answer.trim().to_owned(),
-                        model_label: format!("Gemini Live ({model})"),
-                        tts_note: playback_note
+                    build_ok(
+                        &question,
+                        &answer,
+                        playback_note
                             .take()
                             .or_else(|| Some("Live reply ended early.".into())),
-                    }
+                    )
                 } else {
                     LiveTurnResult::FallbackError(err)
                 };
-                let _ = result_tx.send(res.clone());
-                player.wait_until_drained();
-                set_speaking(false);
-                (on_repaint)();
-                return (false, res);
+                return finalize_reply(res, false, player);
             }
         }
     }
 
     let res = if audio_started || !answer.trim().is_empty() {
-        LiveTurnResult::Ok {
-            question: question.trim().to_owned(),
-            answer: answer.trim().to_owned(),
-            model_label: format!("Gemini Live ({model})"),
-            tts_note: playback_note
+        build_ok(
+            &question,
+            &answer,
+            playback_note
                 .take()
                 .or_else(|| Some("Live reply timed out before finishing.".into())),
-        }
+        )
     } else {
         LiveTurnResult::FallbackError("Gemini Live timed out waiting for a reply.".into())
     };
-    let _ = result_tx.send(res.clone());
-    player.wait_until_drained();
-    set_speaking(false);
-    (on_repaint)();
-    (false, res)
+    finalize_reply(res, false, player)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1992,8 +1919,6 @@ mod tests {
         let screen = CapturedScreen {
             image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
             mime_type: "image/jpeg",
-            width: 640,
-            height: 360,
             scope_label: "Active window".into(),
         };
         let tail_samples = vec![0.25_f32; 400];
@@ -2331,8 +2256,6 @@ mod tests {
         let screen = CapturedScreen {
             image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
             mime_type: "image/jpeg",
-            width: 640,
-            height: 360,
             scope_label: "Active window".into(),
         };
 
@@ -2457,8 +2380,6 @@ mod tests {
         let screen = CapturedScreen {
             image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
             mime_type: "image/jpeg",
-            width: 640,
-            height: 360,
             scope_label: "Active window".into(),
         };
         let tail = vec![0.25_f32; 400];
@@ -2586,8 +2507,6 @@ mod tests {
         let screen = CapturedScreen {
             image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
             mime_type: "image/jpeg",
-            width: 640,
-            height: 360,
             scope_label: "Active window".into(),
         };
         let tail = vec![0.25_f32; 400];

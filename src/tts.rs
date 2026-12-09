@@ -353,8 +353,8 @@ pub(crate) fn probe_zonos_server_cancelable(
             };
         }
     };
-    let (voice_id, voice_label) = match select_zonos_speaker(&speakers, "") {
-        Some(sp) => (Some(sp.id.clone()), Some(sp.label.clone())),
+    let (voice_id, voice_label) = match resolve_zonos_speaker(&speakers, "") {
+        Some(sel) => (Some(sel.speaker.id.clone()), Some(sel.speaker.label.clone())),
         None => (None, None),
     };
     let detail = match voice_label.as_deref() {
@@ -498,13 +498,6 @@ pub(crate) fn resolve_zonos_speaker<'a>(
         speaker: fallback,
         fell_back: !req_trim.is_empty(),
     })
-}
-
-pub(crate) fn select_zonos_speaker<'a>(
-    speakers: &'a [ZonosSpeakerInfo],
-    requested: &str,
-) -> Option<&'a ZonosSpeakerInfo> {
-    resolve_zonos_speaker(speakers, requested).map(|sel| sel.speaker)
 }
 
 fn align_frame_bytes(bytes: &[u8], frame_bytes: usize, carry: &mut Vec<u8>) -> Vec<u8> {
@@ -1449,16 +1442,43 @@ pub(crate) fn resample_pcm_i16_to_f32(
     resample_mono_f32_to_interleaved(&mono, src_rate, dst_rate, dst_channels)
 }
 
-/// Decode mono little-endian 16-bit PCM (`src_rate`), linearly resample to `dst_rate`, and
-/// interleave across `dst_channels` in `[-1.0, 1.0]`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn resample_pcm_i16_mono_to_f32(
-    pcm_le_bytes: &[u8],
-    src_rate: u32,
-    dst_rate: u32,
-    dst_channels: usize,
-) -> Vec<f32> {
-    resample_pcm_i16_to_f32(pcm_le_bytes, src_rate, 1, dst_rate, dst_channels)
+fn build_typed_output_stream<T: cpal::SizedSample + Send + 'static>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    queue_cb: Arc<Mutex<VecDeque<f32>>>,
+    stop_cb: Arc<AtomicBool>,
+    silence: T,
+    convert: impl Fn(f32) -> T + Send + 'static,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    use cpal::traits::DeviceTrait;
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], _| {
+            if stop_cb.load(Ordering::Acquire) {
+                if let Ok(mut q) = queue_cb.lock() {
+                    q.clear();
+                }
+                data.fill(silence);
+                return;
+            }
+            let mut filled = 0;
+            if let Ok(mut q) = queue_cb.lock() {
+                for dst in data.iter_mut() {
+                    if let Some(v) = q.pop_front() {
+                        *dst = convert(v);
+                        filled += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if filled < data.len() {
+                data[filled..].fill(silence);
+            }
+        },
+        |_| {},
+        None,
+    )
 }
 
 /// Live streaming PCM output player built over `cpal`.
@@ -1507,117 +1527,32 @@ impl StreamingPcmPlayer {
         let queue_cb = self.queue.clone();
         let stop_cb = self.stop_flag.clone();
         let stream = match fmt {
-            cpal::SampleFormat::F32 => device.build_output_stream(
+            cpal::SampleFormat::F32 => {
+                build_typed_output_stream(&device, &config, queue_cb, stop_cb, 0.0f32, |v| v)
+            }
+            cpal::SampleFormat::I16 => build_typed_output_stream(
+                &device,
                 &config,
-                move |data: &mut [f32], _| {
-                    if stop_cb.load(Ordering::Acquire) {
-                        if let Ok(mut q) = queue_cb.lock() {
-                            q.clear();
-                        }
-                        data.fill(0.0);
-                        return;
-                    }
-                    let mut filled = 0;
-                    if let Ok(mut q) = queue_cb.lock() {
-                        for dst in data.iter_mut() {
-                            if let Some(v) = q.pop_front() {
-                                *dst = v;
-                                filled += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if filled < data.len() {
-                        data[filled..].fill(0.0);
-                    }
-                },
-                |_| {},
-                None,
+                queue_cb,
+                stop_cb,
+                0i16,
+                |v| (v * 32767.0) as i16,
             ),
-            cpal::SampleFormat::I16 => device.build_output_stream(
+            cpal::SampleFormat::I32 => build_typed_output_stream(
+                &device,
                 &config,
-                move |data: &mut [i16], _| {
-                    if stop_cb.load(Ordering::Acquire) {
-                        if let Ok(mut q) = queue_cb.lock() {
-                            q.clear();
-                        }
-                        data.fill(0);
-                        return;
-                    }
-                    let mut filled = 0;
-                    if let Ok(mut q) = queue_cb.lock() {
-                        for dst in data.iter_mut() {
-                            if let Some(v) = q.pop_front() {
-                                *dst = (v * 32767.0) as i16;
-                                filled += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if filled < data.len() {
-                        data[filled..].fill(0);
-                    }
-                },
-                |_| {},
-                None,
+                queue_cb,
+                stop_cb,
+                0i32,
+                |v| (v * i32::MAX as f32) as i32,
             ),
-            cpal::SampleFormat::I32 => device.build_output_stream(
+            cpal::SampleFormat::U16 => build_typed_output_stream(
+                &device,
                 &config,
-                move |data: &mut [i32], _| {
-                    if stop_cb.load(Ordering::Acquire) {
-                        if let Ok(mut q) = queue_cb.lock() {
-                            q.clear();
-                        }
-                        data.fill(0);
-                        return;
-                    }
-                    let mut filled = 0;
-                    if let Ok(mut q) = queue_cb.lock() {
-                        for dst in data.iter_mut() {
-                            if let Some(v) = q.pop_front() {
-                                *dst = (v * i32::MAX as f32) as i32;
-                                filled += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if filled < data.len() {
-                        data[filled..].fill(0);
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            cpal::SampleFormat::U16 => device.build_output_stream(
-                &config,
-                move |data: &mut [u16], _| {
-                    if stop_cb.load(Ordering::Acquire) {
-                        if let Ok(mut q) = queue_cb.lock() {
-                            q.clear();
-                        }
-                        data.fill(u16::MAX / 2);
-                        return;
-                    }
-                    let mut filled = 0;
-                    if let Ok(mut q) = queue_cb.lock() {
-                        for dst in data.iter_mut() {
-                            if let Some(v) = q.pop_front() {
-                                *dst = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * u16::MAX as f32) as u16;
-                                filled += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if filled < data.len() {
-                        data[filled..].fill(u16::MAX / 2);
-                    }
-                },
-                |_| {},
-                None,
+                queue_cb,
+                stop_cb,
+                u16::MAX / 2,
+                |v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * u16::MAX as f32) as u16,
             ),
             _ => return Err("unsupported speaker format".into()),
         }
@@ -1720,19 +1655,6 @@ impl StreamingPcmPlayer {
         }
         self.stream.take();
     }
-}
-
-#[cfg(test)]
-pub(crate) fn align_pcm_bytes(bytes: &[u8], carry: &mut Option<u8>) -> Vec<u8> {
-    let mut combined = Vec::with_capacity(bytes.len() + usize::from(carry.is_some()));
-    if let Some(prev) = carry.take() {
-        combined.push(prev);
-    }
-    combined.extend_from_slice(bytes);
-    if combined.len() % 2 == 1 {
-        *carry = combined.pop();
-    }
-    combined
 }
 
 /// Handle for pushing text deltas or finished sentences into an active TTS worker.
@@ -1980,7 +1902,6 @@ impl TtsSpeaker {
                     &speaking,
                     &active_gen,
                     my_gen,
-                    &on_done_worker,
                 );
                 if active_gen.load(Ordering::Acquire) == my_gen {
                     speaking.store(false, Ordering::Release);
@@ -2025,34 +1946,46 @@ impl TtsSpeaker {
         handle.finish();
     }
 
-    /// Preview an installed Windows SAPI voice offline.
-    pub fn preview_windows_voice(
+    fn spawn_preview_worker(
         &self,
-        voice_id: String,
-        voice_name: String,
+        key: String,
+        initial_loading: bool,
         on_update: impl Fn() + Send + Sync + 'static,
+        work: impl FnOnce(
+                Arc<AtomicBool>,
+                Arc<dyn Fn() + Send + Sync>,
+                Arc<Mutex<PreviewAudioCache>>,
+            ) -> Result<(), String>
+            + Send
+            + 'static,
     ) {
-        if !self.enabled {
-            return;
-        }
-        let key = format!("win:{voice_id}");
-        let (my_gen, stop_flag) = self.begin_generation(Some(key), false);
+        let (my_gen, stop_flag) = self.begin_generation(Some(key), initial_loading);
         self.speaking.store(true, Ordering::Release);
         let active_gen = self.active_gen.clone();
         let speaking = self.speaking.clone();
         let preview_status = self.preview_status.clone();
+        let preview_cache = self.preview_cache.clone();
         let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
         on_update();
         let on_update_worker = on_update.clone();
-        let sample = if voice_name.trim().is_empty() || voice_id.trim().is_empty() {
-            "Hi, this is how I'll read your Screen Assistant answers.".to_owned()
-        } else {
-            format!("Hi, I'm {voice_name}. This is how I'll read your Screen Assistant answers.")
-        };
+
         if std::thread::Builder::new()
             .name("tts-preview".into())
             .spawn(move || {
-                let res = speak_windows_sapi(&sample, &voice_id, &stop_flag);
+                let clear_loading: Arc<dyn Fn() + Send + Sync> = {
+                    let active_gen = active_gen.clone();
+                    let preview_status = preview_status.clone();
+                    let on_update_worker = on_update_worker.clone();
+                    Arc::new(move || {
+                        if active_gen.load(Ordering::Acquire) == my_gen {
+                            if let Ok(mut pv) = preview_status.lock() {
+                                pv.loading = false;
+                            }
+                        }
+                        on_update_worker();
+                    })
+                };
+                let res = work(stop_flag.clone(), clear_loading, preview_cache);
                 if active_gen.load(Ordering::Acquire) == my_gen {
                     speaking.store(false, Ordering::Release);
                     if let Ok(mut pv) = preview_status.lock() {
@@ -2079,6 +2012,27 @@ impl TtsSpeaker {
             }
             on_update();
         }
+    }
+
+    /// Preview an installed Windows SAPI voice offline.
+    pub fn preview_windows_voice(
+        &self,
+        voice_id: String,
+        voice_name: String,
+        on_update: impl Fn() + Send + Sync + 'static,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let key = format!("win:{voice_id}");
+        let sample = if voice_name.trim().is_empty() || voice_id.trim().is_empty() {
+            "Hi, this is how I'll read your Screen Assistant answers.".to_owned()
+        } else {
+            format!("Hi, I'm {voice_name}. This is how I'll read your Screen Assistant answers.")
+        };
+        self.spawn_preview_worker(key, false, on_update, move |stop_flag, _, _| {
+            speak_windows_sapi(&sample, &voice_id, &stop_flag)
+        });
     }
 
     /// Preview an ElevenLabs voice using a 0-credit `preview_url` clip when available,
@@ -2104,135 +2058,90 @@ impl TtsSpeaker {
             on_update();
             return;
         }
-        let (my_gen, stop_flag) = self.begin_generation(Some(key.clone()), true);
-        self.speaking.store(true, Ordering::Release);
-        let active_gen = self.active_gen.clone();
-        let speaking = self.speaking.clone();
-        let preview_status = self.preview_status.clone();
-        let preview_cache = self.preview_cache.clone();
-        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
-        on_update();
-        let on_update_worker = on_update.clone();
+        let cache_key = key.clone();
+        self.spawn_preview_worker(key, true, on_update, move |stop_flag, clear_loading, preview_cache| {
+            if let Some(cached) = preview_cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
+                clear_loading();
+                let mut player = StreamingPcmPlayer::new(stop_flag, true);
+                player.push_pcm_24k(&cached)?;
+                player.wait_until_drained();
+                return Ok(());
+            }
 
-        if std::thread::Builder::new()
-            .name("tts-preview".into())
-            .spawn(move || {
-                let clear_loading = || {
-                    if active_gen.load(Ordering::Acquire) == my_gen {
-                        if let Ok(mut pv) = preview_status.lock() {
-                            pv.loading = false;
+            let mut sample_err: Option<String> = None;
+            if let Some(url) = preview_url
+                .as_deref()
+                .filter(|u| is_allowed_elevenlabs_preview_url(u))
+            {
+                match fetch_and_decode_elevenlabs_preview(url, &stop_flag) {
+                    Ok(pcm) => {
+                        if !stop_flag.load(Ordering::Acquire) {
+                            if let Ok(mut c) = preview_cache.lock() {
+                                c.insert(cache_key.clone(), pcm.clone());
+                            }
+                            clear_loading();
+                            let mut player = StreamingPcmPlayer::new(stop_flag, true);
+                            player.push_pcm_24k(&pcm)?;
+                            player.wait_until_drained();
                         }
-                    }
-                    on_update_worker();
-                };
-
-                let res: Result<(), String> = (|| {
-                    if let Some(cached) = preview_cache.lock().ok().and_then(|mut c| c.get(&key)) {
-                        clear_loading();
-                        let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
-                        player.push_pcm_24k(&cached)?;
-                        player.wait_until_drained();
                         return Ok(());
                     }
-
-                    let mut sample_err: Option<String> = None;
-                    if let Some(url) = preview_url.as_deref().filter(|u| is_allowed_elevenlabs_preview_url(u)) {
-                        match fetch_and_decode_elevenlabs_preview(url, &stop_flag) {
-                            Ok(pcm) => {
-                                if !stop_flag.load(Ordering::Acquire) {
-                                    if let Ok(mut c) = preview_cache.lock() {
-                                        c.insert(key.clone(), pcm.clone());
-                                    }
-                                    clear_loading();
-                                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
-                                    player.push_pcm_24k(&pcm)?;
-                                    player.wait_until_drained();
-                                }
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                if stop_flag.load(Ordering::Acquire) {
-                                    return Ok(());
-                                }
-                                sample_err = Some(e);
-                            }
+                    Err(e) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            return Ok(());
                         }
+                        sample_err = Some(e);
                     }
-
-                    let Some(api_key) = elevenlabs_key() else {
-                        return Err(sample_err.unwrap_or_else(|| {
-                            format!("Set {ELEVENLABS_ENV_VAR} to preview ElevenLabs voices.")
-                        }));
-                    };
-
-                    let display = if voice_name.trim().is_empty() {
-                        DEFAULT_ELEVENLABS_VOICE_NAME
-                    } else {
-                        voice_name.trim()
-                    };
-                    let phrase = format!(
-                        "Hi, I'm {display}. This is how I'll read your Screen Assistant answers."
-                    );
-                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
-                    let mut captured = Vec::new();
-                    let mut first_audio = false;
-                    let stream_res = stream_elevenlabs_into_player_with_capture(
-                        &api_key,
-                        &resolved_id,
-                        &phrase,
-                        &mut player,
-                        &stop_flag,
-                        Some(&mut captured),
-                        || {
-                            if !first_audio {
-                                first_audio = true;
-                                clear_loading();
-                            }
-                        },
-                    );
-                    match stream_res {
-                        Ok(()) => {
-                            if !stop_flag.load(Ordering::Acquire) && !captured.is_empty() {
-                                if let Ok(mut c) = preview_cache.lock() {
-                                    c.insert(key.clone(), captured);
-                                }
-                            }
-                            player.wait_until_drained();
-                            Ok(())
-                        }
-                        Err((err, _)) => {
-                            player.wait_until_drained();
-                            Err(err)
-                        }
-                    }
-                })();
-
-                if active_gen.load(Ordering::Acquire) == my_gen {
-                    speaking.store(false, Ordering::Release);
-                    if let Ok(mut pv) = preview_status.lock() {
-                        pv.active_key = None;
-                        pv.loading = false;
-                        if let Err(err) = res {
-                            if !stop_flag.load(Ordering::Acquire) {
-                                pv.error = Some(err);
-                            }
-                        }
-                    }
-                }
-                on_update_worker();
-            })
-            .is_err()
-        {
-            if self.active_gen.load(Ordering::Acquire) == my_gen {
-                self.speaking.store(false, Ordering::Release);
-                if let Ok(mut pv) = self.preview_status.lock() {
-                    pv.active_key = None;
-                    pv.loading = false;
-                    pv.error = Some("Could not start voice preview thread.".into());
                 }
             }
-            on_update();
-        }
+
+            let Some(api_key) = elevenlabs_key() else {
+                return Err(sample_err.unwrap_or_else(|| {
+                    format!("Set {ELEVENLABS_ENV_VAR} to preview ElevenLabs voices.")
+                }));
+            };
+
+            let display = if voice_name.trim().is_empty() {
+                DEFAULT_ELEVENLABS_VOICE_NAME
+            } else {
+                voice_name.trim()
+            };
+            let phrase = format!(
+                "Hi, I'm {display}. This is how I'll read your Screen Assistant answers."
+            );
+            let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+            let mut captured = Vec::new();
+            let mut first_audio = false;
+            let stream_res = stream_elevenlabs_into_player_with_capture(
+                &api_key,
+                &resolved_id,
+                &phrase,
+                &mut player,
+                &stop_flag,
+                Some(&mut captured),
+                || {
+                    if !first_audio {
+                        first_audio = true;
+                        clear_loading();
+                    }
+                },
+            );
+            match stream_res {
+                Ok(()) => {
+                    if !stop_flag.load(Ordering::Acquire) && !captured.is_empty() {
+                        if let Ok(mut c) = preview_cache.lock() {
+                            c.insert(cache_key, captured);
+                        }
+                    }
+                    player.wait_until_drained();
+                    Ok(())
+                }
+                Err((err, _)) => {
+                    player.wait_until_drained();
+                    Err(err)
+                }
+            }
+        });
     }
 
     /// Preview a Gemini Live voice using a short `clientContent` turn and session RAM cache.
@@ -2250,96 +2159,47 @@ impl TtsSpeaker {
         let resolved_model = crate::gemini_live::effective_live_model(&model).to_owned();
         let key = format!("live:{resolved_voice}");
         let cache_key = format!("live:{resolved_model}:{resolved_voice}");
-        let (my_gen, stop_flag) = self.begin_generation(Some(key), true);
-        self.speaking.store(true, Ordering::Release);
-        let active_gen = self.active_gen.clone();
-        let speaking = self.speaking.clone();
-        let preview_status = self.preview_status.clone();
-        let preview_cache = self.preview_cache.clone();
-        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
-        on_update();
-        let on_update_worker = on_update.clone();
+        self.spawn_preview_worker(key, true, on_update, move |stop_flag, clear_loading, preview_cache| {
+            if let Some(cached) = preview_cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
+                clear_loading();
+                let mut player = StreamingPcmPlayer::new(stop_flag, true);
+                player.push_pcm_24k(&cached)?;
+                player.wait_until_drained();
+                return Ok(());
+            }
 
-        if std::thread::Builder::new()
-            .name("tts-preview".into())
-            .spawn(move || {
-                let clear_loading = || {
-                    if active_gen.load(Ordering::Acquire) == my_gen {
-                        if let Ok(mut pv) = preview_status.lock() {
-                            pv.loading = false;
-                        }
-                    }
-                    on_update_worker();
-                };
-
-                let res: Result<(), String> = (|| {
-                    if let Some(cached) = preview_cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
+            let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+            let mut first_audio = false;
+            let pcm = crate::gemini_live::preview_voice_stream(
+                crate::gemini_live::GEMINI_LIVE_WS_URL,
+                &api_key,
+                &resolved_model,
+                &resolved_voice,
+                &stop_flag,
+                |chunk| {
+                    if !first_audio {
+                        first_audio = true;
                         clear_loading();
-                        let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
-                        player.push_pcm_24k(&cached)?;
-                        player.wait_until_drained();
-                        return Ok(());
                     }
-
-                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
-                    let mut first_audio = false;
-                    let pcm = crate::gemini_live::preview_voice_stream(
-                        crate::gemini_live::GEMINI_LIVE_WS_URL,
-                        &api_key,
-                        &resolved_model,
-                        &resolved_voice,
-                        &stop_flag,
-                        |chunk| {
-                            if !first_audio {
-                                first_audio = true;
-                                clear_loading();
-                            }
-                            player.push_pcm_24k(chunk)
-                        },
-                    );
-                    match pcm {
-                        Ok(full_pcm) => {
-                            if !stop_flag.load(Ordering::Acquire) && !full_pcm.is_empty() {
-                                if let Ok(mut c) = preview_cache.lock() {
-                                    c.insert(cache_key.clone(), full_pcm);
-                                }
-                            }
-                            player.wait_until_drained();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            player.wait_until_drained();
-                            Err(err)
+                    player.push_pcm_24k(chunk)
+                },
+            );
+            match pcm {
+                Ok(full_pcm) => {
+                    if !stop_flag.load(Ordering::Acquire) && !full_pcm.is_empty() {
+                        if let Ok(mut c) = preview_cache.lock() {
+                            c.insert(cache_key, full_pcm);
                         }
                     }
-                })();
-
-                if active_gen.load(Ordering::Acquire) == my_gen {
-                    speaking.store(false, Ordering::Release);
-                    if let Ok(mut pv) = preview_status.lock() {
-                        pv.active_key = None;
-                        pv.loading = false;
-                        if let Err(err) = res {
-                            if !stop_flag.load(Ordering::Acquire) {
-                                pv.error = Some(err);
-                            }
-                        }
-                    }
+                    player.wait_until_drained();
+                    Ok(())
                 }
-                on_update_worker();
-            })
-            .is_err()
-        {
-            if self.active_gen.load(Ordering::Acquire) == my_gen {
-                self.speaking.store(false, Ordering::Release);
-                if let Ok(mut pv) = self.preview_status.lock() {
-                    pv.active_key = None;
-                    pv.loading = false;
-                    pv.error = Some("Could not start voice preview thread.".into());
+                Err(err) => {
+                    player.wait_until_drained();
+                    Err(err)
                 }
             }
-            on_update();
-        }
+        });
     }
 
     /// Preview the selected local Zonos voice (auto-managed on-demand or custom loopback URL).
@@ -2355,141 +2215,64 @@ impl TtsSpeaker {
         if !self.enabled {
             return;
         }
-        let key = "zonos:stock".to_owned();
-        let (my_gen, stop_flag) = self.begin_generation(Some(key), true);
-        self.speaking.store(true, Ordering::Release);
-        let active_gen = self.active_gen.clone();
-        let speaking = self.speaking.clone();
-        let preview_status = self.preview_status.clone();
-        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
-        on_update();
-        let on_update_worker = on_update.clone();
-
-        if std::thread::Builder::new()
-            .name("tts-preview".into())
-            .spawn(move || {
-                let clear_loading = || {
-                    if active_gen.load(Ordering::Acquire) == my_gen {
-                        if let Ok(mut pv) = preview_status.lock() {
-                            pv.loading = false;
-                        }
+        self.spawn_preview_worker(
+            "zonos:stock".to_owned(),
+            true,
+            on_update,
+            move |stop_flag, clear_loading, _| {
+                let managed = zonos_url.trim().is_empty();
+                let (_managed_ep, url, token, sp) = if managed {
+                    let ep = crate::zonos::supervisor()
+                        .ensure_ready(idle_unload_secs, Some(&stop_flag))?;
+                    let sp = resolve_zonos_speaker_for_tts(&ep, &zonos_voice, &stop_flag);
+                    let u = ep.base_url.clone();
+                    let t = ep.access_token.clone();
+                    (Some(ep), u, Some(t), sp)
+                } else {
+                    let status =
+                        probe_zonos_server_cancelable(&zonos_url, None, None, Some(&stop_flag));
+                    if !status.reachable {
+                        return Err(status.detail);
                     }
-                    on_update_worker();
+                    let sp = resolve_zonos_speaker_from_status(&status, &zonos_voice);
+                    (None, zonos_url.clone(), None, sp)
                 };
-
-                let res: Result<(), String> = (|| {
-                    let managed = zonos_url.trim().is_empty();
-                    let (_managed_ep, url, token, voice_id, has_ref, has_emb) = if managed {
-                        let ep = crate::zonos::supervisor()
-                            .ensure_ready(idle_unload_secs, Some(&stop_flag))?;
-                        let resolved = ep.resolve_speaker(&zonos_voice);
-                        let (voice_id, has_ref, has_emb) = if resolved.id.is_some() {
-                            (
-                                resolved.id.map(str::to_owned),
-                                resolved.has_reference,
-                                resolved.has_embedding,
-                            )
-                        } else {
-                            let probed = probe_zonos_server_cancelable(
-                                &ep.base_url,
-                                Some(&ep.access_token),
-                                None,
-                                Some(&stop_flag),
-                            );
-                            if let Some(sel) = resolve_zonos_speaker(&probed.speakers, &zonos_voice)
-                            {
-                                (
-                                    Some(sel.speaker.id.clone()),
-                                    sel.speaker.has_reference,
-                                    sel.speaker.has_embedding,
-                                )
-                            } else {
-                                (probed.voice_id, false, true)
-                            }
-                        };
-                        let u = ep.base_url.clone();
-                        let t = ep.access_token.clone();
-                        (Some(ep), u, Some(t), voice_id, has_ref, has_emb)
-                    } else {
-                        let status = probe_zonos_server_cancelable(
-                            &zonos_url,
-                            None,
-                            None,
-                            Some(&stop_flag),
-                        );
-                        if !status.reachable {
-                            return Err(status.detail);
+                let gen_params = zonos_generate_params(
+                    zonos_style,
+                    zonos_speed,
+                    sp.has_reference,
+                    sp.has_embedding,
+                );
+                let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
+                let mut first_audio = false;
+                let phrase =
+                    "Hi, I'm Zonos local. This is how I'll read your Screen Assistant answers.";
+                match stream_zonos_into_player(
+                    &url,
+                    token.as_deref(),
+                    sp.voice_id.as_deref(),
+                    gen_params,
+                    phrase,
+                    &mut player,
+                    &stop_flag,
+                    || {
+                        if !first_audio {
+                            first_audio = true;
+                            clear_loading();
                         }
-                        let (voice_id, has_ref, has_emb) =
-                            if let Some(sel) = resolve_zonos_speaker(&status.speakers, &zonos_voice)
-                            {
-                                (
-                                    Some(sel.speaker.id.clone()),
-                                    sel.speaker.has_reference,
-                                    sel.speaker.has_embedding,
-                                )
-                            } else {
-                                (status.voice_id, false, true)
-                            };
-                        (None, zonos_url.clone(), None, voice_id, has_ref, has_emb)
-                    };
-                    let gen_params =
-                        zonos_generate_params(zonos_style, zonos_speed, has_ref, has_emb);
-                    let mut player = StreamingPcmPlayer::new(stop_flag.clone(), true);
-                    let mut first_audio = false;
-                    let phrase = "Hi, I'm Zonos local. This is how I'll read your Screen Assistant answers.";
-                    match stream_zonos_into_player(
-                        &url,
-                        token.as_deref(),
-                        voice_id.as_deref(),
-                        gen_params,
-                        phrase,
-                        &mut player,
-                        &stop_flag,
-                        || {
-                            if !first_audio {
-                                first_audio = true;
-                                clear_loading();
-                            }
-                        },
-                    ) {
-                        Ok(_) => {
-                            player.wait_until_drained();
-                            Ok(())
-                        }
-                        Err((err, _)) => {
-                            player.wait_until_drained();
-                            Err(err)
-                        }
+                    },
+                ) {
+                    Ok(_) => {
+                        player.wait_until_drained();
+                        Ok(())
                     }
-                })();
-
-                if active_gen.load(Ordering::Acquire) == my_gen {
-                    speaking.store(false, Ordering::Release);
-                    if let Ok(mut pv) = preview_status.lock() {
-                        pv.active_key = None;
-                        pv.loading = false;
-                        if let Err(err) = res {
-                            if !stop_flag.load(Ordering::Acquire) {
-                                pv.error = Some(err);
-                            }
-                        }
+                    Err((err, _)) => {
+                        player.wait_until_drained();
+                        Err(err)
                     }
                 }
-                on_update_worker();
-            })
-            .is_err()
-        {
-            if self.active_gen.load(Ordering::Acquire) == my_gen {
-                self.speaking.store(false, Ordering::Release);
-                if let Ok(mut pv) = self.preview_status.lock() {
-                    pv.active_key = None;
-                    pv.loading = false;
-                    pv.error = Some("Could not start voice preview thread.".into());
-                }
-            }
-            on_update();
-        }
+            },
+        );
     }
 }
 
@@ -2497,6 +2280,67 @@ impl Drop for TtsSpeaker {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+struct ResolvedZonosTtsSpeaker {
+    voice_id: Option<String>,
+    has_reference: bool,
+    has_embedding: bool,
+    fallback_note: Option<String>,
+}
+
+fn resolve_zonos_speaker_from_status(
+    status: &ZonosStatus,
+    requested: &str,
+) -> ResolvedZonosTtsSpeaker {
+    if let Some(sel) = resolve_zonos_speaker(&status.speakers, requested) {
+        let fallback_note = sel.fell_back.then(|| {
+            format!(
+                "Selected Zonos voice was not found — using {}.",
+                sel.speaker.label
+            )
+        });
+        ResolvedZonosTtsSpeaker {
+            voice_id: Some(sel.speaker.id.clone()),
+            has_reference: sel.speaker.has_reference,
+            has_embedding: sel.speaker.has_embedding,
+            fallback_note,
+        }
+    } else {
+        ResolvedZonosTtsSpeaker {
+            voice_id: status.voice_id.clone(),
+            has_reference: false,
+            has_embedding: true,
+            fallback_note: None,
+        }
+    }
+}
+
+fn resolve_zonos_speaker_for_tts(
+    ep: &crate::zonos::ZonosEndpoint,
+    requested: &str,
+    stop_flag: &Arc<AtomicBool>,
+) -> ResolvedZonosTtsSpeaker {
+    let resolved = ep.resolve_speaker(requested);
+    if resolved.id.is_some() {
+        let fallback_note = resolved.fell_back.then(|| {
+            let fb = resolved.label.unwrap_or("default voice");
+            format!("Selected Zonos voice was not found — using {fb}.")
+        });
+        return ResolvedZonosTtsSpeaker {
+            voice_id: resolved.id.map(str::to_owned),
+            has_reference: resolved.has_reference,
+            has_embedding: resolved.has_embedding,
+            fallback_note,
+        };
+    }
+    let probed = probe_zonos_server_cancelable(
+        &ep.base_url,
+        Some(&ep.access_token),
+        None,
+        Some(stop_flag),
+    );
+    resolve_zonos_speaker_from_status(&probed, requested)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2508,7 +2352,6 @@ fn run_tts_stream_worker(
     speaking: &Arc<AtomicBool>,
     active_gen: &Arc<AtomicU64>,
     my_gen: u64,
-    on_state_change: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut marked_speaking = false;
     let mut try_zonos = opts.use_zonos;
@@ -2562,7 +2405,6 @@ fn run_tts_stream_worker(
                 if !marked_speaking && active_gen.load(Ordering::Acquire) == my_gen {
                     speaking.store(true, Ordering::Release);
                     marked_speaking = true;
-                    on_state_change();
                 }
                 if opts.use_zonos {
                     if !try_zonos {
@@ -2577,41 +2419,17 @@ fn run_tts_stream_worker(
                                 Ok(ep) => {
                                     active_zonos_url = ep.base_url.clone();
                                     active_zonos_token = Some(ep.access_token.clone());
-                                    let resolved = ep.resolve_speaker(&opts.zonos_voice);
-                                    if resolved.id.is_some() {
-                                        zonos_voice_id = resolved.id.map(str::to_owned);
-                                        zonos_has_reference = resolved.has_reference;
-                                        zonos_has_embedding = resolved.has_embedding;
-                                        if resolved.fell_back && !stop_flag.load(Ordering::Acquire) {
-                                            let fb = resolved.label.unwrap_or("default voice");
-                                            set_note(format!(
-                                                "Selected Zonos voice was not found — using {fb}."
-                                            ));
-                                        }
-                                    } else {
-                                        let probed = probe_zonos_server_cancelable(
-                                            &active_zonos_url,
-                                            active_zonos_token.as_deref(),
-                                            None,
-                                            Some(stop_flag),
-                                        );
-                                        if let Some(sel) = resolve_zonos_speaker(
-                                            &probed.speakers,
-                                            &opts.zonos_voice,
-                                        ) {
-                                            zonos_voice_id = Some(sel.speaker.id.clone());
-                                            zonos_has_reference = sel.speaker.has_reference;
-                                            zonos_has_embedding = sel.speaker.has_embedding;
-                                            if sel.fell_back && !stop_flag.load(Ordering::Acquire) {
-                                                set_note(format!(
-                                                    "Selected Zonos voice was not found — using {}.",
-                                                    sel.speaker.label
-                                                ));
-                                            }
-                                        } else {
-                                            zonos_voice_id = probed.voice_id;
-                                            zonos_has_reference = false;
-                                            zonos_has_embedding = true;
+                                    let sp = resolve_zonos_speaker_for_tts(
+                                        &ep,
+                                        &opts.zonos_voice,
+                                        stop_flag,
+                                    );
+                                    zonos_voice_id = sp.voice_id;
+                                    zonos_has_reference = sp.has_reference;
+                                    zonos_has_embedding = sp.has_embedding;
+                                    if let Some(note) = sp.fallback_note {
+                                        if !stop_flag.load(Ordering::Acquire) {
+                                            set_note(note);
                                         }
                                     }
                                     managed_zonos_ep = Some(ep);
@@ -2649,22 +2467,15 @@ fn run_tts_stream_worker(
                                 continue;
                             }
                             active_zonos_url = resolved;
-                            if let Some(sel) =
-                                resolve_zonos_speaker(&status.speakers, &opts.zonos_voice)
-                            {
-                                zonos_voice_id = Some(sel.speaker.id.clone());
-                                zonos_has_reference = sel.speaker.has_reference;
-                                zonos_has_embedding = sel.speaker.has_embedding;
-                                if sel.fell_back && !stop_flag.load(Ordering::Acquire) {
-                                    set_note(format!(
-                                        "Selected Zonos voice was not found — using {}.",
-                                        sel.speaker.label
-                                    ));
+                            let sp =
+                                resolve_zonos_speaker_from_status(&status, &opts.zonos_voice);
+                            zonos_voice_id = sp.voice_id;
+                            zonos_has_reference = sp.has_reference;
+                            zonos_has_embedding = sp.has_embedding;
+                            if let Some(note) = sp.fallback_note {
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    set_note(note);
                                 }
-                            } else {
-                                zonos_voice_id = status.voice_id;
-                                zonos_has_reference = false;
-                                zonos_has_embedding = true;
                             }
                         }
                     }
@@ -3256,23 +3067,12 @@ mod tests {
     }
 
     #[test]
-    fn align_pcm_bytes_handles_odd_chunk_boundaries() {
-        let mut carry = None;
-        let a = align_pcm_bytes(&[1, 2, 3], &mut carry);
-        assert_eq!(a, vec![1, 2]);
-        assert_eq!(carry, Some(3));
-        let b = align_pcm_bytes(&[4, 5, 6], &mut carry);
-        assert_eq!(b, vec![3, 4, 5, 6]);
-        assert_eq!(carry, None);
-    }
-
-    #[test]
     fn resample_pcm_i16_mono_to_f32_scales_and_interleaves() {
         let mut bytes = Vec::new();
         for s in [0i16, 16384, -16384, 32767] {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let out = resample_pcm_i16_mono_to_f32(&bytes, 24_000, 48_000, 2);
+        let out = resample_pcm_i16_to_f32(&bytes, 24_000, 1, 48_000, 2);
         assert_eq!(out.len(), 16);
         assert_eq!(out[0], out[1]);
         assert!((out[0] - 0.0).abs() < 1e-4);
@@ -3712,21 +3512,24 @@ mod tests {
         ]}"#;
         let list = parse_zonos_speakers_list(json_body);
         assert_eq!(list.len(), 3);
-        assert_eq!(select_zonos_speaker(&list, "").unwrap().id, "default_af");
+        assert_eq!(resolve_zonos_speaker(&list, "").unwrap().speaker.id, "default_af");
         assert_eq!(
-            select_zonos_speaker(&list, "Savannah_en-American_F_1").unwrap().id,
+            resolve_zonos_speaker(&list, "Savannah_en-American_F_1")
+                .unwrap()
+                .speaker
+                .id,
             "default_sav"
         );
         assert_eq!(
-            select_zonos_speaker(&list, "Savannah").unwrap().id,
+            resolve_zonos_speaker(&list, "Savannah").unwrap().speaker.id,
             "default_sav"
         );
         assert_eq!(
-            select_zonos_speaker(&list, "default_emb").unwrap().id,
+            resolve_zonos_speaker(&list, "default_emb").unwrap().speaker.id,
             "default_emb"
         );
         assert_eq!(
-            select_zonos_speaker(&list, "nonexistent").unwrap().id,
+            resolve_zonos_speaker(&list, "nonexistent").unwrap().speaker.id,
             "default_af"
         );
 

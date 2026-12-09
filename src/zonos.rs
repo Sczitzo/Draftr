@@ -1071,6 +1071,47 @@ fn spawn_and_wait_ready(
     )
 }
 
+struct PendingChildGuard {
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<JobGuard>,
+}
+
+impl PendingChildGuard {
+    fn new(child: Child, #[cfg(windows)] job: Option<JobGuard>) -> Self {
+        Self {
+            child: Some(child),
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("pending child already taken")
+    }
+
+    #[cfg(windows)]
+    fn disarm(mut self) -> (Child, Option<JobGuard>) {
+        let child = self.child.take().expect("pending child already taken");
+        let job = self.job.take();
+        (child, job)
+    }
+
+    #[cfg(not(windows))]
+    fn disarm(mut self) -> Child {
+        self.child.take().expect("pending child already taken")
+    }
+}
+
+impl Drop for PendingChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_for_child_ready(
     mut child: Child,
@@ -1083,15 +1124,9 @@ fn wait_for_child_ready(
     external_cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<RunningZonosChild, String> {
     let mut stderr_capture = child.stderr.take().map(spawn_stderr_ring);
-    let kill_child = |child: &mut Child| {
-        let _ = child.kill();
-        let _ = child.wait();
-    };
+    let mut guard = PendingChildGuard::new(child, #[cfg(windows)] job);
 
     if canceled_either(cancel, external_cancel) {
-        kill_child(&mut child);
-        #[cfg(windows)]
-        drop(job);
         return Err(STARTUP_CANCELED_ERR.into());
     }
 
@@ -1106,21 +1141,17 @@ fn wait_for_child_ready(
     let deadline = Instant::now() + ready_timeout;
 
     if !sleep_cancellable_either(STARTUP_SETTLE_DELAY, cancel, external_cancel) {
-        kill_child(&mut child);
-        #[cfg(windows)]
-        drop(job);
         return Err(STARTUP_CANCELED_ERR.into());
     }
 
     while Instant::now() < deadline {
         if canceled_either(cancel, external_cancel) {
-            kill_child(&mut child);
-            #[cfg(windows)]
-            drop(job);
             return Err(STARTUP_CANCELED_ERR.into());
         }
-        match child.try_wait() {
+        match guard.child_mut().try_wait() {
             Ok(Some(status)) => {
+                // Process already exited; clear child before guard drops the job handle.
+                let _ = guard.child.take();
                 if let Some((_, ref mut handle_opt)) = stderr_capture {
                     if let Some(handle) = handle_opt.take() {
                         let _ = handle.join();
@@ -1137,9 +1168,6 @@ fn wait_for_child_ready(
             }
             Ok(None) => {}
             Err(e) => {
-                kill_child(&mut child);
-                #[cfg(windows)]
-                drop(job);
                 return Err(format!("could not monitor zonos3-server: {e}"));
             }
         }
@@ -1151,9 +1179,6 @@ fn wait_for_child_ready(
         {
             Ok(resp) if resp.status() == 200 => {
                 if canceled_either(cancel, external_cancel) {
-                    kill_child(&mut child);
-                    #[cfg(windows)]
-                    drop(job);
                     return Err(STARTUP_CANCELED_ERR.into());
                 }
                 let probed = crate::tts::probe_zonos_server_cancelable(
@@ -1163,11 +1188,12 @@ fn wait_for_child_ready(
                     external_cancel,
                 );
                 if canceled_either(cancel, external_cancel) {
-                    kill_child(&mut child);
-                    #[cfg(windows)]
-                    drop(job);
                     return Err(STARTUP_CANCELED_ERR.into());
                 }
+                #[cfg(windows)]
+                let (child, job) = guard.disarm();
+                #[cfg(not(windows))]
+                let child = guard.disarm();
                 return Ok(RunningZonosChild {
                     child,
                     #[cfg(windows)]
@@ -1184,16 +1210,10 @@ fn wait_for_child_ready(
         }
 
         if !sleep_cancellable_either(STARTUP_POLL_INTERVAL, cancel, external_cancel) {
-            kill_child(&mut child);
-            #[cfg(windows)]
-            drop(job);
             return Err(STARTUP_CANCELED_ERR.into());
         }
     }
 
-    kill_child(&mut child);
-    #[cfg(windows)]
-    drop(job);
     Err("timed out waiting for zonos3-server /v2/health readiness".into())
 }
 

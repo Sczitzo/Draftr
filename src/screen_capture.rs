@@ -106,10 +106,6 @@ pub(crate) fn checked_bgra_buffer_len(width: u32, height: u32) -> Result<usize, 
 pub struct CapturedScreen {
     pub image_bytes: Vec<u8>,
     pub mime_type: &'static str,
-    #[allow(dead_code)]
-    pub width: u32,
-    #[allow(dead_code)]
-    pub height: u32,
     pub scope_label: String,
 }
 
@@ -561,12 +557,10 @@ mod imp {
             }
         };
 
-        let (image_bytes, out_w, out_h) = encode_rgb_to_jpeg_capped(rgb, width, height)?;
+        let (image_bytes, _out_w, _out_h) = encode_rgb_to_jpeg_capped(rgb, width, height)?;
         Ok(CapturedScreen {
             image_bytes,
             mime_type: "image/jpeg",
-            width: out_w,
-            height: out_h,
             scope_label,
         })
     }
