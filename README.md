@@ -20,6 +20,7 @@ Draftr is a free, open-source offline voice dictation and local writing app for 
 - [Feature Tour](#feature-tour)
 - [Limitations and Privacy](#limitations-and-privacy)
 - [Build from Source & Contributing](#build-from-source--contributing)
+- [Credit and Voluntary Support](#credit-and-voluntary-support)
 
 ---
 
@@ -248,3 +249,11 @@ cargo build --release --locked
 - **Report bugs or request features:** [Choose an issue template](https://github.com/Sczitzo/draftr/issues/new/choose)
 - **Starter issues:** Browse [`good first issue`](https://github.com/Sczitzo/draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/Sczitzo/draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 - **Project docs:** [`CHANGELOG.md`](CHANGELOG.md) · [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`MECHANICS.md`](MECHANICS.md) · [`NOTICE.md`](NOTICE.md) · [`LICENSE`](LICENSE) · [`llms.txt`](llms.txt)
+
+## Credit and Voluntary Support
+
+You're welcome to use Draftr for free. If you sell it as-is or under your own name, please credit me as Sczitzo and link back to this project.
+
+If you make money from those sales, I'd appreciate it if you shared some of what you earn. I put a lot of work into building Draftr, and I respect the work you put into selling it. Any payment is voluntary. [Support Draftr through PayPal](https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG).
+
+Draftr is available under the [MIT license](LICENSE).
