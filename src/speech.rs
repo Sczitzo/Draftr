@@ -1466,21 +1466,42 @@ fn run_cli(
     samples: &[f32],
     vocab: &str,
 ) -> Result<String, String> {
+    struct TempWavGuard(PathBuf);
+    impl Drop for TempWavGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     static WAV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = WAV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let wav = std::env::temp_dir().join(format!("draftr-{}-{seq}.wav", std::process::id()));
     write_wav(&wav, samples).map_err(|e| format!("couldn't write audio: {e}"))?;
+    let _wav_guard = TempWavGuard(wav.clone());
     let args = build_whisper_cli_args(model, &wav, threads, language, samples.len(), vocab);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&args);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // no console window
     }
-    let out = cmd.output();
-    let _ = std::fs::remove_file(&wav);
-    let out = out.map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
+    #[cfg(windows)]
+    let _job = {
+        let j = JobGuard::create();
+        if let Some(ref g) = j {
+            let _ = g.assign(&child);
+        }
+        j
+    };
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "whisper.cpp failed: {}",

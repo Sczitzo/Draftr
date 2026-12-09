@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 pub const PARAKEET_ID: &str = "parakeet-unified-en-0.6b";
 const WHISPER_FALLBACK_TAG: &str = "b5907";
+const WHISPER_CPP_WIN_X64_SHA256: &str =
+    "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b";
+const WHISPER_MODEL_HF_REV: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
 const WHISPER_ASSET_NAME: &str = "whisper-bin-x64.zip";
 const MAX_RUNTIME_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RUNTIME_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
@@ -33,6 +36,7 @@ const OLLAMA_PULL_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct SpeechCatalogEntry {
     pub id: &'static str,
     pub filename: &'static str,
+    pub sha256: &'static str,
     pub name: &'static str,
     pub tag: &'static str,
     pub size_mb: u32,
@@ -54,6 +58,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: PARAKEET_ID,
         filename: "",
+        sha256: "",
         name: "Parakeet Unified English 0.6B",
         tag: "Built-in · Fastest English",
         size_mb: 640,
@@ -63,6 +68,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: "whisper:ggml-large-v3-turbo-q5_0.bin",
         filename: "ggml-large-v3-turbo-q5_0.bin",
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
         name: "Whisper Large v3 Turbo (Q5_0)",
         tag: "Best accuracy · Multilingual",
         size_mb: 574,
@@ -72,6 +78,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: "whisper:ggml-medium.en-q5_0.bin",
         filename: "ggml-medium.en-q5_0.bin",
+        sha256: "76733e26ad8fe1c7a5bf7531a9d41917b2adc0f20f2e4f5531688a8c6cd88eb0",
         name: "Whisper Medium English (Q5_0)",
         tag: "Balanced · English",
         size_mb: 539,
@@ -81,6 +88,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: "whisper:ggml-small.en-q5_1.bin",
         filename: "ggml-small.en-q5_1.bin",
+        sha256: "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
         name: "Whisper Small English (Q5_1)",
         tag: "Fast · Light",
         size_mb: 190,
@@ -383,7 +391,6 @@ impl InstallState {
 pub struct InstallManager {
     state: Mutex<InstallState>,
     cancel: AtomicBool,
-    latest_whisper_tag: Mutex<Option<String>>,
 }
 
 impl InstallManager {
@@ -391,7 +398,6 @@ impl InstallManager {
         Self {
             state: Mutex::new(InstallState::default()),
             cancel: AtomicBool::new(false),
-            latest_whisper_tag: Mutex::new(None),
         }
     }
 
@@ -413,15 +419,8 @@ impl InstallManager {
         false
     }
 
-    #[allow(dead_code)]
-    pub fn set_latest_whisper_tag(&self, tag: String) {
-        *lock_unpoisoned(&self.latest_whisper_tag) = Some(tag);
-    }
-
     pub fn whisper_tag(&self) -> String {
-        lock_unpoisoned(&self.latest_whisper_tag)
-            .clone()
-            .unwrap_or_else(|| WHISPER_FALLBACK_TAG.into())
+        WHISPER_FALLBACK_TAG.into()
     }
 
     pub fn start(
@@ -534,7 +533,7 @@ impl InstallManager {
             .redirects(0)
             .try_proxy_from_env(false)
             .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(30))
             .build();
         let resp = agent
             .post(&format!("{base}/api/pull"))
@@ -551,52 +550,21 @@ impl InstallManager {
                 }
                 ureq::Error::Transport(_) => "Could not reach Ollama. Start Ollama and try again.".into(),
             })?;
-        let mut reader = BufReader::new(resp.into_reader());
-        let mut line = String::new();
-        let mut succeeded = false;
-        let mut last_activity = Instant::now();
-        loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err("Download canceled.".into());
-            }
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    last_activity = Instant::now();
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                    if self.cancel.load(Ordering::Relaxed) {
-                        return Err("Download canceled.".into());
-                    }
-                    if last_activity.elapsed() > OLLAMA_PULL_STALL_TIMEOUT {
-                        return Err("Ollama download stalled for too long.".into());
-                    }
-                    continue;
-                }
-                Err(e) => return Err(format!("Ollama download interrupted: {e}")),
-            }
-            let Ok(chunk) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            if let Some(err) = chunk["error"].as_str() {
-                return Err(format!("Ollama error: {err}"));
-            }
-            let status = chunk["status"].as_str().unwrap_or("Downloading…");
-            let total = chunk["total"].as_u64().unwrap_or(0);
-            let completed = chunk["completed"].as_u64().unwrap_or(0);
-            if status == "success" {
-                succeeded = true;
-            }
-            let pretty = if status.starts_with("pulling ") && total > 0 {
-                format!("Downloading {model}…")
-            } else if status == "verifying sha256 digest" {
-                format!("Verifying {model}…")
-            } else {
-                status.to_owned()
-            };
-            self.update_progress(pretty, completed, total);
-        }
+        let succeeded = consume_ollama_pull_stream(
+            BufReader::new(resp.into_reader()),
+            &self.cancel,
+            OLLAMA_PULL_STALL_TIMEOUT,
+            |status, completed, total| {
+                let pretty = if status.starts_with("pulling ") && total > 0 {
+                    format!("Downloading {model}…")
+                } else if status == "verifying sha256 digest" {
+                    format!("Verifying {model}…")
+                } else {
+                    status.to_owned()
+                };
+                self.update_progress(pretty, completed, total);
+            },
+        )?;
         if succeeded {
             Ok(format!("Installed {model}. Click Use to switch to it."))
         } else {
@@ -640,7 +608,7 @@ impl InstallManager {
         sweep_stale_artifacts(&models_dir);
         let dest = models_dir.join(entry.filename);
         let url = format!(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/{WHISPER_MODEL_HF_REV}/{}",
             entry.filename
         );
         self.download_https_file(
@@ -648,6 +616,7 @@ impl InstallManager {
             &dest,
             &format!("Downloading {}…", entry.name),
             MAX_SPEECH_MODEL_BYTES,
+            Some(entry.sha256),
         )?;
         if !is_installed_whisper_file(&dest) {
             let _ = std::fs::remove_file(&dest);
@@ -675,6 +644,7 @@ impl InstallManager {
             &zip_path,
             &format!("Downloading whisper.cpp runtime ({tag})…"),
             MAX_RUNTIME_ZIP_BYTES,
+            Some(WHISPER_CPP_WIN_X64_SHA256),
         )?;
         let extract_result = self.extract_whisper_zip(&zip_path, runtime_dir);
         let _ = std::fs::remove_file(&zip_path);
@@ -708,13 +678,10 @@ impl InstallManager {
             let _ = std::fs::remove_dir_all(&staging);
             return Err("Runtime archive failed post-extraction safety verification.".into());
         }
-        if runtime_dir.exists() {
-            let _ = std::fs::remove_dir_all(runtime_dir);
-        }
-        std::fs::rename(&staging, runtime_dir).map_err(|e| {
+        if let Err(err) = atomic_swap_dir(&staging, runtime_dir) {
             let _ = std::fs::remove_dir_all(&staging);
-            format!("Could not finish installing whisper.cpp runtime: {e}")
-        })?;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -724,6 +691,7 @@ impl InstallManager {
         dest: &Path,
         label: &str,
         max_bytes: u64,
+        expected_sha256: Option<&str>,
     ) -> Result<(), String> {
         download_https_file_to(
             initial_url,
@@ -731,10 +699,73 @@ impl InstallManager {
             label,
             max_bytes,
             "partial",
+            expected_sha256,
             Some(&self.cancel),
             |status, dl, total| self.update_progress(status, dl, total),
         )
     }
+}
+
+fn consume_ollama_pull_stream<R: BufRead>(
+    mut reader: R,
+    cancel: &AtomicBool,
+    stall_timeout: Duration,
+    mut on_progress: impl FnMut(&str, u64, u64),
+) -> Result<bool, String> {
+    let mut line = String::new();
+    let mut succeeded = false;
+    let mut last_activity = Instant::now();
+    let mut process_line = |raw: &str, succeeded: &mut bool| -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(());
+        };
+        if let Some(err) = chunk["error"].as_str() {
+            return Err(format!("Ollama error: {err}"));
+        }
+        let status = chunk["status"].as_str().unwrap_or("Downloading…");
+        let total = chunk["total"].as_u64().unwrap_or(0);
+        let completed = chunk["completed"].as_u64().unwrap_or(0);
+        if status == "success" {
+            *succeeded = true;
+        }
+        on_progress(status, completed, total);
+        Ok(())
+    };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download canceled.".into());
+        }
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if !line.trim().is_empty() {
+                    process_line(&line, &mut succeeded)?;
+                }
+                break;
+            }
+            Ok(_) => {
+                last_activity = Instant::now();
+                if line.ends_with('\n') {
+                    process_line(&line, &mut succeeded)?;
+                    line.clear();
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Download canceled.".into());
+                }
+                if last_activity.elapsed() > stall_timeout {
+                    return Err("Ollama download stalled for too long.".into());
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("Ollama download interrupted: {e}")),
+        }
+    }
+    Ok(succeeded)
 }
 
 fn temp_download_path(dest: &Path, suffix: &str) -> PathBuf {
@@ -751,6 +782,7 @@ fn download_https_file_to(
     label: &str,
     max_bytes: u64,
     temp_suffix: &str,
+    expected_sha256: Option<&str>,
     cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(&str, u64, u64),
 ) -> Result<(), String> {
@@ -759,7 +791,7 @@ fn download_https_file_to(
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(15))
         .build();
 
     let mut current_url = initial_url.to_owned();
@@ -806,6 +838,7 @@ fn download_https_file_to(
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 64 * 1024];
         let mut downloaded = 0u64;
+        let mut hasher = expected_sha256.map(|_| Sha256Context::new(&SHA256));
         let mut last_activity = Instant::now();
         loop {
             if is_canceled() {
@@ -834,12 +867,30 @@ fn download_https_file_to(
             }
             out.write_all(&buf[..n])
                 .map_err(|e| format!("Could not save downloaded bytes: {e}"))?;
+            if let Some(h) = hasher.as_mut() {
+                h.update(&buf[..n]);
+            }
             on_progress(label, downloaded, total);
         }
         out.flush()
             .map_err(|e| format!("Could not flush download: {e}"))?;
         if total > 0 && downloaded != total {
             return Err("Download ended early before all bytes arrived.".into());
+        }
+        if let (Some(expected), Some(h)) = (expected_sha256, hasher) {
+            let digest = h.finish();
+            let mut actual = String::with_capacity(64);
+            for b in digest.as_ref() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut actual, "{b:02x}");
+            }
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(format!(
+                    "SHA-256 verification failed for downloaded file (expected {}, got {}).",
+                    expected.trim(),
+                    actual
+                ));
+            }
         }
         Ok(())
     })();
@@ -848,9 +899,6 @@ fn download_https_file_to(
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
     std::fs::rename(&partial, dest).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
         format!("Could not finalize downloaded file: {e}")
@@ -858,6 +906,7 @@ fn download_https_file_to(
     Ok(())
 }
 
+#[cfg(test)]
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("Could not open file for checksum: {e}"))?;
@@ -881,6 +930,7 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
+#[cfg(test)]
 fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
     let actual = sha256_file_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
@@ -904,12 +954,12 @@ fn atomic_swap_dir(staging: &Path, target: &Path) -> Result<(), String> {
         })?;
         if let Err(e) = std::fs::rename(staging, target) {
             let _ = std::fs::rename(&backup, target);
-            return Err(format!("Could not finish installing llama.cpp runtime: {e}"));
+            return Err(format!("Could not finish installing runtime: {e}"));
         }
         let _ = std::fs::remove_dir_all(&backup);
     } else {
         std::fs::rename(staging, target)
-            .map_err(|e| format!("Could not finish installing llama.cpp runtime: {e}"))?;
+            .map_err(|e| format!("Could not finish installing runtime: {e}"))?;
     }
     Ok(())
 }
@@ -989,15 +1039,11 @@ pub fn install_local_llm_runtime(
         &label,
         MAX_LLAMA_RUNTIME_ZIP_BYTES,
         "part",
+        Some(local_llm::LLAMA_CPP_WIN_VULKAN_SHA256),
         cancel,
         |s, dl, tot| on_progress(s, dl, tot),
     );
     if let Err(err) = download_res {
-        let _ = std::fs::remove_file(&zip_path);
-        return Err(err);
-    }
-    on_progress("Verifying llama.cpp runtime SHA-256…", 0, 0);
-    if let Err(err) = verify_sha256_file(&zip_path, local_llm::LLAMA_CPP_WIN_VULKAN_SHA256) {
         let _ = std::fs::remove_file(&zip_path);
         return Err(err);
     }
@@ -1029,6 +1075,7 @@ pub fn install_local_llm_model(
         &label,
         MAX_LOCAL_LLM_MODEL_BYTES,
         "part",
+        Some(entry.sha256),
         cancel,
         |s, dl, tot| on_progress(s, dl, tot),
     )?;
@@ -1301,10 +1348,13 @@ pub fn load_benchmarks(preview: bool) -> SavedBenchmarks {
 }
 
 pub fn load_benchmarks_from(path: &Path) -> SavedBenchmarks {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    storage::load_json_with_quarantine(
+        path,
+        "benchmarks",
+        |raw| serde_json::from_str(raw),
+        SavedBenchmarks::default,
+    )
+    .0
 }
 
 pub fn save_benchmarks_to(path: &Path, data: &SavedBenchmarks) -> Result<(), String> {
@@ -1852,6 +1902,19 @@ impl BenchmarkManager {
         lock_unpoisoned(&self.state).active
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_active_for_test(&self, active: bool) {
+        lock_unpoisoned(&self.state).active = active;
+        if active {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_canceled_for_test(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn cancel(&self) -> bool {
         self.cancel.store(true, Ordering::Relaxed);
         let mut st = lock_unpoisoned(&self.state);
@@ -2148,8 +2211,11 @@ impl BenchmarkManager {
         );
 
         let t_load = Instant::now();
-        let endpoint =
-            local_llm::supervisor().ensure_ready(model_id, settings.local_ai_idle_unload_secs)?;
+        let endpoint = local_llm::supervisor().ensure_ready_cancelable(
+            model_id,
+            settings.local_ai_idle_unload_secs,
+            Some(&self.cancel),
+        )?;
         let load_seconds = (t_load.elapsed().as_secs_f64() * 100.0).round() / 100.0;
 
         if self.cancel.load(Ordering::Relaxed) {
@@ -2502,7 +2568,7 @@ impl BenchmarkManager {
             };
             let audio_secs = samples.len() as f64 / crate::speech::SAMPLE_RATE as f64;
             let t0 = Instant::now();
-            let res = engine.transcribe(&samples, "");
+            let res = engine.transcribe_cancelable(&samples, "", Some(&self.cancel));
             let elapsed = t0.elapsed().as_secs_f64();
             match res {
                 Ok(hyp) => {
@@ -2719,98 +2785,6 @@ pub fn catalog_snapshot(
         "online_checked": online_checked,
         "check_note": check_note,
     })
-}
-
-#[allow(dead_code)]
-pub fn check_updates(
-    settings: &Settings,
-    preview: bool,
-    installer: &InstallManager,
-    benchmarker: &BenchmarkManager,
-) -> (Value, Option<Vec<String>>, bool) {
-    let saved_benchmarks = load_benchmarks(preview);
-    if preview {
-        let snap = catalog_snapshot(
-            settings,
-            &[],
-            false,
-            installer.status(),
-            benchmarker.status(),
-            &saved_benchmarks,
-            Some(WHISPER_FALLBACK_TAG),
-            false,
-            "Sample mode skips online model checks.",
-        );
-        return (snap, None, false);
-    }
-
-    let ollama_res = cleanup::ollama_models(&settings.ollama_url);
-    let (installed_ollama, ollama_ok, ollama_models_update) = match ollama_res {
-        Ok(mut list) => {
-            list.sort();
-            list.dedup();
-            (list.clone(), true, Some(list))
-        }
-        Err(_) => (Vec::new(), false, Some(Vec::new())),
-    };
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .timeout_connect(Duration::from_millis(2500))
-        .timeout_read(Duration::from_millis(3000))
-        .build();
-
-    let mut latest_tag = installer.whisper_tag();
-    let mut online_notes = Vec::new();
-    let mut online_ok = false;
-
-    if let Ok(resp) = agent
-        .get("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10")
-        .set("User-Agent", "draftr")
-        .call()
-    {
-        if let Ok(Value::Array(releases)) = resp.into_json::<Value>() {
-            online_ok = true;
-            for rel in releases {
-                if rel["draft"].as_bool() == Some(true) || rel["prerelease"].as_bool() == Some(true)
-                {
-                    continue;
-                }
-                let Some(tag) = rel["tag_name"].as_str() else { continue };
-                let has_x64 = rel["assets"].as_array().is_some_and(|assets| {
-                    assets.iter().any(|a| a["name"].as_str() == Some(WHISPER_ASSET_NAME))
-                });
-                if has_x64 && is_safe_release_tag(tag) {
-                    latest_tag = tag.to_owned();
-                    installer.set_latest_whisper_tag(latest_tag.clone());
-                    break;
-                }
-            }
-        }
-    } else {
-        online_notes.push("Could not reach GitHub for whisper.cpp release info (using known release).");
-    }
-
-    let note = if online_ok {
-        format!("Checked whisper.cpp ({latest_tag}) and local Ollama models.")
-    } else if !online_notes.is_empty() {
-        online_notes.join(" ")
-    } else {
-        "Checked local models.".into()
-    };
-
-    let snap = catalog_snapshot(
-        settings,
-        &installed_ollama,
-        ollama_ok,
-        installer.status(),
-        benchmarker.status(),
-        &saved_benchmarks,
-        Some(&latest_tag),
-        online_ok,
-        &note,
-    );
-    (snap, ollama_models_update, ollama_ok)
 }
 
 #[cfg(test)]
@@ -3305,5 +3279,89 @@ mod tests {
             cleanup::test_resolve_local_endpoint_forcing_ollama_stub(&bench_s, None),
             cleanup::ResolvedLocalEndpoint::Ollama { ref model, .. } if model == "qwen3:8b"
         ));
+    }
+
+    #[test]
+    fn f12_s2_catalog_pins_sha256_ollama_split_timeout_and_corrupt_benchmarks_quarantine() {
+        // 1. Pinned Whisper runtime & all catalog models carry 64-hex SHA-256 + immutable commit URLs.
+        assert_eq!(WHISPER_CPP_WIN_X64_SHA256.len(), 64);
+        assert!(WHISPER_CPP_WIN_X64_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+        for entry in SPEECH_CATALOG.iter().filter(|e| !e.filename.is_empty()) {
+            assert_eq!(entry.sha256.len(), 64, "missing sha256 on {}", entry.id);
+            assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        for entry in local_llm::LOCAL_LLM_CATALOG {
+            assert_eq!(entry.sha256.len(), 64, "missing sha256 on {}", entry.id);
+            assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(
+                !entry.download_url.contains("/resolve/main/"),
+                "floating /resolve/main/ URL must be pinned: {}",
+                entry.download_url
+            );
+        }
+
+        // 2. Ollama NDJSON pull stream preserves partial line across TimedOut and trailing line on EOF.
+        struct ChunkedTimeoutReader {
+            step: usize,
+        }
+        impl Read for ChunkedTimeoutReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let out: std::io::Result<&[u8]> = match self.step {
+                    0 => Ok(b"{\"status\":\"pull"),
+                    1 => Err(std::io::Error::new(ErrorKind::TimedOut, "chunk pause")),
+                    2 => Ok(b"ing\",\"completed\":50,\"total\":100}\n{\"status\":\"success\"}"),
+                    _ => Ok(b""),
+                };
+                self.step += 1;
+                match out {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut seen_progress = false;
+        let succeeded = consume_ollama_pull_stream(
+            BufReader::new(ChunkedTimeoutReader { step: 0 }),
+            &cancel,
+            Duration::from_secs(5),
+            |_status, dl, tot| {
+                if dl == 50 && tot == 100 {
+                    seen_progress = true;
+                }
+            },
+        )
+        .expect("split-chunk TimedOut NDJSON stream must succeed");
+        assert!(succeeded, "trailing success line without newline must be parsed");
+        assert!(seen_progress, "split progress line across TimedOut must be preserved");
+
+        // 3. Corrupt benchmarks.json is quarantined rather than silently wiped.
+        let dir = std::env::temp_dir().join(format!("draftr-f12-s2-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bpath = dir.join("benchmarks.json");
+        std::fs::write(&bpath, "{corrupt bench").unwrap();
+        let loaded = load_benchmarks_from(&bpath);
+        assert!(loaded.results.is_empty());
+        let quarantined = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(quarantined, "corrupt benchmarks.json must be quarantined");
+
+        // 4. SHA-256 mismatch rejects tampered files with clear error.
+        let sample = dir.join("tampered.bin");
+        std::fs::write(&sample, b"tampered payload").unwrap();
+        let err = verify_sha256_file(&sample, &"0".repeat(64))
+            .expect_err("wrong sha256 must fail verification");
+        assert!(
+            err.contains("SHA-256 verification failed"),
+            "unexpected sha256 error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

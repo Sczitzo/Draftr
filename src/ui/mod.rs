@@ -63,6 +63,13 @@ pub const STYLE_SAMPLE_ID: &str = "draftr-style-sample";
 pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 #[allow(dead_code)]
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
+
+/// Returns `true` when Draftr's main window is visible on screen (neither hidden/parked to tray
+/// nor minimized). Used to pause purely decorative animation timers without touching Lantern or
+/// active audio/recording pipelines.
+pub(crate) fn main_window_visible(ctx: &eframe::egui::Context) -> bool {
+    !crate::winput::is_parked() && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+}
 #[allow(dead_code)]
 pub const MEETING_TEMPLATE_INSTR_ID: &str = "draftr-meeting-template-instr";
 pub const MEETING_LIVE_NOTES_ID: &str = "draftr-meeting-live-notes";

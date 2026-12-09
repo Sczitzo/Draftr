@@ -870,6 +870,7 @@ impl SetupChecklist {
 // ---------------------------------------------------------------------------
 
 pub const NOISE_FLOOR_DURATION_SECS: f32 = 2.0;
+pub const WHISPER_TEST_MAX_SECS: f32 = 25.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MicQuizStep {
@@ -956,6 +957,9 @@ impl MicQuizState {
                 self.speech_samples.push(clean);
                 if clean > self.speech_peak_rms {
                     self.speech_peak_rms = clean;
+                }
+                if self.elapsed_secs >= WHISPER_TEST_MAX_SECS {
+                    self.finish_whisper_test();
                 }
             }
             MicQuizStep::Recommendations => {
@@ -1397,5 +1401,16 @@ mod tests {
         assert!(tour.next().is_none());
         assert!(!tour.active);
         assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn mic_quiz_whisper_test_auto_finishes_at_25s_ceiling() {
+        let mut q = MicQuizState::default();
+        q.open_with_mic(String::new());
+        q.begin_whisper_test();
+        assert!(q.sampling);
+        q.push_rms_sample(0.02, 25.5);
+        assert!(!q.sampling, "WhisperTest must auto-finish at ceiling so mic cannot stay open forever");
+        assert_eq!(q.step, MicQuizStep::Recommendations);
     }
 }

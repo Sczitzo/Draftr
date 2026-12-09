@@ -424,7 +424,12 @@ fn active_drilldown_header(
     }
 }
 
-fn close_active_drilldown(ctx: &egui::Context, state: &mut SettingsUiState) {
+fn close_active_drilldown(
+    ctx: &egui::Context,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let was_any_open = state.screen_assistant_open || state.voice_modal != 0;
     if state.screen_assistant_open {
         state.screen_assistant_open = false;
         let opener = ctx.data_mut(|d| {
@@ -448,6 +453,9 @@ fn close_active_drilldown(ctx: &egui::Context, state: &mut SettingsUiState) {
         if let Some(id) = opener {
             ctx.memory_mut(|m| m.request_focus(id));
         }
+    }
+    if was_any_open && state.voice_preview_active.is_some() {
+        actions.push(UiAction::StopVoicePreview);
     }
 }
 
@@ -554,7 +562,7 @@ fn render_compact_top_bar(
                             );
                         }
                         if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            close_active_drilldown(ui.ctx(), state);
+                            close_active_drilldown(ui.ctx(), state, actions);
                         }
 
                         let title_w = (inner_w - back_w - 10.0).max(80.0);
@@ -2429,13 +2437,13 @@ fn render_general(
             esc_closed = true;
         }
         if esc_closed {
-            close_active_drilldown(ui.ctx(), state);
+            close_active_drilldown(ui.ctx(), state, actions);
             return;
         }
         if !is_compact_settings_chrome(view, avail_w)
             && render_desktop_breadcrumb(ui, p, "General", "Screen Assistant")
         {
-            close_active_drilldown(ui.ctx(), state);
+            close_active_drilldown(ui.ctx(), state, actions);
             return;
         }
         let sa_scope = ui.scope(|ui| {
@@ -5367,6 +5375,9 @@ fn render_voice_drilldown(
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         state.voice_modal = 0;
+        if state.voice_preview_active.is_some() {
+            actions.push(UiAction::StopVoicePreview);
+        }
         ctx.data_mut(|d| {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
             d.remove::<Id>(Id::new("voice_modal_opener_id"));
@@ -5393,6 +5404,9 @@ fn render_voice_drilldown(
         && render_desktop_breadcrumb(ui, p, "Voice & AI", title)
     {
         state.voice_modal = 0;
+        if state.voice_preview_active.is_some() {
+            actions.push(UiAction::StopVoicePreview);
+        }
         ctx.data_mut(|d| {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
             d.remove::<Id>(Id::new("voice_modal_opener_id"));
@@ -5420,6 +5434,9 @@ fn render_voice_drilldown(
                     }
                     if done_resp.clicked() {
                         state.voice_modal = 0;
+                        if state.voice_preview_active.is_some() {
+                            actions.push(UiAction::StopVoicePreview);
+                        }
                     }
                 });
             });
@@ -7009,7 +7026,7 @@ fn render_appearance(
             state
                 .lantern_preview
                 .step(cur_style, energy, dt, animated);
-            if animated {
+            if animated && crate::ui::main_window_visible(ui.ctx()) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
 

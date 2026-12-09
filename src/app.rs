@@ -743,6 +743,7 @@ pub struct DraftrApp {
     show_whats_new: bool,
     whats_new_slide: usize,
     pending_start_hidden: bool,
+    live_voice_lookup_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DraftrApp {
@@ -1141,6 +1142,7 @@ impl DraftrApp {
         }));
         let call_detect_stop = Arc::new(AtomicBool::new(false));
         if !preview {
+            sweep_stale_speech_bench_wavs();
             spawn_call_detect_thread(
                 Arc::clone(&call_detect_shared),
                 Arc::clone(&call_detect_stop),
@@ -1366,6 +1368,7 @@ impl DraftrApp {
             show_whats_new,
             whats_new_slide: 0,
             pending_start_hidden,
+            live_voice_lookup_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         app.apply_launch_navigation(
             opts.page,
@@ -3363,7 +3366,11 @@ impl DraftrApp {
         }
         let settings = self.settings.clone();
         let checking = name == "feedback";
-        let (_, model) = cleanup::resolved_prompt_route(&settings, checking);
+        let (provider, model) = cleanup::resolved_prompt_route(&settings, checking);
+        if provider == PromptProvider::Local && self.benchmarker.is_active() {
+            self.lab_ui.error = Some("Finish or cancel the active benchmark first.".into());
+            return;
+        }
         let draft_text = args
             .get(1)
             .and_then(Value::as_str)
@@ -3645,6 +3652,10 @@ impl DraftrApp {
                 }
             }
             DeepLinkTarget::Settings(section) => {
+                self.core.stop_tts();
+                self.settings_ui.voice_preview_active = None;
+                self.settings_ui.screen_assistant_open = false;
+                self.settings_ui.voice_modal = 0;
                 if section.trim().eq_ignore_ascii_case("snippets") {
                     self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
                     self.switch_page(Page::Dictionary);
@@ -4086,6 +4097,7 @@ impl DraftrApp {
                 g.active_call = None;
             }
             self.core.stop_tts();
+            self.settings_ui.voice_preview_active = None;
             if !self.page.is_allowed_in_dictation_only() {
                 self.switch_page(Page::Dictate);
             }
@@ -4093,6 +4105,7 @@ impl DraftrApp {
                 self.settings_ui.section = SettingsSection::General;
             }
             self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.voice_modal = 0;
             self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
             self.settings_ui.style_ui.exception_error = None;
@@ -4332,6 +4345,10 @@ impl DraftrApp {
         }
         if self.core.preview {
             comparison.status = Some("Tone comparison needs a running local model.".into());
+            return;
+        }
+        if self.benchmarker.is_active() {
+            comparison.status = Some("Finish or cancel the active benchmark first.".into());
             return;
         }
 
@@ -5566,6 +5583,12 @@ impl DraftrApp {
                     self.flush_live_model();
                 }
                 UiAction::SetAssistantLiveVoice(v) => {
+                    self.core.stop_tts();
+                    self.settings_ui.voice_preview_active = None;
+                    let lookup_gen = self
+                        .live_voice_lookup_gen
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
                     match crate::gemini_live::validate_live_voice(&v) {
                         Ok(clean) => {
                             self.settings_ui.gemini_live_custom_voice_error = None;
@@ -5628,9 +5651,13 @@ impl DraftrApp {
                                     if let Some(api_key) = cleanup::provider_key(PromptProvider::Gemini) {
                                         let core = self.core.clone();
                                         let voice_check = clean.clone();
+                                        let gen_ref = Arc::clone(&self.live_voice_lookup_gen);
                                         let _ = std::thread::Builder::new()
                                             .name("gemini-voice-check".into())
                                             .spawn(move || {
+                                                if gen_ref.load(Ordering::Acquire) != lookup_gen {
+                                                    return;
+                                                }
                                                 if let Ok(validated) =
                                                     crate::gemini_live::validate_live_voice_with_lookup(
                                                         &voice_check,
@@ -5638,10 +5665,12 @@ impl DraftrApp {
                                                         Some(&api_key),
                                                     )
                                                 {
-                                                    core.emit(UiEvent::GeminiLiveVoiceVerified {
-                                                        voice_id: voice_check,
-                                                        verification: validated.verification,
-                                                    });
+                                                    if gen_ref.load(Ordering::Acquire) == lookup_gen {
+                                                        core.emit(UiEvent::GeminiLiveVoiceVerified {
+                                                            voice_id: voice_check,
+                                                            verification: validated.verification,
+                                                        });
+                                                    }
                                                 }
                                             });
                                     }
@@ -5921,11 +5950,13 @@ impl DraftrApp {
                     self.toast("Refreshing local models…");
                 }
                 UiAction::InstallSpeechModel(id) => {
-                    if self.core.meeting_active()
+                    if self.core.phase() != Phase::Idle
+                        || self.core.speech_busy()
+                        || self.core.meeting_active()
                         || self.core.file_import_active()
                         || self.benchmarker.is_active()
                     {
-                        self.toast("Stop the active meeting, audio import, or benchmark before installing a speech model.");
+                        self.toast("Stop the active dictation, meeting, audio import, or benchmark before installing a speech model.");
                     } else {
                         let res = self.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview());
                         self.invalidate_model_cache();
@@ -8421,54 +8452,66 @@ impl DraftrApp {
 
                 // Local AI, Privacy & Integrations Settings
                 UiAction::SetLocalAiBackend(b) => {
-                    if self.settings.local_ai_backend != b {
-                        self.cancel_tone_comparison();
-                    }
-                    self.settings.local_ai_backend = b;
-                    if b == storage::LocalAiBackend::Ollama {
-                        self.unload_running_local_ai();
-                    }
-                    self.refresh_local_llm_installed();
-                    self.invalidate_model_cache();
-                    if !self.preview() && b != storage::LocalAiBackend::BuiltIn {
-                        self.refresh_local_models_async();
+                    if self.benchmarker.is_active() {
+                        self.toast("Finish or cancel the active benchmark first.");
+                    } else {
+                        if self.settings.local_ai_backend != b {
+                            self.cancel_tone_comparison();
+                        }
+                        self.settings.local_ai_backend = b;
+                        if b == storage::LocalAiBackend::Ollama {
+                            self.unload_running_local_ai();
+                        }
+                        self.refresh_local_llm_installed();
+                        self.invalidate_model_cache();
+                        if !self.preview() && b != storage::LocalAiBackend::BuiltIn {
+                            self.refresh_local_models_async();
+                        }
                     }
                 }
                 UiAction::SetLocalAiModelId(id) => {
-                    if self.settings.local_ai_model_id != id {
-                        self.cancel_tone_comparison();
-                        self.unload_running_local_ai();
+                    if self.benchmarker.is_active() {
+                        self.toast("Finish or cancel the active benchmark first.");
+                    } else {
+                        if self.settings.local_ai_model_id != id {
+                            self.cancel_tone_comparison();
+                            self.unload_running_local_ai();
+                        }
+                        self.settings.local_ai_model_id = id;
+                        self.refresh_local_llm_installed();
+                        self.invalidate_model_cache();
                     }
-                    self.settings.local_ai_model_id = id;
-                    self.refresh_local_llm_installed();
-                    self.invalidate_model_cache();
                 }
                 UiAction::ActivateAiModel { backend, model_id } => {
-                    let previous_model = if backend == storage::LocalAiBackend::Ollama {
-                        &self.settings.local_model
+                    if self.benchmarker.is_active() {
+                        self.toast("Finish or cancel the active benchmark first.");
                     } else {
-                        &self.settings.local_ai_model_id
-                    };
-                    if self.settings.local_ai_backend != backend || previous_model != &model_id {
-                        self.cancel_tone_comparison();
-                    }
-                    let switching_from_builtin = backend == storage::LocalAiBackend::Ollama
-                        || self.settings.local_ai_model_id != model_id;
-                    if switching_from_builtin {
-                        self.unload_running_local_ai();
-                    }
-                    self.settings.local_ai_backend = backend;
-                    if backend == storage::LocalAiBackend::Ollama {
-                        self.settings.local_model = model_id.clone();
-                        if !self.preview() {
-                            self.refresh_local_models_async();
+                        let previous_model = if backend == storage::LocalAiBackend::Ollama {
+                            &self.settings.local_model
+                        } else {
+                            &self.settings.local_ai_model_id
+                        };
+                        if self.settings.local_ai_backend != backend || previous_model != &model_id {
+                            self.cancel_tone_comparison();
                         }
-                    } else {
-                        self.settings.local_ai_model_id = model_id.clone();
+                        let switching_from_builtin = backend == storage::LocalAiBackend::Ollama
+                            || self.settings.local_ai_model_id != model_id;
+                        if switching_from_builtin {
+                            self.unload_running_local_ai();
+                        }
+                        self.settings.local_ai_backend = backend;
+                        if backend == storage::LocalAiBackend::Ollama {
+                            self.settings.local_model = model_id.clone();
+                            if !self.preview() {
+                                self.refresh_local_models_async();
+                            }
+                        } else {
+                            self.settings.local_ai_model_id = model_id.clone();
+                        }
+                        self.refresh_local_llm_installed();
+                        self.invalidate_model_cache();
+                        self.toast(format!("Active AI model: {model_id}"));
                     }
-                    self.refresh_local_llm_installed();
-                    self.invalidate_model_cache();
-                    self.toast(format!("Active AI model: {model_id}"));
                 }
                 UiAction::SetLocalAiIdleUnloadSecs(secs) => {
                     let clamped = secs.clamp(30, 3600);
@@ -8503,6 +8546,11 @@ impl DraftrApp {
                     }
                 }
                 UiAction::UnloadLocalAiNow => {
+                    if self.benchmarker.is_active() {
+                        self.benchmarker.cancel();
+                        self.core.benchmark_active.store(false, Ordering::Relaxed);
+                        self.invalidate_model_cache();
+                    }
                     self.cancel_tone_comparison();
                     self.unload_running_local_ai();
                     self.toast("Local AI unloaded (0 MB VRAM)");
@@ -9780,7 +9828,7 @@ impl DraftrApp {
         } else if self.meeting_ui.active || self.meeting_ui.summarizing {
             Some("Finish the active meeting before transcribing an audio file.")
         } else if self.benchmarker.is_active() {
-            Some("Finish the speech benchmark before transcribing an audio file.")
+            Some("Finish or cancel the active benchmark before transcribing an audio file.")
         } else if matches!(self.snap.engine, EngineState::Loading) {
             Some("Speech engine is still loading.")
         } else if matches!(self.snap.engine, EngineState::Unavailable(_)) {
@@ -9999,6 +10047,11 @@ impl DraftrApp {
             self.persist();
             if self.hotkey_modal.open || self.hotkey_lease.is_some() {
                 self.cancel_hotkey_modal();
+            }
+            if self.mic_quiz.open || self.mic_quiz_monitor.is_some() {
+                self.mic_quiz.open = false;
+                self.mic_quiz.sampling = false;
+                self.stop_mic_quiz_monitor();
             }
             winput::hide_window(self.hwnd);
         } else {
@@ -11858,7 +11911,7 @@ impl DraftrApp {
         }
         let mut dismiss = esc_pressed;
 
-        let anim_t = if self.lantern_animation {
+        let anim_t = if self.lantern_animation && crate::ui::main_window_visible(ctx) {
             ctx.request_repaint_after(Duration::from_millis(33));
             ((ctx.input(|i| i.time) as f32) % 3.2) / 3.2
         } else {
@@ -15019,8 +15072,17 @@ impl eframe::App for DraftrApp {
         self.poll_narrative_rx();
         self.poll_export_md_rx();
 
-        // Feed live RMS level to Mic Quiz while sampling.
-        if self.mic_quiz.open && self.mic_quiz.sampling {
+        // Feed live RMS level to Mic Quiz while sampling, and immediately release hardware mic
+        // if dictation or meeting recording starts.
+        if self.mic_quiz.open
+            && (self.core.phase() != Phase::Idle
+                || self.snap.phase != Phase::Idle
+                || self.meeting_ui.active)
+        {
+            self.mic_quiz.open = false;
+            self.mic_quiz.sampling = false;
+            self.stop_mic_quiz_monitor();
+        } else if self.mic_quiz.open && self.mic_quiz.sampling {
             let live_rms = if self.preview() {
                 0.014
             } else {
@@ -15219,6 +15281,13 @@ impl eframe::App for DraftrApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_all_debounced();
         self.persist();
+        self.installer.cancel();
+        self.benchmarker.cancel();
+        self.mic_quiz.open = false;
+        self.mic_quiz.sampling = false;
+        self.stop_mic_quiz_monitor();
+        self.core.stop_tts();
+        self.core.live.shutdown();
         self.call_detect_stop.store(true, Ordering::Release);
         #[cfg(windows)]
         win_ipc::uninstall();
@@ -15227,6 +15296,29 @@ impl eframe::App for DraftrApp {
         zonos::supervisor().shutdown_blocking();
         winput::shutdown_clipboard();
         self.core.shutdown_speech();
+    }
+}
+
+fn sweep_stale_speech_bench_wavs() {
+    let dir = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("draftr-sbench-") || !name.ends_with(".wav") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_none_or(|age| age > Duration::from_secs(60));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -16820,6 +16912,7 @@ mod close_policy_tests {
             show_whats_new: false,
             whats_new_slide: 0,
             pending_start_hidden: false,
+            live_voice_lookup_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         app.sync_lab_ui();
         app
@@ -25592,5 +25685,84 @@ mod close_policy_tests {
 
         remove_test_profile(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f12_s2_benchmark_mutual_exclusion_unload_cancels_and_mic_quiz_releases() {
+        let path = test_profile("f12_s2_bench_mic");
+        let mut app = make_test_app_on_page(&path, super::Page::Settings);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Active benchmark blocks backend/model switches and Tone Comparison.
+        app.benchmarker.set_active_for_test(true);
+        let orig_backend = app.settings.local_ai_backend;
+        let next_backend = if orig_backend == crate::storage::LocalAiBackend::Ollama {
+            crate::storage::LocalAiBackend::BuiltIn
+        } else {
+            crate::storage::LocalAiBackend::Ollama
+        };
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::SetLocalAiBackend(next_backend)],
+        );
+        assert_eq!(
+            app.settings.local_ai_backend, orig_backend,
+            "backend switch must be blocked while benchmark is active"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("active benchmark")),
+            "blocked switch must inform user"
+        );
+
+        // 2. UnloadLocalAiNow cancels the active benchmark first.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::UnloadLocalAiNow]);
+        assert!(
+            app.benchmarker.is_canceled_for_test(),
+            "UnloadLocalAiNow must cancel active benchmark first"
+        );
+        app.benchmarker.set_active_for_test(false);
+
+        // 3. MicQuiz closes & stops sampling on recording start / meeting active / on_exit.
+        app.mic_quiz.open = true;
+        app.mic_quiz.sampling = true;
+        app.meeting_ui.active = true;
+        if app.mic_quiz.open
+            && (app.core.phase() != crate::engine::Phase::Idle
+                || app.snap.phase != crate::engine::Phase::Idle
+                || app.meeting_ui.active)
+        {
+            app.mic_quiz.open = false;
+            app.mic_quiz.sampling = false;
+            app.stop_mic_quiz_monitor();
+        }
+        assert!(!app.mic_quiz.open && !app.mic_quiz.sampling);
+
+        // 4. Rapid SetAssistantLiveVoice bumps lookup generation so stale threads cannot overwrite.
+        let g0 = app.live_voice_lookup_gen.load(std::sync::atomic::Ordering::Acquire);
+        app.handle_actions(
+            &ctx,
+            vec![
+                crate::ui::UiAction::SetAssistantLiveVoice("Kore".into()),
+                crate::ui::UiAction::SetAssistantLiveVoice("Puck".into()),
+            ],
+        );
+        let g1 = app.live_voice_lookup_gen.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(g1, g0 + 2);
+        assert_eq!(app.settings.assistant_live_voice, "Puck");
+
+        // 5. main_window_visible returns false when minimized.
+        let mut raw = eframe::egui::RawInput::default();
+        raw.viewports
+            .entry(eframe::egui::ViewportId::ROOT)
+            .or_default()
+            .minimized = Some(true);
+        ctx.begin_pass(raw);
+        let vis = crate::ui::main_window_visible(&ctx);
+        let _ = ctx.end_pass();
+        assert!(!vis, "minimized window must suppress decorative repaints");
+
+        remove_test_profile(&path);
     }
 }

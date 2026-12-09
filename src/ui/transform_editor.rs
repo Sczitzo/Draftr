@@ -1042,7 +1042,10 @@ impl TransformEditor {
                         range,
                     })
             });
-        if highlight.is_some() {
+        if highlight.is_some()
+            && !crate::winput::is_parked()
+            && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         let draft_empty = draft.is_empty();

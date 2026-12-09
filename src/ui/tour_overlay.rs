@@ -127,7 +127,7 @@ pub fn render_tour_overlay(
     // hole over `target_rect` remains 100% live and clickable while the `Order::Foreground`
     // instruction callout card stays strictly above the scrim and brightly illuminated.
     let scrim_painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("draftr-tour-scrim")));
-    let pulse = if animated {
+    let pulse = if animated && crate::ui::main_window_visible(ctx) {
         let t = ctx.input(|i| i.time);
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
         Some((0.5 + 0.5 * (t * 3.2).sin()) as f32)

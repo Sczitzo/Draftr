@@ -58,6 +58,7 @@ pub(crate) struct LocalLlmCatalogEntry {
     pub(crate) disk_mb: u32,
     pub(crate) est_vram_mb: u32,
     pub(crate) download_url: &'static str,
+    pub(crate) sha256: &'static str,
     pub(crate) license: &'static str,
     pub(crate) disable_thinking: bool,
     pub(crate) note: &'static str,
@@ -73,7 +74,8 @@ pub(crate) const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Fast default · ~1.5 GB VRAM",
         disk_mb: 986,
         est_vram_mb: 1550,
-        download_url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/9eadc66189c7641e1ddd226b8267a9119b2ce2d4/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        sha256: "1adf0b11065d8ad2e8123ea110d1ec956dab4ab038eab665614adba04b6c3370",
         license: "Apache-2.0",
         disable_thinking: false,
         note: "Zero-setup fast default for instant dictation cleanup, transforms, and style matching.",
@@ -85,7 +87,8 @@ pub(crate) const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Balanced · ~3.3 GB VRAM",
         disk_mb: 2497,
         est_vram_mb: 3300,
-        download_url: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf",
+        sha256: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
         license: "Apache-2.0",
         disable_thinking: true,
         note: "Balanced everyday quality for Prompt Lab, meeting summaries, and Ask-a-Meeting on 8 GB GPUs.",
@@ -97,7 +100,8 @@ pub(crate) const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Heavy · ~5.4 GB VRAM",
         disk_mb: 4683,
         est_vram_mb: 5400,
-        download_url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/8911e8a47f92bac19d6f5c64a2e2095bd2f7d031/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        sha256: "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
         license: "Apache-2.0",
         disable_thinking: false,
         note: "Higher-capacity 7B model for complex rewrites and long meeting transcripts.",
@@ -650,6 +654,18 @@ impl LocalLlmSupervisor {
         model_id: &str,
         idle_unload_secs: u64,
     ) -> Result<LocalLlmEndpoint, String> {
+        self.ensure_ready_cancelable(model_id, idle_unload_secs, None)
+    }
+
+    pub(crate) fn ensure_ready_cancelable(
+        &self,
+        model_id: &str,
+        idle_unload_secs: u64,
+        external_cancel: Option<&AtomicBool>,
+    ) -> Result<LocalLlmEndpoint, String> {
+        if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(STARTUP_CANCELED_ERR.into());
+        }
         let entry = find_catalog_entry(model_id)
             .ok_or_else(|| format!("Unknown built-in local AI model: {model_id}"))?;
         if entry.license != "Apache-2.0" {
@@ -664,15 +680,31 @@ impl LocalLlmSupervisor {
         {
             lock_unpoisoned(&self.state).cached_runtime_installed = Some((true, Instant::now()));
         }
-        self.ensure_ready_with_spawner(entry, idle_unload_secs, |cpu_fallback, cancel| {
-            spawn_and_wait_ready(&exe, &gguf, entry, cpu_fallback, cancel)
-        })
+        self.ensure_ready_with_spawner_ext(
+            entry,
+            idle_unload_secs,
+            external_cancel,
+            |cpu_fallback, cancel| {
+                spawn_and_wait_ready(&exe, &gguf, entry, cpu_fallback, cancel, external_cancel)
+            },
+        )
     }
 
+    #[cfg(test)]
     fn ensure_ready_with_spawner(
         &self,
         entry: &'static LocalLlmCatalogEntry,
         idle_unload_secs: u64,
+        spawn_attempt: impl FnMut(bool, &AtomicBool) -> Result<RunningChild, String>,
+    ) -> Result<LocalLlmEndpoint, String> {
+        self.ensure_ready_with_spawner_ext(entry, idle_unload_secs, None, spawn_attempt)
+    }
+
+    fn ensure_ready_with_spawner_ext(
+        &self,
+        entry: &'static LocalLlmCatalogEntry,
+        idle_unload_secs: u64,
+        external_cancel: Option<&AtomicBool>,
         mut spawn_attempt: impl FnMut(bool, &AtomicBool) -> Result<RunningChild, String>,
     ) -> Result<LocalLlmEndpoint, String> {
         let effective_idle = if idle_unload_secs == 0 {
@@ -711,7 +743,9 @@ impl LocalLlmSupervisor {
         }
 
         let is_canceled = || {
-            cancel_token.load(Ordering::Acquire) || self.startup_gen.load(Ordering::Acquire) != my_gen
+            cancel_token.load(Ordering::Acquire)
+                || self.startup_gen.load(Ordering::Acquire) != my_gen
+                || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
         };
 
         if let Some(old) = stale_child {
@@ -985,9 +1019,19 @@ fn wait_for_inflight_drain(
 }
 
 pub(crate) fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+    sleep_cancellable_either(total, cancel, None)
+}
+
+fn sleep_cancellable_either(
+    total: Duration,
+    cancel: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
+) -> bool {
     let deadline = Instant::now() + total;
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        {
             return false;
         }
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -1050,8 +1094,11 @@ fn spawn_and_wait_ready(
     entry: &'static LocalLlmCatalogEntry,
     cpu_fallback: bool,
     cancel: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
 ) -> Result<RunningChild, String> {
-    if cancel.load(Ordering::Acquire) {
+    if cancel.load(Ordering::Acquire)
+        || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
         return Err(STARTUP_CANCELED_ERR.into());
     }
     let port = allocate_loopback_port()?;
@@ -1090,7 +1137,7 @@ fn spawn_and_wait_ready(
         j
     };
 
-    wait_for_child_ready(
+    wait_for_child_ready_ext(
         child,
         #[cfg(windows)]
         job,
@@ -1101,12 +1148,14 @@ fn spawn_and_wait_ready(
         cpu_fallback,
         STARTUP_READY_TIMEOUT,
         cancel,
+        external_cancel,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn wait_for_child_ready(
-    mut child: Child,
+    child: Child,
     #[cfg(windows)] job: Option<JobGuard>,
     port: u16,
     api_key: String,
@@ -1116,13 +1165,45 @@ fn wait_for_child_ready(
     ready_timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<RunningChild, String> {
+    wait_for_child_ready_ext(
+        child,
+        #[cfg(windows)]
+        job,
+        port,
+        api_key,
+        model_id,
+        disable_thinking,
+        cpu_fallback,
+        ready_timeout,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_for_child_ready_ext(
+    mut child: Child,
+    #[cfg(windows)] job: Option<JobGuard>,
+    port: u16,
+    api_key: String,
+    model_id: &str,
+    disable_thinking: bool,
+    cpu_fallback: bool,
+    ready_timeout: Duration,
+    cancel: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
+) -> Result<RunningChild, String> {
+    let is_canceled = || {
+        cancel.load(Ordering::Acquire)
+            || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    };
     let mut stderr_capture = child.stderr.take().map(spawn_stderr_ring);
     let kill_child = |child: &mut Child| {
         let _ = child.kill();
         let _ = child.wait();
     };
 
-    if cancel.load(Ordering::Acquire) {
+    if is_canceled() {
         kill_child(&mut child);
         #[cfg(windows)]
         drop(job);
@@ -1140,7 +1221,7 @@ fn wait_for_child_ready(
 
     // Brief pre-poll settle so a fast-exiting child (e.g. bad flag or missing DLL) surfaces on
     // the first try_wait() instead of burning ~1 s in Windows loopback TCP SYN retries.
-    if !sleep_cancellable(STARTUP_SETTLE_DELAY, cancel) {
+    if !sleep_cancellable_either(STARTUP_SETTLE_DELAY, cancel, external_cancel) {
         kill_child(&mut child);
         #[cfg(windows)]
         drop(job);
@@ -1148,7 +1229,7 @@ fn wait_for_child_ready(
     }
 
     while Instant::now() < deadline {
-        if cancel.load(Ordering::Acquire) {
+        if is_canceled() {
             kill_child(&mut child);
             #[cfg(windows)]
             drop(job);
@@ -1185,7 +1266,7 @@ fn wait_for_child_ready(
             .call()
         {
             Ok(resp) if resp.status() == 200 => {
-                if cancel.load(Ordering::Acquire) {
+                if is_canceled() {
                     kill_child(&mut child);
                     #[cfg(windows)]
                     drop(job);
@@ -1208,7 +1289,7 @@ fn wait_for_child_ready(
             }
             Err(_) => {}
         }
-        if !sleep_cancellable(STARTUP_POLL_INTERVAL, cancel) {
+        if !sleep_cancellable_either(STARTUP_POLL_INTERVAL, cancel, external_cancel) {
             kill_child(&mut child);
             #[cfg(windows)]
             drop(job);
