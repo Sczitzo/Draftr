@@ -13,7 +13,8 @@ Zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies. Speech 
 
 ## Reference & Benchmarks
 
-- [Windows 11 Benchmark Report](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/README.md): Directly measured timings (36 ms median paste, 3.8% WER, 15/15 clipboard restore, 497.7 MB RAM on v1.4.3), hardware spec, and reproducible harness
+- [Draftr v1.16.0 Benchmark Report](https://sczitzo.github.io/Draftr/benchmark-v1.16.0.md): Per-prompt Dec 8, 2026 Windows 11 results across 15 counted trials (78 ms median paste, 2.9% WER, 15/15 clipboard restore, 0 vocal fillers left, 526.0 MB active RAM on v1.16.0)
+- [Windows 11 Benchmark Protocol](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/README.md): Reproducible Windows 11 dictation harness, hardware spec, and competitor methodology
 - [Runtime Mechanics](https://github.com/Sczitzo/Draftr/blob/main/MECHANICS.md): Process isolation (`--speech-worker`, `whisper-server`, `llama-server`), clipboard safety, and UI invariants
 - [Security & Privacy Policy](https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md): Zero-telemetry architecture, env-var-only optional cloud keys, and Ed25519 update verification
 
