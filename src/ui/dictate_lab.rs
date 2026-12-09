@@ -323,12 +323,13 @@ fn render_assistant_reply_card(
 
             ui.add_space(6.0);
             if let Some(err) = reply.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                ui.add(egui::Label::new(RichText::new(err).size(13.0).color(p.rec)).wrap());
+                let err_color = Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg);
+                ui.add(egui::Label::new(RichText::new(err).size(13.0).color(err_color)).wrap());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     if widgets::secondary_btn(ui, p, "Open Screen Assistant settings", true).clicked() {
-                        actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+                        actions.push(UiAction::OpenScreenAssistantSettings);
                     }
                     if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
                         actions.push(UiAction::DismissAssistantReply);

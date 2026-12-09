@@ -3014,6 +3014,7 @@ fn render_general_screen_assistant_card(
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
+        let err_color = Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg);
         setting_row(
             ui,
             p,
@@ -3268,7 +3269,7 @@ fn render_general_screen_assistant_card(
                 );
                 if let Some(err) = state.voice_preview_error.as_deref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    ui.label(RichText::new(err).size(12.0).color(err_color));
                 }
 
                 ui.add_space(4.0);
@@ -3380,7 +3381,7 @@ fn render_general_screen_assistant_card(
                     );
                     if let Some(err) = state.gemini_live_custom_voice_error.as_deref() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                        ui.label(RichText::new(err).size(12.0).color(err_color));
                     }
                 }
 
@@ -3498,7 +3499,7 @@ fn render_general_screen_assistant_card(
                 }
                 if let Some(err) = state.assistant_live_model_error.as_deref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    ui.label(RichText::new(err).size(12.0).color(err_color));
                 }
             }
         }
@@ -3827,11 +3828,35 @@ fn render_general_screen_assistant_card(
                         if !zst.runtime_installed || !zst.models_installed {
                             ui.label(
                                 RichText::new(
-                                    "Place zonos3-server.exe in %LOCALAPPDATA%\\Draftr\\runtimes\\zonos3 and GGUF models in %APPDATA%\\Draftr\\models\\zonos3, or set a custom local URL below.",
+                                    "Local Zonos voice files aren't installed yet. Use Refresh after installing them, or point to a custom local server below.",
                                 )
                                 .size(11.5)
                                 .color(p.muted),
                             );
+                            ui.add_space(2.0);
+                            if widgets::disclosure_btn(
+                                ui,
+                                p,
+                                "Manual setup paths",
+                                state.zonos_paths_open,
+                                11.5,
+                                false,
+                                p.muted,
+                            )
+                            .clicked()
+                            {
+                                state.zonos_paths_open = !state.zonos_paths_open;
+                            }
+                            if state.zonos_paths_open {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Runtime: %LOCALAPPDATA%\\Draftr\\runtimes\\zonos3\\zonos3-server.exe\nModels: %APPDATA%\\Draftr\\models\\zonos3",
+                                    )
+                                    .size(11.0)
+                                    .color(p.muted),
+                                );
+                            }
                         } else {
                             let secs = zst.idle_unload_secs.max(30);
                             let idle_lbl = if secs.is_multiple_of(60) {
@@ -3853,7 +3878,7 @@ fn render_general_screen_assistant_card(
                             .filter(|err| state.voice_preview_error.as_deref() != Some(*err))
                         {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(err).size(12.0).color(p.rec));
+                            ui.label(RichText::new(err).size(12.0).color(err_color));
                         }
                     } else if let Some(st) = state.zonos_status.as_ref().filter(|s| !s.reachable) {
                         ui.label(
@@ -3900,7 +3925,7 @@ fn render_general_screen_assistant_card(
                     );
                     if let Some(err) = state.zonos_url_error.as_deref() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                        ui.label(RichText::new(err).size(12.0).color(err_color));
                     }
                 } else if view.settings.assistant_use_elevenlabs {
                     ui.add_space(4.0);
@@ -3941,7 +3966,7 @@ fn render_general_screen_assistant_card(
                     });
                     if let Some(err) = state.elevenlabs_voices_error.as_deref() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                        ui.label(RichText::new(err).size(12.0).color(err_color));
                     }
 
                     ui.add_space(8.0);
@@ -4133,7 +4158,7 @@ fn render_general_screen_assistant_card(
                 }
                 if let Some(err) = state.voice_preview_error.as_deref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    ui.label(RichText::new(err).size(12.0).color(err_color));
                 }
             }
         }
@@ -9129,6 +9154,38 @@ mod tests {
         let joined_missing = missing_texts.join("\n");
         assert!(joined_missing.contains("Local Zonos files not found"), "got:\n{joined_missing}");
         assert!(joined_missing.contains("Refresh"), "got:\n{joined_missing}");
+        assert!(
+            !joined_missing.contains("%LOCALAPPDATA%"),
+            "missing-files state should hide raw env-var paths until expanded, got:\n{joined_missing}"
+        );
+        assert!(
+            joined_missing.contains("Manual setup paths"),
+            "missing-files state should offer expandable Manual setup paths disclosure, got:\n{joined_missing}"
+        );
+        zonos_state.zonos_paths_open = true;
+        let mut expanded_actions = Vec::new();
+        let out_expanded = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(ui, &p, &zonos_view, &mut zonos_state, &mut expanded_actions);
+                    });
+                });
+            },
+        );
+        let mut expanded_texts = Vec::new();
+        for c in &out_expanded.shapes {
+            collect(&c.shape, &mut expanded_texts);
+        }
+        let joined_expanded = expanded_texts.join("\n");
+        assert!(
+            joined_expanded.contains("%LOCALAPPDATA%"),
+            "expanding Manual setup paths must reveal exact install paths, got:\n{joined_expanded}"
+        );
 
         let mut ext_settings = zonos_settings.clone();
         ext_settings.assistant_zonos_url = "http://127.0.0.1:1929".into();

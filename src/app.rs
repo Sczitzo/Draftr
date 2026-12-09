@@ -1320,6 +1320,17 @@ impl DraftrApp {
         {
             self.page = Page::Dictionary;
             self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+        } else if settings_section.is_some_and(|s| {
+            let k = s.trim();
+            k.eq_ignore_ascii_case("screen-assistant") || k.eq_ignore_ascii_case("screen_assistant")
+        }) && (page.is_none() || page == Some(Page::Settings))
+        {
+            self.page = Page::Settings;
+            self.settings_ui.section = SettingsSection::General;
+            self.settings_ui.voice_modal = 0;
+            self.settings_ui.screen_assistant_open = !self.settings.dictation_only;
+            self.settings_ui.compact_nav_open = false;
+            self.settings_ui.filter.clear();
         }
         if self.settings.dictation_only {
             if !self.page.is_allowed_in_dictation_only() {
@@ -3917,6 +3928,14 @@ impl DraftrApp {
                     self.settings_ui.filter.clear();
                     self.switch_page(Page::Settings);
                 }
+                UiAction::OpenScreenAssistantSettings => {
+                    self.switch_page(Page::Settings);
+                    self.settings_ui.section = SettingsSection::General;
+                    self.settings_ui.voice_modal = 0;
+                    self.settings_ui.screen_assistant_open = !self.settings.dictation_only;
+                    self.settings_ui.compact_nav_open = false;
+                    self.settings_ui.filter.clear();
+                }
                 UiAction::RequestQuit => self.request_quit(ctx),
                 UiAction::CopyText(text, label) => self.copy_text_to_clipboard(text, label),
                 UiAction::RestoreClipboard => {
@@ -5289,7 +5308,7 @@ impl DraftrApp {
                 UiAction::PreviewZonosVoice => {
                     let pending = self.settings_ui.zonos_url_input.clone();
                     if !self.commit_zonos_url(pending) {
-                        return;
+                        continue;
                     }
                     self.core.live.stop_playback();
                     self.settings_ui.voice_preview_error = None;
@@ -13609,10 +13628,10 @@ impl eframe::App for DraftrApp {
         self.call_detect_stop.store(true, Ordering::Release);
         #[cfg(windows)]
         win_ipc::uninstall();
+        self.core.shutdown_media_duck();
         local_llm::supervisor().shutdown_blocking();
         zonos::supervisor().shutdown_blocking();
         winput::shutdown_clipboard();
-        self.core.shutdown_media_duck();
         self.core.shutdown_speech();
     }
 }
@@ -16038,6 +16057,45 @@ mod close_policy_tests {
         );
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.settings_ui.section, SettingsSection::PromptLab);
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn open_screen_assistant_settings_opens_general_drilldown_directly() {
+        let path = test_profile("open-screen-assistant-settings");
+        let mut app = make_test_app_on_page(&path, super::Page::Dictate);
+        app.settings.dictation_only = false;
+        app.settings_ui.section = SettingsSection::VoiceAi;
+        app.settings_ui.screen_assistant_open = false;
+
+        // CLI / launch navigation `--page settings --settings-section screen-assistant`
+        // opens Settings -> General -> Screen Assistant directly in Full Workspace.
+        app.apply_launch_navigation(Some(super::Page::Settings), None, Some("screen-assistant"));
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::General);
+        assert!(
+            app.settings_ui.screen_assistant_open,
+            "launch navigation to screen-assistant must open the Screen Assistant drilldown"
+        );
+
+        // In Dictation Only mode, Screen Assistant stays hidden/closed.
+        app.settings.dictation_only = true;
+        app.apply_launch_navigation(Some(super::Page::Settings), None, Some("screen-assistant"));
+        assert!(!app.settings_ui.screen_assistant_open);
+
+        // UiAction::OpenScreenAssistantSettings also jumps directly to Settings -> General -> Screen Assistant.
+        let ctx = eframe::egui::Context::default();
+        app.settings.dictation_only = false;
+        app.page = super::Page::Dictate;
+        app.settings_ui.section = SettingsSection::VoiceAi;
+        app.settings_ui.screen_assistant_open = false;
+        app.settings_ui.filter = "hotkey".into();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenScreenAssistantSettings]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::General);
+        assert!(app.settings_ui.screen_assistant_open);
+        assert!(app.settings_ui.filter.is_empty());
 
         remove_test_profile(&path);
     }

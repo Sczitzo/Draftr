@@ -1197,6 +1197,13 @@ mod tests {
                 contrast_ratio(matched_txt, p.surface) >= 4.5,
                 "{name}: matched project caption < 4.5"
             );
+            let card_bg = p.card_composite_bg();
+            let assistant_err = Palette::ensure_text_aa(p.rec, card_bg, p.fg);
+            let assistant_err_cr = contrast_ratio(assistant_err, card_bg);
+            assert!(
+                assistant_err_cr >= 4.5,
+                "{name}: Screen Assistant card error text = {assistant_err_cr:.2} (< 4.5)"
+            );
 
             // What's New & Insights badge_colors (accent, green) + Option C ribbon dot tokens across all 18 themes.
             for (b_name, tint) in [("accent", p.accent), ("green", p.green)] {

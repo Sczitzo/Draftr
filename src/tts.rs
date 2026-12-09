@@ -610,11 +610,17 @@ fn decode_whole_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if pos + size + 2 > raw.len() {
+        let Some(end) = pos.checked_add(size) else {
+            return None;
+        };
+        let Some(next_pos) = end.checked_add(2) else {
+            return None;
+        };
+        if next_pos > raw.len() {
             return None;
         }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size + 2;
+        out.extend_from_slice(&raw[pos..end]);
+        pos = next_pos;
     }
     None
 }
@@ -2838,9 +2844,11 @@ fn stream_elevenlabs_into_player_with_capture(
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(6))
-        .timeout(ELEVENLABS_TIMEOUT)
+        .timeout_write(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(3))
         .try_proxy_from_env(true)
         .build();
+    let deadline = std::time::Instant::now() + ELEVENLABS_TIMEOUT;
     let url = format!(
         "https://api.elevenlabs.io/v1/text-to-speech/{safe_voice_id}?output_format=pcm_24000"
     );
@@ -2872,6 +2880,12 @@ fn stream_elevenlabs_into_player_with_capture(
         if stop_flag.load(Ordering::Acquire) {
             return Ok(());
         }
+        if std::time::Instant::now() >= deadline {
+            return Err((
+                "ElevenLabs audio timed out before finishing".into(),
+                total_bytes > 0,
+            ));
+        }
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -2895,6 +2909,23 @@ fn stream_elevenlabs_into_player_with_capture(
                 if let Err(err) = player.push_pcm_24k(&chunk[..n]) {
                     return Err((err, total_bytes > n as u64));
                 }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop_flag.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err((
+                        "ElevenLabs audio timed out before finishing".into(),
+                        total_bytes > 0,
+                    ));
+                }
+                continue;
             }
             Err(_) => {
                 if stop_flag.load(Ordering::Acquire) {
@@ -3117,16 +3148,16 @@ mod imp {
         if clean.is_empty() {
             return Err("Speech benchmark prompt text is empty.".into());
         }
+        let seq = SYNTH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir()
+            .join(format!("draftr-sbench-{}-{seq}.wav", std::process::id()));
+        // Declared before COM + SAPI handles so `_cleanup` drops last after `stream`/`voice` release the file.
+        let _cleanup = TempFileGuard(tmp_path.clone());
         let _com = ComInitGuard::init_sta()?;
         let voice: ISpVoice = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }
             .map_err(|e| format!("Windows SAPI voice unavailable: {e}"))?;
         let stream: ISpStream = unsafe { CoCreateInstance(&SpStream, None, CLSCTX_ALL) }
             .map_err(|e| format!("Windows SAPI audio stream unavailable: {e}"))?;
-
-        let seq = SYNTH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = std::env::temp_dir()
-            .join(format!("draftr-sbench-{}-{seq}.wav", std::process::id()));
-        let _cleanup = TempFileGuard(tmp_path.clone());
 
         let path_wide: Vec<u16> = tmp_path
             .to_string_lossy()
@@ -3872,5 +3903,11 @@ mod tests {
         tts.stop();
         drop(handle);
         assert!(!tts.is_speaking());
+    }
+
+    #[test]
+    fn decode_whole_chunked_body_rejects_usize_overflow_chunk_size() {
+        assert_eq!(decode_whole_chunked_body(b"ffffffffffffffff\r\nabc"), None);
+        assert_eq!(decode_whole_chunked_body(b"fffffffffffffffe\r\nabc"), None);
     }
 }
