@@ -10458,7 +10458,7 @@ impl DraftrApp {
         let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("draftr_mode_picker_backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .interactable(true)
             .show(ctx, |ui| {
@@ -11748,7 +11748,7 @@ impl DraftrApp {
 
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("draftr_whats_new_backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .interactable(true)
             .show(ctx, |ui| {
@@ -22616,6 +22616,70 @@ mod close_policy_tests {
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
             "scratchpad.editor"
+        );
+
+        // Full-shell paint order check: the v1.17.0 release walkthrough instruction card must
+        // render strictly AFTER every spotlight scrim strip so it stays bright and in focus.
+        super::install_fonts(&ctx);
+        let p = app.settings.theme.palette();
+        let mut out = eframe::egui::FullOutput::default();
+        for frame in 0..2 {
+            out = ctx.run(
+                eframe::egui::RawInput {
+                    time: Some(frame as f64),
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(960.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
+        let scrim_col = p.spotlight_scrim();
+        let mut last_scrim_idx: Option<usize> = None;
+        let mut walkthrough_title_idx: Option<usize> = None;
+        fn walk_shapes(
+            idx: usize,
+            shape: &eframe::egui::Shape,
+            scrim_col: eframe::egui::Color32,
+            last_scrim_idx: &mut Option<usize>,
+            walkthrough_title_idx: &mut Option<usize>,
+        ) {
+            match shape {
+                eframe::egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk_shapes(idx, s, scrim_col, last_scrim_idx, walkthrough_title_idx);
+                    }
+                }
+                eframe::egui::Shape::Rect(r) if r.fill == scrim_col => {
+                    *last_scrim_idx = Some(idx);
+                }
+                eframe::egui::Shape::Text(t)
+                    if t.galley.text().contains("2-pane Scratchpad & Dictate here") =>
+                {
+                    walkthrough_title_idx.get_or_insert(idx);
+                }
+                _ => {}
+            }
+        }
+        for (idx, clipped) in out.shapes.iter().enumerate() {
+            walk_shapes(
+                idx,
+                &clipped.shape,
+                scrim_col,
+                &mut last_scrim_idx,
+                &mut walkthrough_title_idx,
+            );
+        }
+        let scrim_i = last_scrim_idx.expect("release walkthrough must paint spotlight scrim");
+        let title_i = walkthrough_title_idx
+            .expect("release walkthrough must paint '2-pane Scratchpad & Dictate here' callout title");
+        assert!(
+            scrim_i < title_i,
+            "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
         // Prompt Lab walkthrough sample prompt also loads cleanly into empty Draft without clobbering.

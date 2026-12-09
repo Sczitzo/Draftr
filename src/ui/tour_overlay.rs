@@ -1,8 +1,14 @@
-//! Interactive 4-rect cutout Spotlight tour overlay painted in `egui::Order::Foreground`.
+//! Interactive 4-rect cutout Spotlight tour overlay.
 //!
-//! Leaves the spotlighted widget 100% live and clickable through the cutout hole while dimming the
-//! surrounding viewport, framing the target with a crisp `2px` `p.accent` focus border (respecting
-//! reduced motion), and auto-positioning a floating callout card inside the viewport bounds.
+//! Paints the dimmed 4-rect cutout scrim and target focus ring on `egui::Order::Middle` (above all
+//! `Order::Background` panels, strictly below `Order::Foreground` popups and callouts) so the
+//! spotlighted widget remains 100% live and clickable through the cutout hole while the floating
+//! instruction card (`egui::Order::Foreground`) stays completely undimmed, illuminated, and framed
+//! with a matching `2px` `p.accent` focus border and halo.
+//!
+//! Note: `egui::layers::GraphicLayers::drain` drains unregistered `ctx.layer_painter` layers
+//! *after* `Area` layers within the same `Order`, so keeping the scrim in `Order::Middle` prevents
+//! it from ever painting over the `Order::Foreground` instruction card.
 
 use crate::theme::{blend, Palette};
 use crate::tour::{TourRegistry, TourState};
@@ -117,17 +123,23 @@ pub fn render_tour_overlay(
         .map(|r| r.expand(4.0).intersect(screen))
         .filter(|r| r.is_positive());
 
-    // Paint the 4 cutout scrim rects (or full-screen fallback scrim) on Foreground painter so the
-    // hole over `target_rect` remains 100% live and clickable!
-    let fg_painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("draftr-tour-scrim")));
+    // Paint the 4 cutout scrim rects (or full-screen fallback scrim) on `Order::Middle` so the
+    // hole over `target_rect` remains 100% live and clickable while the `Order::Foreground`
+    // instruction callout card stays strictly above the scrim and brightly illuminated.
+    let scrim_painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("draftr-tour-scrim")));
+    let pulse = if animated {
+        let t = ctx.input(|i| i.time);
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        Some((0.5 + 0.5 * (t * 3.2).sin()) as f32)
+    } else {
+        None
+    };
     if let Some(cutout) = target_rect {
         for strip in compute_cutout_scrim_rects(screen, cutout) {
-            fg_painter.rect_filled(strip, CornerRadius::ZERO, scrim_col);
+            scrim_painter.rect_filled(strip, CornerRadius::ZERO, scrim_col);
         }
-        // Subtle animated pulse halo only when animations are enabled; crisp 2px focus border always.
-        if animated {
-            let t = ctx.input(|i| i.time);
-            let pulse = (0.5 + 0.5 * (t * 3.2).sin()) as f32;
+        // Subtle animated pulse halo when animations are enabled; crisp 2px focus border always.
+        if let Some(pulse) = pulse {
             let halo_alpha = (36.0 + 48.0 * pulse).round() as u8;
             let halo_col = Color32::from_rgba_unmultiplied(
                 p.accent.r(),
@@ -135,22 +147,21 @@ pub fn render_tour_overlay(
                 p.accent.b(),
                 halo_alpha,
             );
-            fg_painter.rect_stroke(
+            scrim_painter.rect_stroke(
                 cutout.expand(2.5 + pulse * 1.5),
                 CornerRadius::same(11),
                 Stroke::new(2.0_f32, halo_col),
                 StrokeKind::Outside,
             );
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
         }
-        fg_painter.rect_stroke(
+        scrim_painter.rect_stroke(
             cutout,
             CornerRadius::same(9),
             Stroke::new(2.0_f32, p.accent),
             StrokeKind::Outside,
         );
     } else {
-        fg_painter.rect_filled(screen, CornerRadius::ZERO, scrim_col);
+        scrim_painter.rect_filled(screen, CornerRadius::ZERO, scrim_col);
     }
 
     // Floating callout card in Foreground order above the scrim.
@@ -179,17 +190,18 @@ pub fn render_tour_overlay(
         .order(Order::Foreground)
         .fixed_pos(callout_pos)
         .constrain(true)
+        .fade_in(false)
         .show(ctx, |ui| {
             Frame::default()
                 .fill(p.tour_callout_fill())
-                .stroke(Stroke::new(1.5_f32, p.accent))
+                .stroke(Stroke::new(2.0_f32, p.accent))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(16, 14))
                 .shadow(egui::epaint::Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(if p.dark { 140 } else { 52 }),
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 1,
+                    color: Color32::from_black_alpha(if p.dark { 170 } else { 68 }),
                 })
                 .show(ui, |ui| {
                     ui.set_width(card_w - 32.0);
@@ -283,7 +295,27 @@ pub fn render_tour_overlay(
                     });
                 });
         });
-    let measured_h = area_resp.response.rect.height();
+    let callout_rect = area_resp.response.rect;
+    if callout_rect.is_positive() && callout_rect.width() > 40.0 {
+        let (halo_alpha, expand_px) = if let Some(pulse) = pulse {
+            ((42.0 + 46.0 * pulse).round() as u8, 2.5 + pulse * 1.5)
+        } else {
+            (54_u8, 2.5_f32)
+        };
+        let halo_col = Color32::from_rgba_unmultiplied(
+            p.accent.r(),
+            p.accent.g(),
+            p.accent.b(),
+            halo_alpha,
+        );
+        ctx.layer_painter(area_resp.response.layer_id).rect_stroke(
+            callout_rect.expand(expand_px),
+            CornerRadius::same(14),
+            Stroke::new(2.0_f32, halo_col),
+            StrokeKind::Outside,
+        );
+    }
+    let measured_h = callout_rect.height();
     if measured_h.is_finite() && measured_h > 40.0 {
         let prev_h = ctx.data(|d| d.get_temp::<f32>(height_key));
         ctx.data_mut(|d| {
@@ -386,5 +418,129 @@ mod tests {
             "callout {callout_r:?} must stay above spotlighted Engineer cutout {:?}",
             eng_rect.expand(4.0)
         );
+    }
+
+    #[test]
+    fn tour_callout_paints_above_spotlight_scrim_and_stays_undimmed() {
+        let assert_callout_above_scrim = |tour: &TourState, reg: &TourRegistry, label: &str| {
+            let ctx = egui::Context::default();
+            let p = ThemeId::ClassicBlueprint.palette();
+            let mut actions = Vec::new();
+            let mut out = egui::FullOutput::default();
+            for frame in 0..2 {
+                out = ctx.run(
+                    egui::RawInput {
+                        time: Some(frame as f64),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        render_tour_overlay(ctx, &p, tour, reg, true, true, &mut actions);
+                    },
+                );
+            }
+            let callout_rect = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new("draftr-tour-callout-rect")))
+                .expect("callout rect must be recorded");
+            assert!(callout_rect.is_positive(), "{label}: callout rect must be positive");
+
+            let scrim_col = p.spotlight_scrim();
+            let callout_fill = p.tour_callout_fill();
+            let mut scrim_indices = Vec::new();
+            let mut callout_bg_indices = Vec::new();
+            let mut callout_text_indices = Vec::new();
+
+            fn visit_shape(
+                idx: usize,
+                shape: &egui::Shape,
+                scrim_col: Color32,
+                callout_fill: Color32,
+                callout_rect: Rect,
+                scrim_indices: &mut Vec<usize>,
+                callout_bg_indices: &mut Vec<usize>,
+                callout_text_indices: &mut Vec<usize>,
+            ) {
+                match shape {
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            visit_shape(
+                                idx,
+                                s,
+                                scrim_col,
+                                callout_fill,
+                                callout_rect,
+                                scrim_indices,
+                                callout_bg_indices,
+                                callout_text_indices,
+                            );
+                        }
+                    }
+                    egui::Shape::Rect(r) => {
+                        if r.fill == scrim_col {
+                            scrim_indices.push(idx);
+                        } else if r.fill == callout_fill && r.rect.width() >= 200.0 {
+                            callout_bg_indices.push(idx);
+                        }
+                    }
+                    egui::Shape::Text(t) => {
+                        if callout_rect.expand(4.0).contains(t.pos) {
+                            callout_text_indices.push(idx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            for (idx, clipped) in out.shapes.iter().enumerate() {
+                visit_shape(
+                    idx,
+                    &clipped.shape,
+                    scrim_col,
+                    callout_fill,
+                    callout_rect,
+                    &mut scrim_indices,
+                    &mut callout_bg_indices,
+                    &mut callout_text_indices,
+                );
+            }
+
+            let last_scrim = *scrim_indices
+                .last()
+                .expect("spotlight scrim shapes must be painted");
+            let first_callout_bg = *callout_bg_indices
+                .first()
+                .expect("callout background rect must be painted");
+            assert!(
+                !callout_text_indices.is_empty(),
+                "{label}: callout text shapes must be painted inside {callout_rect:?}"
+            );
+            assert!(
+                last_scrim < first_callout_bg,
+                "{label}: spotlight scrim (idx {last_scrim}) painted AFTER callout background (idx {first_callout_bg}), dimming the instruction card!"
+            );
+            for &ti in &callout_text_indices {
+                assert!(
+                    last_scrim < ti,
+                    "{label}: spotlight scrim (idx {last_scrim}) painted AFTER callout text (idx {ti})!"
+                );
+            }
+        };
+
+        // 1. Built-in guided tour step 1 (dictate.puck)
+        let mut guided = TourState::default();
+        let _ = guided.start_guided();
+        let reg1 = TourRegistry::new();
+        reg1.register("dictate.puck", Rect::from_min_size(pos2(260.0, 48.0), vec2(74.0, 74.0)));
+        assert_callout_above_scrim(&guided, &reg1, "guided-tour");
+
+        // 2. v1.17.0 release walkthrough step 1 (scratchpad.editor)
+        let mut rel = TourState::default();
+        let _ = rel.start_release_tour("1.17.0").unwrap();
+        let reg2 = TourRegistry::new();
+        reg2.register(
+            "scratchpad.editor",
+            Rect::from_min_size(pos2(460.0, 140.0), vec2(470.0, 520.0)),
+        );
+        assert_callout_above_scrim(&rel, &reg2, "release-walkthrough-1.17.0");
     }
 }

@@ -1306,7 +1306,7 @@ pub fn render_mic_quiz_modal(
 
     // Dimmed full-screen backdrop
     egui::Area::new(egui::Id::new("draftr_mic_quiz_backdrop"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .interactable(true)
         .show(ctx, |ui| {
