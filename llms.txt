@@ -13,7 +13,7 @@ Zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies. Speech 
 
 ## Reference & Benchmarks
 
-- [Windows 11 Benchmark Report](https://github.com/Sczitzo/draftr/blob/main/tools/benchmark/REPORT.md): Directly measured timings (36 ms median paste, 3.8% WER, 15/15 clipboard restore, 497.7 MB RAM on v1.4.3), hardware spec, and reproducible harness
+- [Windows 11 Benchmark Report](https://github.com/Sczitzo/draftr/blob/main/tools/benchmark/README.md): Directly measured timings (36 ms median paste, 3.8% WER, 15/15 clipboard restore, 497.7 MB RAM on v1.4.3), hardware spec, and reproducible harness
 - [Runtime Mechanics](https://github.com/Sczitzo/draftr/blob/main/MECHANICS.md): Process isolation (`--speech-worker`, `whisper-server`, `llama-server`), clipboard safety, and UI invariants
 - [Security & Privacy Policy](https://github.com/Sczitzo/draftr/blob/main/SECURITY.md): Zero-telemetry architecture, env-var-only optional cloud keys, and Ed25519 update verification
 
