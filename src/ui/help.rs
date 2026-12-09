@@ -59,7 +59,7 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
         group: "Workspace & Insights",
         title: "Insights & Voice Profile",
         body: "Explore dictated words, typing time saved, streaks, 16-week activity heatmap, Voice Profile archetype, and searchable History.",
-        anchor_id: "nav.insights",
+        anchor_id: "insights.overview",
         icon: Icon::Insights,
     },
     FeatureJumpItem {
@@ -120,7 +120,7 @@ pub fn render_help(
                     p,
                     &mut state.search,
                     "Search features or shortcuts…",
-                    None,
+                    Some(crate::ui::HELP_SEARCH_ID),
                     "Clear search",
                     Some(260.0),
                 );
@@ -136,7 +136,7 @@ pub fn render_help(
             p,
             &mut state.search,
             "Search features or shortcuts…",
-            None,
+            Some(crate::ui::HELP_SEARCH_ID),
             "Clear search",
             Some(avail_w),
         );
@@ -192,8 +192,8 @@ fn render_quick_start_hero(
     let done = view.checklist.completed_count();
     let total = view.checklist.total_count();
     let checklist_badge = format!("{done}/{total} setup steps");
-    let show_inline_checklist = view.settings.layout != crate::theme::LayoutId::Sidebar;
 
+    let hero_resp = ui.scope(|ui| {
     widgets::machined_bezel_frame(ui, p, false, false, Margin::symmetric(16, 14), |ui| {
         ui.horizontal_wrapped(|ui| {
             let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
@@ -213,15 +213,11 @@ fn render_quick_start_hero(
             } else {
                 Some(p.accent)
             };
-            if show_inline_checklist {
-                if widgets::clickable_badge(ui, p, &checklist_badge, badge_tint)
-                    .on_hover_text("Show or hide the 5 setup steps")
-                    .clicked()
-                {
-                    state.checklist_open = !state.checklist_open;
-                }
-            } else {
-                widgets::badge(ui, p, &checklist_badge, badge_tint);
+            if widgets::clickable_badge(ui, p, &checklist_badge, badge_tint)
+                .on_hover_text("Show or hide the 5 setup steps")
+                .clicked()
+            {
+                state.checklist_open = !state.checklist_open;
             }
         });
         ui.add_space(10.0);
@@ -237,35 +233,40 @@ fn render_quick_start_hero(
             if widgets::secondary_btn(ui, p, "Restore info cards", true).clicked() {
                 actions.push(UiAction::RestoreAllInfoBanners);
             }
+            if view.checklist.dismissed
+                && widgets::secondary_btn(ui, p, "Show in sidebar", true)
+                    .on_hover_text("Bring the Setup Checklist back to the sidebar without erasing completed steps")
+                    .clicked()
+            {
+                actions.push(UiAction::ChecklistRestore);
+            }
             if widgets::secondary_btn(ui, p, "Reset setup checklist", true)
                 .on_hover_text("Re-open the 5-step onboarding checklist from scratch")
                 .clicked()
             {
                 actions.push(UiAction::ChecklistReset);
-                if show_inline_checklist {
-                    state.checklist_open = true;
-                }
+                state.checklist_open = true;
             }
         });
 
-        if show_inline_checklist {
-            ui.add_space(8.0);
-            if widgets::ghost_btn(
-                ui,
-                p,
-                if state.checklist_open {
-                    "Hide setup checklist"
-                } else {
-                    "Show setup checklist"
-                },
-                true,
-            )
-            .clicked()
-            {
-                state.checklist_open = !state.checklist_open;
-            }
+        ui.add_space(8.0);
+        if widgets::ghost_btn(
+            ui,
+            p,
             if state.checklist_open {
-                ui.add_space(6.0);
+                "Hide setup checklist"
+            } else {
+                "Show setup checklist"
+            },
+            true,
+        )
+        .clicked()
+        {
+            state.checklist_open = !state.checklist_open;
+        }
+        if state.checklist_open {
+            ui.add_space(6.0);
+            let list_scope = ui.scope(|ui| {
                 for m in CHECKLIST_MILESTONES {
                     let st = view.checklist.status(m.id);
                     Frame::default()
@@ -298,6 +299,9 @@ fn render_quick_start_hero(
                         });
                     ui.add_space(4.0);
                 }
+            });
+            if view.settings.layout != crate::theme::LayoutId::Sidebar {
+                view.tour_registry.track("sidebar.checklist", &list_scope.response);
             }
         }
 
@@ -317,6 +321,10 @@ fn render_quick_start_hero(
             }
         }
     });
+    });
+    if view.settings.layout != crate::theme::LayoutId::Sidebar && !state.checklist_open {
+        view.tour_registry.track("sidebar.checklist", &hero_resp.response);
+    }
 }
 
 fn feature_matches(item: &FeatureJumpItem, query_tokens: &[String]) -> bool {
@@ -485,14 +493,22 @@ fn render_shortcuts_reference(
         view.hotkey_display.to_owned()
     };
     let hands_free_key = format!("Tap {dictation_key}");
+    let clean_key = view
+        .settings
+        .clean_hotkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::winput::hotkey_label)
+        .unwrap_or_else(|| "Optional (Settings -> General)".to_owned());
     let cmd_key = view
         .settings
         .command_hotkey
-        .map_or("Off (Settings)".to_owned(), |hk| hk.label().to_owned());
+        .map_or("Off (Settings -> General)".to_owned(), |hk| hk.label().to_owned());
     let asst_key = view
         .settings
         .assistant_hotkey
-        .map_or("Off (Settings)".to_owned(), |hk| hk.label().to_owned());
+        .map_or("Off (Settings -> General)".to_owned(), |hk| hk.label().to_owned());
 
     let rows: Vec<(String, &'static str, &'static str)> = vec![
         (
@@ -506,9 +522,14 @@ fn render_shortcuts_reference(
             "Quick tap locks hands-free dictation; tap again to finish.",
         ),
         (
+            clean_key,
+            "Dictate, Clean & Paste",
+            "Dictate and run AI cleanup in one step (bind in Settings -> General).",
+        ),
+        (
             "Mouse Back / Forward / Middle".into(),
             "Mouse Side Buttons",
-            "Non-consuming ergonomic trigger (bind in Settings -> Hotkey).",
+            "Non-consuming ergonomic trigger (bind in Settings -> General).",
         ),
         (
             "Xbox / XInput Button".into(),
@@ -538,12 +559,17 @@ fn render_shortcuts_reference(
         (
             "Ctrl+F".into(),
             "Search",
-            "Focus search in Insights History or Meetings.",
+            "Focus search in Insights, Meetings, Scratchpad, Tasks, Dictionary, Settings, or Help.",
         ),
         (
-            "Ctrl+Enter / Ctrl+Shift+Enter".into(),
-            "Paste / Refine Draft",
-            "Refine or paste the active Prompt Lab draft directly.",
+            "Ctrl+Enter".into(),
+            "Check / Refine Draft",
+            "Check or refine the active Prompt Lab draft.",
+        ),
+        (
+            "Ctrl+Shift+Enter".into(),
+            "Paste Draft",
+            "Paste the active Prompt Lab draft into your last app.",
         ),
         (
             "Esc".into(),

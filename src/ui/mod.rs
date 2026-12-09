@@ -63,6 +63,8 @@ pub const STYLE_SAMPLE_ID: &str = "draftr-style-sample";
 pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 #[allow(dead_code)]
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
+pub const SETTINGS_SEARCH_ID: &str = "draftr-settings-search";
+pub const HELP_SEARCH_ID: &str = "draftr-help-search";
 
 /// Returns `true` when Draftr's main window is visible on screen (neither hidden/parked to tray
 /// nor minimized). Used to pause purely decorative animation timers without touching Lantern or
@@ -141,7 +143,7 @@ impl SettingsSection {
         match self {
             Self::General => "general hotkey dictation clean paste mouse button command mode screen assistant gemini live vision screenshot speak tts voice zonos speed tone elevenlabs microphone destination preview floating card sound cues clipboard quiet whisper mode media pause resume audio playback music duck stacked messages app mode dictation only full workspace start minimized tray auto learn edits",
             Self::VoiceAi => "voice ai speech recognition engine parakeet whisper download model install built-in local llm llama server qwen vram unload idle ollama benchmark snippets voice triggers expansion templates cleanup gpu memory ai rewording keep words tighten",
-            Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share creator mode lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
+            Self::Appearance => "appearance theme color scheme palette warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom layout desk sidebar compact zoom capture exclude screen share lantern animation plotter letter word shape lissajous chladni spirograph lorenz phyllotaxis fourier ring",
             Self::PromptLab => "prompt lab target auto coding general writing checking provider claude openai gemini local",
             Self::System => "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
             Self::Integrations => "integrations mcp model context protocol claude desktop cursor antigravity vscode cli command line deep links protocol hkcu vibe coding workspace symbols call auto detect zoom teams discord slack capture exclusion screen share toolbox plugins skills commands",
@@ -727,6 +729,7 @@ pub struct HotkeyModalState {
     pub captured_label: String,
     pub warning_level: String, // "", "clear", "warning", "blocked"
     pub warning_message: String,
+    pub warning_acknowledged: bool,
     pub controller_mode: bool,
 }
 
@@ -741,6 +744,7 @@ impl Default for HotkeyModalState {
             captured_label: String::new(),
             warning_level: String::new(),
             warning_message: String::new(),
+            warning_acknowledged: false,
             controller_mode: false,
         }
     }

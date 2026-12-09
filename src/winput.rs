@@ -216,6 +216,12 @@ fn usage_check(value: &str, parsed: Binding) -> Assessment {
         return ("warning", "Other apps may still see this mouse button. Use a button they do not need.");
     }
     let Binding::Registered { modifiers, key } = parsed else { return ("clear", "") };
+    if value == "ctrl+c" {
+        return (
+            "warning",
+            "Overrides Copy (Ctrl+C) system-wide and pauses Draftr Command Mode while bound.",
+        );
+    }
     if matches!(value, "ctrl+1" | "ctrl+2" | "ctrl+3" | "ctrl+4" | "ctrl+k" | "ctrl+s" | "ctrl+enter") {
         return ("warning", "Draftr already uses this shortcut. Using it for dictation takes priority.");
     }
@@ -223,7 +229,10 @@ fn usage_check(value: &str, parsed: Binding) -> Assessment {
         return ("warning", "This shortcut can override characters typed with AltGr on some keyboards.");
     }
     if matches!(modifiers, 0 | 1 | 4)
-        || modifiers == 2 && (b"ACDFHKNOPRSTVWXYZ".iter().any(|letter| u32::from(*letter) == key) || key == 0x74)
+        || modifiers == 2
+            && (b"ACDFHKNOPRSTVWXYZ".iter().any(|letter| u32::from(*letter) == key)
+                || key == 0x74
+                || key == 0x20)
     {
         return ("warning", "This shortcut is common in other apps. Using it here can override their shortcut.");
     }
@@ -1645,6 +1654,20 @@ mod imp {
                             | (u8::from(down(0x5B) || down(0x5C)) << 3),
                     );
                     if core.capture_paused.load(Ordering::Acquire) {
+                        if plain_msg_edge.is_some() || clean_msg_edge.is_some() {
+                            let captured = {
+                                let s = core.settings.lock().unwrap();
+                                if plain_msg_edge.is_some() {
+                                    s.registered_hotkey.clone()
+                                } else {
+                                    s.clean_hotkey.clone()
+                                }
+                            };
+                            if let Some(val) = captured.filter(|v| !v.trim().is_empty()) {
+                                *core.captured_registered_hotkey.lock().unwrap() = Some(val);
+                                core.repaint();
+                            }
+                        }
                         if let Some(capture) = core.controller_capture.lock().unwrap().as_mut() {
                             if capture.poll(crate::controller::read()) { core.repaint(); }
                         }

@@ -205,7 +205,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::Appearance,
         title: "Display, zoom & privacy",
         location: "Appearance · Display & Privacy",
-        keywords: "zoom text size screen share exclude capture creator mode sidebar collapsed",
+        keywords: "zoom text size screen share exclude capture sidebar collapsed",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.privacy",
@@ -488,6 +488,9 @@ fn switch_settings_section(
     state.screen_assistant_open = false;
     state.voice_modal = 0;
     state.compact_nav_open = false;
+    state.confirm_clear_drafts = false;
+    state.confirm_clear_logs = false;
+    state.confirm_clear_history = false;
     clear_drilldown_temp_state(ctx, true, true);
 }
 
@@ -914,6 +917,7 @@ pub fn render_settings(
             }
         }
     } else {
+        state.compact_nav_open = false;
         // Row 1: Settings title + search filter (explicit slot without Frame in right_to_left)
         let mut enter_submitted = false;
         let search_w = 248.0_f32;
@@ -2655,6 +2659,36 @@ fn render_general_dictation_card(
                     }
                 },
             );
+            let ctrl_c_bound = view
+                .settings
+                .registered_hotkey
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"))
+                || view
+                    .settings
+                    .clean_hotkey
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"));
+            if ctrl_c_bound && view.settings.command_hotkey.is_some() {
+                ui.add_space(6.0);
+                let fill = blend(p.surface, p.amber, 0.14);
+                let txt = Palette::ensure_text_aa(p.amber, fill, p.fg);
+                Frame::default()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Command Mode is paused while Ctrl+C is assigned to a dictation hotkey.",
+                            )
+                            .size(12.0)
+                            .color(txt),
+                        );
+                    });
+            }
         }
 
         ui.add_space(8.0);
@@ -6953,21 +6987,6 @@ fn render_appearance(
             actions.push(UiAction::SetExcludeFromCapture(exclude));
         }
 
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        let mut creator_mode = view.settings.creator_mode;
-        if setting_toggle_row(
-            ui,
-            p,
-            "Creator Mode",
-            Some("Presentation-friendly defaults for live demos, streams, and walkthrough recordings."),
-            &mut creator_mode,
-        ) {
-            actions.push(UiAction::SetCreatorMode(creator_mode));
-        }
-
         if !view.settings.dictation_only {
             ui.add_space(8.0);
             widgets::hline_soft(ui, p);
@@ -8136,21 +8155,29 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
             .settings
             .command_hotkey
             .map_or("Off", Hotkey::label);
+        let asst_key = view
+            .settings
+            .assistant_hotkey
+            .map_or("Off", Hotkey::label);
 
         let mut rows: Vec<(String, &'static str)> = if view.settings.dictation_only {
             vec![
                 (dictation_key.to_owned(), "Start or finish dictation"),
                 ("Esc".to_owned(), "Cancel active recording"),
                 ("Ctrl+1 to Ctrl+3".to_owned(), "Switch between pages"),
+                ("Ctrl+F".to_owned(), "Focus search"),
                 ("Ctrl+K".to_owned(), "Open command palette"),
             ]
         } else {
             vec![
                 (dictation_key.to_owned(), "Start or finish dictation"),
                 (cmd_key.to_owned(), "Command Mode (edit highlighted text)"),
+                (asst_key.to_owned(), "Screen Assistant (capture & ask once)"),
                 ("Esc".to_owned(), "Cancel active recording"),
-                ("Ctrl+1 to Ctrl+5".to_owned(), "Switch between pages"),
-                ("Ctrl+8".to_owned(), "Dictionary & Snippets"),
+                ("Ctrl+1 to Ctrl+5".to_owned(), "Dictate, Prompt Lab, Meetings, Insights, Scratchpad"),
+                ("Ctrl+6 / Ctrl+7".to_owned(), "My Tasks / Rewrite text"),
+                ("Ctrl+8 / Ctrl+9".to_owned(), "Dictionary & Snippets / Writing preferences"),
+                ("Ctrl+F".to_owned(), "Focus search"),
                 ("Ctrl+K".to_owned(), "Open command palette"),
                 ("Ctrl+Enter".to_owned(), "Check or refine active Prompt Lab draft"),
                 ("Ctrl+Shift+Enter".to_owned(), "Paste active Prompt Lab draft"),
@@ -8517,6 +8544,15 @@ pub fn render_hotkey_modal(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(&state.warning_message).size(12.5).color(warn_col));
+                        if state.warning_level == "warning" {
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut state.warning_acknowledged,
+                                RichText::new("I understand — override this shortcut anyway")
+                                    .size(12.0)
+                                    .color(p.fg),
+                            );
+                        }
                     });
             }
 
@@ -8634,8 +8670,9 @@ pub fn render_hotkey_modal(
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_apply =
-                        !state.captured_value.is_empty() && state.warning_level != "blocked";
+                    let can_apply = !state.captured_value.is_empty()
+                        && state.warning_level != "blocked"
+                        && (state.warning_level != "warning" || state.warning_acknowledged);
                     if widgets::primary_btn(ui, p, "Use hotkey", can_apply).clicked() {
                         actions.push(UiAction::HotkeyModalApply(state.captured_value.clone()));
                     }
@@ -9485,7 +9522,7 @@ mod tests {
         assert!(section_matches(SettingsSection::General, "mouse button", false));
         assert!(section_matches(SettingsSection::General, "stacked messages", false));
         assert!(section_matches(SettingsSection::Appearance, "screen share", false));
-        assert!(section_matches(SettingsSection::Appearance, "creator mode", false));
+        assert!(!section_matches(SettingsSection::Appearance, "creator mode", false));
     }
 
     #[test]

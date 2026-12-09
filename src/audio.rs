@@ -1679,13 +1679,19 @@ pub enum Cue {
     DeliveryMissed,
 }
 
+#[allow(dead_code)]
 pub fn play_cue(cue: Cue) {
+    play_cue_pack(cue, "default");
+}
+
+pub fn play_cue_pack(cue: Cue, pack: &str) {
+    let pack = pack.trim().to_ascii_lowercase();
     std::thread::spawn(move || {
-        let _ = play(cue);
+        let _ = play(cue, &pack);
     });
 }
 
-fn play(cue: Cue) -> Result<(), String> {
+fn play(cue: Cue, pack: &str) -> Result<(), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no speaker")?;
     let cfg = device.default_output_config().map_err(|e| e.to_string())?;
@@ -1693,7 +1699,7 @@ fn play(cue: Cue) -> Result<(), String> {
     let config: cpal::StreamConfig = cfg.into();
     let rate = config.sample_rate.0 as f32;
     let ch = config.channels.max(1) as usize;
-    let (total, mut next) = cue_samples(cue, rate);
+    let (total, mut next) = cue_samples_for_pack(cue, pack, rate);
     let stream = match fmt {
         cpal::SampleFormat::F32 => device.build_output_stream(
             &config,
@@ -1751,6 +1757,98 @@ pub(crate) fn cue_samples(cue: Cue, rate: f32) -> (usize, impl FnMut() -> f32) {
     (total, next)
 }
 
+pub(crate) fn cue_samples_for_pack(
+    cue: Cue,
+    pack: &str,
+    rate: f32,
+) -> (usize, Box<dyn FnMut() -> f32 + Send>) {
+    match pack.trim().to_ascii_lowercase().as_str() {
+        "soft" => {
+            let notes: &[f32] = match cue {
+                Cue::Start => &[495.0, 660.0],
+                Cue::Stop => &[660.0, 495.0],
+                Cue::Cancel => &[330.0],
+                Cue::Error => &[247.5, 247.5],
+                Cue::Copied => &[660.0],
+                Cue::DeliveryMissed => &[392.25, 294.0, 392.25],
+            };
+            let samples_per_note = (rate * 0.11) as usize;
+            let total = samples_per_note * notes.len();
+            let mut i = 0usize;
+            let mut phase = 0f32;
+            (
+                total,
+                Box::new(move || {
+                    if i >= total {
+                        return 0.0;
+                    }
+                    let p = (i % samples_per_note) as f32 / samples_per_note as f32;
+                    let f = notes[i / samples_per_note];
+                    phase += std::f32::consts::TAU * f / rate;
+                    i += 1;
+                    let env = 0.5 * (1.0 - (std::f32::consts::TAU * p).cos());
+                    0.11 * env * phase.sin()
+                }),
+            )
+        }
+        "crisp" => {
+            let notes: &[f32] = match cue {
+                Cue::Start => &[825.0, 1100.0],
+                Cue::Stop => &[1100.0, 825.0],
+                Cue::Cancel => &[550.0],
+                Cue::Error => &[412.5, 412.5],
+                Cue::Copied => &[1100.0],
+                Cue::DeliveryMissed => &[653.75, 490.0, 653.75],
+            };
+            let samples_per_note = (rate * 0.055) as usize;
+            let total = samples_per_note * notes.len();
+            let mut i = 0usize;
+            let mut phase = 0f32;
+            (
+                total,
+                Box::new(move || {
+                    if i >= total {
+                        return 0.0;
+                    }
+                    let p = (i % samples_per_note) as f32 / samples_per_note as f32;
+                    let f = notes[i / samples_per_note];
+                    phase += std::f32::consts::TAU * f / rate;
+                    i += 1;
+                    let decay = (1.0 - p) * (1.0 - p);
+                    let env = (std::f32::consts::PI * p).sin() * decay;
+                    0.15 * env * (phase.sin() + 0.22 * (2.0 * phase).sin())
+                }),
+            )
+        }
+        "minimal" => {
+            let freq = match cue {
+                Cue::Start | Cue::Copied => 520.0,
+                Cue::Stop | Cue::DeliveryMissed => 420.0,
+                Cue::Cancel | Cue::Error => 300.0,
+            };
+            let total = (rate * 0.038) as usize;
+            let mut i = 0usize;
+            let mut phase = 0f32;
+            (
+                total,
+                Box::new(move || {
+                    if i >= total {
+                        return 0.0;
+                    }
+                    let p = i as f32 / total as f32;
+                    phase += std::f32::consts::TAU * freq / rate;
+                    i += 1;
+                    0.09 * (std::f32::consts::PI * p).sin() * phase.sin()
+                }),
+            )
+        }
+        _ => {
+            let (total, next) = cue_samples(cue, rate);
+            (total, Box::new(next))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1767,6 +1865,31 @@ mod tests {
         assert_eq!(silence_rms(false), 0.004);
         assert_eq!(silence_rms(true), QUIET_SILENCE_RMS);
         assert_eq!(QUIET_SILENCE_RMS, 0.0012);
+    }
+
+    #[test]
+    fn sound_pack_profiles_are_distinct_and_default_matches_cue_samples() {
+        let rate = 48_000.0;
+        let (n_def, mut f_def) = cue_samples(Cue::Start, rate);
+        let ref_samples: Vec<f32> = (0..n_def).map(|_| f_def()).collect();
+
+        let (n_pdef, mut f_pdef) = cue_samples_for_pack(Cue::Start, "default", rate);
+        let pdef_samples: Vec<f32> = (0..n_pdef).map(|_| f_pdef()).collect();
+        assert_eq!(n_def, n_pdef);
+        assert_eq!(ref_samples, pdef_samples);
+
+        let collect = |pack: &str| {
+            let (n, mut f) = cue_samples_for_pack(Cue::Start, pack, rate);
+            let xs: Vec<f32> = (0..n).map(|_| f()).collect();
+            (n, rms(&xs))
+        };
+        let (n_soft, r_soft) = collect("soft");
+        let (n_crisp, r_crisp) = collect("crisp");
+        let (n_min, r_min) = collect("minimal");
+
+        assert!(n_soft > n_def && n_crisp < n_def && n_min < n_crisp);
+        assert!(r_soft > 0.01 && r_crisp > 0.01 && r_min > 0.01);
+        assert!((r_soft - rms(&ref_samples)).abs() > 0.005);
     }
 
     #[test]

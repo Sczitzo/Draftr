@@ -512,6 +512,7 @@ pub struct Core {
     live_cache: (Mutex<LiveCache>, Condvar),
     pub preview: bool,
     pub capture_paused: std::sync::atomic::AtomicBool,
+    pub captured_registered_hotkey: Mutex<Option<String>>,
     pub draft_delivery_pending: AtomicBool,
     pub benchmark_active: AtomicBool,
     pub(crate) engine_loading: AtomicBool,
@@ -629,6 +630,7 @@ impl Core {
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview,
             capture_paused: std::sync::atomic::AtomicBool::new(false),
+            captured_registered_hotkey: Mutex::new(None),
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
@@ -1865,8 +1867,12 @@ impl Core {
     }
 
     pub fn cue(&self, c: Cue) {
-        if self.settings.lock().unwrap().sounds && !self.preview {
-            audio::play_cue(c);
+        let (sounds, pack) = {
+            let s = self.settings.lock().unwrap();
+            (s.sounds, s.sound_pack.clone())
+        };
+        if sounds && !self.preview {
+            audio::play_cue_pack(c, &pack);
         }
     }
 
@@ -11147,6 +11153,7 @@ mod tests {
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
             capture_paused: AtomicBool::new(false),
+            captured_registered_hotkey: Mutex::new(None),
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
@@ -11458,6 +11465,7 @@ mod tests {
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
             capture_paused: AtomicBool::new(false),
+            captured_registered_hotkey: Mutex::new(None),
             draft_delivery_pending: AtomicBool::new(false),
             engine_loading: AtomicBool::new(true),
             benchmark_active: AtomicBool::new(false),
@@ -11595,6 +11603,7 @@ mod tests {
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
             capture_paused: AtomicBool::new(false),
+            captured_registered_hotkey: Mutex::new(None),
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),
@@ -13193,6 +13202,7 @@ mod tests {
             live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
             preview: false,
             capture_paused: AtomicBool::new(false),
+            captured_registered_hotkey: Mutex::new(None),
             draft_delivery_pending: AtomicBool::new(false),
             benchmark_active: AtomicBool::new(false),
             engine_loading: AtomicBool::new(false),

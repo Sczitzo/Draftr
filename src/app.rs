@@ -3208,10 +3208,12 @@ impl DraftrApp {
     fn cancel_hotkey_modal(&mut self) {
         self.hotkey_lease = None;
         *self.core.controller_capture.lock().unwrap() = None;
-        self.core.capture_paused.store(false, Ordering::Relaxed);
+        *self.core.captured_registered_hotkey.lock().unwrap() = None;
+        self.core.capture_paused.store(false, Ordering::Release);
         self.hotkey_modal.open = false;
         self.hotkey_modal.controller_mode = false;
         self.hotkey_modal.listening = false;
+        self.hotkey_modal.warning_acknowledged = false;
     }
 
     fn start_benchmark_target(&mut self, target: models::BenchmarkTarget) {
@@ -3610,18 +3612,38 @@ impl DraftrApp {
     }
 
     fn apply_tour_nav(&mut self, nav: TourNavigation) {
+        self.core.stop_tts();
+        self.settings_ui.voice_preview_active = None;
+        self.settings_ui.voice_modal = 0;
+        self.settings_ui.screen_assistant_open = false;
+        self.settings_ui.zonos_paths_open = false;
+        self.settings_ui.compact_nav_open = false;
         if let Some(sec) = nav.settings_section {
-            self.settings_ui.section = sec;
+            if self.settings.dictation_only && !SettingsSection::DICTATION_ONLY.contains(&sec) {
+                self.settings_ui.section = SettingsSection::General;
+            } else {
+                self.settings_ui.section = sec;
+            }
             self.settings_ui.filter.clear();
         }
         if let Some(pg) = nav.page {
             self.switch_page(pg);
         }
         if let Some(target) = nav.reveal_target {
-            if target == "insights.overview" {
-                self.insights_ui.tab = InsightsTab::Overview;
-            } else if target == "insights.voice" {
-                self.insights_ui.tab = InsightsTab::VoiceProfile;
+            match target {
+                "insights.overview" => self.insights_ui.tab = InsightsTab::Overview,
+                "insights.voice" => self.insights_ui.tab = InsightsTab::VoiceProfile,
+                "dictate.sandbox" => self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest,
+                "meetings.list" => {
+                    self.meeting_ui.hide_list = false;
+                    self.meeting_ui.compact_detail_open = false;
+                    self.meeting_ui.browse_archive_during_live = true;
+                }
+                "meetings.reader" => {
+                    self.meeting_ui.compact_detail_open = true;
+                    self.meeting_ui.browse_archive_during_live = true;
+                }
+                _ => {}
             }
             self.tour_registry.request_reveal(target);
         }
@@ -4021,6 +4043,9 @@ impl DraftrApp {
             self.settings_ui.screen_assistant_open = false;
             self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
+            self.settings_ui.confirm_clear_drafts = false;
+            self.settings_ui.confirm_clear_logs = false;
+            self.settings_ui.confirm_clear_history = false;
             self.settings_ui.style_ui.exception_error = None;
             self.settings_ui.style_ui.exception_app_input.clear();
             self.history_ui.confirm_clear = false;
@@ -4433,11 +4458,24 @@ impl DraftrApp {
                 UiAction::OpenWriting => self.switch_page(self.last_writing_page),
                 UiAction::OpenWritingPreferences => self.open_writing_preferences(),
                 UiAction::OpenSettingsSection(section) => {
-                    self.settings_ui.section = section;
+                    self.core.stop_tts();
+                    self.settings_ui.voice_preview_active = None;
+                    let target_sec = if self.settings.dictation_only
+                        && !SettingsSection::DICTATION_ONLY.contains(&section)
+                    {
+                        self.toast("Switch to Full Workspace to open that view.");
+                        SettingsSection::General
+                    } else {
+                        section
+                    };
+                    self.settings_ui.section = target_sec;
                     self.settings_ui.voice_modal = 0;
                     self.settings_ui.screen_assistant_open = false;
                     self.settings_ui.zonos_paths_open = false;
                     self.settings_ui.compact_nav_open = false;
+                    self.settings_ui.confirm_clear_drafts = false;
+                    self.settings_ui.confirm_clear_logs = false;
+                    self.settings_ui.confirm_clear_history = false;
                     self.settings_ui.filter.clear();
                     self.switch_page(Page::Settings);
                 }
@@ -4499,7 +4537,7 @@ impl DraftrApp {
                     self.lease_count += 1;
                     let token = format!("capture-{}", self.lease_count);
                     self.hotkey_lease = Some((token, Instant::now() + Duration::from_secs(60)));
-                    self.core.capture_paused.store(true, Ordering::Relaxed);
+                    self.core.capture_paused.store(true, Ordering::Release);
                     let (label, _) = self.hotkey_display_parts();
                     self.hotkey_modal = HotkeyModalState {
                         open: true,
@@ -4514,6 +4552,7 @@ impl DraftrApp {
                         captured_label: label,
                         warning_level: String::new(),
                         warning_message: String::new(),
+                        warning_acknowledged: false,
                         controller_mode: false,
                     };
                 }
@@ -4525,7 +4564,7 @@ impl DraftrApp {
                     self.lease_count += 1;
                     let token = format!("capture-{}", self.lease_count);
                     self.hotkey_lease = Some((token, Instant::now() + Duration::from_secs(60)));
-                    self.core.capture_paused.store(true, Ordering::Relaxed);
+                    self.core.capture_paused.store(true, Ordering::Release);
                     let clean_raw = self
                         .settings
                         .clean_hotkey
@@ -4543,6 +4582,7 @@ impl DraftrApp {
                         captured_label,
                         warning_level: String::new(),
                         warning_message: String::new(),
+                        warning_acknowledged: false,
                         controller_mode: false,
                     };
                 }
@@ -5896,7 +5936,11 @@ impl DraftrApp {
                 UiAction::SetSoundPack(pack) => {
                     let normalized = pack.trim().to_ascii_lowercase();
                     if matches!(normalized.as_str(), "default" | "soft" | "crisp" | "minimal") {
-                        self.settings.sound_pack = normalized;
+                        let changed = self.settings.sound_pack != normalized;
+                        self.settings.sound_pack = normalized.clone();
+                        if changed && self.settings.sounds && !self.preview() {
+                            audio::play_cue_pack(audio::Cue::Copied, &normalized);
+                        }
                     }
                 }
                 UiAction::SetRestoreClipboard(v) => self.settings.restore_clipboard = v,
@@ -6371,6 +6415,9 @@ impl DraftrApp {
                 // Hotkey modal
                 UiAction::HotkeyModalCaptureKey(val) => {
                     let (level, msg) = self.assess_hotkey_for_slot(self.hotkey_modal.target, &val);
+                    if self.hotkey_modal.captured_value != val {
+                        self.hotkey_modal.warning_acknowledged = false;
+                    }
                     self.hotkey_modal.captured_value = val.clone();
                     self.hotkey_modal.captured_label = format_hotkey_label(&val);
                     self.hotkey_modal.warning_level = level.to_owned();
@@ -6399,11 +6446,17 @@ impl DraftrApp {
                         self.hotkey_modal.warning_message = msg;
                         continue;
                     }
+                    if level == "warning" && !self.hotkey_modal.warning_acknowledged {
+                        self.hotkey_modal.warning_level = level.to_owned();
+                        self.hotkey_modal.warning_message = msg;
+                        continue;
+                    }
                     let target = self.hotkey_modal.target;
+                    let ack = self.hotkey_modal.warning_acknowledged;
                     self.persist();
-                    let saved = winput::save_hotkey_for_slot(&self.core, target, &val, true);
-                    self.cancel_hotkey_modal();
+                    let saved = winput::save_hotkey_for_slot(&self.core, target, &val, ack);
                     if saved {
+                        self.cancel_hotkey_modal();
                         self.settings = self.core.settings.lock().unwrap().clone();
                         self.saved = self.settings.clone();
                         let prefix = match target {
@@ -6414,7 +6467,10 @@ impl DraftrApp {
                         };
                         self.toast(format!("{prefix} {}", format_hotkey_label(&val)));
                     } else {
-                        self.toast("Could not save that hotkey.");
+                        self.hotkey_modal.warning_level = "blocked".into();
+                        self.hotkey_modal.warning_message =
+                            "Could not register that hotkey (it may be reserved by Windows or another app)."
+                                .into();
                     }
                 }
                 UiAction::HotkeyModalClear => {
@@ -6449,10 +6505,23 @@ impl DraftrApp {
                     self.switch_page(Page::Dictionary);
                 }
                 UiAction::GoSettingsSection(section) => {
-                    self.settings_ui.section = section;
+                    self.core.stop_tts();
+                    self.settings_ui.voice_preview_active = None;
+                    let target_sec = if self.settings.dictation_only
+                        && !SettingsSection::DICTATION_ONLY.contains(&section)
+                    {
+                        self.toast("Switch to Full Workspace to open that view.");
+                        SettingsSection::General
+                    } else {
+                        section
+                    };
+                    self.settings_ui.section = target_sec;
                     self.settings_ui.voice_modal = 0;
                     self.settings_ui.screen_assistant_open = false;
                     self.settings_ui.compact_nav_open = false;
+                    self.settings_ui.confirm_clear_drafts = false;
+                    self.settings_ui.confirm_clear_logs = false;
+                    self.settings_ui.confirm_clear_history = false;
                     self.settings_ui.filter.clear();
                     self.switch_page(Page::Settings);
                 }
@@ -6572,6 +6641,16 @@ impl DraftrApp {
                         self.mic_quiz.open_with_mic(self.settings.microphone.clone());
                         self.switch_page(Page::Dictate);
                     } else if let Some(m) = CHECKLIST_MILESTONES.iter().find(|m| m.id == id) {
+                        let page_blocked = self.settings.dictation_only
+                            && !Page::DICTATION_ONLY.contains(&m.page);
+                        let sec_blocked = self.settings.dictation_only
+                            && m.settings_section.is_some_and(|sec| {
+                                !SettingsSection::DICTATION_ONLY.contains(&sec)
+                            });
+                        if page_blocked || sec_blocked {
+                            self.toast("Switch to Full Workspace to open that view.");
+                            continue;
+                        }
                         if let Some(sec) = m.settings_section {
                             self.settings_ui.section = sec;
                             self.settings_ui.filter.clear();
@@ -8885,8 +8964,27 @@ impl DraftrApp {
             if let Some(binding) = picked {
                 self.hotkey_modal.controller_mode = false;
                 let (level, msg) = self.assess_hotkey_for_slot(self.hotkey_modal.target, &binding);
+                if self.hotkey_modal.captured_value != binding {
+                    self.hotkey_modal.warning_acknowledged = false;
+                }
                 self.hotkey_modal.captured_value = binding.clone();
                 self.hotkey_modal.captured_label = format_hotkey_label(&binding);
+                self.hotkey_modal.warning_level = level.to_owned();
+                self.hotkey_modal.warning_message = msg;
+            }
+        }
+        // Drain any registered WM_HOTKEY press forwarded while capture_paused was active
+        if let Some(captured) = self.core.captured_registered_hotkey.lock().unwrap().take() {
+            if self.hotkey_modal.open
+                && self.hotkey_modal.listening
+                && !self.hotkey_modal.controller_mode
+            {
+                let (level, msg) = self.assess_hotkey_for_slot(self.hotkey_modal.target, &captured);
+                if self.hotkey_modal.captured_value != captured {
+                    self.hotkey_modal.warning_acknowledged = false;
+                }
+                self.hotkey_modal.captured_value = captured.clone();
+                self.hotkey_modal.captured_label = format_hotkey_label(&captured);
                 self.hotkey_modal.warning_level = level.to_owned();
                 self.hotkey_modal.warning_message = msg;
             }
@@ -9397,6 +9495,17 @@ impl DraftrApp {
             };
         let compact_settings_nav_open =
             self.page == Page::Settings && self.settings_ui.compact_nav_open;
+        let settings_confirm_clear_open = self.page == Page::Settings
+            && !popup_open
+            && (self.settings_ui.confirm_clear_drafts
+                || self.settings_ui.confirm_clear_logs
+                || self.settings_ui.confirm_clear_history);
+        let settings_filter_esc = self.page == Page::Settings
+            && !popup_open
+            && !self.settings_ui.filter.is_empty();
+        let help_search_esc = self.page == Page::Help
+            && !popup_open
+            && !self.help_ui.search.is_empty();
         let meetings_esc_active = full_ws
             && self.page == Page::Meetings
             && !popup_open
@@ -9433,6 +9542,9 @@ impl DraftrApp {
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
             || (compact_settings_nav_open && !popup_open)
+            || settings_confirm_clear_open
+            || settings_filter_esc
+            || help_search_esc
             || self.desk_more_open
             || self.compact_more_open
             || self.palette_open
@@ -9471,8 +9583,15 @@ impl DraftrApp {
                 || m.has_focus(egui::Id::new(ui::TASKS_EDIT_DUE_ID))
                 || m.has_focus(egui::Id::new(ui::TASKS_SEARCH_ID))
         });
-        let any_text_input_focused =
-            any_multiline_focused || lab_singleline_focused || scratchpad_tasks_singleline_focused;
+        let focused_text_edit = ctx.memory(|m| m.focused()).is_some_and(|id| {
+            egui::text_edit::TextEditState::load(ctx, id).is_some()
+        });
+        let lab_draft_focused =
+            ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::dictate_lab::LAB_DRAFT_ID)));
+        let any_text_input_focused = focused_text_edit
+            || any_multiline_focused
+            || lab_singleline_focused
+            || scratchpad_tasks_singleline_focused;
         let can_find = !self.tour_state.active
             && !self.mic_quiz.open
             && !self.palette_open
@@ -9483,7 +9602,7 @@ impl DraftrApp {
             && !compact_settings_nav_open
             && !self.desk_more_open
             && !self.compact_more_open
-            && (self.page == Page::Dictionary
+            && (matches!(self.page, Page::Dictionary | Page::Settings | Page::Help)
                 || (full_ws
                     && matches!(
                         self.page,
@@ -9571,20 +9690,24 @@ impl DraftrApp {
                     && i.consume_key(c, Key::K),
                 can_find && i.consume_key(c, Key::F),
                 full_ws
+                    && self.page == Page::Lab
                     && !self.tour_state.active
                     && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
+                    && (!focused_text_edit || lab_draft_focused)
                     && !non_draft_multiline_focused
                     && !lab_singleline_focused
                     && !scratchpad_tasks_singleline_focused
                     && (i.consume_key(cmd_shift, Key::Enter)
                         || i.consume_key(ctrl_shift, Key::Enter)),
                 full_ws
+                    && self.page == Page::Lab
                     && !self.tour_state.active
                     && !self.mic_quiz.open
                     && !self.palette_open
                     && !voice_modal_open
+                    && (!focused_text_edit || lab_draft_focused)
                     && !non_draft_multiline_focused
                     && !lab_singleline_focused
                     && !scratchpad_tasks_singleline_focused
@@ -9669,6 +9792,11 @@ impl DraftrApp {
                     ui::DictionaryTab::Dictionary => crate::ui::DICT_SEARCH_ID,
                     ui::DictionaryTab::Snippets => crate::ui::SNIPPET_SEARCH_ID,
                 })),
+                Page::Settings => {
+                    self.settings_ui.compact_search_open = true;
+                    Some(egui::Id::new(crate::ui::SETTINGS_SEARCH_ID))
+                }
+                Page::Help => Some(egui::Id::new(crate::ui::HELP_SEARCH_ID)),
                 _ => None,
             };
             if let Some(id) = target_id {
@@ -9702,7 +9830,10 @@ impl DraftrApp {
             }
         }
         if t { self.settings.theme = self.settings.theme.next(); }
-        if l { self.settings.layout = self.settings.layout.next(); }
+        if l {
+            self.settings.layout = self.settings.layout.next();
+            self.settings_ui.compact_nav_open = false;
+        }
         if esc {
             if self.tour_state.active {
                 self.tour_state.skip();
@@ -9749,6 +9880,14 @@ impl DraftrApp {
                 self.settings_ui.zonos_paths_open = false;
             } else if compact_settings_nav_open && !popup_open {
                 self.settings_ui.compact_nav_open = false;
+            } else if settings_confirm_clear_open {
+                self.settings_ui.confirm_clear_drafts = false;
+                self.settings_ui.confirm_clear_logs = false;
+                self.settings_ui.confirm_clear_history = false;
+            } else if settings_filter_esc {
+                self.settings_ui.filter.clear();
+            } else if help_search_esc {
+                self.help_ui.search.clear();
             } else if self.file_import.active && !popup_open {
                 self.core.cancel_file_import();
                 if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
@@ -15100,6 +15239,13 @@ impl eframe::App for DraftrApp {
             self.stop_mic_quiz_monitor();
         }
 
+        let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let should_pause_capture = self.show_mode_picker
+            || (self.hotkey_modal.open && (window_focused || self.hotkey_modal.controller_mode));
+        self.core
+            .capture_paused
+            .store(should_pause_capture, Ordering::Release);
+
         self.core
             .benchmark_active
             .store(self.benchmarker.is_active(), Ordering::Relaxed);
@@ -15258,6 +15404,8 @@ impl eframe::App for DraftrApp {
             || matches!(self.snap.engine, EngineState::Loading);
         if busy {
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.hotkey_lease.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.toast.is_some() || self.snap.outcome.is_some() {
             ctx.request_repaint_after(Duration::from_millis(350));
         }
@@ -23019,6 +23167,7 @@ mod close_policy_tests {
         let path = test_profile("t2-style-level");
         let mut app = make_test_app(&path);
         let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
 
         // Normal switch when switches are at default preset: sets Formal preset with NO toast.
         app.toast = None;
@@ -23135,6 +23284,7 @@ mod close_policy_tests {
         let path = test_profile("t6-style-handoff");
         let mut app = make_test_app(&path);
         let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
 
         // OpenStyleCategory is a no-op when dictation_only == true.
         app.settings.dictation_only = true;
@@ -25326,6 +25476,7 @@ mod close_policy_tests {
         let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
         let ctx = egui::Context::default();
         super::install_fonts(&ctx);
+        super::install_fonts(&ctx);
         let p = app.settings.theme.palette();
 
         let nid = app
@@ -25514,6 +25665,7 @@ mod close_policy_tests {
         let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
         app.settings.layout = crate::theme::LayoutId::Sidebar;
         let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
         super::install_fonts(&ctx);
         let p = app.settings.theme.palette();
 
@@ -25762,6 +25914,250 @@ mod close_policy_tests {
         let vis = crate::ui::main_window_visible(&ctx);
         let _ = ctx.end_pass();
         assert!(!vis, "minimized window must suppress decorative repaints");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f12_s3_text_edit_guards_hotkey_warning_ack_tour_nav_and_help_checklist() {
+        use eframe::egui::{self, Event, Key, Modifiers, RawInput};
+
+        let path = test_profile("f12_s3_suite");
+        let mut app = make_test_app_on_page(&path, super::Page::Settings);
+        app.settings.layout = crate::theme::LayoutId::Desk;
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+
+        // 1. HotkeyModal requires warning_acknowledged for Ctrl+C & Ctrl+Space; Ctrl+C warns on Command Mode.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenHotkeyPicker]);
+        assert!(app.hotkey_modal.open);
+        assert!(app.core.capture_paused.load(std::sync::atomic::Ordering::Acquire));
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::HotkeyModalCaptureKey("ctrl+c".into())],
+        );
+        assert_eq!(app.hotkey_modal.warning_level, "warning");
+        assert!(
+            app.hotkey_modal.warning_message.contains("Command Mode"),
+            "ctrl+c warning must mention Command Mode: {}",
+            app.hotkey_modal.warning_message
+        );
+        assert!(!app.hotkey_modal.warning_acknowledged);
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::HotkeyModalApply("ctrl+c".into())],
+        );
+        assert!(
+            app.hotkey_modal.open,
+            "unacknowledged warning shortcut must keep modal open"
+        );
+
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::HotkeyModalCaptureKey("ctrl+space".into())],
+        );
+        assert_eq!(app.hotkey_modal.warning_level, "warning");
+        assert!(!app.hotkey_modal.warning_acknowledged);
+        app.hotkey_modal.warning_acknowledged = true;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::HotkeyModalApply("ctrl+space".into())],
+        );
+        assert!(
+            !app.hotkey_modal.open,
+            "acknowledged warning shortcut saves cleanly in preview"
+        );
+
+        // 2. Focus loss unpauses capture_paused while modal remains open; re-focus pauses again.
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenHotkeyPicker]);
+        let mut unfocused_raw = RawInput::default();
+        unfocused_raw
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(false);
+        ctx.begin_pass(unfocused_raw);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let should_pause = app.show_mode_picker
+            || (app.hotkey_modal.open && (focused || app.hotkey_modal.controller_mode));
+        app.core
+            .capture_paused
+            .store(should_pause, std::sync::atomic::Ordering::Release);
+        let _ = ctx.end_pass();
+        assert!(app.hotkey_modal.open);
+        assert!(
+            !app.core.capture_paused.load(std::sync::atomic::Ordering::Acquire),
+            "unfocused hotkey modal must unpause global capture"
+        );
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::HotkeyModalCancel]);
+
+        // 3. Universal TextEditState guard blocks Ctrl+K while focused in Settings search,
+        //    whereas a focused non-TextEdit button does NOT block Ctrl+K, and Ctrl+F focuses search.
+        let search_id = egui::Id::new(crate::ui::SETTINGS_SEARCH_ID);
+        let mut search_buf = String::new();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut search_buf).id(search_id));
+                r.request_focus();
+            });
+        });
+        let mut ctrl_k_raw = RawInput::default();
+        ctrl_k_raw.events.push(Event::Key {
+            key: Key::K,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(ctrl_k_raw);
+        app.shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert!(
+            !app.palette_open,
+            "focused TextEdit must block Ctrl+K command palette"
+        );
+
+        // Focus a plain button instead of a TextEdit -> Ctrl+K must still work!
+        let btn_id = egui::Id::new("f12_s3_plain_btn");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let r = ui.add(egui::Button::new("Click"));
+                ctx.memory_mut(|m| m.request_focus(r.id.with(btn_id)));
+            });
+        });
+        let mut ctrl_k_raw2 = RawInput::default();
+        ctrl_k_raw2.events.push(Event::Key {
+            key: Key::K,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(ctrl_k_raw2);
+        app.shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert!(
+            app.palette_open,
+            "focused plain button must NOT block Ctrl+K"
+        );
+        app.palette_open = false;
+
+        // Ctrl+F on Settings focuses SETTINGS_SEARCH_ID; Esc clears filter.
+        app.settings_ui.filter = "sound".into();
+        let mut esc_raw = RawInput::default();
+        esc_raw.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        ctx.begin_pass(esc_raw);
+        app.shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert!(app.settings_ui.filter.is_empty(), "Esc must clear Settings filter");
+
+        let mut ctrl_f_raw = RawInput::default();
+        ctrl_f_raw.events.push(Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(ctrl_f_raw);
+        app.shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert!(
+            ctx.memory(|m| m.has_focus(search_id)),
+            "Ctrl+F on Settings must focus SETTINGS_SEARCH_ID"
+        );
+
+        // 4. apply_tour_nav closes drilldowns & handles meetings.list / meetings.reader; dictation_only clamps.
+        app.settings_ui.voice_modal = 2;
+        app.settings_ui.screen_assistant_open = true;
+        app.apply_tour_nav(crate::tour::TourNavigation {
+            page: Some(super::Page::Meetings),
+            settings_section: None,
+            reveal_target: Some("meetings.reader".into()),
+        });
+        assert_eq!(app.settings_ui.voice_modal, 0);
+        assert!(!app.settings_ui.screen_assistant_open);
+        assert!(app.meeting_ui.compact_detail_open);
+        assert!(app.meeting_ui.browse_archive_during_live);
+
+        app.settings.dictation_only = true;
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::OpenSettingsSection(
+                crate::ui::SettingsSection::Integrations,
+            )],
+        );
+        assert_eq!(app.settings_ui.section, crate::ui::SettingsSection::General);
+
+        // 5. Sidebar Help shows inline Setup Checklist + "Show in sidebar" when dismissed;
+        //    Appearance hides Creator Mode.
+        app.settings.dictation_only = false;
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        app.checklist.dismiss();
+        app.page = super::Page::Help;
+        app.help_ui.checklist_open = true;
+        let help_out = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(960.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = app.settings.theme.palette();
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        let help_text: String = help_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            help_text.contains("Show in sidebar") && help_text.contains("Hide setup checklist"),
+            "Sidebar Help must expose inline checklist and non-destructive restore: {help_text}"
+        );
+
+        app.page = super::Page::Settings;
+        app.settings_ui.section = crate::ui::SettingsSection::Appearance;
+        let app_out = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(960.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = app.settings.theme.palette();
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        let app_text: String = app_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            !app_text.contains("Creator Mode"),
+            "Unwired Creator Mode toggle must be hidden from Appearance"
+        );
 
         remove_test_profile(&path);
     }

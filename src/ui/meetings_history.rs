@@ -493,7 +493,10 @@ pub fn render_meetings(
                         actions,
                     );
                 } else {
-                    render_meetings_no_match_card(ui, p, state, &filter, folder_filter.is_some());
+                    let r = ui.scope(|ui| {
+                        render_meetings_no_match_card(ui, p, state, &filter, folder_filter.is_some());
+                    });
+                    view.tour_registry.track("meetings.reader", &r.response);
                 }
             });
         });
@@ -518,16 +521,19 @@ pub fn render_meetings(
                 );
             } else {
                 state.compact_detail_open = false;
-                render_meetings_list_pane(
-                    ui,
-                    p,
-                    view,
-                    state,
-                    &matched_indices,
-                    body_h,
-                    is_live,
-                    actions,
-                );
+                let r = ui.scope(|ui| {
+                    render_meetings_list_pane(
+                        ui,
+                        p,
+                        view,
+                        state,
+                        &matched_indices,
+                        body_h,
+                        is_live,
+                        actions,
+                    );
+                });
+                view.tour_registry.track("meetings.reader", &r.response);
             }
         } else {
             render_meetings_list_pane(

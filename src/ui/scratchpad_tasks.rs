@@ -1319,7 +1319,7 @@ pub fn render_tasks(
             render_task_row(ui, p, task, today_ymd, compact_rows, state, actions);
         }
     });
-    view.tour_registry.register("tasks.list", list_rect);
+    view.tour_registry.track_rect("tasks.list", ui, list_rect);
 }
 
 fn tasks_undo_message(undo: Option<&TasksUndoRecord>) -> Option<String> {
