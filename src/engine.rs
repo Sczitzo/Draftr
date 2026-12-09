@@ -725,14 +725,21 @@ impl Core {
     }
 
     pub fn cancel_assistant_stream(&self) {
-        if let Ok(mut g) = self.assistant_cancel.lock() {
-            if let Some(flag) = g.take() {
+        if let Ok(g) = self.assistant_cancel.lock() {
+            if let Some(flag) = g.as_ref() {
                 flag.store(true, Ordering::Release);
             }
         }
         self.tts.stop();
         self.live.cancel_turn();
         self.repaint();
+    }
+
+    pub fn assistant_active(&self) -> bool {
+        self.assistant_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     pub fn tts_speaking(&self) -> bool {
@@ -864,6 +871,7 @@ impl Core {
             && self.phase() == Phase::Idle
             && !self.controller_working.load(Ordering::Acquire)
             && !self.command_active()
+            && !self.assistant_active()
             && self.stacked_queue.in_flight() == 0
             && !self.meeting_active()
             && !self.file_import_active()
@@ -1964,6 +1972,7 @@ impl Core {
         if self.preview
             || self.controller_working.load(Ordering::Acquire)
             || self.command_active()
+            || self.assistant_active()
             || self.stacked_queue.in_flight() == 0
         {
             return false;
@@ -4295,20 +4304,6 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     std::thread::sleep(Duration::from_millis(60));
                 }
                 core.shared.lock().unwrap().recording_error.clear();
-                let engine = core.shared.lock().unwrap().engine.clone();
-                match engine {
-                    EngineState::Ready(_) => {}
-                    EngineState::Loading => {
-                        core.set_status("The speech model is still loading — try again in a moment.");
-                        core.cue(Cue::Error);
-                        continue;
-                    }
-                    EngineState::Unavailable(e) => {
-                        core.set_status(format!("Can't run Screen Assistant: speech isn't available ({e})."));
-                        core.cue(Cue::Error);
-                        continue;
-                    }
-                }
                 let s = core.settings();
                 let capture_hwnd = target.filter(|t| !t.is_ours()).map(Target::window);
                 let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
@@ -4341,6 +4336,27 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.set_outcome("Capture failed", 2.5);
                     core.cue(Cue::Error);
                     continue;
+                }
+                let can_use_gemini_live = !core.preview
+                    && s.assistant_provider == crate::storage::PromptProvider::Gemini
+                    && s.assistant_live_mode
+                    && s.cloud_enabled
+                    && has_key;
+                if !can_use_gemini_live {
+                    let engine = core.shared.lock().unwrap().engine.clone();
+                    match engine {
+                        EngineState::Ready(_) => {}
+                        EngineState::Loading => {
+                            core.set_status("The speech model is still loading — try again in a moment.");
+                            core.cue(Cue::Error);
+                            continue;
+                        }
+                        EngineState::Unavailable(e) => {
+                            core.set_status(format!("Can't run Screen Assistant: speech isn't available ({e})."));
+                            core.cue(Cue::Error);
+                            continue;
+                        }
+                    }
                 }
                 let screenshot = match crate::screen_capture::capture_screen(
                     capture_hwnd,
@@ -4597,10 +4613,61 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     }
                 } else if let Some(asst_ctx) = active_assistant.take() {
                     recording_clipboard = None;
-                    process_assistant(&core, samples, held, asst_ctx);
-                    core.shared.lock().unwrap().live_text.clear();
-                    if core.stacked_queue.in_flight() == 0 {
-                        core.set_phase(Phase::Idle);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Some(prev) = core
+                        .assistant_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(Arc::clone(&cancel))
+                    {
+                        prev.store(true, Ordering::Release);
+                    }
+                    let worker_core = core.clone();
+                    let worker_cancel = Arc::clone(&cancel);
+                    let spawn_res = std::thread::Builder::new()
+                        .name("screen-assistant".into())
+                        .spawn(move || {
+                            struct AssistantWorkerGuard {
+                                core: Arc<Core>,
+                                cancel: Arc<AtomicBool>,
+                            }
+                            impl Drop for AssistantWorkerGuard {
+                                fn drop(&mut self) {
+                                    {
+                                        let mut g = self
+                                            .core
+                                            .assistant_cancel
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.cancel)) {
+                                            *g = None;
+                                        }
+                                    }
+                                    std::sync::atomic::fence(Ordering::SeqCst);
+                                    try_clear_working_phase(&self.core);
+                                }
+                            }
+                            let _guard = AssistantWorkerGuard {
+                                core: worker_core.clone(),
+                                cancel: Arc::clone(&worker_cancel),
+                            };
+                            process_assistant(&worker_core, samples, held, asst_ctx, worker_cancel);
+                        });
+                    if spawn_res.is_err() {
+                        {
+                            let mut g = core
+                                .assistant_cancel
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                                *g = None;
+                            }
+                        }
+                        recording_failed(&core, "Couldn't start Screen Assistant worker thread.".into());
+                        core.shared.lock().unwrap().live_text.clear();
+                        if core.stacked_queue.in_flight() == 0 {
+                            core.set_phase(Phase::Idle);
+                        }
                     }
                 } else if stacked_messages && !core.preview && !capture.in_app && !target.is_some_and(Target::is_ours) {
                     let clip_seq = recording_clipboard.take();
@@ -4736,6 +4803,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     {
                         flag.store(true, Ordering::Release);
                         core.set_status("Canceling Command Mode…");
+                        core.repaint();
+                    } else if core.assistant_active() {
+                        core.cancel_assistant_stream();
+                        core.set_status("Canceling Screen Assistant…");
                         core.repaint();
                     }
                 }
@@ -6189,6 +6260,7 @@ fn run_transform_resolved(
 fn try_clear_working_phase(core: &Core) {
     if core.controller_working.load(Ordering::SeqCst)
         || core.command_active()
+        || core.assistant_active()
         || core.stacked_queue.in_flight() != 0
     {
         return;
@@ -7608,6 +7680,7 @@ fn process_assistant(
     samples: Vec<f32>,
     held: Duration,
     asst_ctx: ActiveAssistant,
+    cancel: Arc<AtomicBool>,
 ) {
     let gen = core.shared.lock().unwrap().rec_gen;
     abandon_live_cache(core, gen);
@@ -7617,6 +7690,15 @@ fn process_assistant(
         app_name,
         live_active,
     } = asst_ctx;
+
+    if cancel.load(Ordering::Acquire) {
+        if live_active {
+            core.live.cancel_turn();
+        }
+        core.set_status("Screen Assistant canceled.");
+        core.set_outcome("Canceled", 1.5);
+        return;
+    }
 
     if samples.is_empty() && held > Duration::from_millis(500) {
         if live_active {
@@ -7673,6 +7755,11 @@ fn process_assistant(
                 return;
             }
             crate::gemini_live::LiveTurnResult::FallbackError(reason) => {
+                if cancel.load(Ordering::Acquire) {
+                    core.set_status("Screen Assistant canceled.");
+                    core.set_outcome("Canceled", 1.5);
+                    return;
+                }
                 eprintln!("gemini_live falling back to streaming vision: {reason}");
                 if !core.preview {
                     crate::diagnostics::error("gemini-live fallback to streaming vision");
@@ -7685,13 +7772,14 @@ fn process_assistant(
                     screenshot,
                     app_name,
                     Some(format!("Used streaming fallback ({reason})")),
+                    cancel,
                 );
                 return;
             }
         }
     }
 
-    process_assistant_streaming(core, samples, screenshot, app_name, None);
+    process_assistant_streaming(core, samples, screenshot, app_name, None, cancel);
 }
 
 fn process_assistant_streaming(
@@ -7700,24 +7788,11 @@ fn process_assistant_streaming(
     screenshot: crate::screen_capture::CapturedScreen,
     app_name: Option<String>,
     fallback_note: Option<String>,
+    cancel: Arc<AtomicBool>,
 ) {
-    struct AssistantCancelGuard<'a>(&'a Core);
-    impl Drop for AssistantCancelGuard<'_> {
-        fn drop(&mut self) {
-            if let Ok(mut g) = self.0.assistant_cancel.lock() {
-                *g = None;
-            }
-        }
-    }
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut g) = core.assistant_cancel.lock() {
-        *g = Some(Arc::clone(&cancel));
-    }
-    let _cancel_guard = AssistantCancelGuard(core);
-
     let scope_label = screenshot.scope_label.clone();
     let s = core.settings();
+    let effective_vocab = load_effective_vocab_for_core(core, &s.vocab);
 
     core.set_status("Recognising your question…");
     core.shared.lock().unwrap().live_note = "Finishing".into();
@@ -7726,7 +7801,7 @@ fn process_assistant_streaming(
     let question = {
         let mut g = core.engine.lock().unwrap();
         match g.as_mut() {
-            Some(e) => e.transcribe(&samples, &s.vocab),
+            Some(e) => e.transcribe_cancelable(&samples, &effective_vocab, Some(cancel.as_ref())),
             None => Err("the speech engine isn't loaded".into()),
         }
     };
@@ -14726,5 +14801,36 @@ mod tests {
 
         // Cloud provider ready with key & external target passes.
         assert!(preflight_screen_assistant(&s, true, false).is_ok());
+    }
+
+    #[test]
+    fn assistant_worker_tracking_blocks_reload_and_cancels_cleanly() {
+        let (core, _events) = Core::new(Settings::default(), true);
+        assert!(!core.assistant_active());
+        assert!(core.can_reload_engine());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        *core.assistant_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+        core.set_phase(Phase::Working);
+
+        assert!(core.assistant_active());
+        assert!(!core.can_reload_engine(), "active assistant worker must block engine reload");
+        assert!(!core.can_accept_stacked_start(), "active assistant worker must block stacked dictation");
+
+        // try_clear_working_phase must NOT drop Phase::Working while worker is still active.
+        try_clear_working_phase(&core);
+        assert_eq!(core.phase(), Phase::Working);
+
+        // cancel_assistant_stream flips the atomic flag without prematurely clearing assistant_active().
+        core.cancel_assistant_stream();
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(core.assistant_active(), "worker guard owns clearing assistant_cancel on drop");
+
+        // Dropping worker guard clears assistant_cancel and lets try_clear_working_phase restore Idle.
+        *core.assistant_cancel.lock().unwrap() = None;
+        try_clear_working_phase(&core);
+        assert!(!core.assistant_active());
+        assert_eq!(core.phase(), Phase::Idle);
+        assert!(core.can_reload_engine());
     }
 }

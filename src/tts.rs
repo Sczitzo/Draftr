@@ -1952,7 +1952,9 @@ impl TtsSpeaker {
         if let Ok(mut n) = self.last_note.lock() {
             *n = None;
         }
-        self.speaking.store(true, Ordering::Release);
+        // Keep `speaking` false until the first sentence actually arrives so `Esc` / UI
+        // never misclassifies Vision AI "Thinking…" latency as active speech playback.
+        self.speaking.store(false, Ordering::Release);
 
         let (tx, rx) = mpsc::channel::<String>();
         let active_gen = self.active_gen.clone();
@@ -1969,6 +1971,10 @@ impl TtsSpeaker {
                     opts,
                     &stop_flag,
                     &last_note,
+                    &speaking,
+                    &active_gen,
+                    my_gen,
+                    &on_done_worker,
                 );
                 if active_gen.load(Ordering::Acquire) == my_gen {
                     speaking.store(false, Ordering::Release);
@@ -2487,12 +2493,18 @@ impl Drop for TtsSpeaker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tts_stream_worker(
     rx: mpsc::Receiver<String>,
     opts: TtsVoiceOptions,
     stop_flag: &Arc<AtomicBool>,
     last_note: &Arc<Mutex<Option<String>>>,
+    speaking: &Arc<AtomicBool>,
+    active_gen: &Arc<AtomicU64>,
+    my_gen: u64,
+    on_state_change: &Arc<dyn Fn() + Send + Sync>,
 ) {
+    let mut marked_speaking = false;
     let mut try_zonos = opts.use_zonos;
     let mut try_elevenlabs = !try_zonos && opts.use_elevenlabs;
     let eleven_voice = effective_elevenlabs_voice_id(&opts.elevenlabs_voice).to_owned();
@@ -2540,6 +2552,11 @@ fn run_tts_stream_worker(
             Ok(sentence) => {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
+                }
+                if !marked_speaking && active_gen.load(Ordering::Acquire) == my_gen {
+                    speaking.store(true, Ordering::Release);
+                    marked_speaking = true;
+                    on_state_change();
                 }
                 if opts.use_zonos {
                     if !try_zonos {
@@ -3836,5 +3853,24 @@ mod tests {
         assert_eq!(downmixed.len(), 2);
         assert!((downmixed[0] - 0.25).abs() < 0.01, "got {:?}", downmixed);
         assert!((downmixed[1] + 0.25).abs() < 0.01, "got {:?}", downmixed);
+    }
+
+    #[test]
+    fn begin_stream_stays_not_speaking_until_first_sentence_arrives() {
+        let tts = TtsSpeaker::new();
+        let opts = TtsVoiceOptions {
+            use_elevenlabs: false,
+            use_zonos: false,
+            cloud_enabled: false,
+            ..Default::default()
+        };
+        let handle = tts.begin_stream(opts, || {});
+        assert!(
+            !tts.is_speaking(),
+            "begin_stream must stay not speaking while waiting for Vision AI tokens"
+        );
+        tts.stop();
+        drop(handle);
+        assert!(!tts.is_speaking());
     }
 }

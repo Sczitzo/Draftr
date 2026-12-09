@@ -8191,6 +8191,7 @@ impl DraftrApp {
             || self.palette_open
             || self.snap.phase == Phase::Recording
             || self.core.command_active()
+            || self.core.assistant_active()
             || (self.file_import.active && !popup_open)
             || self.core.tts_speaking()
             || confirm_clear_open
@@ -8432,6 +8433,8 @@ impl DraftrApp {
                 self.palette_open = false;
             } else if self.snap.phase == Phase::Recording || self.core.command_active() {
                 self.core.send(Cmd::Cancel);
+            } else if self.core.assistant_active() {
+                self.core.cancel_assistant_stream();
             } else if self.core.tts_speaking() {
                 self.core.stop_tts();
             } else if has_lab_overlay {
@@ -12927,6 +12930,7 @@ impl DraftrApp {
                 recording: false,
                 recovery: true,
                 show_lab_action: rec_card.show_lab_action,
+                speaking: false,
                 caption,
                 text: stack_items[0].text.as_str(),
                 status,
@@ -12984,6 +12988,7 @@ impl DraftrApp {
                 text: body_text,
                 status,
                 show_lab_action: !self.settings.dictation_only,
+                speaking: assistant_answer.is_some() && self.core.tts_speaking(),
             };
             let generation = card.generation;
             let anchor = snap.anchor;
@@ -13141,6 +13146,9 @@ impl DraftrApp {
                     self.core.shared.lock().unwrap().outcome = None;
                 }
             }
+            lantern::Action::StopSpeech => {
+                self.core.stop_tts();
+            }
             lantern::Action::Dismiss => {
                 self.core.cancel_assistant_stream();
                 if let Some((src, _)) = recovery_src {
@@ -13280,6 +13288,7 @@ impl eframe::App for DraftrApp {
                 text: lantern::SAMPLE_TEXT,
                 status: "",
                 show_lab_action: !self.settings.dictation_only,
+                speaking: false,
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
             self.lantern.set_style(self.settings.lantern_style);

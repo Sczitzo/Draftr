@@ -29,6 +29,7 @@ pub enum Action {
     Cancel,
     Copy,
     SendToLab,
+    StopSpeech,
     Dismiss,
 }
 
@@ -154,6 +155,7 @@ pub struct Card<'a> {
     pub recording: bool,
     pub recovery: bool,
     pub show_lab_action: bool,
+    pub speaking: bool,
     pub caption: &'a str,
     pub text: &'a str,
     pub status: &'a str,
@@ -425,9 +427,13 @@ impl State {
                 });
                 let copy_anchor_left = lab_rect.map_or(dismiss_rect.left(), |r| r.left());
                 let copy_rect = Rect::from_min_size(pos2(copy_anchor_left - 58.0, footer_y - 13.0), vec2(54.0, 26.0));
+                let stop_rect = (card.status == "Screen Assistant" && card.speaking).then(|| {
+                    Rect::from_min_size(pos2(copy_rect.left() - 56.0, footer_y - 13.0), vec2(52.0, 26.0))
+                });
+                let label_right = stop_rect.map_or(copy_rect.left(), |r| r.left());
                 let label_clip = Rect::from_min_max(
                     pos2(rect.left() + 14.0, footer_top),
-                    pos2((copy_rect.left() - 6.0).max(rect.left() + 14.0), rect.bottom()),
+                    pos2((label_right - 6.0).max(rect.left() + 14.0), rect.bottom()),
                 );
                 painter.with_clip_rect(label_clip).text(
                     pos2(rect.left() + 14.0, footer_y),
@@ -436,6 +442,17 @@ impl State {
                     FontId::proportional(12.5),
                     pal.accent,
                 );
+                let stop_btn = stop_rect.map(|rect| {
+                    ui.put(
+                        rect,
+                        egui::Button::new(egui::RichText::new("Stop").size(12.0).color(pal.text))
+                            .fill(pal.chip_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(egui::CornerRadius::same(7)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Stop spoken reply (Esc)")
+                });
                 let copy_tip = if card.status == "Screen Assistant" {
                     "Copy answer to clipboard"
                 } else {
@@ -481,7 +498,9 @@ impl State {
                     [pos2(c.x + d, c.y - d), pos2(c.x - d, c.y + d)],
                     Stroke::new(1.5_f32, cross_color),
                 );
-                if copy_btn.clicked() {
+                if stop_btn.as_ref().is_some_and(egui::Response::clicked) {
+                    action = Action::StopSpeech;
+                } else if copy_btn.clicked() {
                     action = Action::Copy;
                 } else if lab_btn.as_ref().is_some_and(egui::Response::clicked) {
                     action = Action::SendToLab;
@@ -2004,7 +2023,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let card = Card { generation, recording: true, recovery: false, show_lab_action: true, caption: "", text: "", status: "" };
+                let card = Card { generation, recording: true, recovery: false, show_lab_action: true, speaking: false, caption: "", text: "", status: "" };
                 cancelled = state.draw(ctx, &card, 0.0, false) == Action::Cancel;
             });
             cancelled
@@ -2169,11 +2188,11 @@ mod tests {
         state.clear();
         assert_eq!(state.window_title(), first);
 
-        let card1 = Card { generation: 1, recording: true, recovery: false, show_lab_action: true, caption: "", text: "", status: "" };
+        let card1 = Card { generation: 1, recording: true, recovery: false, show_lab_action: true, speaking: false, caption: "", text: "", status: "" };
         state.update(&card1, 0.0, 0.0, false);
         assert_eq!(state.window_title(), first);
 
-        let card2 = Card { generation: 2, recording: true, recovery: false, show_lab_action: true, caption: "", text: "", status: "" };
+        let card2 = Card { generation: 2, recording: true, recovery: false, show_lab_action: true, speaking: false, caption: "", text: "", status: "" };
         state.update(&card2, 0.0, 0.0, false);
         assert_eq!(state.window_title(), first);
 
@@ -2554,6 +2573,7 @@ mod tests {
             recording: false,
             recovery: true,
             show_lab_action: true,
+            speaking: false,
             caption: "Ready",
             text: "Recovered dictation text",
             status: "Open Draftr to recover text",
@@ -2812,6 +2832,7 @@ mod tests {
                 recording: false,
                 recovery: true,
                 show_lab_action: true,
+                speaking: false,
                 caption: "",
                 text: "First",
                 status: "",
@@ -2825,6 +2846,7 @@ mod tests {
                 recording: false,
                 recovery: true,
                 show_lab_action: true,
+                speaking: false,
                 caption: "",
                 text: "Second",
                 status: "",
@@ -2853,6 +2875,7 @@ mod tests {
             recording: false,
             recovery: true,
             show_lab_action: false,
+            speaking: false,
             caption: "Ready",
             text: "Recovered dictation text",
             status: "Open Draftr to recover text",
@@ -3013,5 +3036,64 @@ mod tests {
         let voice = pal.voice_palette(true);
         assert!(contrast(voice.secondary, voice.tile_bg) >= 7.0);
         assert!(contrast(voice.accent, voice.well_bg) >= 7.0);
+    }
+
+    #[test]
+    fn screen_assistant_speaking_card_renders_stop_and_emits_stop_speech() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
+        fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
+        ctx.set_fonts(fonts);
+
+        let state = State::default();
+        let (w, h) = (380.0, 160.0);
+        let card = Card {
+            generation: 21,
+            recording: false,
+            recovery: true,
+            show_lab_action: true,
+            speaking: true,
+            caption: "Screen Assistant",
+            text: "The button says Save changes.",
+            status: "Screen Assistant",
+        };
+        let footer_y = h - 1.0 - 24.0;
+        let r = w - 1.0;
+        let stop_center_x = r - 36.0 - 62.0 - 58.0 - 56.0 + 26.0;
+
+        let mut out = Action::None;
+        for events in [
+            vec![egui::Event::PointerMoved(pos2(stop_center_x, footer_y))],
+            vec![
+                egui::Event::PointerMoved(pos2(stop_center_x, footer_y)),
+                egui::Event::PointerButton {
+                    pos: pos2(stop_center_x, footer_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(pos2(stop_center_x, footer_y)),
+                egui::Event::PointerButton {
+                    pos: pos2(stop_center_x, footer_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                out = state.draw(ctx, &card, 0.0, false);
+            });
+        }
+        assert_eq!(out, Action::StopSpeech);
     }
 }

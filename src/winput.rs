@@ -1707,8 +1707,11 @@ mod imp {
                     esc_was_down = esc_now;
 
                     let phase = core.phase();
-                    if phase != Phase::Recording && esc_edge && core.tts_speaking() {
-                        core.stop_tts();
+                    if phase != Phase::Recording
+                        && esc_edge
+                        && (core.assistant_active() || core.tts_speaking())
+                    {
+                        core.cancel_assistant_stream();
                     }
 
                     // Safety limit, whichever way recording started.
