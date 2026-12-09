@@ -1,10 +1,8 @@
 use crate::engine::{Cmd, Core, Phase};
 use crate::storage::{self, Hotkey, Settings, SpeechChoice};
 use crate::{models, speech};
-use serde_json::{json, Value};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 const PARAKEET: &str = models::PARAKEET_ID;
 pub(crate) const MAX_VOCAB: usize = crate::storage::MAX_VOCAB_BYTES;
@@ -197,13 +195,10 @@ fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
     false
 }
 
-fn set_speech_model(core: &Core, value: &Value) -> bool {
+pub fn set_speech_model(core: &Core, id: &str) -> bool {
     if core.phase() != Phase::Idle || !core.can_reload_engine() {
         return false;
     }
-    let Some(id) = value.as_str() else {
-        return false;
-    };
     let settings = core.settings.lock().unwrap().clone();
     if !is_valid_speech_model(&settings, core.preview, id) {
         return false;
@@ -315,17 +310,6 @@ pub(crate) fn upsert_app_tone_rule(
     Ok(())
 }
 
-pub fn call(core: &Arc<Core>, name: &str, args: &[Value]) -> Option<Value> {
-    let result = match name {
-        "set_setting" => json!(matches!(
-            args,
-            [Value::String(key), value] if key == "speech_model" && set_speech_model(core, value)
-        )),
-        _ => return None,
-    };
-    Some(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,47 +363,29 @@ mod tests {
         let (core, _) = Core::new(Settings::default(), true);
 
         // Baseline: switching speech_model to PARAKEET succeeds in preview mode when idle.
-        assert_eq!(
-            call(&core, "set_setting", &[json!("speech_model"), json!(PARAKEET)]),
-            Some(json!(true))
-        );
+        assert!(set_speech_model(&core, PARAKEET));
 
         // Blocked while benchmark_active is true.
         core.benchmark_active.store(true, Ordering::Relaxed);
-        assert_eq!(
-            call(&core, "set_setting", &[json!("speech_model"), json!(PARAKEET)]),
-            Some(json!(false))
-        );
+        assert!(!set_speech_model(&core, PARAKEET));
         let err = core.resummarize_meeting(1).unwrap_err();
         assert!(err.to_ascii_lowercase().contains("benchmark"));
 
         // Allowed again once benchmark_active is cleared.
         core.benchmark_active.store(false, Ordering::Relaxed);
-        assert_eq!(
-            call(&core, "set_setting", &[json!("speech_model"), json!(PARAKEET)]),
-            Some(json!(true))
-        );
+        assert!(set_speech_model(&core, PARAKEET));
 
         // Blocked while a meeting is active (recording) or transcribing/summarizing.
         core.meeting.lock().unwrap().active = true;
-        assert_eq!(
-            call(&core, "set_setting", &[json!("speech_model"), json!(PARAKEET)]),
-            Some(json!(false))
-        );
+        assert!(!set_speech_model(&core, PARAKEET));
         {
             let mut m = core.meeting.lock().unwrap();
             m.active = false;
             m.transcribing = true;
         }
-        assert_eq!(
-            call(&core, "set_setting", &[json!("speech_model"), json!(PARAKEET)]),
-            Some(json!(false))
-        );
+        assert!(!set_speech_model(&core, PARAKEET));
         core.meeting.lock().unwrap().transcribing = false;
-        assert_eq!(
-            call(&core, "set_setting", &[json!("speech_model"), json!(PARAKEET)]),
-            Some(json!(true))
-        );
+        assert!(set_speech_model(&core, PARAKEET));
     }
 
     #[test]

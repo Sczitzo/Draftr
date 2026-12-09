@@ -6036,8 +6036,7 @@ impl DraftrApp {
                         self.toast("Finish active dictation, meeting, audio import, or benchmark before switching speech models.");
                     } else {
                         self.persist();
-                        let ok = crate::settings_bridge::call(&self.core, "set_setting", &[json!("speech_model"), json!(id)])
-                            == Some(json!(true));
+                        let ok = crate::settings_bridge::set_speech_model(&self.core, &id);
                         if ok {
                             self.settings = self.core.settings.lock().unwrap().clone();
                             self.saved = self.settings.clone();
@@ -12105,7 +12104,7 @@ impl DraftrApp {
             });
 
         let show_walkthrough = !self.settings.dictation_only
-            && crate::release_notes::has_release_walkthrough(entry.version);
+            && crate::tour::release_tour_steps(entry.version).is_some();
         let win_w = (screen.width() - 48.0).clamp(240.0, 520.0);
         let footer_reserve = if show_walkthrough && win_w < 460.0 {
             212.0
@@ -15955,17 +15954,7 @@ fn redacted_data_dir_label(path: &std::path::Path) -> String {
             };
         }
     }
-    let raw = path.display().to_string();
-    for marker in ["\\Users\\", "/Users/"] {
-        if let Some(idx) = raw.find(marker) {
-            let after = idx + marker.len();
-            let sep = if marker.starts_with('\\') { '\\' } else { '/' };
-            if let Some(rest_idx) = raw[after..].find(sep) {
-                return format!("{}{}<user>{}", &raw[..idx], marker, &raw[after + rest_idx..]);
-            }
-        }
-    }
-    raw
+    crate::diagnostics::sanitize_diagnostic_text(&path.display().to_string())
 }
 
 fn classify_lab_error(err: &str) -> &'static str {

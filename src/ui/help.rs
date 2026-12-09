@@ -100,7 +100,6 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
 ];
 
 /// Render the Help, Guided Tour & Feature Jump Directory screen.
-#[allow(dead_code)]
 pub fn render_help(
     ui: &mut Ui,
     p: &Palette,

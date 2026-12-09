@@ -25,6 +25,31 @@ use eframe::egui::{
 };
 
 const WORKBENCH_TWO_COL_MIN_W: f32 = 740.0;
+
+fn workbench_two_col(
+    ui: &mut Ui,
+    avail_w: f32,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+    left: impl FnOnce(&mut Ui, &mut SettingsUiState, &mut Vec<UiAction>),
+    right: impl FnOnce(&mut Ui, &mut SettingsUiState, &mut Vec<UiAction>),
+) {
+    let gap = 14.0_f32;
+    let col_w = ((avail_w - gap) * 0.5).max(260.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(col_w);
+            ui.set_max_width(col_w);
+            left(ui, state, actions);
+        });
+        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(col_w);
+            ui.set_max_width(col_w);
+            right(ui, state, actions);
+        });
+    });
+}
 const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
 const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
     ("default", "Default"),
@@ -997,15 +1022,7 @@ pub fn render_settings(
                         ui.spacing_mut().item_spacing.x = gap;
                         for &sec in row {
                             let is_active = state.section == sec;
-                            if render_workbench_tab(
-                                ui,
-                                p,
-                                sec,
-                                col_w,
-                                is_active,
-                                true,
-                                false,
-                            ) {
+                            if render_workbench_tab(ui, p, sec, col_w, is_active) {
                                 switch_settings_section(ui.ctx(), state, sec, actions);
                             }
                         }
@@ -1062,8 +1079,6 @@ fn render_workbench_tab(
     section: SettingsSection,
     width: f32,
     active: bool,
-    matches_filter: bool,
-    filtering: bool,
 ) -> bool {
     let desired = vec2(width, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
@@ -1073,15 +1088,11 @@ fn render_workbench_tab(
         p.surface
     } else if resp.hovered() {
         p.surface2
-    } else if filtering && matches_filter {
-        blend(p.bg, p.accent, 0.10)
     } else {
         Color32::TRANSPARENT
     };
     let stroke = if active {
         Stroke::new(1.0_f32, p.line_soft())
-    } else if filtering && matches_filter {
-        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5))
     } else {
         Stroke::NONE
     };
@@ -1098,15 +1109,7 @@ fn render_workbench_tab(
         );
     }
 
-    let text_col = if active {
-        p.fg
-    } else if !matches_filter {
-        p.faint.gamma_multiply(0.65)
-    } else if resp.hovered() {
-        p.fg
-    } else {
-        p.muted
-    };
+    let text_col = if active || resp.hovered() { p.fg } else { p.muted };
 
     let font_size = if width < 94.0 { 11.6 } else { 13.0 };
     let max_text_w = (width - 10.0).max(32.0);
@@ -1123,9 +1126,6 @@ fn render_workbench_tab(
         text_col,
     );
 
-    if filtering && matches_filter && !active {
-        painter.circle_filled(pos2(rect.right() - 9.0, rect.center().y), 2.5, p.accent);
-    }
     if resp.has_focus() {
         painter.rect_stroke(
             rect.expand(1.5),
@@ -1370,13 +1370,12 @@ fn render_integrations(
 ) {
     let avail_w = ui.available_width();
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
+        workbench_two_col(
+            ui,
+            avail_w,
+            state,
+            actions,
+            |ui, state, actions| {
                 let mcp_sc = ui.scope(|ui| {
                     render_integrations_mcp_card(ui, p, view, state, actions);
                 });
@@ -1386,10 +1385,8 @@ fn render_integrations(
                     render_integrations_cli_card(ui, p, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
+            },
+            |ui, state, actions| {
                 let dl_sc = ui.scope(|ui| {
                     render_integrations_deeplink_card(ui, p, view, actions);
                 });
@@ -1409,8 +1406,8 @@ fn render_integrations(
                     render_integrations_toolbox_card(ui, p, view, state, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
-            });
-        });
+            },
+        );
     } else {
         let mcp_sc = ui.scope(|ui| {
             render_integrations_mcp_card(ui, p, view, state, actions);
@@ -1518,25 +1515,16 @@ fn render_integrations_mcp_card(
                 ui.horizontal(|ui| {
                     let (chev_r, chev_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     let chev_col = if chev_resp.hovered() { p.accent } else { p.muted };
-                    if preview_open {
-                        widgets::draw_icon(
-                            ui.painter(),
-                            chev_r.shrink(4.0),
-                            widgets::Icon::ChevronDown,
-                            chev_col,
-                        );
-                    } else {
-                        let c = chev_r.center();
-                        let st = Stroke::new(1.5_f32, chev_col);
-                        ui.painter().add(egui::Shape::line(
-                            vec![
-                                pos2(c.x - 2.0, c.y - 4.0),
-                                pos2(c.x + 2.5, c.y),
-                                pos2(c.x - 2.0, c.y + 4.0),
-                            ],
-                            st,
-                        ));
-                    }
+                    widgets::draw_icon(
+                        ui.painter(),
+                        chev_r.shrink(4.0),
+                        if preview_open {
+                            widgets::Icon::ChevronDown
+                        } else {
+                            widgets::Icon::ChevronRight
+                        },
+                        chev_col,
+                    );
                     let lbl_text = if preview_open {
                         "Hide JSON config preview"
                     } else {
@@ -2490,13 +2478,12 @@ fn render_general(
     }
 
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
+        workbench_two_col(
+            ui,
+            avail_w,
+            state,
+            actions,
+            |ui, state, actions| {
                 let dict_sc = ui.scope(|ui| {
                     render_general_dictation_card(ui, p, view, actions);
                 });
@@ -2505,16 +2492,14 @@ fn render_general(
                     ui.add_space(12.0);
                     render_screen_assistant_summary_card(ui, p, view, state);
                 }
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
+            },
+            |ui, state, actions| {
                 let beh_sc = ui.scope(|ui| {
                     render_general_behavior_card(ui, p, view, state, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
-            });
-        });
+            },
+        );
     } else {
         let dict_sc = ui.scope(|ui| {
             render_general_dictation_card(ui, p, view, actions);
@@ -7289,32 +7274,6 @@ fn render_appearance(
     maybe_highlight_search_target(ui, p, state, "appearance.lantern", lantern_sc.response.rect);
 }
 
-fn paint_stepper_chevron(painter: &egui::Painter, rect: egui::Rect, next: bool, color: Color32) {
-    let c = rect.center();
-    let dx = 2.6_f32;
-    let dy = 3.8_f32;
-    let st = Stroke::new(1.5_f32, color);
-    if next {
-        painter.add(egui::Shape::line(
-            vec![
-                pos2(c.x - dx * 0.6, c.y - dy),
-                pos2(c.x + dx, c.y),
-                pos2(c.x - dx * 0.6, c.y + dy),
-            ],
-            st,
-        ));
-    } else {
-        painter.add(egui::Shape::line(
-            vec![
-                pos2(c.x + dx * 0.6, c.y - dy),
-                pos2(c.x - dx, c.y),
-                pos2(c.x + dx * 0.6, c.y + dy),
-            ],
-            st,
-        ));
-    }
-}
-
 fn lantern_stepper_btn(
     ui: &mut Ui,
     p: &Palette,
@@ -7347,7 +7306,16 @@ fn lantern_stepper_btn(
             Stroke::new(1.0_f32, stroke_col),
             StrokeKind::Inside,
         );
-        paint_stepper_chevron(ui.painter(), rect, next, p.fg);
+        widgets::draw_icon(
+            ui.painter(),
+            rect.shrink(5.0),
+            if next {
+                widgets::Icon::ChevronRight
+            } else {
+                widgets::Icon::ChevronLeft
+            },
+            p.fg,
+        );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
@@ -7448,19 +7416,14 @@ fn render_prompt_lab(
     let sc = ui.scope(|ui| {
         let avail_w = ui.available_width();
         if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-            let gap = 14.0_f32;
-            let col_w = ((avail_w - gap) * 0.5).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(col_w);
-                    render_prompt_lab_targets_card(ui, p, view, actions);
-                });
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(col_w);
-                    render_prompt_lab_cloud_card(ui, p, view, state, actions);
-                });
-            });
+            workbench_two_col(
+                ui,
+                avail_w,
+                state,
+                actions,
+                |ui, _state, actions| render_prompt_lab_targets_card(ui, p, view, actions),
+                |ui, state, actions| render_prompt_lab_cloud_card(ui, p, view, state, actions),
+            );
         } else {
             render_prompt_lab_targets_card(ui, p, view, actions);
             ui.add_space(12.0);
@@ -8017,25 +7980,22 @@ fn render_system(
     let sc = ui.scope(|ui| {
         let avail_w = ui.available_width();
         if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-            let gap = 14.0_f32;
-            let col_w = ((avail_w - gap) * 0.5).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(col_w);
-                    ui.set_max_width(col_w);
+            workbench_two_col(
+                ui,
+                avail_w,
+                state,
+                actions,
+                |ui, state, actions| {
                     render_system_updates_card(ui, p, view, actions);
                     ui.add_space(12.0);
                     render_system_maintenance_card(ui, p, view, state, actions);
-                });
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(col_w);
-                    ui.set_max_width(col_w);
+                },
+                |ui, state, actions| {
                     render_system_shortcuts_card(ui, p, view);
                     ui.add_space(12.0);
                     render_system_diagnostics_card(ui, p, state, actions);
-                });
-            });
+                },
+            );
         } else {
             render_system_updates_card(ui, p, view, actions);
             ui.add_space(12.0);
@@ -8627,7 +8587,7 @@ pub fn render_hotkey_modal(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for hk in Hotkey::ALL {
-                    let id = hotkey_preset_id(hk);
+                    let id = crate::settings_bridge::hotkey_id(hk);
                     let selected = state.captured_value == id;
                     let fill = if selected {
                         blend(p.surface, p.accent, 0.2)
@@ -8743,16 +8703,6 @@ pub fn render_hotkey_modal(
                 });
             });
         });
-}
-
-fn hotkey_preset_id(hotkey: Hotkey) -> &'static str {
-    match hotkey {
-        Hotkey::RightCtrl => "ctrl_r",
-        Hotkey::RightShift => "shift_r",
-        Hotkey::RightAlt => "alt_r",
-        Hotkey::Pause => "pause",
-        Hotkey::ScrollLock => "scroll_lock",
-    }
 }
 
 fn egui_key_to_hotkey_value(key: Key, modifiers: Modifiers) -> Option<String> {
