@@ -14662,7 +14662,7 @@ impl DraftrApp {
         // Covers every page, Sidebar expanded & collapsed, Desk, Compact 480x760,
         // SettingsSection::Integrations, Spotlight tour overlay, and Dictation Only mode.
         let steps: &[(Page, ui::DictionaryTab, SettingsSection, ThemeId, LayoutId, bool, bool, bool)] = &[
-            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, false, false, false),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::AtelierObsidian, LayoutId::Sidebar, false, false, false),
             (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Sidebar, true, true, false),
             (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Sidebar, false, false, false),
             (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::BlueprintPaper, LayoutId::Compact, false, false, false),
@@ -14680,7 +14680,7 @@ impl DraftrApp {
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::VoiceAi, ThemeId::CadPaper, LayoutId::Desk, false, false, false),
             (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::Plum, LayoutId::Desk, false, false, false),
             (Page::Dictionary, ui::DictionaryTab::Snippets, SettingsSection::General, ThemeId::Plum, LayoutId::Compact, false, false, false),
-            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::ArchivalVellum, LayoutId::Desk, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false, false),
@@ -14789,6 +14789,9 @@ impl eframe::App for DraftrApp {
                 speaking: false,
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
+            self.lantern.set_high_contrast(
+                self.settings.theme == crate::theme::ThemeId::HighContrast,
+            );
             self.lantern.set_style(self.settings.lantern_style);
             self.lantern.set_theme_palette(
                 self.settings.theme.is_textured().then(|| self.settings.theme.palette()),

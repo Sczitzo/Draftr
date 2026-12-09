@@ -1004,18 +1004,18 @@ fn canvas_grain_texture(ctx: &egui::Context, dark: bool) -> TextureHandle {
         let v = (z & 0xff) as u8;
         let bright = (z & 0x100) != 0;
         let col = if dark {
-            let a = 1 + (v % 3);
             if bright {
-                Color32::from_rgba_unmultiplied(235, 240, 248, a)
+                let c = 4 + (v % 4);
+                Color32::from_rgba_premultiplied(c, c, c + 1, c + 2)
             } else {
-                Color32::from_rgba_unmultiplied(0, 0, 0, a)
+                Color32::from_rgba_premultiplied(0, 0, 0, 6 + (v % 5))
             }
         } else if bright {
-            let a = 2 + (v % 3);
-            Color32::from_rgba_unmultiplied(255, 255, 255, a)
+            let c = 6 + (v % 5);
+            Color32::from_rgba_premultiplied(c, c, c, c)
         } else {
-            let a = 2 + (v % 4);
-            Color32::from_rgba_unmultiplied(54, 42, 26, a)
+            let a = 5 + (v % 5);
+            Color32::from_rgba_premultiplied(2, 1, 0, a)
         };
         pixels.push(col);
     }
@@ -1031,22 +1031,61 @@ fn canvas_grain_texture(ctx: &egui::Context, dark: bool) -> TextureHandle {
     tex
 }
 
-fn grain_mesh(ctx: &egui::Context, rect: Rect, dark: bool, tint_alpha: u8) -> Shape {
+fn grain_mesh(ctx: &egui::Context, rect: Rect, dark: bool) -> Shape {
+    if !rect.is_positive() {
+        return Shape::Noop;
+    }
     let tex = canvas_grain_texture(ctx, dark);
     let mut mesh = egui::Mesh::with_texture(tex.id());
     let uv = Rect::from_min_max(
         pos2(0.0, 0.0),
         pos2((rect.width() / 64.0).max(0.1), (rect.height() / 64.0).max(0.1)),
     );
-    mesh.add_rect_with_uv(rect, uv, Color32::from_white_alpha(tint_alpha));
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
     Shape::mesh(mesh)
 }
 
-/// Paint subtle cached procedural micro-grain inside an already-drawn surface (e.g. Textured Lantern).
-pub(crate) fn paint_interior_grain(painter: &egui::Painter, rect: Rect, dark: bool, tint_alpha: u8) {
-    if rect.is_positive() {
-        painter.add(grain_mesh(painter.ctx(), rect, dark, tint_alpha));
+fn rounded_rect_grain_mesh(ctx: &egui::Context, rect: Rect, radius: f32, dark: bool) -> Shape {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    if !rect.is_positive() {
+        return Shape::Noop;
     }
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 0.5 {
+        return grain_mesh(ctx, rect, dark);
+    }
+    let tex = canvas_grain_texture(ctx, dark);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv_at = |pt: Pos2| pos2((pt.x - rect.left()) / 64.0, (pt.y - rect.top()) / 64.0);
+    let center = rect.center();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: uv_at(center),
+        color: Color32::WHITE,
+    });
+    let corners = [
+        (pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0),
+        (pos2(rect.right() - r, rect.bottom() - r), 0.0, FRAC_PI_2),
+        (pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI),
+        (pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2),
+    ];
+    const SEG: usize = 5;
+    for (cc, a0, a1) in corners {
+        for i in 0..=SEG {
+            let a = a0 + (a1 - a0) * (i as f32 / SEG as f32);
+            let pt = pos2(cc.x + r * a.cos(), cc.y + r * a.sin());
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pt,
+                uv: uv_at(pt),
+                color: Color32::WHITE,
+            });
+        }
+    }
+    let ring = (mesh.vertices.len() - 1) as u32;
+    for i in 0..ring {
+        mesh.indices.extend_from_slice(&[0, 1 + i, 1 + ((i + 1) % ring)]);
+    }
+    Shape::mesh(mesh)
 }
 
 /// Paint whisper-faint architectural drafting grid lines behind app surfaces when enabled by the theme,
@@ -1099,7 +1138,7 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
                 shapes.push(Shape::line_segment([pos2(mx, my - 4.0), pos2(mx, my + 4.0)], tick_st));
             }
         }
-        shapes.push(grain_mesh(painter.ctx(), rect, p.dark, if p.dark { 72 } else { 64 }));
+        shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
     }
     painter.extend(shapes);
 }
@@ -1263,7 +1302,7 @@ pub fn machined_bezel_frame(
             ambient_sh,
             key_sh,
             Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
-            grain_mesh(ui.ctx(), card_rect.shrink(1.0), p.dark, 54),
+            rounded_rect_grain_mesh(ui.ctx(), card_rect.shrink(1.0), 11.0, p.dark),
         ]
     } else {
         let shadow_shape = card_shadow(p, 14, 5).as_shape(card_rect, CornerRadius::same(12));
@@ -1322,7 +1361,7 @@ pub fn elevated_card(
             ambient_sh,
             key_sh,
             Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            grain_mesh(ui.ctx(), rect.shrink(1.0), p.dark, 48),
+            rounded_rect_grain_mesh(ui.ctx(), rect.shrink(1.0), 11.0, p.dark),
         ]
     } else {
         let shadow_shape = card_shadow(p, 14, 5).as_shape(rect, CornerRadius::same(12));
@@ -2057,7 +2096,7 @@ fn frame_titled_ext_with_badges(
             ambient_sh,
             key_sh,
             Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            grain_mesh(ui.ctx(), rect.shrink(1.0), p.dark, 44),
+            rounded_rect_grain_mesh(ui.ctx(), rect.shrink(1.0), 11.0, p.dark),
             Shape::rect_stroke(
                 rect,
                 CornerRadius::same(12),

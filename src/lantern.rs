@@ -108,6 +108,7 @@ struct LanternPalette {
     text: Color32,
     muted: Color32,
     accent: Color32,
+    accent_fg: Color32,
     chip_bg: Color32,
 }
 
@@ -120,6 +121,7 @@ impl LanternPalette {
                 text: Color32::from_rgb(255, 255, 255),
                 muted: Color32::from_rgb(215, 222, 235),
                 accent: Color32::from_rgb(255, 214, 70),
+                accent_fg: Color32::from_rgb(10, 10, 14),
                 chip_bg: Color32::from_rgb(28, 28, 36),
             }
         } else {
@@ -129,6 +131,7 @@ impl LanternPalette {
                 text: TEXT,
                 muted: MUTED,
                 accent: ACCENT,
+                accent_fg: BG,
                 chip_bg: Color32::from_rgb(64, 58, 52),
             }
         }
@@ -147,6 +150,7 @@ impl LanternPalette {
             text: p.fg,
             muted: p.muted,
             accent: p.accent,
+            accent_fg: p.accent_fg,
             chip_bg: p.surface2,
         }
     }
@@ -372,7 +376,7 @@ impl State {
             let full = ui.max_rect();
             let painter = ui.painter().clone();
             let rect = if demo {
-                if let Some(tp) = self.theme_palette {
+                if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
                     painter.rect_filled(full, 0.0, tp.bg);
                     crate::ui::widgets::paint_canvas_grid(&painter, full, &tp);
                     let card_rect = full.shrink2(vec2(32.0, 32.0));
@@ -407,9 +411,6 @@ impl State {
             };
             let dent = if demo || card.recovery { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent, &pal);
-            if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
-                crate::ui::widgets::paint_interior_grain(&painter, rect.shrink(2.0), tp.dark, 42);
-            }
 
             let header = if card.recording { HEADER } else { 0.0 };
             let footer_top = rect.bottom() - FOOTER;
@@ -539,7 +540,7 @@ impl State {
                 let copy_btn = ui
                     .put(
                         copy_rect,
-                        egui::Button::new(egui::RichText::new("Copy").size(12.5).strong().color(pal.bg))
+                        egui::Button::new(egui::RichText::new("Copy").size(12.5).strong().color(pal.accent_fg))
                             .fill(pal.accent)
                             .corner_radius(egui::CornerRadius::same(7)),
                     )
@@ -659,9 +660,6 @@ impl State {
             let painter = ui.painter().clone();
             // Recovery cards never dent or dodge clicks.
             let _ = draw_card_surface(&painter, rect, None, &pal);
-            if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
-                crate::ui::widgets::paint_interior_grain(&painter, rect.shrink(2.0), tp.dark, 42);
-            }
 
             if visible.is_empty() {
                 return;
@@ -780,7 +778,7 @@ impl State {
                         .put(
                             copy_rect,
                             egui::Button::new(
-                                egui::RichText::new("Copy").size(12.0).strong().color(pal.bg),
+                                egui::RichText::new("Copy").size(12.0).strong().color(pal.accent_fg),
                             )
                             .fill(pal.accent)
                             .corner_radius(egui::CornerRadius::same(7)),
@@ -3124,13 +3122,38 @@ mod tests {
             assert!(contrast_ratio(pal.text, pal.bg) >= 7.0, "{name}: lantern text vs bg");
             assert!(contrast_ratio(pal.muted, pal.bg) >= 4.5, "{name}: lantern muted vs bg");
             assert!(contrast_ratio(pal.accent, pal.bg) >= 4.5, "{name}: lantern accent vs bg");
-            assert!(contrast_ratio(pal.bg, pal.accent) >= 4.5, "{name}: lantern copy btn bg vs accent");
+            assert!(contrast_ratio(pal.accent_fg, pal.accent) >= 7.0, "{name}: lantern copy btn accent_fg vs accent");
             assert!(contrast_ratio(pal.text, pal.chip_bg) >= 4.5, "{name}: lantern text vs chip_bg");
             assert!(contrast_ratio(pal.border, pal.bg) >= 3.0, "{name}: lantern border vs bg");
             let voice = pal.voice_palette(Some(tp), false);
             assert!(contrast_ratio(voice.secondary, voice.tile_bg) >= 7.0, "{name}: lantern voice secondary");
             assert!(contrast_ratio(voice.accent, voice.well_bg) >= 4.5, "{name}: lantern voice accent");
+
+            // High Contrast always overrides any textured theme palette with AAA contrast.
+            let hc = LanternPalette::resolve(Some(tp), true);
+            assert_eq!(hc.bg, LanternPalette::new(true).bg);
+            assert!(contrast_ratio(hc.text, hc.bg) >= 7.0);
+            assert!(contrast_ratio(hc.accent_fg, hc.accent) >= 7.0);
         }
+
+        // State::clear() and State::update() generation transitions preserve theme_palette.
+        let mut st = State::default();
+        let tp = crate::theme::ThemeId::AtelierObsidian.palette();
+        st.set_theme_palette(Some(tp));
+        let card = Card {
+            generation: 1,
+            recording: true,
+            recovery: false,
+            show_lab_action: false,
+            speaking: false,
+            caption: "Live preview",
+            text: "Hello",
+            status: "Listening",
+        };
+        st.update(&card, 0.1, 0.2, true);
+        assert_eq!(st.theme_palette.map(|p| p.accent), Some(tp.accent));
+        st.clear();
+        assert_eq!(st.theme_palette.map(|p| p.accent), Some(tp.accent));
     }
 
     #[test]

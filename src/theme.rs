@@ -118,7 +118,7 @@ impl ThemeId {
     }
 
     /// True for Textured Studio themes that add tactile procedural micro-grain, `+` registration
-    /// ticks, dual-layer card shadows, specular bevels, and a theme-synced Lantern overlay.
+    /// ticks, dual-layer card shadows, and a theme-synced Lantern overlay.
     pub const fn is_textured(self) -> bool {
         matches!(
             self,
@@ -1559,6 +1559,9 @@ mod tests {
     fn textured_studio_themes_partition_into_three_dark_and_three_light() {
         assert_eq!(ThemeId::ALL[0], ThemeId::AtelierObsidian);
         assert_eq!(crate::storage::Settings::default().theme, ThemeId::AtelierObsidian);
+        let legacy: crate::storage::Settings =
+            serde_json::from_str(r#"{"theme":"ClassicBlueprint"}"#).unwrap();
+        assert_eq!(legacy.theme, ThemeId::ClassicBlueprint);
         let textured: Vec<ThemeId> = ThemeId::ALL
             .into_iter()
             .filter(|t| t.is_textured())
@@ -1567,9 +1570,16 @@ mod tests {
         assert_eq!(textured.iter().filter(|t| t.palette().dark).count(), 3);
         assert_eq!(textured.iter().filter(|t| !t.palette().dark).count(), 3);
         for t in ThemeId::ALL {
-            assert_eq!(t.palette().textured, t.is_textured());
+            let p = t.palette();
+            assert_eq!(p.textured, t.is_textured());
             if t.is_textured() {
                 assert!(t.grid_style().is_some(), "{}: textured theme must define drafting grid", t.label());
+                let json = serde_json::to_string(&t).unwrap();
+                assert_eq!(serde_json::from_str::<ThemeId>(&json).unwrap(), t);
+                let ex = visuals(&p).extreme_bg_color;
+                assert!(contrast_ratio(p.fg, ex) >= 7.0, "{}: fg vs extreme_bg_color < 7.0", t.label());
+                assert!(contrast_ratio(p.muted, ex) >= 4.5, "{}: muted vs extreme_bg_color < 4.5", t.label());
+                assert!(contrast_ratio(p.faint, ex) >= 4.5, "{}: faint vs extreme_bg_color < 4.5", t.label());
             }
         }
     }
